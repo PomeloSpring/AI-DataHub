@@ -23,9 +23,14 @@ ROW = {"id": 42, "db_type": "mysql", "database_name": "sales", "extra_config": E
 
 
 @pytest.fixture
-def gateway(monkeypatch):
+def gateway_url():
+    return "https://partner.example"
+
+
+@pytest.fixture
+def gateway(monkeypatch, gateway_url):
     monkeypatch.setattr(config, "MYSQL_PARTNER_GATEWAYS", json.dumps({
-        "us": {"base_url": "https://partner.example", "token_env": "TEST_PARTNER_TOKEN"},
+        "us": {"base_url": gateway_url, "token_env": "TEST_PARTNER_TOKEN"},
     }))
     monkeypatch.setenv("TEST_PARTNER_TOKEN", "test-only-token")
     client = httpx.Client
@@ -38,13 +43,14 @@ def gateway(monkeypatch):
 
 
 @pytest.mark.parametrize("values", [[], [None], [Decimal("7.25")]])
-def test_arrow_query_and_empty_schema(gateway, values):
+@pytest.mark.parametrize("gateway_url", ["http://partner.example:8899", "https://partner.example"])
+def test_arrow_query_and_empty_schema(gateway, gateway_url, values):
     sql = "WITH s AS (SELECT amount FROM sales.orders WHERE tenant=3) SELECT amount FROM s LIMIT 5 OFFSET 1"
     expected = pa.table({"amount": pa.array(values, type=pa.decimal128(12, 2))})
 
     def handle(req):
         body = json.loads(req.content)
-        assert req.method == "POST" and str(req.url) == "https://partner.example/v1/open/partner"
+        assert req.method == "POST" and str(req.url) == gateway_url + "/v1/open/partner"
         assert req.headers["Authorization"] == "Bearer test-only-token"
         assert req.headers["Accept"] == ARROW_STREAM
         assert len(body.pop("request_id")) == 32
@@ -230,7 +236,7 @@ def test_deployment_controls_address_and_response_budget(monkeypatch, gateway):
     with pytest.raises(PartnerQueryError) as caught:
         connector.execute_pushdown("SELECT 1")
     assert caught.value.payload["code"] == "RESULT_TOO_LARGE"
-    monkeypatch.setattr(config, "MYSQL_PARTNER_GATEWAYS", json.dumps({"us": {**entry, "base_url": "http://other"}}))
+    monkeypatch.setattr(config, "MYSQL_PARTNER_GATEWAYS", json.dumps({"us": {**entry, "base_url": "ftp://other"}}))
     with pytest.raises(PartnerQueryError) as caught:
         connector.execute_pushdown("SELECT 1")
     assert caught.value.payload["code"] == "GATEWAY_CONFIG"

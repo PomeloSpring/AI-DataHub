@@ -16,19 +16,19 @@ AI-DataHub 提供 Agent 问数、数据集、看板、数据工程和数据治�
 
 ## 远程 MySQL 单源查询
 
-在后端部署环境中配置 `ADH_MYSQL_PARTNER_GATEWAYS`。键是管理员在数据源表单填写的网关标识，`base_url` 是 HTTPS 服务地址，`token_env` 指定存放服务令牌的环境变量。可通过 `max_response_bytes` 配置 DataHub 单次接收上限，默认 64 MiB。令牌由部署系统注入。完整 Compose 示例使用 `MYSQL_MCP_US_TOKEN`，使用其他变量名时需要一并传入后端容器。
+在后端部署环境中配置 `ADH_MYSQL_PARTNER_GATEWAYS`。键是管理员在数据源表单填写的网关标识，`base_url` 支持 HTTP 和 HTTPS，`token_env` 指定存放服务令牌的环境变量。HTTP 会明文传输令牌、SQL 和查询结果。可通过 `max_response_bytes` 配置 DataHub 单次接收上限，默认 64 MiB。令牌由部署系统注入。完整 Compose 示例使用 `MYSQL_MCP_US_TOKEN`，使用其他变量名时需要一并传入后端容器。
 
 ```json
 {"mysql_mcp_us":{"base_url":"https://gateway.example.com","token_env":"MYSQL_MCP_US_TOKEN"}}
 ```
 
-在数据源页选择 MySQL 和“HTTPS 查询网关”，填写网关标识、网关登记的源名和业务库名。已有环境需要 `adh_datasources.extra_config` 列，[建列迁移](docker/mysql/es_datasource_rls_migration.sql)可用于缺列环境。服务端在该列保存连接方式及两项引用。
+若后端可通过本机回环地址访问网关，可将上例的 `base_url` 设为 `http://127.0.0.1:8899`。在数据源页选择 MySQL 和“HTTP/HTTPS 查询网关”，填写网关标识、网关登记的源名和业务库名。已有环境需要 `adh_datasources.extra_config` 列，[建列迁移](docker/mysql/es_datasource_rls_migration.sql)可用于缺列环境。服务端在该列保存连接方式及两项引用。
 
 连接器使用 Bearer 向 `POST /v1/open/partner` 提交 `request_id`、`datasource`、`sql`、`timeout_ms` 以及调用方指定的 `max_rows`。测连执行 `SELECT 1 LIMIT 1`。成功响应是 Arrow IPC 流，允许具有列定义的零行结果。网关错误响应使用 HTTP 错误状态和 JSON 字段 `code`、`message`、`request_id`。DataHub 的数据源 SQL API 沿用原有业务结果格式，并返回网关的错误状态及上述三个字段。
 
 | 文件与入口 | 职责 |
 | --- | --- |
-| `backend/common/config.py`、`backend/common/partner_query.py` | 加载网关映射，`partner_gateway()` 解析 HTTPS 地址、令牌及响应预算，`PartnerQueryError` 保存可下发的错误信息 |
+| `backend/common/config.py`、`backend/common/partner_query.py` | 加载网关映射，`partner_gateway()` 解析网关地址、令牌及响应预算，`PartnerQueryError` 保存可下发的错误信息 |
 | `backend/common/db/datasource_db.py` | `source_extra()`、`is_remote_http()`、`resolve_timeouts()` 解析连接模式和超时，`require_direct_source()` 约束需要直接连接的操作 |
 | `backend/semantics/execution/connectors/__init__.py`、`remote_http.py`、`backend/semantics/execution/cache.py` | `get_connector()` 选择传输方式，`RemoteHttpConnector.execute_pushdown()` 提交 SQL，`_read_response()` 验证响应，`from_ipc()` 解码 Arrow |
 | `backend/core/query_executor.py`、`backend/semantics/execution/engine.py` | `execute_query_with_permission()`、`explain_query_with_permission()` 在服务端治理后执行，`_resolve_federated_sources()` 和 `execute_federated()` 检查联邦源 |

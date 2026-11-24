@@ -7,13 +7,13 @@ from backend.common import config
 
 
 def partner_gateway(ref: str) -> tuple[str, str, int]:
-    """仅从部署配置解析固定 HTTPS 端点、Bearer 和结果字节数上限。"""
+    """从部署配置解析 HTTP 或 HTTPS 端点、Bearer 和结果字节数上限。"""
     try:
         gateways = json.loads(config.MYSQL_PARTNER_GATEWAYS)
         entry = gateways[ref]
         base = entry["base_url"].rstrip("/")
         url = urlsplit(base)
-        if (url.scheme != "https" or not url.hostname or url.port == 0 or url.username is not None
+        if (url.scheme not in ("http", "https") or not url.hostname or url.port == 0 or url.username is not None
                 or url.password is not None or url.query or url.fragment
                 or "\\" in base or any(ch.isspace() for ch in base)):
             raise ValueError()

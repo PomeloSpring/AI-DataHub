@@ -1,7 +1,7 @@
 {
   "remoteConnectionMode": "连接方式",
   "remoteDirect": "数据库直连",
-  "remotePartner": "HTTPS 查询网关",
+  "remotePartner": "HTTP/HTTPS 查询网关",
   "remoteGatewayRef": "部署网关标识",
   "remoteSourceName": "网关中的数据源名",
   "remoteRequired": "请填写网关标识、远端数据源名和业务库名",

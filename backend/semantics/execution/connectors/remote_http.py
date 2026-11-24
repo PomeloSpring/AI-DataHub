@@ -90,7 +90,7 @@ class RemoteHttpConnector:
         except httpx.TimeoutException:
             raise PartnerQueryError(504, "QUERY_TIMEOUT", "查询网关响应超时", request_id) from None
         except httpx.InvalidURL:
-            raise PartnerQueryError(503, "GATEWAY_CONFIG", "查询网关的 HTTPS 地址无效", request_id) from None
+            raise PartnerQueryError(503, "GATEWAY_CONFIG", "查询网关地址无效", request_id) from None
         except httpx.RequestError:
             raise PartnerQueryError(502, "GATEWAY_UNAVAILABLE", "查询网关连接失败或响应中断", request_id) from None
         except (ValueError, pa.ArrowException, OSError):

@@ -1,7 +1,7 @@
 {
   "remoteConnectionMode": "Connection mode",
   "remoteDirect": "Direct database connection",
-  "remotePartner": "HTTPS query gateway",
+  "remotePartner": "HTTP/HTTPS query gateway",
   "remoteGatewayRef": "Gateway reference",
   "remoteSourceName": "Gateway datasource name",
   "remoteRequired": "Enter the gateway reference, remote datasource name and database name",
