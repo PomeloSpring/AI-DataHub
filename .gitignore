@@ -101,3 +101,4 @@ pytest-of-*/
 .qoder/plan
 .qoder/plans
 .qoder/repowiki
+.qoder/settings.local.json
