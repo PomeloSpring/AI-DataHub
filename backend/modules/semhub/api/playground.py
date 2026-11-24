@@ -173,6 +173,9 @@ def _open_datasource(ds_id: int):
     row = get_datasource_by_id(ds_id)
     if not row:
         raise HTTPException(status_code=404, detail="Datasource not found")
+    from backend.common.db.datasource_db import is_remote_http
+    if is_remote_http(row):
+        raise HTTPException(status_code=422, detail="远程 MySQL 数据源仅支持 SQL 查询")
     db_type = row.get("db_type", "mysql")
     conn = get_datasource_conn(
         db_type, row["host"], row["port"], row.get("username") or "",
@@ -218,6 +221,9 @@ def _fetch_table_columns(ds_id: Optional[int], table: str) -> Optional[list[str]
                     conn.close()
                 except Exception:  # noqa: BLE001
                     pass
+        except HTTPException as e:
+            if e.status_code == 422:
+                raise
         except Exception as e:  # noqa: BLE001
             logger.warning("[playground] schema fetch from ds=%s failed: %s", ds_id, e)
     try:

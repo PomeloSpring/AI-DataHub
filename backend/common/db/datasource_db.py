@@ -63,6 +63,20 @@ def source_extra(row: dict) -> dict:
     return dict(extra or {}) if isinstance(extra, dict) else {}
 
 
+def is_remote_http(row: dict) -> bool:
+    mode = source_extra(row).get("connection_mode", "direct")
+    if mode not in ("direct", "remote_http"):
+        raise ValueError("数据源连接方式无效")
+    if mode == "remote_http" and (row.get("db_type") or "mysql").lower() != "mysql":
+        raise ValueError("远程 HTTP 查询仅支持 MySQL 数据源")
+    return mode == "remote_http"
+
+
+def require_direct_source(row: dict, operation: str) -> None:
+    if is_remote_http(row):
+        raise ValueError(f"远程 MySQL 数据源仅支持单源 SQL 查询，无法执行{operation}")
+
+
 def resolve_timeouts(row: dict, *, timeout_sec=None) -> tuple[int, int]:
     """返回 (connect, read) 秒。
 

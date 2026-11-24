@@ -1321,6 +1321,7 @@ function esExtraOf(raw: any): {
   aliases: string[]; patterns: string[]; timeoutSec: string; maxRows: string;
   verifyCerts: boolean; poolSize: string; connectSec: string; readSec: string;
   maxConcurrency: string; queueWaitSec: string;
+  connectionMode: string; gatewayRef: string; remoteDatasource: string;
 } {
   let extra: any = raw?.extra_config ?? raw ?? {};
   if (typeof extra === 'string') {
@@ -1330,6 +1331,9 @@ function esExtraOf(raw: any): {
   const num = (v: any) => (v != null ? String(v) : '');
   return {
     aliases: (extra.allowed_aliases || []).map(String),
+    connectionMode: extra.connection_mode || 'direct',
+    gatewayRef: extra.gateway_ref || '',
+    remoteDatasource: extra.remote_datasource || '',
     patterns: (extra.allowed_index_patterns || []).map(String),
     timeoutSec: num(extra.timeout_sec),
     maxRows: num(extra.max_rows),
@@ -1459,6 +1463,7 @@ export function DatasourceTab() {
     es_verify_certs: true,
     // SQL 型专用（连接/查询超时）：同样进 extra_config，留空 = 用代码缺省
     sql_connect_timeout_sec: '',
+    connectionMode: 'direct', gatewayRef: '', remoteDatasource: '',
     sql_read_timeout_sec: '',
     // 取数并发闸门（ES 与 SQL 型共用，不另开两套名字）
     gate_max_concurrency: '',
@@ -1506,6 +1511,7 @@ export function DatasourceTab() {
       es_pool_size: '',
       es_verify_certs: true,
       sql_connect_timeout_sec: '',
+      connectionMode: 'direct', gatewayRef: '', remoteDatasource: '',
       sql_read_timeout_sec: '',
       gate_max_concurrency: '',
       gate_queue_wait_sec: '',
@@ -1534,6 +1540,9 @@ export function DatasourceTab() {
       es_pool_size: extra.poolSize,
       es_verify_certs: extra.verifyCerts,
       sql_connect_timeout_sec: extra.connectSec,
+      connectionMode: extra.connectionMode,
+      gatewayRef: extra.gatewayRef,
+      remoteDatasource: extra.remoteDatasource,
       sql_read_timeout_sec: extra.readSec,
       gate_max_concurrency: extra.maxConcurrency,
       gate_queue_wait_sec: extra.queueWaitSec,
@@ -1546,11 +1555,12 @@ export function DatasourceTab() {
    * SQL 型两个超时都留空时传 null = 清空该列回到代码缺省（不是“不提交”）：
    * 否则配上去的预算在 UI 上改不回来，只能加不能减。
    */
+  const remote = formValues.db_type === 'mysql' && formValues.connectionMode === 'remote_http';
   const buildPayload = () => {
     const {
       es_aliases, es_patterns, es_timeout_sec, es_max_rows, es_pool_size, es_verify_certs,
       sql_connect_timeout_sec, sql_read_timeout_sec,
-      gate_max_concurrency, gate_queue_wait_sec, ...rest
+      connectionMode, gatewayRef, remoteDatasource, gate_max_concurrency, gate_queue_wait_sec, ...rest
     } = formValues;
     // 闸门旋钮两类源都写（同一组 extra_config 键，消费方同一处）
     const gateExtra = () => {
@@ -1567,6 +1577,16 @@ export function DatasourceTab() {
       const extra: Record<string, any> = { ...gateExtra() };
       if (sql_connect_timeout_sec) extra.connect_timeout_sec = Number(sql_connect_timeout_sec);
       if (sql_read_timeout_sec) extra.read_timeout_sec = Number(sql_read_timeout_sec);
+      if (remote) {
+        extra.connection_mode = connectionMode;
+        extra.gateway_ref = gatewayRef.trim();
+        extra.remote_datasource = remoteDatasource.trim();
+        delete rest.host;
+        delete rest.port;
+        delete rest.username;
+        delete rest.password;
+        rest.ssl = false;
+      }
       return { ...rest, extra_config: Object.keys(extra).length ? JSON.stringify(extra) : null };
     }
     const extra: Record<string, any> = {
@@ -1582,6 +1602,11 @@ export function DatasourceTab() {
   };
 
   const handleSave = async () => {
+    if (remote && (!formValues.gatewayRef.trim() || !formValues.remoteDatasource.trim()
+        || !formValues.database_name.trim())) {
+      toast.error(t('remoteRequired'));
+      return;
+    }
     if (isEsDbType(formValues.db_type)
         && !(formValues.es_aliases || []).length && !(formValues.es_patterns || []).length) {
       // 与后端同一口径（开放范围为空即拒建源）：前端先拦一道，不让管理员存一个永远跑不通的源
@@ -1724,7 +1749,9 @@ export function DatasourceTab() {
                   <div className="space-y-1 text-sm text-muted-foreground mb-4">
                     <div className="flex items-center gap-2">
                       <Globe className="h-3 w-3" />
-                      <span>{ds.host}:{ds.port}</span>
+                      <span>{esExtraOf(ds).connectionMode === 'remote_http'
+                        ? `${esExtraOf(ds).gatewayRef} / ${esExtraOf(ds).remoteDatasource}`
+                        : `${ds.host}:${ds.port}`}</span>
                     </div>
                     <div className="flex items-center gap-2">
                       <Database className="h-3 w-3" />
@@ -1843,45 +1870,75 @@ export function DatasourceTab() {
               </Select>
             </div>
 
-            <div className="grid grid-cols-3 gap-4">
-              <div className="col-span-2 space-y-2">
-                <Label>{tr('k_92de2deaef')}</Label>
-                <Input
-                  value={formValues.host}
-                  onChange={(e) => setFormValues({ ...formValues, host: e.target.value })}
-                  placeholder="localhost"
-                />
-              </div>
+            {formValues.db_type === 'mysql' && (
               <div className="space-y-2">
-                <Label>{tr('k_bc8f74f872')}</Label>
-                <Input
-                  type="number"
-                  value={formValues.port}
-                  onChange={(e) => setFormValues({ ...formValues, port: parseInt(e.target.value) || 0 })}
-                />
+                <Label htmlFor="ds-connection-mode">{t('remoteConnectionMode')}</Label>
+                <Select value={formValues.connectionMode}
+                  onValueChange={(connectionMode) => setFormValues({ ...formValues, connectionMode })}>
+                  <SelectTrigger id="ds-connection-mode"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="direct">{t('remoteDirect')}</SelectItem>
+                    <SelectItem value="remote_http">{t('remotePartner')}</SelectItem>
+                  </SelectContent>
+                </Select>
               </div>
-            </div>
+            )}
+            {remote ? (
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label htmlFor="ds-gateway-ref">{t('remoteGatewayRef')}</Label>
+                  <Input id="ds-gateway-ref" value={formValues.gatewayRef}
+                    onChange={(e) => setFormValues({ ...formValues, gatewayRef: e.target.value })} />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="ds-remote-name">{t('remoteSourceName')}</Label>
+                  <Input id="ds-remote-name" value={formValues.remoteDatasource}
+                    onChange={(e) => setFormValues({ ...formValues, remoteDatasource: e.target.value })} />
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-3 gap-4">
+                  <div className="col-span-2 space-y-2">
+                    <Label>{tr('k_92de2deaef')}</Label>
+                    <Input
+                      value={formValues.host}
+                      onChange={(e) => setFormValues({ ...formValues, host: e.target.value })}
+                      placeholder="localhost"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label>{tr('k_bc8f74f872')}</Label>
+                    <Input
+                      type="number"
+                      value={formValues.port}
+                      onChange={(e) => setFormValues({ ...formValues, port: parseInt(e.target.value) || 0 })}
+                    />
+                  </div>
+                </div>
 
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label>{tr('k_04c3dd6f32')}</Label>
-                <Input
-                  value={formValues.username}
-                  onChange={(e) => setFormValues({ ...formValues, username: e.target.value })}
-                  placeholder="root"
-                />
-              </div>
-              <div className="space-y-2">
-                <Label>{tr('k_c839a8ff17')}{' '}{editing ? tr('k_7289ea78d4') : '*'}</Label>
-                <Input
-                  type="password"
-                  value={formValues.password}
-                  onChange={(e) => setFormValues({ ...formValues, password: e.target.value })}
-                  placeholder="••••••"
-                />
-              </div>
-            </div>
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <Label>{tr('k_04c3dd6f32')}</Label>
+                    <Input
+                      value={formValues.username}
+                      onChange={(e) => setFormValues({ ...formValues, username: e.target.value })}
+                      placeholder="root"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <Label>{tr('k_c839a8ff17')}{' '}{editing ? tr('k_7289ea78d4') : '*'}</Label>
+                    <Input
+                      type="password"
+                      value={formValues.password}
+                      onChange={(e) => setFormValues({ ...formValues, password: e.target.value })}
+                      placeholder="••••••"
+                    />
+                  </div>
+                </div>
 
+              </>
+            )}
             {/* ES 没有 database 概念：“库”这一层 = 已登记的索引别名/模式（开放范围） */}
             {isEsDbType(formValues.db_type) ? (
               <>

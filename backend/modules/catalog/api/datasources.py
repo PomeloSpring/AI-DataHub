@@ -7,8 +7,10 @@
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 
 from backend.common.auth import get_current_user, get_workspace_id, require_admin
+from backend.common.partner_query import PartnerQueryError
 from backend.core.governed_query import NoIdentityError
 from backend.modules.catalog.services.datasource_service import datasource_service
 
@@ -240,6 +242,10 @@ async def execute_sql(
             user_id=user.get("user_id") or 0,
             workspace_id=int(workspace_id or 0),
             username=user.get("username", "") or "")
+    except PartnerQueryError as e:
+        return JSONResponse(e.payload, status_code=e.status,
+                            headers={"X-Request-ID": e.payload["request_id"],
+                                     "X-DataHub-Error-Source": "mysql-partner"})
     except NoIdentityError as e:
         raise HTTPException(status_code=403, detail=str(e) or "缺少可信用户身份, 拒绝取数")
     except PermissionError as e:

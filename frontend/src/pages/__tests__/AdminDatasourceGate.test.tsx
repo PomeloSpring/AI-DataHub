@@ -46,6 +46,20 @@ beforeEach(() => { vi.clearAllMocks(); });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('数据源取数并发闸门录入', () => {
+  it('远程 MySQL 编辑后保留网关和预算，省去直连凭据', async () => {
+    const extra = { connection_mode: 'remote_http', gateway_ref: 'us', remote_datasource: 'reporting', read_timeout_sec: 45 };
+    await renderTab([row({ extra_config: JSON.stringify(extra) })]);
+    await openEdit('prd-cn');
+    expect(screen.getByLabelText('部署网关标识')).toHaveValue('us');
+    expect(screen.queryByPlaceholderText('localhost')).toBeNull();
+    fireEvent.change(screen.getByLabelText('网关中的数据源名'), { target: { value: 'sales' } });
+    vi.mocked(client.put).mockResolvedValue({ data: { success: true } } as any);
+    fireEvent.click(screen.getByRole('button', { name: '更新' }));
+    await waitFor(() => expect(client.put).toHaveBeenCalled());
+    expect(JSON.parse(putPayload().extra_config)).toEqual({ ...extra, remote_datasource: 'sales' });
+    expect(putPayload()).not.toHaveProperty('password');
+    expect(putPayload()).not.toHaveProperty('host');
+  });
   it('SQL 型：两个旋钮都在，且已配的值回填', async () => {
     await renderTab([row({
       extra_config: { connect_timeout_sec: 5, max_concurrency: 12, queue_wait_sec: 30 },

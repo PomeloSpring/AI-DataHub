@@ -60,6 +60,8 @@ services:
       VECTOR_DB_DATABASE: adh
       # 应用配置
       ADH_SECRET_KEY: ${ADH_SECRET_KEY:-change-me-in-production}
+      ADH_MYSQL_PARTNER_GATEWAYS: ${ADH_MYSQL_PARTNER_GATEWAYS:-}
+      MYSQL_MCP_US_TOKEN: ${MYSQL_MCP_US_TOKEN:-}
     depends_on:
       mysql:
         condition: service_healthy

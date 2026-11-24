@@ -72,7 +72,7 @@ _EXEC_FAIL_HINT_BY_CATEGORY = {
 
 # 抛错方自带“已脱敏且面向人”文案的错因类别（与 `semantics.execute.execute_sql` 的透传口径同源）：
 # 这些类别不进 `_EXEC_FAIL_HINT_BY_CATEGORY` 分类，原样下发抛错方的文案。
-_EXEC_PASSTHROUGH_CATEGORIES = ("es_business", "capacity_queue")
+_EXEC_PASSTHROUGH_CATEGORIES = ("es_business", "capacity_queue", "mysql_partner")
 
 
 def _exec_category_of(exc) -> str:

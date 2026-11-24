@@ -19,9 +19,11 @@ DEFAULT_BATCH_SIZE = 1000
 
 def _get_target_conn(datasource_name: str):
     from backend.common.db import get_datasource_by_name, get_datasource_conn
+    from backend.common.db.datasource_db import require_direct_source
     source = get_datasource_by_name(datasource_name)
     if not source:
         raise ValueError(f"目标数据源 '{datasource_name}' 不存在")
+    require_direct_source(source, "目标写入")
     return source, get_datasource_conn(
         source["db_type"], source["host"], source["port"],
         source["username"], source["password"], source.get("database_name"))

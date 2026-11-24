@@ -38,6 +38,7 @@ def governed_execute(
         raise NoIdentityError("缺少可信用户身份, 拒绝直接取数(数据合规护城河)")
 
     from backend.semantics.contract import ErrorCode, SemanticError
+    from backend.common.partner_query import PartnerQueryError
     from backend.semantics.execute import PolicyContext, execute_sql
 
     try:
@@ -48,6 +49,8 @@ def governed_execute(
             datasource_id=int(datasource_id or 0),
         ))
     except SemanticError as e:
+        if isinstance(e.__cause__, PartnerQueryError):
+            raise e.__cause__ from None
         # 异常语义还原：权限拒绝保持 PermissionError 族，其余按执行失败上抛
         if e.code is ErrorCode.FORBIDDEN:
             raise PermissionError(e.message) from e

@@ -90,6 +90,11 @@ client.interceptors.response.use(
   async (err) => {
     const originalRequest = err.config;
 
+    if (err.response?.headers?.['x-datahub-error-source'] === 'mysql-partner') {
+      const data = err.response.data;
+      if (data?.message) data.detail = `${data.message} [${data.request_id}]`;
+      return Promise.reject(err);
+    }
     if (err.response?.status === 401 && !originalRequest._retry) {
       originalRequest._retry = true;
 

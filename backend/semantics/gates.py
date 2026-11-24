@@ -61,6 +61,7 @@ class SemanticExecution:
     provenance: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     result: Optional[dict[str, Any]] = None
+    failure_category: str = ""
 
 
 def _is_admin(user_id: int, workspace_id: int) -> bool:
@@ -426,13 +427,19 @@ def execute_semantic(
     except Exception as e:
         exec_res.allowed = False
         exec_res.blocked_at = "execute"
-        exec_res.reason = f"执行失败: {e}"
+        from backend.common.partner_query import PartnerQueryError
+        if isinstance(e, PartnerQueryError):
+            exec_res.failure_category = e.exec_category
+        exec_res.reason = str(e) if exec_res.failure_category else f"执行失败: {e}"
         _audit(q, user_context, question, exec_res.secured_sql or exec_res.base_sql,
                status="error", error=str(e))
     return exec_res
 
 
 def _df_records(df):
+    if "mysql_partner_types" in df.attrs:
+        from backend.common.df_serialize import df_to_columns_rows
+        return df_to_columns_rows(df)[1]
     try:
         import json
         return json.loads(df.to_json(orient="records", force_ascii=False))

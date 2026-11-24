@@ -284,7 +284,7 @@ def execute_plan(
         # db_type 取自已解析的绑定（方言已知，不必再回元库）：让“目标源类型”提示只对
         # 真查到的情形出现（宁缺勿错）。
         db_type = str(getattr(binding, "db_type", "") or "")
-        message = sanitize_execute_reason(se.reason, se.blocked_at, db_type)
+        message = se.reason if se.failure_category else sanitize_execute_reason(se.reason, se.blocked_at, db_type)
         detail: dict[str, Any] = {
             "applied_rls": list(se.applied_rls),
             "masked_columns": list(se.masked_columns),
@@ -294,7 +294,7 @@ def execute_plan(
             # 类别一并放进 detail（与下面 execute_sql 分支同口径）：`message` 已是中文文案，
             # 下游（看板/报表/数据集）拿它再分类必失配。这里多跑一次纯函数分类，
             # 就为把错因类别交出去，不再把确定性缺表失败掩成“稍后重试”。
-            detail["failure_category"] = classify_exec_failure(str(se.reason or ""), db_type)[0]
+            detail["failure_category"] = se.failure_category or classify_exec_failure(str(se.reason or ""), db_type)[0]
         if se.needs_approval and se.proposed_edit:
             detail["proposed_edit"] = se.proposed_edit
         raise SemanticError(

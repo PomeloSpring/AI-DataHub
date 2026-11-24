@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS adh_datasources (
     username        VARCHAR(128) NOT NULL,
     password        VARCHAR(256) NOT NULL,
     database_name   VARCHAR(128) DEFAULT '',
+    extra_config    JSON         DEFAULT NULL,
     is_default      TINYINT      DEFAULT 0,
     `ssl`           TINYINT      DEFAULT 0,
     owner_id        BIGINT       NOT NULL,

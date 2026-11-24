@@ -65,6 +65,7 @@ except ImportError:
 # ══════════════════════════════════════════════════════════════════════════
 
 METADATA_DB_TYPE = os.getenv("METADATA_DB_TYPE", "mysql")
+MYSQL_PARTNER_GATEWAYS = os.getenv("ADH_MYSQL_PARTNER_GATEWAYS") or "{}"
 METADATA_DB_HOST = os.getenv("METADATA_DB_HOST", os.getenv("DORIS_HOST", "localhost"))
 METADATA_DB_PORT = int(os.getenv("METADATA_DB_PORT", os.getenv("DORIS_PORT", "9030")))
 METADATA_DB_USER = os.getenv("METADATA_DB_USER", os.getenv("DORIS_USER", "root"))

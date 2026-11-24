@@ -121,13 +121,15 @@ def _get_datasource_config(ds_id: int) -> dict:
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT db_type, host, port, username, password, database_name, `ssl` "
+                "SELECT * "
                 "FROM adh_datasources WHERE id = %s",
                 (ds_id,),
             )
             row = cur.fetchone()
             if not row:
                 raise ValueError(f"Datasource {ds_id} not found")
+            from backend.common.db.datasource_db import require_direct_source
+            require_direct_source(row, "元数据同步")
             # Decrypt password if it's encrypted
             password = row["password"] or ""
             if password and is_encrypted(password):
