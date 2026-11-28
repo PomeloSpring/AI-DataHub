@@ -255,7 +255,7 @@ export const ontologyApi = {
     client.put<OntologyModel & { draft_pending?: boolean; note?: string }>(
       `/catalog/ontology/models/${id}/draft`, { json_content: jsonContent, name }),
   /** 发布草案：生效 + 级联（重展开对象/登记部署绑定/收编口径字典/重建图谱），需 ontology:publish；
-   *  知识库不在本请求内同步，由后台对账重推（关系图谱页可手动同步） */
+   *  知识库不在本请求内同步，由后台对账重推（本体建模工具栏可手动「同步知识库」） */
   publishDraft: (id: number) =>
     client.post<{
       success: boolean; object_count?: number;
@@ -273,7 +273,7 @@ export const ontologyApi = {
       id: number; name: string; status: string; has_draft: boolean;
       draft_json_content: string; effective_json_content: string;
     }>(`/catalog/ontology/models/${id}/draft/content`),
-  /** 丢弃草案（只清草案，生效版不动），需 ontology:save */
+  /** 撤销草案（丢弃整份未发布草案，只清草案列，生效版不动），需 ontology:save */
   discardDraft: (id: number) =>
     client.delete<DraftStatus & { discarded?: boolean }>(`/catalog/ontology/models/${id}/draft`),
   activate: (id: number) => client.post<OntologyModel>(`/catalog/ontology/models/${id}/activate`),

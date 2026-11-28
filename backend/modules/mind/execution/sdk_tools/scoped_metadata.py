@@ -2,12 +2,72 @@
 import json
 
 from backend.common.db import execute_query
+from backend.modules.mind.execution.sdk_tools.catalog_tools import (
+    MAX_TOOL_PAYLOAD_CHARS, enforce_payload_budget, payload_chars,
+)
 from backend.modules.mind.execution.sdk_tools.semantic_tools import (
-    KEYWORD_REQUIRED_HINT, _prop_view, _public_aliases, _sanitize_dict_desc, metric_keywords,
+    KEYWORD_REQUIRED_HINT, _prop_view, _public_aliases, _sanitize_dict_desc, build_object_hits,
+    fit_metrics_payload, metric_keywords,
 )
 
 NAMES = {"search_metadata", "get_table_schema", "list_datasources", "search_ontology", "get_ontology_model",
          "list_ontology_models", "get_metadata_summary", "get_glossary", "get_metrics"}
+
+_MAX_ONTOLOGY_OBJECTS = 20
+_MAX_ONTOLOGY_PROPERTIES = 40
+
+
+def _clip_ontology_desc(text, limit: int = 300) -> str:
+    value = str(text or "").strip()
+    if len(value) <= limit:
+        return value
+    return value[:limit].rstrip() + "…（说明已截断）"
+
+
+def fit_ontology_payload(out: dict, tool_name: str) -> dict:
+    """本体发现/下钻的硬预算：先压属性，再缩对象，最后显式报错。"""
+    if not isinstance(out, dict) or payload_chars(out) <= MAX_TOOL_PAYLOAD_CHARS:
+        return out
+    objects = list(out.get("objects") or [])
+    for prop_cap in (_MAX_ONTOLOGY_PROPERTIES, 20, 8, 0):
+        view = dict(out)
+        rows = []
+        for obj in objects:
+            row = dict(obj)
+            props = list(row.get("properties") or [])
+            if props:
+                row["properties"] = props[:prop_cap]
+                if len(props) > prop_cap:
+                    row["properties_truncated"] = True
+                    row["properties_shown"] = min(prop_cap, len(props))
+                    row["properties_note"] = (
+                        f"该对象共 {row.get('property_count', len(props))} 个属性，"
+                        f"本次仅下发 {min(prop_cap, len(props))} 个；未下发不代表没有。")
+            rows.append(row)
+        view["objects"] = rows
+        if payload_chars(view) <= MAX_TOOL_PAYLOAD_CHARS:
+            view["budget_limited"] = True
+            view["truncated"] = True
+            return view
+
+    for obj_cap in (10, 5, 2, 1):
+        view = dict(out)
+        if len(objects) > obj_cap:
+            view["objects"] = objects[:obj_cap]
+            view["objects_truncated"] = True
+            view["objects_shown"] = obj_cap
+            view["objects_total"] = len(objects)
+        models = list(out.get("models") or [])
+        if len(models) > obj_cap:
+            view["models"] = models[:obj_cap]
+            view["models_truncated"] = True
+            view["models_shown"] = obj_cap
+            view["models_total"] = len(models)
+        if payload_chars(view) <= MAX_TOOL_PAYLOAD_CHARS:
+            view["budget_limited"] = True
+            view["truncated"] = True
+            return view
+    return enforce_payload_budget(out, MAX_TOOL_PAYLOAD_CHARS, tool_name)
 
 
 def system_scope(ctx) -> bool:
@@ -27,6 +87,10 @@ def system_scope(ctx) -> bool:
 
 def execute(name, args, ctx, resource_scope=None):
     # resource_scope 只由设计服务校验后传入，不从工具 args 接受。
+    try:
+        result_limit = max(1, min(_MAX_ONTOLOGY_OBJECTS, int(args.get("limit") or 10)))
+    except (TypeError, ValueError):
+        result_limit = 10
     datasource_id = resource_scope["datasource_id"] if resource_scope else ctx.datasource_id
     system = resource_scope is None and system_scope(ctx)  # 能力叠加：附加系统本体可见
     # 聚合态（全球）会话：datasource_id 合法为 0（=逐站编排），不得硬拒（同 resource_guard 闸门
@@ -115,7 +179,8 @@ def execute(name, args, ctx, resource_scope=None):
         # 29 对象 / 180 指标 / 230 维度 = 63,226 字符），被运行时判「输出过大」截断成文件指针，
         # 模型拿到的是半本目录。拦在取本体清单与字典之前：空关键词不发任何 SQL，文案与字典层同源。
         keywords = metric_keywords(args)
-        if not keywords:
+        object_arg = str(args.get("object") or args.get("object_key") or "").strip()
+        if not keywords and not object_arg:
             raise PermissionError(KEYWORD_REQUIRED_HINT)
     rows = _fetch_visible_models(require_active=(name != "get_ontology_model"))
     requested = int(args.get("model_id") or 0)
@@ -135,26 +200,17 @@ def execute(name, args, ctx, resource_scope=None):
         for row in rows:
             doc = json.loads(row["json_content"]) if isinstance(row["json_content"], str) else row["json_content"]
             allowed_keys.update(o.get("key") for o in (doc or {}).get("objects", []))
-        def _kw_hay(entry: dict) -> set[str]:
-            """关键词命中面：名称/英文名/别名 + 枚举业务名。
-
-            不得把整条 JSON 当干草堆（description 里的口径文字会意外命中，
-            模型据此以为命中的是同一个概念）。
-            """
-            hay = {str(entry.get("name") or ""), str(entry.get("name_en") or "")}
-            hay |= {str(a) for a in (entry.get("aliases") or [])}
-            labels = entry.get("enum") or entry.get("value_labels") or {}
-            if isinstance(labels, dict):
-                hay |= {str(v) for v in labels.values()}
-            return {h.lower() for h in hay if h}
-
-        def _kw_hit(entry: dict) -> bool:
-            return any(kw in h for kw in keywords for h in _kw_hay(entry))
-
-        entries_all: dict[str, list] = {}
-        for table, fields, category in (("adh_metrics", "name,name_en,aliases,description,unit", "metrics"),
-                                        ("adh_dimensions", "name,name_en,aliases,description,value_labels,category", "dimensions")):
-            bucket_rows: list = []
+        # ── 两档语义（发现层不再整对象全量下发）────────────────────────
+        # L1 keyword → 条目级检索（BM25 + 子串加权），只回命中条目 + 每对象全量计数；
+        # L2 object  → 该对象全量口径（显式下钻出口）。
+        # 两个历史缺陷被这一改动同时堵住：① 子集冒充全量（会话 1783069459337：只回名称含
+        # “订单”的 3 个维度，模型断言对象没有「接单技工所」）；② 泛词整对象补全
+        # （会话 1783069459352：15 对象 = 70,598 字符被运行时截断成读不回来的文件指针）。
+        # *_total 让模型看见“还有哪些没下发”，object 下钻让它能自己取全。
+        object_want = object_arg
+        loaded: list[dict] = []
+        for table, fields, kind in (("adh_metrics", "name,name_en,aliases,description,unit", "metric"),
+                                    ("adh_dimensions", "name,name_en,aliases,description,value_labels,category", "dimension")):
             for entry in execute_query(
                     f"SELECT bound_object_key,{fields} FROM {table} WHERE {dict_condition} AND is_active=1",
                     dict_params):
@@ -167,32 +223,105 @@ def execute(name, args, ctx, resource_scope=None):
                 # 字典口径脱敏：description 可能含物理列引用（护栏 §7）
                 if entry.get("description"):
                     entry["description"] = _sanitize_dict_desc(entry["description"])
-                if category == "dimensions":
+                if kind == "dimension":
                     entry["enum"] = entry.pop("value_labels", None) or {}
                     entry["is_time"] = entry.pop("category", "") == "时间"
-                bucket_rows.append((key, entry))
-            entries_all[category] = bucket_rows
-        # keyword 语义：**命中即整对象补全**（keyword 必填之后仍是唯一形态）。历史缺陷（会话 1783069459337）：
-        # keyword="订单" 只回名称含“订单”的 3 个维度，模型把子集当对象全量，断言“订单只有 4 个维度、
-        # 没有接单方字段”，反复判定“无法按时代天使查订单”——而该对象实有 13 个维度
-        # （含「接单技工所」）与 55 个属性。子集不得冒充全量（no-silent-degradation）。
-        hit_keys = {key for bucket_rows in entries_all.values() for key, entry in bucket_rows if _kw_hit(entry)}
+                loaded.append({"object": key, "kind": kind, **entry})
+
+        totals: dict[str, dict] = {}
+        for r in loaded:
+            bucket = totals.setdefault(r["object"], {"metric_total": 0, "dimension_total": 0})
+            bucket["metric_total" if r["kind"] == "metric" else "dimension_total"] += 1
+
+        def _obj_row(key: str, picked: list) -> dict:
+            return {"object": key,
+                    "metrics": [x for x in picked if x["kind"] == "metric"],
+                    "dimensions": [x for x in picked if x["kind"] == "dimension"],
+                    **totals.get(key, {})}
+
+        if object_want:
+            if object_want not in allowed_keys:
+                raise PermissionError(
+                    f"对象 {object_want} 不在当前 AS-BOT 资源域（可用 keyword 检索确认对象名）")
+            picked = [r for r in loaded if r["object"] == object_want]
+            if not picked:
+                raise PermissionError(
+                    f"对象 {object_want} 下没有已登记且有业务名的指标/维度（先确认字段已建模）")
+            out = {"objects": [_obj_row(object_want, picked)], "total": 1,
+                   "keywords": keywords, "mode": "object_full"}
+            out["keyword_note"] = "object 模式：返回该对象的**全量**指标/维度（不是子集）。"
+            return fit_metrics_payload(_scope_note(out))
+
+        from backend.modules.mind.rag import dict_index
+        try:
+            top_k = max(5, min(30, int(args.get("top_k") or 8)))
+        except (TypeError, ValueError):
+            top_k = 8
+        ranked = dict_index.rank(loaded, keywords, top_k=top_k)
         objects: dict[str, dict] = {}
-        for category, bucket_rows in entries_all.items():
-            for key, entry in bucket_rows:
-                matched = _kw_hit(entry)
-                if not matched and key not in hit_keys:
-                    continue
-                row = dict(entry)
-                row["matched_by_keyword"] = matched
-                objects.setdefault(key, {"object": key, "metrics": [], "dimensions": []})[category].append(row)
-        out = {"objects": list(objects.values()), "total": len(objects), "keywords": keywords}
+        for hit in ranked["hits"]:
+            row = loaded[hit["idx"]]
+            entry = {k: v for k, v in row.items() if k not in ("object", "kind")}
+            entry["matched_by_keyword"] = True
+            entry["match"] = hit["match"]
+            entry["score"] = hit["score"]
+            target = objects.setdefault(row["object"], {
+                "object": row["object"], "metrics": [], "dimensions": [],
+                **totals.get(row["object"], {})})
+            target["metrics" if row["kind"] == "metric" else "dimensions"].append(entry)
+        out = {
+            "objects": list(objects.values()),
+            "total": len(objects),
+            "keywords": keywords,
+            "search": {"engine": ranked["engine"], "top_k": top_k,
+                       "matched_total": ranked["matched_total"],
+                       "truncated": ranked["truncated"],
+                       "entries_total": ranked["entries_total"]},
+        }
         out["keyword_note"] = (
-            "keywords 只决定“哪些对象被命中”：命中对象的指标/维度是**该对象全量**"
-            "（matched_by_keyword=true 为词直命中，false 为同对象其余口径，同样可查）。"
-            "未出现在结果里的对象=其对象名/别名/枚举业务名不含这些词，不代表平台没有该口径；"
-            "要看某对象的完整口径就用它自己的对象名作 keyword，多个概念一次带齐（不空传、也不逐词多轮）。")
-        return _scope_note(out)
+            "只回命中条目（BM25+子串排序取前 {n} 条），不是对象全量；每个对象带 "
+            "metric_total/dimension_total（该对象一共多少条），truncated=true 表示还有命中未下发。"
+            "要看某对象全量：get_metrics(object=\"<object>\")；要换角度再排：调 整 keyword 或 top_k。"
+            "未出现的对象=名称/英文名/别名/枚举业务名不含这些词，不代表平台没有 该口径。").format(n=top_k)
+        # 对象级命中（对象名/别名/描述）+ 跨对象可执行写法。字典行检索看不到本体对象自身
+        # 的业务名（如「第三方集成」→ isv），也没有跨对象链路的提示——这两件缺失会让模型
+        # 只看到部分对象的同名字段就反问口径（2026-11-26 联耀「第三方集成用户类型」实测）。
+        doc_objects: list[dict] = []
+        for row in rows:
+            doc = row["json_content"]
+            if isinstance(doc, str):
+                doc = json.loads(doc)
+            for obj in (doc or {}).get("objects", []):
+                if not obj.get("key"):
+                    continue
+                doc_objects.append({
+                    "key": obj.get("key"),
+                    "display_name": obj.get("display_name") or "",
+                    "aliases": obj.get("aliases") or [],
+                    "description": obj.get("description") or "",
+                    "links": obj.get("links") or [],
+                })
+        obj_hits = build_object_hits(keywords, doc_objects, loaded)
+        if obj_hits:
+            out["object_hits"] = obj_hits
+            out["object_hits_note"] = (
+                "object_hits = 对象名/别名/描述命中的本体对象（不一定命中字典条目）："
+                "cross_object 给出该对象 ≤2 跳关联对象上与本问题相关的维度/指标，按「对象key.名称」"
+                "跨对象引用，语义层按本体 links 自动 JOIN（最多 2 跳）——主对象上没有该字段时用这些写法，"
+                "不得改用裸 SQL，也不得静默丢掉该维度。")
+            # 前移到 objects 之前：**展示链路**按前缀截断（stream_utils 的展示上限，
+            # get_metrics 走默认 2000 字符），提示落在末尾的话时间线/历史回放里根本看不见
+            # ——「存了但不可诊断」。模型侧的超大输出不是前缀截断，而是运行时整份落盘换
+            # 文件指针，那一条靠 fit_metrics_payload 的预算兜住，顺序救不了。
+            ordered: dict = {}
+            for k, v in out.items():
+                if k == "objects":
+                    ordered["object_hits"] = out["object_hits"]
+                    ordered["object_hits_note"] = out["object_hits_note"]
+                if k not in ("object_hits", "object_hits_note"):
+                    ordered[k] = v
+            out = ordered
+        return fit_metrics_payload(_scope_note(out))
     models, candidates = [], []
     keyword = str(args.get("query") or args.get("keyword") or args.get("table_name") or "").strip().lower()
     object_key_want = str(args.get("object_key") or args.get("key") or "").strip()
@@ -206,10 +335,13 @@ def execute(name, args, ctx, resource_scope=None):
             if not display:
                 continue
             raw_props = obj.get("properties") or []
+            raw_desc = str(obj.get("description") or "").strip()
             view = {"object_key": obj.get("key"), "name": display,
                     "aliases": _public_aliases(obj.get("aliases"), obj.get("primary_table")),
-                    "description": obj.get("description") or "",
+                    "description": _clip_ontology_desc(raw_desc),
                     "property_count": len(raw_props)}
+            if len(raw_desc) > 300:
+                view["description_truncated"] = True
             if object_key_want:
                 hit = str(view.get("object_key") or "") == object_key_want
             else:
@@ -221,13 +353,12 @@ def execute(name, args, ctx, resource_scope=None):
                 hit = (not keyword) or keyword in hay
             if hit:
                 candidates.append((view, raw_props))
-    # 属性展开口径：
-    #   - search_metadata / search_ontology：发现面，命中的对象直接带属性（既有口径，不改窄）；
-    #   - get_ontology_model：全模型摘要（十几对象 × 数十属性），默认只回 property_count，
-    #     传 object_key 才展开该对象全量属性，避免一次回上千行把上下文撞满。
-    expand = bool(object_key_want) or name in ("search_metadata", "search_ontology")
+    # 发现面只回对象摘要；属性是明细，必须显式传 object_key 下钻。
+    # 旧实现把 50 个对象 × 全部属性一次展开，直接撞穿运行时输出上限。
+    expand = bool(object_key_want)
     objects = []
-    for view, raw_props in candidates[:50]:
+    candidate_limit = result_limit if name in ("search_metadata", "search_ontology") else 50
+    for view, raw_props in candidates[:candidate_limit]:
         if expand:
             props = [v for v in (_prop_view(p) for p in raw_props) if v]
             view["properties"] = props
@@ -239,6 +370,9 @@ def execute(name, args, ctx, resource_scope=None):
                                        "需要字段清单时传 object_key=该对象 key 重新调用")
         objects.append(view)
     if name == "list_ontology_models":
-        return _scope_note({"models": models})
-    return _scope_note({"objects": objects, "models": models if requested else [],
-            "view": "business_ontology", "notice": "仅提供已授权的业务本体属性，不提供物理表结构"})
+        return fit_ontology_payload(_scope_note({"models": models}), name)
+    return fit_ontology_payload(_scope_note({
+        "objects": objects, "models": models if requested else [],
+        "view": "business_ontology",
+        "notice": "仅提供已授权的业务本体摘要；属性需传 object_key 下钻，不提供物理表结构",
+    }), name)

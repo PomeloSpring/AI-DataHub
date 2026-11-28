@@ -10,7 +10,9 @@ import re
 import time
 from typing import Annotated, Optional
 
-from backend.modules.mind.execution.sdk_tools.catalog_tools import _text
+from backend.modules.mind.execution.sdk_tools.catalog_tools import (
+    MAX_TOOL_PAYLOAD_CHARS, _text, enforce_payload_budget, payload_chars,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,19 +114,28 @@ def _prop_view(prop) -> dict | None:
     if enum:
         out["enum"] = enum
     desc = _sanitize_dict_desc(str(prop.get("description") or ""))
+    if len(desc) > 240:
+        desc = desc[:240].rstrip() + "…（说明已截断）"
+        out["description_truncated"] = True
     if desc:
         out["description"] = desc
+    enum = prop.get("enum")
+    if isinstance(enum, dict) and len(enum) > 50:
+        out["enum"] = dict(list(enum.items())[:50])
+        out["enum_truncated"] = True
+    elif isinstance(enum, list) and len(enum) > 50:
+        out["enum"] = enum[:50]
+        out["enum_truncated"] = True
     return out
 
 
 # ── 工具 handler(SDK 无关) ─────────────────────────────────────
 
 async def get_metrics(args):
-    """对象级语义目录: 每个本体对象可用的指标/维度(含别名与枚举业务标签)。
+    """对象级语义目录：L1 按 keyword 做条目级检索（topK + 每对象计数），L2 按 object 下钻取全量。
 
     只暴露字典层信息(name/aliases/unit/枚举标签), 不回显 target_table 等物理细节。
-    `keyword` **必填**且可一次带多个词：空关键词会把整层字典一次性下发并被运行时截断
-    （见 KEYWORD_REQUIRED_HINT），命中对象仍回该对象全量口径。
+    `keyword` **必填**（空关键词=整层字典会被运行时截断，见 KEYWORD_REQUIRED_HINT）。
     """
     from backend.modules.mind.execution.sdk_tools.context import get_execution_context
 
@@ -146,7 +157,8 @@ async def get_metrics(args):
                 return _text({"error": "当前会话未确定数据源，无法加载语义目录；请先在会话中选择一个已授权数据源后重试。"},
                              is_error=True)
         keywords = metric_keywords(args)
-        if not keywords:
+        object_arg = str(args.get("object") or args.get("object_key") or "").strip()
+        if not keywords and not object_arg:
             # 空关键词=整层字典（见 KEYWORD_REQUIRED_HINT 的历史缺陷说明）：显式拒，不静默回全量
             return _text({"error": KEYWORD_REQUIRED_HINT}, is_error=True)
         metrics = await asyncio.to_thread(_get_metrics, ds_id)
@@ -160,45 +172,65 @@ async def get_metrics(args):
             all_tables, tables_by_object = set(), {}
         blocked: list[dict] = []
 
-        def _match(row):
-            hay = {str(row.get("name") or ""), str(row.get("name_en") or "")}
-            hay |= {str(a) for a in (row.get("aliases") or [])}
-            low = {h.lower() for h in hay if h}
-            return any(kw in h for kw in keywords for h in low)
+        # 两档语义（与生产路径 scoped_metadata.get_metrics 同口径）：
+        #   L1 keyword → 条目级 BM25/子串排序取 topK，只回命中条目 + 每对象全量计数；
+        #   L2 object  → 该对象全量（显式下钻）。
+        # 两个历史缺陷：子集冒充全量（1783069459337）与泛词整对象补全被截断（1783069459352）。
+        rows_all: list[dict] = []
+        for m in metrics:
+            rows_all.append({**m, "kind": "metric", "object": m.get("bound_object_key") or ""})
+        for d in dims:
+            rows_all.append({**d, "kind": "dimension", "object": d.get("bound_object_key") or ""})
+        totals: dict[str, dict] = {}
+        for r in rows_all:
+            b = totals.setdefault(r["object"], {"metric_total": 0, "dimension_total": 0})
+            b["metric_total" if r["kind"] == "metric" else "dimension_total"] += 1
+
+        object_want = object_arg
+        try:
+            top_k = max(5, min(30, int(args.get("top_k") or 8)))
+        except (TypeError, ValueError):
+            top_k = 8
+        if object_want:
+            picked_rows = [r for r in rows_all if r["object"] == object_want]
+            if not picked_rows:
+                return _text({"error": f"对象 {object_want} 下没有已登记的指标/维度；"
+                                       "先用 keyword 检索确认对象名。"}, is_error=True)
+            search_meta = {"engine": "object", "top_k": top_k,
+                           "matched_total": len(picked_rows), "truncated": False}
+            mode = "object_full"
+        else:
+            from backend.modules.mind.rag import dict_index
+            ranked = dict_index.rank(rows_all, keywords, top_k=top_k)
+            picked_rows = [rows_all[h["idx"]] for h in ranked["hits"]]
+            search_meta = {"engine": ranked["engine"], "top_k": top_k,
+                           "matched_total": ranked["matched_total"],
+                           "truncated": ranked["truncated"]}
+            mode = "keyword_search"
 
         objects: dict[str, dict] = {}
-
-        def bucket(key: str) -> dict:
-            return objects.setdefault(key or "(未绑定对象)",
-                                      {"object": key or "", "metrics": [], "dimensions": []})
-
-        for m in metrics:
-            if not _match(m):
-                continue
+        for r in picked_rows:
             reason = dict_unavailable_reason(
-                m, binding_scope_for(m, all_tables, tables_by_object), kind="metric")
+                r, binding_scope_for(r, all_tables, tables_by_object), kind=r["kind"])
             if reason:
-                blocked.append({"name": m["name"], "kind": "metric", "reason": reason})
+                blocked.append({"name": r["name"], "kind": r["kind"], "reason": reason})
                 continue
-            row = {"name": m["name"], "aliases": m.get("aliases") or [],
-                   "unit": m.get("unit") or "", "description": _sanitize_dict_desc(m.get("description") or "")}
-            bucket(m.get("bound_object_key")).setdefault("metrics", []).append(row)
-        for d in dims:
-            if not _match(d):
-                continue
-            reason = dict_unavailable_reason(
-                d, binding_scope_for(d, all_tables, tables_by_object), kind="dimension")
-            if reason:
-                blocked.append({"name": d["name"], "kind": "dimension", "reason": reason})
-                continue
-            bucket(d.get("bound_object_key")).setdefault("dimensions", []).append({
-                "name": d["name"], "aliases": d.get("aliases") or [],
-                "is_time": (d.get("category") or "") == "时间",
-                "enum": d.get("value_labels") or {},
-                "description": _sanitize_dict_desc(d.get("description") or ""),
-            })
-        # 排掉 keyword 未命中的空桶
-        items = [v for v in objects.values() if v["metrics"] or v["dimensions"]]
+            key = r["object"]
+            bucket_row = objects.setdefault(key or "(未绑定对象)", {
+                "object": key or "", "metrics": [], "dimensions": [],
+                **totals.get(key, {})})
+            if r["kind"] == "metric":
+                bucket_row["metrics"].append({
+                    "name": r["name"], "aliases": r.get("aliases") or [],
+                    "unit": r.get("unit") or "",
+                    "description": _sanitize_dict_desc(r.get("description") or "")})
+            else:
+                bucket_row["dimensions"].append({
+                    "name": r["name"], "aliases": r.get("aliases") or [],
+                    "is_time": (r.get("category") or "") == "时间",
+                    "enum": r.get("value_labels") or {},
+                    "description": _sanitize_dict_desc(r.get("description") or "")})
+        items = list(objects.values())
         # C2: 对象关系上下文（Oxigraph/SPARQL）——让 LLM 看到对象间真实关系；
         # 物理 join 表达式不外泄（护栏 §7）；图不可用显式降级标注，不静默。
         relations: list[dict] = []
@@ -224,7 +256,12 @@ async def get_metrics(args):
         # 取数路径（carrier）已下线：同一概念的跨源取数统一由 LLM 按站点逐站编排
         # （见下方 deployments + usage）；跨源去重合计口径不在目录层提供，需由知识库文档定义。
         out = {"objects": items, "total": len(items), "relations": relations,
-               "deployments": deployments,
+               "deployments": deployments, "mode": mode, "search": search_meta,
+               "keyword_note": (
+                   "只回命中条目（BM25+子串排序取前 {n} 条），不是对象全量；每对象带 "
+                   "metric_total/dimension_total，truncated=true 表示还有命中未下发。"
+                   "看某对象全量：get_metrics(object=\"<object>\")。"
+                   "未出现的对象=名称/英文名/别名/枚举业务名不含这些词，不代表平台没有。").format(n=top_k),
                "usage": "dimensions/metrics 直接复制此处 name 或其 aliases; 按天/月趋势选 is_time=true 的维度并配 time_grain; "
                         "enum 字段列出码值→业务名, filter 可传业务名也可传码值, 结果自动显示业务名; "
                         "问题里给出具体机构/企业名（某技工所、某医院、某客户）时，用同名或近似名的**名称类维度**"
@@ -245,7 +282,9 @@ async def get_metrics(args):
                 "unavailable 内的指标/维度在字典中已登记但当前无法取数（原因见 reason）："
                 "不得当作可查口径向用户承诺，也不得自行替换成别的指标作答；"
                 "用户问到时应说明该口径尚未完成物理绑定/待修复。")
-        return _text(out)
+        # 单次下发预算：泛词命中十几个对象时显式降级（见 fit_metrics_payload）
+        return _text(fit_metrics_payload(out), compact=True,
+                     max_chars=_MAX_METRICS_PAYLOAD_CHARS)
     except Exception as e:
         logger.error("get_metrics error: %s", e)
         return _text({"error": str(e)}, is_error=True)
@@ -297,9 +336,304 @@ KEYWORD_REQUIRED_HINT = (
     "**不代表平台没有该口径**，可换更贴近业务的词再查一次，或 ask_user 让用户点名要看什么。")
 
 
+# ── get_metrics 输出预算（2026-11-25 拍板）────────────────────────────
+# 会话 1783069459352 实测：keyword="leads,lead,request demo,表单提交,官网,渠道,广告,案例"
+# 命中 15 个对象，`命中即整对象补全` 后一次下发 70,598 字符 → agent 运行时判「输出过大」
+# 整份落盘换成文件指针（该文件在会话沙箱外、读不回来），模型手里等于**零目录**，
+# 随后把「没查到」说成「平台没有线索对象」——静默残缺结果又一次变成了错结论。
+# keyword 必填只挡住了「空词=整层字典」，挡不住「一堆泛词=十几个对象的全量口径」。
+# 预算按**下发口径**（紧凑 JSON）度量；超预算逐级降级并显式声明丢了什么、下一步怎么拿。
+_MAX_METRICS_PAYLOAD_CHARS = MAX_TOOL_PAYLOAD_CHARS
+# 降级档里每个对象最多带多少个名称（逐档收紧，直到收进预算）
+_METRICS_INDEX_NAME_STEPS = (8, 4, 2, 0)
+
+
+def _compact_chars(payload) -> int:
+    """按下发口径（紧凑 JSON，见 compat.make_tool 的 json.dumps）度量体积。
+
+    indent 后的字符数不代表真实下发量：同一份目录 indent=2 时 115,896 字符，
+    紧凑下发是 70,598 —— 按 indent 定预算等于没设防（同 run_semantic_query 的口径）。
+    """
+    return payload_chars(payload)
+
+
+def _entry_names(rows: list) -> list:
+    """只留名称（+ 直命中标记）：剥 aliases/description/enum/unit 这些「解释性字段」。"""
+    out: list = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        item = {"name": r.get("name")}
+        if "matched_by_keyword" in r:
+            item["matched_by_keyword"] = bool(r.get("matched_by_keyword"))
+        out.append(item)
+    return out
+
+
+def _budget_view(out: dict, objects: list, level: str,
+                 budget: int = _MAX_METRICS_PAYLOAD_CHARS) -> dict:
+    """构造降级视图：**只动 objects 明细，其余字段（keywords/note/unavailable…）原样保留**。"""
+    view = dict(out)
+    view["objects"] = objects
+    view["budget_level"] = level
+    view["truncated"] = True
+    view["budget_limited"] = True
+    next_step = ("当前已是 object 全量模式，请缩小问题或改带更窄 keyword 分批查询。"
+                 if out.get("mode") == "object_full" else
+                 "要看完整口径：get_metrics(object=\"<object>\") 取该对象全量（不必再猜关键词）；"
+                 "要换角度重排：调整 keyword 或 top_k。")
+    view["_budget_note"] = (
+        "目录超出单次返回预算（紧凑 JSON 上限 {budget} 字符），已按 level={level} 降级下发："
+        "**命中的对象清单是全的，缺的只是明细**——某对象没有明细不代表它没有 口径。"
+        + next_step).format(budget=budget, level=level)
+    return view
+
+
+def fit_metrics_payload(out: dict, budget: int = _MAX_METRICS_PAYLOAD_CHARS) -> dict:
+    """把 get_metrics 目录收进单次下发预算，降级必须显式（no-silent-degradation §1）。
+
+    为什么要有预算：`命中即整对象补全` 的语义是对的（子集不得冒充全量，见上面
+    keyword_note），但泛词一次传 8 个就会命中十几个对象、每个对象回全量口径。
+    运行时截断对模型是**静默**的（只剩一个读不回来的文件指针），所以必须在工具侧兜住。
+
+    四档降级（每档都带 budget_level + _budget_note，说明丢了什么、下一步怎么拿）：
+    - full  ：预算内，原样（缺省路径，口径零变化）
+    - names ：只留 name（+matched_by_keyword），剥 aliases/description/enum/unit
+    - index ：只留对象与口径数量 + 每对象前 N 个名称（N 逐档收紧到 0）
+    - minimal：只保留全部对象 key/数量与检索元数据，去掉关系和部署等旁路明细
+    前四档都**不得把对象从清单里删掉**：删对象 = 半本目录，模型会据此断言「平台没有」。
+    若连最小对象索引都超预算，则显式报错并要求缩小 keyword，绝不返回超限残页。
+    """
+    if not isinstance(out, dict):
+        return out
+    if _compact_chars(out) <= budget:
+        return out
+
+    objects = out.get("objects") or []
+    names = _budget_view(out, [
+        {"object": o.get("object"),
+         "metric_total": o.get("metric_total", len(o.get("metrics") or [])),
+         "dimension_total": o.get("dimension_total", len(o.get("dimensions") or [])),
+         "metrics": _entry_names(o.get("metrics")),
+         "dimensions": _entry_names(o.get("dimensions"))}
+        for o in objects], "names")
+    if _compact_chars(names) <= budget:
+        return names
+
+    for step in _METRICS_INDEX_NAME_STEPS:
+        rows: list = []
+        for o in objects:
+            ms = _entry_names(o.get("metrics"))
+            ds = _entry_names(o.get("dimensions"))
+            row = {
+                "object": o.get("object"),
+                "metrics": len(ms), "dimensions": len(ds),
+                "metric_names": [m.get("name") for m in ms[:step]],
+                "dimension_names": [d.get("name") for d in ds[:step]],
+            }
+            if len(ms) > step:
+                row["metric_names_truncated"] = f"该对象共 {len(ms)} 个指标，此处只列前 {step} 个"
+            if len(ds) > step:
+                row["dimension_names_truncated"] = f"该对象共 {len(ds)} 个维度，此处只列前 {step} 个"
+            rows.append(row)
+        index = _budget_view(out, rows, "index")
+        if len(rows) == 0 or _compact_chars(index) <= budget:
+            return index
+
+    # object_hits / relations / deployments / 长 note 也可能单独撑爆预算；
+    # 这些是增强旁路，最小视图只保留对象索引与检索事实，并明确列出被省略字段。
+    minimal = {k: out[k] for k in ("total", "mode", "search", "keywords", "incomplete_scope")
+               if k in out}
+    minimal["objects"] = [
+        {"object": o.get("object"),
+         "metric_total": o.get("metric_total", len(o.get("metrics") or [])),
+         "dimension_total": o.get("dimension_total", len(o.get("dimensions") or []))}
+        for o in objects
+    ]
+    minimal.update({
+        "budget_level": "minimal",
+        "truncated": True,
+        "budget_limited": True,
+        "omitted_fields": [k for k in ("object_hits", "relations", "deployments", "unavailable")
+                           if k in out],
+        "_budget_note": (
+            f"目录已压缩到最小对象索引（预算 {budget} 字符）；对象清单未删，"
+            "但口径明细与增强关系未下发。请用更窄的 keyword 分批查询；"
+            "对象全量仍用 get_metrics(object=\"<object>\") 下钻。"),
+    })
+    return enforce_payload_budget(minimal, budget, "get_metrics")
+
+
 def metric_keywords(args: dict) -> list[str]:
     """get_metrics 关键词归一（唯一取法）：多词一次传齐（逗号/换行/JSON 数组），小写供匹配。"""
     return [w.lower() for w in _dedupe(_split_multi(args.get("keyword")))][:10]
+
+
+# ── 对象级命中 + 跨对象可执行写法（一次给足，省下钻轮次）──────────────────
+# 为什么需要它（2026-11-26 联耀实测）：get_metrics 的关键词只检索**字典行**（指标/维度名与
+# 别名），本体对象自身的业务名/别名/描述不参与。用户问「第三方集成的用户类型」时，
+# `isv`（open_isv_info）根本不出现在候选里，模型只看到 user / user_company_membership
+# 两套「用户类型」就反问口径；即使看到 isv，也不知道它经「商户绑定用户」2 跳可达
+# 「用户企业关系」。这里把两件事一次给足：对象命中 + 该对象的跨对象可执行写法。
+# 只**推荐写法**，不替调用方自动跨对象绑定（口径仍由用户/模型确认，宁缺勿错）。
+_CROSS_MAX_HOPS = 2          # 与 planner._JOIN_MAX_HOPS 同口径
+_CROSS_HINT_LIMIT = 8
+# 对象描述下发：摘要截断 + 「【」口径段**整段保留**。
+# 为什么不能硬截一个固定值（2026-11-26 实测）：口径/跨对象写法写在描述末尾，
+# 硬截 160 后模型只看到半句「本对象经「商户绑定用户」(isv_」，随后判定
+# “描述被截断，需要知识库查完整描述”白烧一轮检索，跨对象写法直接丢掉。
+_DESC_HEAD_CHARS = 240
+_DESC_NOTE_MAX = 800
+
+
+def _object_desc(desc, head_chars: int = _DESC_HEAD_CHARS) -> str:
+    """对象描述下发：业务摘要（可截断，必须标注）+ 「【…】」口径段整段保留。
+
+    口径段从【开始切分，而不是先截 head 再补全段：两者重叠会把同一口径写两遍，
+    既浪费预算又让模型误以为看到两套口径。
+    """
+    s = str(desc or "").strip()
+    if len(s) <= head_chars:
+        return s
+    cut = s.find("\n【")
+    if cut < 0 and s.startswith("【"):
+        cut = 0
+    body, notes = (s[:cut], s[cut:]) if cut >= 0 else (s, "")
+    body = body.strip()
+    if len(body) > head_chars:
+        body = body[:head_chars].rstrip() + "…（摘要已截断）"
+    notes = notes.strip()
+    if len(notes) > _DESC_NOTE_MAX:
+        notes = (notes[:_DESC_NOTE_MAX]
+                 + "…（口径说明已截断，完整见 get_ontology_model(object=…)）")
+    return "\n".join(p for p in (body, notes) if p)
+
+
+def _usable_link_join(join) -> bool:
+    """与 planner._join_is_usable 同口径：空 join 与跨跳占位符（含 →/—）都不可编译。"""
+    j = str(join or "")
+    return bool(j.strip()) and "→" not in j and "—" not in j
+
+
+def _reachable_objects(edges: dict[str, list[str]], src: str,
+                       hops: int = _CROSS_MAX_HOPS) -> list[str]:
+    """src 出发 ≤hops 跳的可编译关联对象（不含自身，BFS 层序稳定）。"""
+    out: list[str] = []
+    seen = {src}
+    frontier = [src]
+    for _ in range(hops):
+        nxt: list[str] = []
+        for node in frontier:
+            for tgt in edges.get(node) or []:
+                if tgt in seen:
+                    continue
+                seen.add(tgt)
+                out.append(tgt)
+                nxt.append(tgt)
+        frontier = nxt
+    return out
+
+
+def build_object_hits(keywords: list[str], objects: list[dict], dict_rows: list[dict],
+                      *, limit: int = 5, max_cross: int = _CROSS_HINT_LIMIT) -> list[dict]:
+    """关键词命中的本体对象 + 其 ≤2 跳关联对象上可跨对象引用的维度/指标。
+
+    objects: [{key, display_name, aliases, description, links:[{target, join}]}]
+    dict_rows: [{object, kind, name, aliases}]（已在调用方做过作用域过滤）
+
+    命中分档：名称/别名完全相同 > 名称/别名包含 > 描述包含（档内按 key 定序，确定性）。
+    cross_object 先给「名称/别名含关键词」的行，剩余名额补该关联对象已登记的指标——
+    因为问「按 X 分类有多少」时，分类字段与计数指标往往不同名。
+    """
+    toks = [str(k).strip().lower() for k in (keywords or []) if str(k).strip()]
+    if not toks:
+        return []
+    scored: list[tuple] = []
+    for obj in objects or []:
+        key = str(obj.get("key") or "").strip()
+        if not key:
+            continue
+        names = [key, str(obj.get("display_name") or "")]
+        names += [str(a) for a in (obj.get("aliases") or [])]
+        names_l = [n.lower() for n in names if n]
+        desc_l = str(obj.get("description") or "").lower()
+        tier = None
+        for t in toks:
+            if any(n == t for n in names_l):
+                tier = 0
+                break
+            if any(t in n for n in names_l):
+                tier = 1
+                break
+        if tier is None and any(t in desc_l for t in toks):
+            tier = 2
+        if tier is not None:
+            scored.append((tier, key, obj))
+    scored.sort(key=lambda x: (x[0], x[1]))
+
+    edges: dict[str, list[str]] = {}
+    for obj in objects or []:
+        src = str(obj.get("key") or "")
+        if src:
+            edges[src] = [str(l.get("target") or "") for l in (obj.get("links") or [])
+                          if l.get("target") and _usable_link_join(l.get("join"))]
+    rows_by_obj: dict[str, list] = {}
+    for r in dict_rows or []:
+        rows_by_obj.setdefault(str(r.get("object") or ""), []).append(r)
+
+    out: list[dict] = []
+    for _tier, key, obj in scored[:limit]:
+        # 主对象自己已有同名字段时不再推荐别处的同名（否则「用户类型」会指向 user 主档的
+        # 简化分类，而不是 user_company_membership 的权威 0–11 编码）。
+        # 身份名取 name/name_en/aliases：同义（如「用户类型」是企业用户类型的别名）也算自有。
+        own: set[str] = set()
+        for r in rows_by_obj.get(key, []):
+            for n in [r.get("name"), r.get("name_en")] + list(r.get("aliases") or []):
+                if str(n or "").strip():
+                    own.add(str(n).strip().lower())
+        matched: list[str] = []
+        backup_by_obj: dict[str, list[str]] = {}
+        for tgt in _reachable_objects(edges, key):
+            for r in rows_by_obj.get(tgt, []):
+                name = str(r.get("name") or "")
+                if not name or name.lower() in own:
+                    continue
+                ref = f"{tgt}.{name}"
+                hay = " ".join([name, str(r.get("name_en") or "")]
+                               + [str(a) for a in (r.get("aliases") or [])]).lower()
+                if any(t in hay for t in toks):
+                    if ref not in matched:
+                        matched.append(ref)
+                elif r.get("kind") in ("metric", "dimension"):
+                    lst = backup_by_obj.setdefault(tgt, [])
+                    if ref not in lst:
+                        lst.append(ref)
+        # 名额分配：关键词命中优先；余量按目标对象**轮转**各补 2 条，避免单个对象
+        # （如 1 跳的 user）把 8 个名额全占满，导致真正需要的 2 跳对象不给提示。
+        cross = matched[:max_cross]
+        seen = set(cross)
+        queues = {tgt: [r for r in refs if r not in seen][:2]
+                  for tgt, refs in backup_by_obj.items()}
+        progressed = True
+        while len(cross) < max_cross and progressed:
+            progressed = False
+            for tgt in list(queues):
+                if len(cross) >= max_cross:
+                    break
+                if queues[tgt]:
+                    ref = queues[tgt].pop(0)
+                    if ref in seen:
+                        continue
+                    seen.add(ref)
+                    cross.append(ref)
+                    progressed = True
+        item = {"object": key,
+                "display_name": obj.get("display_name") or "",
+                "description": _object_desc(obj.get("description"))}
+        if cross:
+            item["cross_object"] = cross
+        out.append(item)
+    return out
 
 
 async def get_glossary(args):
@@ -446,6 +780,168 @@ def _attach_graph_relations(result: dict) -> dict:
                 "graph_degraded": f"关系展开不可用(知识图谱): {e}"}
 
 
+def _attach_dict_candidates(result: dict, question: str, ds_id: int) -> dict:
+    """把知识库命中的对象拿到字典里做**名称校验**（候选而非裁决）。
+
+    为什么要这一步：知识库适合判断“这问题属于哪个域/对象”，但它本身不是名称权威
+    （文档可能 doc_stale，且只能拿到 chunk 片段）。让模型凭 chunk 猜指标名，
+    planner 解析失败后会退到 execute_sql 或直接断言“平台没有”。这里用问题词在
+    **KB 命中对象内**做一次精确字面匹配，把可直接用的口径名列出来；命中不了就
+    明确引导去 get_metrics，而不是让模型自己编。
+    """
+    keys = result.get("hit_object_keys") or []
+    if not keys:
+        return result
+    try:
+        from backend.modules.mind.rag import dict_index
+        terms = dict_index.extract_terms(question)
+        if not terms:
+            return {**result, "dict_candidates": [], "dict_verify": "no_terms"}
+        scoped = dict_index.search(terms, datasource_id=ds_id,
+                                   allowed_keys=set(keys), top_k=8)
+        cands = [{k: h.get(k) for k in
+                  ("object", "kind", "name", "name_en", "aliases", "enum_labels", "matched_by")}
+                 for h in scoped.get("hits") or []]
+        out = {**result, "dict_candidates": cands,
+               "dict_verify": "ok" if cands else "empty"}
+        if not cands:
+            out["dict_note"] = (
+                "知识库命中的对象里，问题字面没有直接匹配到已登记口径名。"
+                "可换业务同义词再检索一次，或先用 get_metrics(keyword=...) 确认名称；不要凭文档片段自造。")
+        if result.get("doc_stale") is True:
+            out["dict_warning"] = (
+                "知识库文档落后于当前本体（doc_stale=true）：上面 dict_candidates 已与字典核对，"
+                "可用；但文档里的口径解释可能过期，以 get_metrics 与字典为准。")
+        return out
+    except Exception as e:  # noqa: BLE001 — 校验是增强，失败必须可见（不得静默当“已验证”）
+        logger.warning("[knowledge_search] 字典候选校验失败: %s", e)
+        return {**result, "dict_candidates": [], "dict_verify": f"failed: {e}"}
+
+
+#: 召回条数由知识库系统配置决定；这里只限制单段正文与整次批量总字符。
+_MAX_KNOWLEDGE_CHUNK_CHARS = 2400
+_MAX_KNOWLEDGE_ENRICH_ITEMS = 6
+
+
+def _knowledge_excerpt(text: str, question: str, limit: int) -> tuple[str, bool]:
+    """长 chunk 取「开头 + 查询词最密区间 + 结尾」的可解释摘要。
+
+    业务口径常写在文档末尾，单纯前缀截断会把定义/约束切掉；这里同时保留首尾，
+    中段按问题词密度选窗口，且任何裁剪都在 chunk 上显式标记。
+    """
+    text = str(text or "")
+    if len(text) <= limit:
+        return text, False
+    head = max(80, limit // 3)
+    tail = max(80, limit // 3)
+    middle = max(80, limit - head - tail - 6)
+    head_text = text[:head].rstrip()
+    tail_text = text[-tail:].lstrip()
+    region = text[head:max(head, len(text) - tail)]
+    terms = set(re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]{2,}", str(question or "").lower()))
+    for phrase in re.findall(r"[\u4e00-\u9fff]{2,}", str(question or "")):
+        terms.update(phrase[i:i + 2] for i in range(max(1, len(phrase) - 1)))
+    best_start, best_score = 0, -1
+    step = max(1, middle // 2)
+    lowered = region.lower()
+    for start in range(0, max(1, len(region)), step):
+        window = lowered[start:start + middle]
+        score = sum(window.count(term) for term in terms)
+        if score > best_score:
+            best_start, best_score = start, score
+    middle_text = region[best_start:best_start + middle].strip()
+    excerpt = f"{head_text}\n…\n{middle_text}\n…\n{tail_text}"
+    return excerpt[:limit], True
+
+
+def _knowledge_chunk_view(chunk: dict, question: str, content_limit: int) -> dict:
+    view = dict(chunk or {})
+    content, clipped = _knowledge_excerpt(view.get("content") or "", question, content_limit)
+    view["content"] = content
+    if clipped:
+        view["content_truncated"] = True
+    for key, cap in (("title", 120), ("knowledge_base", 80)):
+        if len(str(view.get(key) or "")) > cap:
+            view[key] = str(view[key])[:cap] + "…"
+    return view
+
+
+def _limit_knowledge_lists(result: dict) -> dict:
+    """增强链按信息价值封顶；来源失败状态清单一律保留，不能因预算被吞。"""
+    out = dict(result)
+    for key, cap in (("citations", _MAX_KNOWLEDGE_ENRICH_ITEMS),
+                     ("dict_candidates", _MAX_KNOWLEDGE_ENRICH_ITEMS),
+                     ("routes", _MAX_KNOWLEDGE_ENRICH_ITEMS),
+                     ("paths", _MAX_KNOWLEDGE_ENRICH_ITEMS),
+                     ("graph_relations", _MAX_KNOWLEDGE_ENRICH_ITEMS)):
+        rows = out.get(key)
+        if isinstance(rows, list) and len(rows) > cap:
+            out[key] = rows[:cap]
+            out[f"{key}_truncated"] = True
+    return out
+
+
+def fit_knowledge_result(result: dict, question: str,
+                         budget: int = MAX_TOOL_PAYLOAD_CHARS) -> dict:
+    """把单问题检索压进预算；先摘正文，再减 chunk，最后才丢增强旁路。"""
+    if not isinstance(result, dict):
+        return enforce_payload_budget(result, budget, "knowledge_search")
+    out = _limit_knowledge_lists(result)
+    chunks_all = list(out.get("chunks") or [])
+    out["chunks_total"] = len(chunks_all)
+    # 先按系统配置召回的完整条数下发；只有超字符预算时才逐档减少。
+    shown = chunks_all
+    out["chunks"] = [_knowledge_chunk_view(c, question, _MAX_KNOWLEDGE_CHUNK_CHARS)
+                      for c in shown]
+    out["chunks_shown"] = len(shown)
+    limited = (len(shown) != len(chunks_all)
+               or any(c.get("content_truncated") for c in out["chunks"])
+               or any(str(k).endswith("_truncated") and v for k, v in out.items()))
+    if limited:
+        out["truncated"] = True
+        out["budget_limited"] = True
+        out["chunks_shown"] = len(shown)
+        out["truncated_note"] = (
+            f"知识检索结果已按 {MAX_TOOL_PAYLOAD_CHARS} 字符总预算裁剪："
+            f"共 {len(chunks_all)} 段，当前 {len(shown)} 段；正文为查询词相关摘要。"
+            "需要完整上下文时，用更窄的问题单独检索，不要把同一问法重复批量提交。")
+    if payload_chars(out) <= budget:
+        return out
+
+    chunk_steps = sorted({n for n in (8, 5, 3, 2, 1) if n < len(chunks_all)}, reverse=True)
+    for chunk_count in chunk_steps:
+        for content_limit in (1600, 1000, 600, 300):
+            candidate = _limit_knowledge_lists(result)
+            candidate["chunks_total"] = len(chunks_all)
+            candidate["chunks"] = [
+                _knowledge_chunk_view(c, question, content_limit)
+                for c in chunks_all[:chunk_count]
+            ]
+            candidate.update({
+                "truncated": True, "budget_limited": True,
+                "chunks_shown": len(candidate["chunks"]),
+                "truncated_note": (
+                    f"知识检索超出本次预算，仅保留前 {len(candidate['chunks'])} 段相关摘要；"
+                    "其余片段未下发。需要完整内容请用单一窄问题重查。"),
+            })
+            if payload_chars(candidate) <= budget:
+                return candidate
+
+    # 最后只保留回答必需的出处、对象/字典候选与逐源状态；增强关系明确省略。
+    keep = ("count", "retrieval_top_k", "rag_source", "retrieval_source", "retrieval_ms", "knowledge_bases",
+            "sources", "citations", "hit_object_keys", "dict_candidates", "dict_verify",
+            "doc_stale", "degraded", "degraded_reason", "question")
+    minimal = {k: out[k] for k in keep if k in out}
+    minimal["chunks"] = [_knowledge_chunk_view(chunks_all[0], question, 300)] if chunks_all else []
+    minimal.update({
+        "chunks_total": len(chunks_all), "chunks_shown": len(minimal["chunks"]),
+        "truncated": True, "budget_limited": True,
+        "omitted_fields": [k for k in ("routes", "paths", "graph_relations") if k in out],
+        "truncated_note": "检索输出已压缩到最小证据集；增强路由/路径/关系未下发。",
+    })
+    return enforce_payload_budget(minimal, budget, "knowledge_search")
+
+
 def _retrieve_and_enrich(question: str, ds_id: int, bound_kb_ids, system_scope_flag: bool) -> dict:
     """单问题：多源知识检索 + 增强链（业务本体路由 / 图关系 / 行为路径）整体**同步**执行。
 
@@ -466,8 +962,8 @@ def _retrieve_and_enrich(question: str, ds_id: int, bound_kb_ids, system_scope_f
     retrieval_ms = int((time.perf_counter() - t0) * 1000)
     source = _classify_retrieval_source(result.get("rag_source"), result.get("count") or 0)
     return _attach_paths(
-        _attach_graph_relations(_attach_routes(
-            {**result, "retrieval_source": source, "retrieval_ms": retrieval_ms})),
+        _attach_graph_relations(_attach_dict_candidates(_attach_routes(
+            {**result, "retrieval_source": source, "retrieval_ms": retrieval_ms}), question, ds_id)),
         keywords=_split_multi(question))
 
 
@@ -507,7 +1003,8 @@ async def knowledge_search(args):
                         input_text=questions[0][:200],
                         output_text=f"source={result.get('retrieval_source')} "
                                     f"count={result.get('count') or 0}")
-            return _text(result)
+            fitted = fit_knowledge_result(result, questions[0])
+            return _text(fitted, compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS)
         # 多问法**并发**检索（历史缺陷：for 循环串行，2 问=2 段检索时间直接叠加）。
         t0 = time.perf_counter()
         sem = asyncio.Semaphore(_MAX_CONCURRENT_RETRIEVE)
@@ -519,21 +1016,38 @@ async def knowledge_search(args):
 
         fetched = await asyncio.gather(*(_one(q) for q in questions))
         wall_ms = int((time.perf_counter() - t0) * 1000)
-        results = [{"question": qtext, **r} for qtext, r in zip(questions, fetched)]
+        raw_results = [{"question": qtext, **r} for qtext, r in zip(questions, fetched)]
+
+        def _batch_view(per_result_budget: int) -> dict:
+            fitted = [
+                {"question": item["question"],
+                 **fit_knowledge_result({k: v for k, v in item.items() if k != "question"},
+                                        item["question"], per_result_budget)}
+                for item in raw_results
+            ]
+            attribution: dict[str, int] = {}
+            for item in fitted:
+                label = str(item.get("retrieval_source") or "none")
+                attribution[label] = attribution.get(label, 0) + 1
+            attribution.setdefault("qmind_hit", 0)
+            attribution.setdefault("local_hybrid_fallback", 0)
+            return {"results": fitted, "total": len(fitted),
+                    "attribution": attribution,
+                    "usage": "多问题已在一次调用内并发检索；结果按总字符预算裁剪，窄问题请单独查。"}
+
+        per_result_budget = max(1000, (MAX_TOOL_PAYLOAD_CHARS - 1500) // len(raw_results))
+        batch = _batch_view(per_result_budget)
+        while payload_chars(batch) > MAX_TOOL_PAYLOAD_CHARS and per_result_budget > 800:
+            per_result_budget = max(800, int(per_result_budget * 0.75))
+            batch = _batch_view(per_result_budget)
+        batch = enforce_payload_budget(batch, MAX_TOOL_PAYLOAD_CHARS, "knowledge_search")
         # 归因按标签动态计数（多源接入后不再只有 qmind_hit），但保留旧键恒存在：
         # 历史用例与管理页读 `attribution["qmind_hit"]`，缺键会被当成统计异常。
-        attribution: dict[str, int] = {}
-        for x in results:
-            label = str(x.get("retrieval_source") or "none")
-            attribution[label] = attribution.get(label, 0) + 1
-        attribution.setdefault("qmind_hit", 0)
-        attribution.setdefault("local_hybrid_fallback", 0)
+        attribution = batch.get("attribution") or {}
         record_span(kind="retrieval", name="knowledge_search", status="success",
                     duration_ms=wall_ms, input_text=f"{len(questions)} questions",
                     output_text=" ".join(f"{k}={v}" for k, v in sorted(attribution.items())))
-        return _text({"results": results, "total": len(results),
-                      "attribution": attribution,
-                      "usage": "多问题已在一次调用内并发检索, 无需逐个重复调用。"})
+        return _text(batch, compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS)
     except Exception:
         logger.exception("知识检索失败")
         return _text({"error": "知识检索未完成，请检查 AS-BOT 知识库绑定或联系管理员"}, is_error=True)
@@ -626,19 +1140,25 @@ TOOL_SPECS = [
     {
         "name": "get_metrics",
         "description": (
-            "指标定义检索：对象级语义目录（字典层）已登记的可用名称，是 object/metric/dimension 命名的唯一权威。"
-            "指标/维度名只能从这里原文复制（name 或任一 alias 都合法，系统自动解析别名），"
-            "不要凭术语表、SQL 结果或常识推断、改写或另造；目录里没有的名称一律不得使用。"
+            "指标定义检索：对象级语义目录（字典层）已登记的可用名称，是 object/metric/dimension 命名的**最终裁决者**（不止于工具）。"
+            "但**它不是每次取数的必经步骤**：知识库的平台语义层文档（knowledge_search 返回的 dict_candidates）"
+            "同样含对象/指标/维度/别名/枚举，那里已给出可用名称且未标 doc_stale 时可直接取数，不必再调本工具。"
+            "需要它兜底的情形：检索无命中/dict_verify=empty、doc_stale=true（文档落后于本体）、或要某对象的完整口径清单。"
+            "指标/维度名只能从本目录或平台语义层文档原文复制（name 或任一 alias 都合法，系统自动解析别名），"
+            "不要凭术语表、SQL 结果或常识推断、改写或另造；目录与平台语义层文档都没有的名称一律不得使用。"
             "趋势用 is_time=true 的维度并配 time_grain；enum 给出枚举码值→业务名，filter 两种写法都可；"
             "relations 列出对象间关联；dimensions/metrics 的 name/aliases/unit/口径以本目录返回为准。"
-            "**keyword 必填**：空关键词的全量列举已取消（整层字典 60KB+ 会被运行时判「输出过大」截断，"
-            "目录反而看不全）。问题里已有业务词就直接带上查，不必先绕知识库；只有不知道该用什么词时，"
-            "才先用 knowledge_search / 技能细则定词。多个概念用逗号分隔或 JSON 数组一次带齐，别拆成多轮。"
-            "命中对象返回该对象的**全量**口径；某对象没出现只代表它的名称/别名不含这些词，不代表平台没有。"
+            "**keyword 必填**：空关键词的全量列举已取消（整层字典 60KB+ 会被运行时判「输出过大」截断）。"
+            "多个概念用逗号分隔或 JSON 数组一次带齐。**只回命中条目**（BM25+子串排序取 topK），"
+            "每个对象附 metric_total/dimension_total（该对象一共多少条）；要取某对象全量口径用 object=\"<object>\"。"
         ),
-        "schema": {"keyword": Annotated[str,
-                     "指标/维度/对象的业务关键词（必填）。多个概念一次带齐：逗号分隔或 JSON 数组，"
-                     "如「订单,成交额」；留空会被拒，不做全量列举"]},
+        "schema": {"keyword": Annotated[Optional[str],
+                     "指标/维度/对象的业务关键词（与 object 二选一）。多个概念一次带齐："
+                     "逗号分隔或 JSON 数组，如「订单,成交额」；两者都空会被拒，不做全量列举"],
+                   "object": Annotated[Optional[str],
+                     "对象 key（下钻）：取该对象**全量**指标/维度，替代过去靠命中隐式获得的整对象补全"],
+                   "top_k": Annotated[Optional[int],
+                     "命中条目上限（5~30，默认 8）；泛词命中太多时上调，要精确时下调"]},
         "handler": get_metrics,
     },
     {
@@ -674,15 +1194,19 @@ TOOL_SPECS = [
             "服务端会并行检索**全部已绑定的知识库**（平台同步的 QMind 本体文档、以及企业维护的"
             "外部语料）并按名次归并，你不需要也不应该选通道。平台同步库里含**最新**本体模型文档"
             "(objects/metrics/dimensions/SQL-template variables) — 先查一次再作答。 "
-            "Pass ALL questions in ONE call via `questions` (comma-separated or JSON array); "
-            "多个问法在一次调用内**并发**检索，因此不要把候选问法拆成多次调用逐个试探——"
-            "一次就把所有同义措辞（如“官网域名/中国站网址/访问入口”）全传进去。 "
+            "优先传 1~3 个最相关问题；确需多个问法时用 `questions` 一次并发提交（最多 8 个）。"
+            "不要把大量同义措辞堆进一次调用：服务端会按总字符预算保留相关片段并在 truncated 中显式标注；"
+            "需要完整上下文时，用更窄的问题单独检索。 "
             "每条结果带 `knowledge_base`/`corpus_origin`：`platform_synced` 可作口径解释与建模上下文，"
-            "`external` 只作背景与资料事实，**不得**拿它当指标/维度名称权威（名称以 get_metrics 为准）；"
+            "`external` 只作背景与资料事实，**不得**拿它当指标/维度名称权威（名称以平台语义层文档与 get_metrics 为准）；"
             "引用结论时照 `citations` 里的标题说出处。 "
             "When hit_object_keys is returned, prefer copying those keys verbatim as the "
             "`object` of run_semantic_query (they are the KB-recognized ontology objects; verify "
             "names still exist in get_metrics if doc_stale=true). "
+            "`dict_candidates` 是 KB 命中对象下**已与字典核对**的指标/维度名（含 kind/别名/枚举业务名），"
+            "可直接用作 run_semantic_query 的 object/metrics/dimensions；`dict_verify=empty` 表示问题"
+            "字面没接上已登记口径，发查询前先用 get_metrics(keyword=...) 确认名称，不得自造；"
+            "`dict_warning` 出现时表示文档落后于本体，名称以 dict_candidates/get_metrics 为准。 "
             "无命中时回退本地元数据检索（BM25 + graph），并在 `sources`/`degraded` 里如实标注；"
             "部分库未能检索时会带原因返回，不得把“没问到”当成“库里没有”。 "
             "仅用于业务本体/口径建模上下文；系统运营/用量/活跃类问题（如“近N天有多少人用 chat”）"
@@ -690,7 +1214,7 @@ TOOL_SPECS = [
         ),
         "schema": {
             "question": Annotated[Optional[str], "Single natural-language question, e.g. '上个月的销售额'"],
-            "questions": Annotated[Optional[str], "Multiple questions in ONE call, comma-separated or JSON array (max 8) — results aligned by order"],
+            "questions": Annotated[Optional[str], "Prefer 1~3 focused questions; max 8 in one concurrent call — results aligned by order and capped by total char budget"],
         },
         "handler": knowledge_search,
     },

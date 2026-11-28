@@ -143,7 +143,7 @@ description_en: "Build and edit dashboard/screen layouts: charts are materialize
 
 不要直接生成。先摸清平台有哪些数据,再给方向选项:
 
-1. `get_metrics`（keyword 必填）了解已建模的业务对象与指标，名称拿不准时才用 `knowledge_search` 定词;必要时 `list_datasources` 看数据源。
+1. 名称先看知识库语义层文档（`knowledge_search` 返回的 `dict_candidates`），没命中或 `doc_stale` 时才用 `get_metrics`（keyword 必填）补实时目录；必要时 `list_datasources` 看数据源。
 2. 基于可用数据,在正文用编号给用户 3~5 个方向,例如:
    1) 经营驾驶舱 — 收入/订单/利润等核心 KPI 总览 2) 用户增长 — DAU/MAU/留存/转化 3) 销售看板 — 区域/产品/客户 4) 生产运营 — 产能/良率/OEE。
 3. 停下等待用户选择,进入场景 B。
@@ -159,9 +159,9 @@ description_en: "Build and edit dashboard/screen layouts: charts are materialize
 口径无歧义、且是单站单屏时,不必走这一步,直接建。确认结论要落进 `create_data_screen` 的 `name`(如「今年案例数量总览 · 全球 5 站」),让资产名自述形态。
 
 **B1. 探数与建模口径**
-- 用 `knowledge_search`/`get_metrics` 确定每图的 `object`、`metrics`、`dimensions`。
+- 名称从「知识库语义层文档或 `get_metrics` 实时目录」确定每图的 `object`、`metrics`、`dimensions`（两处不必都查）。
 - 指标/维度名从目录原文复制(系统自动解析别名);时间趋势用 `is_time` 维度 + `time_grain` 或 `time_window`(如 `"7d"`/`"24h"`/`"1w"`/`"1M"`,不要手算绝对日期)。
-- 目标对象未在本体绑定 → 如实告知并建议先做本体建模,**不要猜表名/字段**。
+- 目标对象未在本体绑定 → 如实告知并建议先做本体建模或联系管理员,**不要猜表名/字段**。
 
 **B2. 逐图声明式意图(直接作为 query 传给工具)**
 每张图对应一个 widget:标题、图表类型、`query` 意图、(可选)`site`、(可选)`layout`、(可选)`component_ids`/`config`。例如:
@@ -186,7 +186,7 @@ description_en: "Build and edit dashboard/screen layouts: charts are materialize
 - 一图一问题:高基数 GROUP BY(用户/设备/明细级)或全量宽窗容易顶到执行超时;默认收窄 `time_window`,排行类配 `limit`/TopN,不要靠"多塞几个维度"堆一张图。
 - 超时与护栏拒绝是**显式失败**:如实告诉用户"这个口径需要预计算(物化)或收窄范围",不得静默改口径、截断结果或换通道继续跑。
 - 未定出生效数据源时工具报"未定源"——它**不等于**"该站点没数据";按原意转述并引导用户先选数据源/站点。
-- 跨站/多站需求:**默认放同一块大屏**(一屏看多站,横向对比),每个 widget 用 `site`(站点业务名)逐图定源;未给 `layout` 时工具自动按**站点列**排布 —— 一列一个站,列内自上而下 KPI → 趋势 → 占比。给了 `layout` 就以用户的带/大小语义为准。
+- 跨站/多站需求:**默认放同一块大屏**(一屏看多站,横向对比)。同一 query 形状先用一个目标站点试取,校验对象/指标/维度、列形状、时间过滤和站点符合已确认意图且无阻断告警;通过后保留试取结果并自动续取其余站点,每个 widget 用 `site`(站点业务名)逐图定源,不把每个站点都直接生成数据集。试取不通过立即停止扩散,不得静默换站重试。未给 `layout` 时工具自动按**站点列**排布 —— 一列一个站,列内自上而下 KPI → 趋势 → 占比。给了 `layout` 就以用户的带/大小语义为准。
   只有用户**明确要求**"每站各一块板",或单屏图数会超过 24 张时,才拆成多块,拆分时在汇报里**列全所有** `url`,并说明为什么拆(不得默默拆成多块)。
   绝不传数字 id(对你是黑盒)。未授权源被拒时按错误里的候选名引导用户选择。
 

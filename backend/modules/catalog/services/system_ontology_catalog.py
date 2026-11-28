@@ -20,6 +20,10 @@
 
 import re
 
+from backend.modules.mind.execution.capability_contracts import (
+    build_action_contracts, contract_digest, validate_document_contracts,
+)
+
 
 def _p(col: str, name: str, typ: str, key: bool = False, desc: str = "") -> tuple:
     return (col, name, typ, key, desc)
@@ -94,10 +98,26 @@ OBJECTS: list[dict] = [
             _l("data_product", "published_as", "N:N", "对象经数据产品对外提供稳定契约"),
         ],
         [
-            _a("ontology.generate", "生成本体草案",
-               "按数据源元数据生成草案（只产草案，不激活）", risk="medium"),
-            _a("ontology.save", "保存本体模型",
-               "保存 canonical 内容；生效态编辑会重展开对象并重建图谱", risk="medium"),
+            _a("ontology.search", "搜索本体对象",
+               "按业务关键词检索对象与业务属性投影", read_only=True),
+            _a("ontology.get_model", "查看本体模型",
+               "读取模型摘要、业务属性与关系（不下发物理列）", read_only=True),
+            _a("ontology.list_models", "列出本体模型",
+               "列出可见本体模型及状态", read_only=True),
+            _a("ontology.metadata_summary", "查看元数据摘要",
+               "读取表、列、术语、指标与生效模型计数", read_only=True),
+            _a("ontology.generate_material", "获取本体归纳素材",
+               "分批读取建模素材与结构规范；不调用 LLM、不直接写草案", risk="low"),
+            _a("ontology.save_draft", "保存归纳草案",
+               "把会话归纳出的业务对象确定性合并落草案（不激活）", risk="medium"),
+            _a("ontology.save_model", "保存本体模型",
+               "保存完整 canonical 内容到草案；不激活、不级联", risk="medium"),
+            _a("ontology.create_object", "新增本体对象",
+               "向业务本体草案新增对象；已有对象不覆盖", risk="medium"),
+            _a("ontology.update_object", "修改本体对象",
+               "按业务名局部合并已有对象并保留未提交定义", risk="medium"),
+            _a("ontology.publish", "发布本体草案",
+               "确认后发布草案并级联对象表、图谱与知识库", risk="high"),
             _a("ontology.activate", "激活本体模型",
                "旧 active 归档、本模型生效（含动作/规则/场景投影）", risk="high"),
             _a("ontology.import_yaml", "导入 Palantir YAML",
@@ -408,6 +428,8 @@ OBJECTS: list[dict] = [
             _a("dict.save_metric", "保存指标",
                "创建/更新指标字典行（只落库+审计；图谱与知识库需显式同步）",
                risk="medium", params={"required": ["display_name", "bound_object_key", "agg_type"]}),
+            _a("evolution_metric.create", "从候选建指标草稿",
+               "创建未启用指标草稿并返回待补项", risk="medium"),
         ],
     ),
     _obj(
@@ -435,6 +457,8 @@ OBJECTS: list[dict] = [
             _a("dict.save_dimension", "保存维度",
                "创建/更新维度字典行（只落库+审计；图谱与知识库需显式同步）",
                risk="medium", params={"required": ["display_name", "bound_object_key"]}),
+            _a("evolution_dimension.create", "从候选建维度草稿",
+               "按业务属性解析物理列并创建未启用维度草稿", risk="medium"),
         ],
     ),
     _obj(
@@ -675,6 +699,10 @@ OBJECTS: list[dict] = [
             _a("content_review.submit", "提交内容审核",
                "把草稿提交人工审核；审核通过才发布生效", risk="medium",
                params={"required": ["article_id"]}),
+            # 发布只给人：`POST /api/content/publish*` 由 article:publish 把关，AI 无发布工具
+            _a("content_review.publish", "发布内容（审核后上线）",
+               "审核通过后在内容中心发布上线（article:publish 仅人持有，AI 不得代发）",
+               risk="high", params={"required": ["article_id"]}),
         ],
     ),
     _obj(
@@ -760,6 +788,10 @@ OBJECTS: list[dict] = [
             _l("datasource", "scoped_to", "N:1", "术语按数据源分桶（空=全局）"),
             _l("tag", "tagged_by", "N:N", "术语归类标签"),
         ],
+        [
+            _a("evolution_candidate.to_term", "候选转业务术语",
+               "把候选转入授权数据源的术语缓冲区", risk="low"),
+        ],
     ),
     _obj(
         "alias_suggestion", "别名建议", ["未识别词", "ALIAS_SUGGESTION"],
@@ -779,12 +811,81 @@ OBJECTS: list[dict] = [
             _l("ontology_model", "suggests_for", "N:1", "建议补充到哪个本体的对象/字典"),
         ],
         [
+            _a("evolution_queue.list", "查看进化中心待办",
+               "分页查询角色授权域内候选与知识更新提议", read_only=True),
+            _a("evolution_candidate.adopt", "收编进化候选",
+               "把候选业务词收编到既有对象或字典别名", risk="medium"),
+            _a("evolution_candidate.reject", "驳回进化候选",
+               "记录人工驳回理由，不删除候选证据", risk="low"),
+            _a("evolution_digest.run", "执行进化归纳",
+               "异步采集反馈、复核候选与闭环成效", risk="medium"),
             _a("alias.approve", "采纳别名建议",
                "把被拒词写回对象/字典 aliases（需 ontology:save）", risk="low",
                params={"required": ["term", "target_type"]}),
             _a("alias.reject", "驳回别名建议",
                "标记建议不采纳（不写回任何别名）", risk="low",
                params={"required": ["term", "target_type"]}),
+        ],
+    ),
+    _obj(
+        "knowledge_proposal", "知识更新提议", ["知识提案", "知识更新", "KNOWLEDGE_PROPOSAL"],
+        "对话中发现的知识缺口/纠正，只入进化中心待审队列（adh_knowledge_update_proposals），"
+        "不直写本体/知识库/场景：提交由 knowledge:manage 把关，处置（标记已处理/驳回）由"
+        " evolution:manage 把关；落库必须人在进化中心逐条确认。",
+        "adh_knowledge_update_proposals",
+        [
+            _p("id", "提议ID", "bigint", True),
+            _p("source", "来源", "enum", False, "chat/manual/evolution"),
+            _p("target_type", "落地域", "enum", False, "kb_doc/scenario/ontology_object"),
+            _p("title", "提议标题", "varchar"),
+            _p("rationale", "提议理由", "varchar", False, "为什么提这条（用户纠正了什么/口径来自哪）"),
+            _p("target_hint", "目标业务名", "varchar", False,
+               "知识库名/文档标题/场景标题/对象业务名，不存内部 id"),
+            _p("datasource_name", "所属数据源", "varchar", False, "本体对象类提议用；其余可空"),
+            _p("status", "处理状态", "enum", False, "pending/applied/rejected/superseded"),
+            _p("applied_ref", "落点标识", "varchar", False, "改了哪一行（业务标识，便于回看）"),
+            _p("decided_by", "处理人", "varchar", False, "服务端注入，不信任请求体"),
+            _p("decided_at", "处理时间", "datetime"),
+        ],
+        [
+            _l("knowledge_base", "targets", "N:1", "落点可能是知识库文档/分析场景/本体对象"),
+            _l("ontology_model", "targets", "N:1", "落点为 ontology_object 时改的是哪个本体"),
+        ],
+        [
+            _a("knowledge_proposal.create", "提交知识更新提议",
+               "把对话里发现的知识缺口写进待审队列（不直写任何资产，需 knowledge:manage）",
+               risk="low", params={"required": ["target_type", "title", "content"]}),
+            _a("evolution_proposal.applied", "标记知识更新已处理",
+               "人已在目标域落库后回写 applied_ref（需 evolution:manage）",
+               risk="low", params={"required": ["title"]}),
+            _a("evolution_proposal.reject", "驳回知识更新提议",
+               "判定不采纳并写原因（需 evolution:manage）",
+               risk="low", params={"required": ["title"]}),
+        ],
+    ),
+    _obj(
+        "capability_flow", "能力流程", ["流程运行", "任务流运行", "能力任务"],
+        "受控能力流程的运行实例（auto 场景的执行记录）：按场景 flow 逐步执行自动步骤"
+        "（每步过动作自身权限码），人工步骤停 waiting_human 由人完成，全程留事件账。"
+        "发起/观察/取消用 capability:run 编排权限（创建前预检全部自动步骤权限，缺任一即拒）；"
+        "同步/DAG/UDF/物化等数据工程动作永远进不了流程。",
+        "",
+        [
+            _p("run_id", "运行标识", "bigint", True),
+            _p("scenario", "场景", "varchar", False, "系统本体场景 key"),
+            _p("status", "运行状态", "enum",
+               False, "pending/running/waiting_human/succeeded/failed/cancelled"),
+            _p("current_step", "当前步序", "int"),
+            _p("error_code", "错误码", "varchar", False, "安全错误码，不含堆栈与正文"),
+            _p("created_at", "创建时间", "datetime"),
+            _p("finished_at", "结束时间", "datetime"),
+        ],
+        None,
+        [
+            _a("capability.run_flow", "运行能力流程",
+               "按场景发起受控流程：自动步骤按序执行且逐步过权限码，"
+               "人工步骤停 waiting_human（AI 不得代做）",
+               risk="medium", params={"required": ["scenario", "input"]}),
         ],
     ),
     _obj(
@@ -1237,6 +1338,12 @@ CAPABILITY_PERM_CODES: dict[str, tuple[str, ...]] = {
     # 别名候选的 HTTP 面（/api/as-bot/alias-suggestions*）目前仅 admin 可达，路由内另按
     # ontology:save 复核（require_write_perm）；两个码分别对应读/写语义
     "alias_suggestion": ("catalog:read", "ontology:save"),
+    # 知识更新提议：提交（knowledge:manage）与处置（evolution:manage）是两个不同的人职责，
+    # 不能合并成一个码——否则「能提」就等于「能批」
+    "knowledge_proposal": ("knowledge:manage", "evolution:manage"),
+    # 能力流程：capability:run 是编排入口（发起/观察/取消），不是执行权限——
+    # 每步执行仍由动作自身权限码再裁（capability_runtime 内 require_write_perm）
+    "capability_flow": ("capability:run",),
     "sensitive_field": ("sensitive:read", "sensitive:manage"),
     "rls_policy": ("rls:read", "rls:manage"),
     "data_standard": ("standard:read", "standard:manage"),
@@ -1267,6 +1374,19 @@ CAPABILITY_NO_OWN_CODE: dict[str, str] = {
     "user_asset": "/api/assets* 属个人自助：中间件 _SELF_ROUTE_PATTERNS 按属主放行（不按权限码拦，"
                   "跨空间资产跟随用户），菜单显隐用 asset:read（workspace:assets）；域码会与属主校验重复裁决",
 }
+
+# ── 动作 ↔ 权限码 ↔ 执行通道（任务流每步「要哪个码 / AI 能否直接做」的唯一声明处）──
+# 为什么必须单独一张表：场景（scenarios[].flow）的每一步都要回答"这步是 AI 调工具、
+# 还是只能人去界面"，若在 flow 里手写一份，就会与 function_tools / HTTP 端点漂移，
+# 变成空承诺。flow 步骤不写 channel/code，一律从本表派生（`_attach_flow_bindings`）。
+#   channel=ai    —— AS-BOT 有工具可直接调用（功能动作 function_tools / 本体动作 ontology_tools）；
+#   channel=human —— 只有人能操作的界面或 HTTP 端点（AI 无工具，必须显式交给人）。
+# 改本表必须同批跑 tests/test_system_ontology_catalog.py 的真值交叉校验。
+# 动作契约由真实功能/本体注册表与人工入口声明派生；这里不再维护第二份 Schema。
+ACTION_CONTRACTS: dict[str, dict] = build_action_contracts()
+# 兼容既有图谱/上云投影与测试读取；值与完整契约同一对象。
+ACTION_PERM_CODES: dict[str, dict] = ACTION_CONTRACTS
+
 
 _PERM_CODE_RE = re.compile(r"^[a-z][a-z0-9_-]*(:[a-z][a-z0-9_-]*)+$")
 
@@ -1304,144 +1424,110 @@ def _attach_perm_bindings(objects: list[dict]) -> list[dict]:
     return out
 
 
+def _attach_action_bindings(objects: list[dict]) -> list[dict]:
+    """把「动作 → 权限码 / 执行通道」注入每个 actions[] 条目。
+
+    与对象级 requires_permission 并列：对象级回答「这个能力由哪些码把关」，
+    动作级回答「这个具体动作要哪个码、AI 能不能直接做」。RDF 与上云投影都按步骤读这两个字段。
+    """
+    import copy as _copy
+
+    out = _copy.deepcopy(objects)
+    for obj in out:
+        for act in (obj.get("actions") or []):
+            key = str(act.get("key") or "")
+            contract = ACTION_CONTRACTS.get(key)
+            if contract is None:
+                raise ValueError(f"动作 {key} 未在真实注册表登记")
+            act.update(_copy.deepcopy(contract))
+            act["params_schema"] = _copy.deepcopy(contract["input_schema"])
+        actions = obj.get("actions") or []
+        if not actions:
+            mode = "informational"
+        elif all(str(a.get("channel") or "") == "human" for a in actions):
+            mode = "human_only"
+        elif all(bool(a.get("read_only")) for a in actions):
+            mode = "queryable"
+        else:
+            mode = "actionable"
+        obj["capability_mode"] = mode
+    return out
+
+
+def _attach_flow_bindings(scenarios: list[dict], objects: list[dict]) -> list[dict]:
+    """把权限码/执行通道/动作中文名注入每个 flow 步骤（flow 本身不写这三项，防两套漂移）。"""
+    import copy as _copy
+
+    labels = {
+        str(a.get("key") or ""): str(a.get("label") or "")
+        for o in objects for a in (o.get("actions") or [])
+    }
+    out = _copy.deepcopy(scenarios)
+    for scn in out:
+        for step in (scn.get("flow") or []):
+            key = str(step.get("action") or "")
+            contract = ACTION_CONTRACTS.get(key) or {}
+            step["action_key"] = key
+            step["perm_code"] = str(contract.get("perm_code") or "")
+            step["required_perm_codes"] = _copy.deepcopy(contract.get("required_perm_codes") or [])
+            step["channel"] = str(contract.get("channel") or "")
+            step["action_label"] = labels.get(key, "")
+            step["executor_ref"] = str(contract.get("executor_ref") or "")
+            step["input_schema"] = _copy.deepcopy(contract.get("input_schema") or {})
+            step["output_schema"] = _copy.deepcopy(contract.get("output_schema") or {})
+            step["idempotency"] = str(contract.get("idempotency") or "none")
+            step["timeout_ms"] = int(contract.get("timeout_ms") or 0)
+            step["auto_executable"] = bool(contract.get("auto_executable"))
+    return out
+
+
+#: 规则 = **触发条件**（2026-11-28 语义拍板）：什么时候触发、触发前必须成立什么、对象不变式。
+#: 权限（能不能执行）**不是规则**——由权限码层唯一裁决（adh_role_perms + adh_perm_registry +
+#: perm_link），本体只留 PERMISSION_PRINCIPLES 说明与 requires_permission 投影，不构成第二权限真源。
+#: 绑定形态：trigger{on_kind: action|object|scenario, on: <key|[keys]>, phase: before|after|when|invariant}；
+#: 引用完整性在 build 时硬校验（悬空即拒，宁阻断勿悬空）。
+def _R(key: str, rtype: str, statement: str, source: str, *,
+       on_kind: str, on, phase: str) -> dict:
+    return {"key": key, "type": rtype, "statement": statement, "source": source,
+            "trigger": {"on_kind": on_kind, "on": on, "phase": phase}}
+
+
 RULES: list[dict] = [
-    {
-        "key": "perm_admin_full_by_role_perms",
-        "type": "permission",
-        "statement": "管理员按角色勾选的权限码可发起全部系统动作；敏感基线仍对所有人生效，不因任何规则弱化",
-        "source": "as-bot-system-waker §3 / security-guardrails §3",
-        "enforcement": {"subject": "role:admin", "action": "*", "level": "allow"},
-    },
-    {
-        "key": "perm_ai_write_fail_closed",
-        "type": "permission",
-        "statement": "AI 写动作必须持对应权限码且 ai_access=write，否则直接拒绝（fail-closed）；"
-                     "无提议→审批→执行回路，不存在待审批队列",
-        "source": "as-bot-system-waker §3",
-        "enforcement": {"subject": "ai:as_bot", "action": "*", "level": "deny"},
-    },
-    {
-        "key": "perm_analyst_write_deny",
-        "type": "permission",
-        "statement": "业务分析师默认不发起系统治理动作（建模/发布等归治理岗，确需开放时由管理员勾权限码）",
-        "source": "最小权限原则",
-        "enforcement": {"subject": "role:analyst", "action": "*", "level": "deny"},
-    },
-    {
-        "key": "perm_viewer_write_deny",
-        "type": "permission",
-        "statement": "只读角色不发起任何系统治理动作",
-        "source": "最小权限原则",
-        "enforcement": {"subject": "role:viewer", "action": "*", "level": "deny"},
-    },
-    {
-        "key": "constraint_metric_single_source",
-        "type": "metric_constraint",
-        "statement": "指标/维度口径唯一登记在字典（adh_metrics/adh_dimensions）；"
-                     "本体对象只引用指标名，不得把指标当属性写进 properties（会造出幽灵列）",
-        "source": "ontology-modeling §3",
-        "enforcement": {"rule": "metrics_by_name_reference"},
-    },
-    {
-        "key": "constraint_data_engineering_ai_closed",
-        "type": "business_constraint",
-        "statement": "数据同步/DAG/UDF/定时物化属运维专属：不生成 AI 工具、不参与 AI 动作裁决、"
-                     "不向模型广告；确需变更时由人在运维界面操作",
-        "source": "data-sync-engineering §2",
-        "enforcement": {"rule": "ai_zero_access"},
-    },
-    {
-        "key": "quality_sensitive_baseline_immutable",
-        "type": "quality",
-        "statement": "敏感字段基线（block/mask）对所有人生效（含管理员），角色策略与 RLS 不得弱化或覆盖",
-        "source": "security-guardrails §3",
-        "enforcement": {"rule": "sensitive_baseline_wins"},
-    },
-    {
-        "key": "constraint_ontology_two_phase",
-        "type": "business_constraint",
-        "statement": "本体改动只落草案，发布（独立权限码）后才级联重展开对象/重建图谱/同步知识库；"
-                     "不得绕过级联直接改派生表",
-        "source": "ontology-modeling §1",
-        "enforcement": {"rule": "draft_then_publish"},
-    },
-    {
-        "key": "perm_capability_own_code",
-        "type": "permission",
-        "statement": "平台每项能力只由它自己的权限码把关：UI 显隐（hasPerm）、HTTP 中间件（api_pattern）、"
-                     "AI 侧（require_write_perm）三处必须同码；子路径用字面量后缀锚定，"
-                     "禁用 /models* 这类宽模式（一行方法集跨 pattern 求笛卡尔积，会连带放行同前缀其它动作）。",
-        "source": "ontology-modeling §9.3",
-        "enforcement": {"subject": "role:*", "action": "*", "level": "allow", "perm_code": "*"},
-    },
-    {
-        "key": "perm_ontology_write_codes",
-        "type": "permission",
-        "statement": "本体写动作分码把关：保存草案 ontology:save、发布 ontology:publish、"
-                     "激活/归档/恢复 ontology:activate、生成 ontology:generate、导入 ontology:import；"
-                     "发布是独立动作与独立码，不得被激活码带过。",
-        "source": "ontology-modeling §9.2",
-        "enforcement": {"subject": "role:*", "action": "ontology.save", "level": "allow",
-                          "perm_code": "ontology:save"},
-    },
-    {
-        "key": "perm_graph_write_graph_manage",
-        "type": "permission",
-        "statement": "重建/同步命名图与原生 SPARQL（/api/graph/query 可按语句 form 执行 update）归 graph:manage；"
-                     "读图 GET 归 graph:read；裸三元组写入 POST /api/graph/{nodes,relations} 当前无本体域码（仅管理员）。",
-        "source": "ontology-modeling §9.2",
-        "enforcement": {"subject": "role:*", "action": "*", "level": "allow",
-                          "perm_code": "graph:manage"},
-    },
-    {
-        "key": "perm_kb_sync_kb_manage",
-        "type": "permission",
-        "statement": "模型→知识库同步（kb-sync）与挂接知识库归 kb:manage；kb:read 只读，"
-                     "知识库动作不得挂在 ontology:activate 上。",
-        "source": "ontology-modeling §9.2",
-        "enforcement": {"subject": "role:*", "action": "*", "level": "allow",
-                          "perm_code": "kb:manage"},
-    },
-    {
-        "key": "perm_union_no_isolation",
-        "type": "permission",
-        "statement": "角色持多码按并集放行：catalog:read / catalog:manage 的 /api/catalog* 覆盖整个本体前缀，"
-                     "收回 ontology:* 码并不等于收回能力；建只读本体角色前必须先收窄 catalog 码（并给数据产品独立码）。",
-        "source": "ontology-modeling §9.4",
-        "enforcement": {"subject": "role:*", "action": "*", "level": "allow",
-                          "perm_code": "catalog:read"},
-    },
-    {
-        "key": "perm_no_code_is_admin_only",
-        "type": "permission",
-        "statement": "下面这些路径不匹配任何权限码，中间件 fail-closed（403），实际只有管理员旁路可达："
-                     "运维/管理端点 /api/admin/terms*、/api/admin/metadata*、/api/admin/table-info*、"
-                     "/api/admin/relations* 写面、/api/admin/sync*、/api/admin/execution-layers*、"
-                     "/api/admin/cache*、/api/admin/menu-tree* 写面、/api/admin/brand 写面、/api/admin/release-notes*、"
-                     "/api/task-monitor*、/api/model-train*、POST /api/graph/{nodes,relations}，"
-                     "这些路由另由 require_admin 依赖把门（不是靠码）。"
-                     "新增能力必须登记权限码，不得把 admin 旁路当默认授权。",
-        "source": "ontology-modeling §9.4 / api_permission fail-closed",
-        "enforcement": {"subject": "role:*", "action": "*", "level": "deny"},
-    },
-    {
-        "key": "perm_self_service_owner_only",
-        "type": "permission",
-        "statement": "个人自助面不按权限码拦，而由中间件白名单 + 路由层属主校验把关（只看自己的数据）："
-                     "/api/assets*（个人资产）、/api/release-notes* 读（公告与已读状态）、/api/memory*（用户记忆）、"
-                     "/api/workspace-assets/*（空间文件）、/api/chat/session-file*（会话文件）、/api/users/me*；"
-                     "个人资产菜单显隐仍用 asset:read。给这些面另设域码等于与属主校验重复裁决，不采用。",
-        "source": "ontology-modeling §9.2 / api_permission _SELF_ROUTE_PATTERNS",
-        "enforcement": {"subject": "role:*", "action": "*", "level": "allow"},
-    },
-    {
-        "key": "perm_ai_channel_two_consumers",
-        "type": "permission",
-        "statement": "AI 可调用级别只有两类消费方：功能工具登记（ai_action_key）与执行期权限码把关"
-                     "（perm_link.PERM_GATED_ACTION_PERMS）；两者皆无即 none（配了不生效，不得当能力广告）。",
-        "source": "as-bot-system-waker §3",
-        "enforcement": {"subject": "ai:as_bot", "action": "*", "level": "deny"},
-    },
+    _R("constraint_metric_single_source", "metric_constraint",
+       "指标/维度口径唯一登记在字典（adh_metrics/adh_dimensions）；本体对象只引用指标名，不得把指标当属性写进 properties（会造出幽灵列）",
+       "ontology-modeling §3", on_kind="object", on=["metric", "dimension"], phase="invariant"),
+    _R("constraint_data_engineering_ai_closed", "business_constraint",
+       "数据同步/DAG/UDF/定时物化属运维专属：不生成 AI 工具、不参与 AI 动作裁决、不向模型广告；确需变更时由人在运维界面操作",
+       "data-sync-engineering §2", on_kind="object", on=["sync_task", "dag_workflow", "udf"], phase="invariant"),
+    _R("quality_sensitive_baseline_immutable", "quality",
+       "敏感字段基线（block/mask）对所有人生效（含管理员），角色策略与 RLS 不得弱化或覆盖",
+       "security-guardrails §3", on_kind="object", on=["sensitive_field", "rls_policy"], phase="invariant"),
+    _R("constraint_ontology_two_phase", "business_constraint",
+       "本体改动只落草案，发布（独立权限码）后才级联重展开对象/重建图谱/同步知识库；不得绕过级联直接改派生表",
+       "ontology-modeling §1", on_kind="object", on=["ontology_model"], phase="invariant"),
+    _R("constraint_content_review_before_publish", "business_constraint",
+       "内容必须先落草稿并提交审核，审核通过才发布；不得跳过审核直接上线；发布后再次修改会回到草稿态（需重新审核）。",
+       "内容中心发布流程", on_kind="action", on="content_review.publish", phase="before"),
+    _R("constraint_dashboard_preview_before_publish", "business_constraint",
+       "看板必须先确认业务范围并完成治理预览，再用 dashboard:manage 发布；发布后修改会使旧预览失效，需重新预览再发布。",
+       "as-bot-system-waker §4", on_kind="action", on="dashboard.publish", phase="before"),
+]
+
+#: 权限原则 = 「能不能执行」的可读说明（投影自权限码层；执行裁决只在 perm_link/中间件）。
+#: 2026-11-28 从 rules 拆出：权限语义不是触发条件，混在 rules 里既语义错位又像第二权限真源。
+PERMISSION_PRINCIPLES: list[dict] = [
+    {"key": "perm_admin_full_by_role_perms", "type": "permission", "statement": "管理员按角色勾选的权限码可发起全部系统动作；敏感基线仍对所有人生效，不因任何规则弱化", "source": "as-bot-system-waker §3 / security-guardrails §3", "applies_to": "role:admin", "level": "allow"},
+    {"key": "perm_ai_write_fail_closed", "type": "permission", "statement": "AI 写动作必须持对应权限码且 ai_access=write，否则直接拒绝（fail-closed）；无提议→审批→执行回路，不存在待审批队列", "source": "as-bot-system-waker §3", "applies_to": "ai:as_bot", "level": "deny"},
+    {"key": "perm_analyst_write_deny", "type": "permission", "statement": "业务分析师默认不发起系统治理动作（建模/发布等归治理岗，确需开放时由管理员勾权限码）", "source": "最小权限原则", "applies_to": "role:analyst", "level": "deny"},
+    {"key": "perm_viewer_write_deny", "type": "permission", "statement": "只读角色不发起任何系统治理动作", "source": "最小权限原则", "applies_to": "role:viewer", "level": "deny"},
+    {"key": "perm_capability_own_code", "type": "permission", "statement": "平台每项能力只由它自己的权限码把关：UI 显隐（hasPerm）、HTTP 中间件（api_pattern）、AI 侧（require_write_perm）三处必须同码；子路径用字面量后缀锚定，禁用 /models* 这类宽模式（一行方法集跨 pattern 求笛卡尔积，会连带放行同前缀其它动作）。", "source": "ontology-modeling §9.3", "applies_to": "role:*", "level": "allow", "perm_code": "*"},
+    {"key": "perm_ontology_write_codes", "type": "permission", "statement": "本体写动作分码把关：保存草案 ontology:save、发布 ontology:publish、激活/归档/恢复 ontology:activate、生成 ontology:generate、导入 ontology:import；发布是独立动作与独立码，不得被激活码带过。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "ontology:save"},
+    {"key": "perm_graph_write_graph_manage", "type": "permission", "statement": "重建/同步命名图与原生 SPARQL（/api/graph/query 可按语句 form 执行 update）归 graph:manage；读图 GET 归 graph:read；裸三元组写入 POST /api/graph/{nodes,relations} 当前无本体域码（仅管理员）。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "graph:manage"},
+    {"key": "perm_kb_sync_kb_manage", "type": "permission", "statement": "模型→知识库同步（kb-sync）与挂接知识库归 kb:manage；kb:read 只读，知识库动作不得挂在 ontology:activate 上。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "kb:manage"},
+    {"key": "perm_union_no_isolation", "type": "permission", "statement": "角色持多码按并集放行：catalog:read / catalog:manage 的 /api/catalog* 覆盖整个本体前缀，收回 ontology:* 码并不等于收回能力；建只读本体角色前必须先收窄 catalog 码（并给数据产品独立码）。", "source": "ontology-modeling §9.4", "applies_to": "role:*", "level": "allow", "perm_code": "catalog:read"},
+    {"key": "perm_no_code_is_admin_only", "type": "permission", "statement": "下面这些路径不匹配任何权限码，中间件 fail-closed（403），实际只有管理员旁路可达：运维/管理端点 /api/admin/terms*、/api/admin/metadata*、/api/admin/table-info*、/api/admin/relations* 写面、/api/admin/sync*、/api/admin/execution-layers*、/api/admin/cache*、/api/admin/menu-tree* 写面、/api/admin/brand 写面、/api/admin/release-notes*、/api/task-monitor*、/api/model-train*、POST /api/graph/{nodes,relations}，这些路由另由 require_admin 依赖把门（不是靠码）。新增能力必须登记权限码，不得把 admin 旁路当默认授权。", "source": "ontology-modeling §9.4 / api_permission fail-closed", "applies_to": "role:*", "level": "deny"},
+    {"key": "perm_self_service_owner_only", "type": "permission", "statement": "个人自助面不按权限码拦，而由中间件白名单 + 路由层属主校验把关（只看自己的数据）：/api/assets*（个人资产）、/api/release-notes* 读（公告与已读状态）、/api/memory*（用户记忆）、/api/workspace-assets/*（空间文件）、/api/chat/session-file*（会话文件）、/api/users/me*；个人资产菜单显隐仍用 asset:read。给这些面另设域码等于与属主校验重复裁决，不采用。", "source": "ontology-modeling §9.2 / api_permission _SELF_ROUTE_PATTERNS", "applies_to": "role:*", "level": "allow"},
+    {"key": "perm_ai_channel_two_consumers", "type": "permission", "statement": "AI 可调用级别只有两类消费方：功能工具登记（ai_action_key）与执行期权限码把关（perm_link.PERM_GATED_ACTION_PERMS）；两者皆无即 none（配了不生效，不得当能力广告）。", "source": "as-bot-system-waker §3", "applies_to": "ai:as_bot", "level": "deny"},
 ]
 
 
@@ -1449,16 +1535,18 @@ SCENARIOS: list[dict] = [
     {
         "key": "ops_modeling_progress",
         "title": "建模进度巡检",
+        "aliases": ["建模进度", "本体进度", "本体推进情况"],
         "goal": "回答业务方「本体建到哪了、还缺什么」",
         "actors": ["role:admin"],
         "uses_objects": ["ontology_model", "dataset"],
-        "uses_actions": ["ontology.generate"],
-        "uses_rules": ["perm_admin_full_by_role_perms"],
+        "uses_actions": ["ontology.generate_material", "ontology.save_draft"],
+        "uses_principles": ["perm_admin_full_by_role_perms"],
         "eval_seed": ["本体建模进度如何？还有哪些表没有进本体？"],
     },
     {
         "key": "ops_sensitive_marking",
         "title": "敏感列补标",
+        "aliases": ["敏感列", "脱敏缺口", "敏感数据补标"],
         "goal": "发现未登记敏感基线的列并推动补标（数据护城河完整性）",
         "actors": ["role:admin"],
         "uses_objects": ["sensitive_field", "rls_policy", "dataset"],
@@ -1469,56 +1557,142 @@ SCENARIOS: list[dict] = [
     {
         "key": "ops_metric_certification",
         "title": "口径认证推进",
+        "aliases": ["口径认证", "指标口径认证", "口径推进"],
         "goal": "推动指标/维度口径认证与责任人落实",
         "actors": ["role:admin"],
         "uses_objects": ["metric", "dimension", "ontology_model"],
-        "uses_actions": ["dict.save_metric"],
+        "uses_actions": ["dict.save_metric", "dict.save_dimension"],
         "uses_rules": ["constraint_metric_single_source"],
+        "flow": [
+            {"order": 1, "action": "dict.save_metric",
+             "purpose": "补登/修正指标口径（业务名、口径正文、责任人）",
+             "produces": "已登记口径的指标"},
+            {"order": 2, "action": "dict.save_dimension",
+             "purpose": "为指标补齐可下钻维度与取值字典，避免下钻时口径歧义",
+             "consumes": "已登记口径的指标",
+             "gated_by": ["constraint_metric_single_source"]},
+        ],
         "eval_seed": ["还有多少指标口径没有认证？谁负责？"],
     },
     {
         "key": "ops_contract_change",
         "title": "契约变更影响分析",
+        "aliases": ["契约变更", "数据产品契约", "契约影响分析"],
         "goal": "数据产品契约变更前评估影响面（对象/口径/看板）",
         "actors": ["role:admin"],
         "uses_objects": ["data_product", "dataset", "dashboard"],
-        "uses_actions": ["product.contract_change"],
-        "uses_rules": ["perm_admin_full_by_role_perms"],
+        "uses_actions": ["dataset.list", "product.contract_change"],
+        "uses_principles": ["perm_admin_full_by_role_perms"],
+        "flow": [
+            {"order": 1, "action": "dataset.list",
+             "purpose": "先摸清受影响的数据集与消费方清单",
+             "produces": "受影响清单"},
+            {"order": 2, "action": "product.contract_change",
+             "purpose": "携影响面到数据产品页提交契约变更（AI 无此写工具，由人确认）",
+             "consumes": "受影响清单",
+             "gated_by_principles": ["perm_admin_full_by_role_perms"]},
+        ],
         "eval_seed": ["改这张表的契约会影响哪些看板？"],
     },
     {
         "key": "ops_dashboard_publish",
         "title": "看板设计到发布",
-        "goal": "先确认业务范围与治理预览，再发布为看板（不跳过预览）",
+        "aliases": ["看板发布", "发布看板", "看板设计", "看板上线", "大屏发布"],
+        "goal": "先确认业务范围与治理预览，再发布为看板（不跳预览）",
         "actors": ["role:admin"],
         "uses_objects": ["dashboard_design", "dashboard", "dataset"],
-        "uses_actions": ["dashboard.publish"],
-        "uses_rules": ["perm_ai_write_fail_closed"],
+        "uses_actions": ["dashboard.list", "dashboard.publish"],
+        "uses_rules": ["constraint_dashboard_preview_before_publish"], "uses_principles": ["perm_ai_write_fail_closed"],
+        "flow": [
+            {"order": 1, "action": "dashboard.list",
+             "purpose": "确认现有看板与目标归属，避免重名覆盖",
+             "produces": "目标看板清单"},
+            {"order": 2, "action": "dashboard.publish",
+             "purpose": "确认业务范围并完成治理预览后发布（发布只能由人在看板设计面板完成）",
+             "consumes": "目标看板清单",
+             "gated_by": ["constraint_dashboard_preview_before_publish"], "gated_by_principles": ["perm_ai_write_fail_closed"]},
+        ],
         "eval_seed": ["发布看板需要什么条件？"],
     },
     {
         "key": "ops_permission_audit",
         "title": "权限与菜单核查",
+        "aliases": ["权限核查", "菜单核查", "角色权限核对"],
         "goal": "核对角色权限码、菜单显隐与 AI 开放级别的对应关系",
         "actors": ["role:admin"],
         "uses_objects": ["role", "permission", "menu", "as_bot"],
         "uses_actions": [],
-        "uses_rules": ["perm_ai_write_fail_closed"],
+        "uses_principles": ["perm_ai_write_fail_closed"],
         "eval_seed": ["哪些权限点配了 AI 级别但没有消费方？"],
     },
     {
         "key": "ops_content_publish",
         "title": "内容草稿到发布",
+        "aliases": ["内容发布", "发布公告", "公告发布", "内容审核发布"],
         "goal": "新建内容草稿走审核后发布，不直接改线上",
         "actors": ["role:admin"],
         "uses_objects": ["content_article", "content_category"],
-        "uses_actions": ["content_draft.create", "content_review.submit"],
-        "uses_rules": ["constraint_ontology_two_phase"],
+        "uses_actions": ["content_draft.create", "content_review.submit",
+                         "content_review.publish"],
+        "uses_rules": ["constraint_content_review_before_publish"],
+        # P3-1 机器绑定（自动执行试点，且唯一）：execution.mode=auto + 白名单 +
+        # 特性开关三条同时满足才执行（ontology-modeling §10.6）；机器执行只认
+        # input_bindings/output_bindings 表达式（consumes/produces 仅可读说明）。
+        "execution": {
+            "mode": "auto",
+            "enabled": True,
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "内容标题"},
+                    "body": {"type": "string", "description": "正文 Markdown"},
+                    "category": {"type": "string", "description": "栏目 key"},
+                },
+                "required": ["title", "body"],
+            },
+            "allowlist": ["content_draft.create", "content_review.submit",
+                          "content_review.publish"],
+        },
+        "flow": [
+            {"order": 1, "action": "content_draft.create",
+             "purpose": "先落草稿，线上内容不受影响",
+             "produces": "待审核草稿",
+             "input_bindings": {"title": "input.title", "body": "input.body",
+                                "category": "input.category"},
+             "output_bindings": {"article.slug": "output.slug"},
+             "retry": {"max_attempts": 1},
+             "timeout_ms": 120000,
+             "idempotency_key": "ops_content_publish:draft:{input.title}",
+             "on_failure": "fail"},
+            {"order": 2, "action": "content_review.submit",
+             "purpose": "提交审核，审核通过后才发布",
+             "consumes": "待审核草稿",
+             "produces": "已提交审核的内容",
+             "input_bindings": {"slug": "ctx.article.slug"},
+             "output_bindings": {"review.status": "output.status"},
+             "retry": {"max_attempts": 2},
+             "timeout_ms": 60000,
+             "idempotency_key": "ops_content_publish:submit:{ctx.article.slug}",
+             "on_failure": "fail",
+             "gated_by": ["constraint_content_review_before_publish"]},
+            {"order": 3, "action": "content_review.publish",
+             "purpose": "审核通过后由发布人在内容中心发布上线（AI 无发布工具，不得代发）",
+             "consumes": "已提交审核的内容",
+             "produces": "已上线内容",
+             "input_bindings": {"ident": "ctx.article.slug"},
+             "output_bindings": {},
+             "retry": {"max_attempts": 0},
+             "timeout_ms": 0,
+             "idempotency_key": "",
+             "on_failure": "fail",
+             "gated_by": ["constraint_content_review_before_publish"]},
+        ],
         "eval_seed": ["怎么发布一篇平台公告？"],
     },
     {
         "key": "ops_data_engineering_boundary",
         "title": "数据工程边界说明",
+        "aliases": ["数据工程边界", "同步任务能不能建", "DAG 能不能让 AI 做"],
         "goal": "解释同步/DAG/UDF 为什么不在对话里操作（运维专属，需到对应页面人工执行）",
         "actors": ["role:admin"],
         "uses_objects": ["sync_task", "dag_workflow", "udf"],
@@ -1529,12 +1703,12 @@ SCENARIOS: list[dict] = [
     {
         "key": "ops_capability_lookup",
         "title": "能力与权限码核查",
+        "aliases": ["权限码", "能力核查", "功能要什么权限"],
         "goal": "回答「这个功能要什么权限码、由哪个菜单开、码管哪些接口、哪些能力还没有码」",
         "actors": ["role:admin"],
         "uses_objects": ["permission", "menu", "role", "as_bot", "ontology_model"],
         "uses_actions": [],
-        "uses_rules": ["perm_capability_own_code", "perm_no_code_is_admin_only",
-                        "perm_ai_channel_two_consumers"],
+        "uses_principles": ["perm_capability_own_code", "perm_no_code_is_admin_only", "perm_ai_channel_two_consumers"],
         "eval_seed": ["重建本体图谱需要什么权限码？",
                       "哪些功能还没有权限码，只能管理员用？",
                       "这个权限码管哪些接口？"],
@@ -1569,7 +1743,7 @@ def validate_catalog(objects: list[dict] | None = None) -> list[str]:
         errors.append("对象 key 重复: " + ", ".join(sorted({k for k in keys if keys.count(k) > 1})))
     key_set = set(keys)
     action_keys: list[str] = []
-    for o in OBJECTS:
+    for o in objects:
         okey = str(o.get("key") or "")
         for a in (o.get("actions") or []):
             action_keys.append(str(a.get("key") or ""))
@@ -1588,6 +1762,8 @@ def validate_catalog(objects: list[dict] | None = None) -> list[str]:
     if dup_actions:
         errors.append("动作 key 重复: " + ", ".join(dup_actions))
     akey_set = set(action_keys)
+    rkey_set = {str(r.get('key') or '') for r in RULES}
+    pkey_set = {str(p.get('key') or '') for p in PERMISSION_PRINCIPLES}
     for r in RULES:
         enf = r.get("enforcement") or {}
         act = str(enf.get("action") or "")
@@ -1595,10 +1771,13 @@ def validate_catalog(objects: list[dict] | None = None) -> list[str]:
             errors.append(f"规则 {r.get('key')} 引用了不存在的动作: {act}")
     for s in SCENARIOS:
         for field, valid in (("uses_objects", key_set), ("uses_actions", akey_set),
-                             ("uses_rules", {str(r.get('key') or '') for r in RULES})):
+                             ("uses_rules", rkey_set), ("uses_principles", pkey_set)):
             for ref in (s.get(field) or []):
                 if str(ref) not in valid:
                     errors.append(f"场景 {s.get('key')} 的 {field} 引用了不存在的项: {ref}")
+    errors.extend(_action_binding_errors(akey_set))
+    errors.extend(_flow_errors(akey_set, rkey_set, pkey_set))
+    errors.extend(_scenario_alias_errors())
     errors.extend(_binding_errors(key_set))
     return errors
 
@@ -1635,6 +1814,171 @@ def _binding_errors(key_set: set[str]) -> list[str]:
     return errors
 
 
+_ACTION_CHANNELS = ("ai", "human")
+
+
+def _action_binding_errors(akey_set: set[str]) -> list[str]:
+    """每个动作必须声明权限码与执行通道；漏登记会让 flow 的步骤变成「不知能不能做」。"""
+    errors: list[str] = []
+    declared = set(ACTION_PERM_CODES)
+    unknown = declared - akey_set
+    if unknown:
+        errors.append("动作绑定引用了不存在的动作: " + ", ".join(sorted(unknown)))
+    missing = akey_set - declared
+    if missing:
+        errors.append("以下动作未声明「权限码/执行通道（必须进 ACTION_PERM_CODES）: "
+                      + ", ".join(sorted(missing)))
+    for key, meta in ACTION_PERM_CODES.items():
+        code = str((meta or {}).get("code") or "")
+        channel = str((meta or {}).get("channel") or "")
+        if not _PERM_CODE_RE.match(code):
+            errors.append(f"动作 {key} 绑定了非法权限码: {code!r}")
+        if channel not in _ACTION_CHANNELS:
+            errors.append(f"动作 {key} 的执行通道非法: {channel!r}"
+                          f"（只允许 {list(_ACTION_CHANNELS)}）")
+    return errors
+
+
+def _flow_errors(akey_set: set[str], rkey_set: set[str],
+                  pkey_set: set[str] | None = None) -> list[str]:
+    """任务流（scenarios[].flow）自检。
+
+    这是「串联」与「平铺清单」的区别所在：
+    - 步序连续、动作/规则门可解析；
+    - flow 的动作必须已在 uses_actions 里（两套清单会漂移）；
+    - **consumes 必须由更早步骤 produces**（下一步拿不到上一步产出 = 串联断了）。
+    """
+    errors: list[str] = []
+    for s in SCENARIOS:
+        skey = str(s.get("key") or "")
+        flow = s.get("flow")
+        if flow is None:
+            continue
+        if not isinstance(flow, list) or not flow:
+            errors.append(f"场景 {skey} 的 flow 必须是非空数组（无步骤请直接不写 flow）")
+            continue
+        uses_actions = {str(x) for x in (s.get("uses_actions") or [])}
+        uses_principles = {str(x) for x in (s.get("uses_principles") or [])}
+        uses_rules = {str(x) for x in (s.get("uses_rules") or [])}
+        orders: list[int] = []
+        produced: set[str] = set()
+        for i, st in enumerate(flow, start=1):
+            if not isinstance(st, dict):
+                errors.append(f"场景 {skey} 第 {i} 步不是对象结构")
+                continue
+            action = str(st.get("action") or "")
+            if action not in akey_set:
+                errors.append(f"场景 {skey} 第 {i} 步引用了不存在的动作: {action!r}")
+            elif action not in uses_actions:
+                errors.append(f"场景 {skey} 第 {i} 步的动作 {action!r} 未列在 uses_actions"
+                              "（两套清单会漂移，图谱/检索按 uses_actions 走）")
+            if not str(st.get("purpose") or "").strip():
+                errors.append(f"场景 {skey} 第 {i} 步缺 purpose（用户要看到的这步在做什么）")
+            raw = st.get("order")
+            try:
+                orders.append(int(raw if raw is not None else i))
+            except (TypeError, ValueError):
+                errors.append(f"场景 {skey} 第 {i} 步 order={raw!r} 非整数")
+            for pk in (st.get("gated_by_principles") or []):
+                if str(pk) not in (pkey_set or set()):
+                    errors.append(f"场景 {skey} 第 {i} 步 gated_by_principles 引用了不存在 的原则: {pk!r}")
+                elif str(pk) not in uses_principles:
+                    errors.append(f"场景 {skey} 第 {i} 步的原则门 {pk!r} 未列在 uses_principles")
+            for rk in (st.get("gated_by") or []):
+                if str(rk) not in rkey_set:
+                    errors.append(f"场景 {skey} 第 {i} 步 gated_by 引用了不存在的规则: {rk!r}")
+                elif str(rk) not in uses_rules:
+                    errors.append(f"场景 {skey} 第 {i} 步的规则门 {rk!r} 未列在 uses_rules")
+            need = str(st.get("consumes") or "").strip()
+            if need and need not in produced:
+                errors.append(f"场景 {skey} 第 {i} 步要消费「{need}」，但更早步骤没有 produces 它"
+                              "（串联断了：下一步拿不到上一步的产出）")
+            got = str(st.get("produces") or "").strip()
+            if got:
+                produced.add(got)
+        if orders and orders != list(range(1, len(orders) + 1)):
+            errors.append(f"场景 {skey} 步序必须从 1 连续不重复（实得 {orders}）")
+    return errors
+
+
+_NAME_STRIP_RE = re.compile(r"[\s_\-/、,，>→]+")
+
+
+def normalize_scenario_name(value) -> str:
+    """场景名归一（全角→半角、去空白/分隔符、casefold）。
+
+    别名匹配与冲突检测用同一口径：两处各写一套归一会让「有没有撞车」判不准。
+    """
+    t = str(value or "")
+    t = "".join(chr(ord(c) - 0xFEE0) if "\uFF01" <= c <= "\uFF5E" else c for c in t)
+    return _NAME_STRIP_RE.sub("", t).casefold()
+
+
+def _scenario_alias_errors() -> list[str]:
+    """场景名自检：key/title/别名的归一值不得跨场景撞车。
+
+    撞车的别名永远只能回候选（定位靠猜），等于把「用业务名取计划」这条入口堵死。
+    """
+    errors: list[str] = []
+    seen: dict[str, str] = {}
+    for s in SCENARIOS:
+        skey = str(s.get("key") or "")
+        names: list[tuple[str, object]] = [("key", skey), ("title", s.get("title"))]
+        names += [("aliases", a) for a in (s.get("aliases") or [])]
+        for field, raw in names:
+            if field == "aliases" and not str(raw or "").strip():
+                errors.append(f"场景 {skey} 的 aliases 含空值（空别名会命中任何查询）")
+                continue
+            norm = normalize_scenario_name(raw)
+            if not norm:
+                continue
+            owner = seen.get(norm)
+            if owner and owner != skey:
+                errors.append(f"场景名归一后重复：「{raw}」同时被 {owner} 与 {skey} 占用")
+            else:
+                seen[norm] = skey
+    return errors
+
+
+def _validate_rule_bindings(doc: dict) -> list[str]:
+    """规则/权限原则的引用完整性硬校验（悬空即拒，宁阻断勿悬空）。
+
+    规则 = 触发条件，必须精确绑到存在的动作/对象/场景；
+    场景 uses_rules/uses_principles 不得指向不存在的条目。"""
+    errors: list[str] = []
+    action_keys = set(ACTION_CONTRACTS)
+    obj_keys = {str(o.get("key")) for o in doc.get("objects") or []}
+    scn_keys = {str(s.get("key")) for s in doc.get("scenarios") or []}
+    rule_keys = {str(r.get("key")) for r in doc.get("rules") or []}
+    principle_keys = {str(p.get("key")) for p in doc.get("permission_principles") or []}
+    for r in doc.get("rules") or []:
+        key = str(r.get("key") or "")
+        trig = r.get("trigger") or {}
+        on_kind = str(trig.get("on_kind") or "")
+        phase = str(trig.get("phase") or "")
+        on = trig.get("on")
+        ons = list(on) if isinstance(on, (list, tuple)) else [on] if on else []
+        if on_kind not in ("action", "object", "scenario"):
+            errors.append(f"规则 {key} 的 trigger.on_kind 非法: {on_kind!r}")
+        if phase not in ("before", "after", "when", "invariant"):
+            errors.append(f"规则 {key} 的 trigger.phase 非法: {phase!r}")
+        if not ons:
+            errors.append(f"规则 {key} 未绑定任何对象/动作/场景（触发条件必须有落点）")
+        pool = {"action": action_keys, "object": obj_keys, "scenario": scn_keys}.get(on_kind, set())
+        for t in ons:
+            if str(t) not in pool:
+                errors.append(f"规则 {key} 绑定的{on_kind} {str(t)!r} 不存在（悬空引用）")
+    for s in doc.get("scenarios") or []:
+        skey = str(s.get("key") or "")
+        for rk in s.get("uses_rules") or []:
+            if str(rk) not in rule_keys:
+                errors.append(f"场景 {skey} 的 uses_rules 引用不存在的规则 {str(rk)!r}")
+        for pk in s.get("uses_principles") or []:
+            if str(pk) not in principle_keys:
+                errors.append(f"场景 {skey} 的 uses_principles 引用不存在的原则 {str(pk)!r}")
+    return errors
+
+
 def build_system_ontology_doc() -> dict:
     """组装系统本体 canonical doc（确定性输出，不含时间戳）。
 
@@ -1644,15 +1988,25 @@ def build_system_ontology_doc() -> dict:
     import copy
 
     objects = _attach_perm_bindings(OBJECTS)
+    objects = _attach_action_bindings(objects)
     problems = validate_catalog(objects)
     if problems:
         raise ValueError("系统本体目录自检失败: " + "; ".join(problems[:20]))
-    return {
+    doc = {
         "domain": SYSTEM_DOMAIN,
         "description": SYSTEM_DESCRIPTION,
         "kind": "system",
         "sources": [],
+        "contract_digest": contract_digest(ACTION_CONTRACTS),
         "objects": objects,
         "rules": copy.deepcopy(RULES),
-        "scenarios": copy.deepcopy(SCENARIOS),
+        "permission_principles": copy.deepcopy(PERMISSION_PRINCIPLES),
+        "scenarios": _attach_flow_bindings(SCENARIOS, objects),
     }
+    binding_errors = _validate_rule_bindings(doc)
+    if binding_errors:
+        raise ValueError("系统本体规则绑定自检失败: " + "; ".join(binding_errors[:20]))
+    drift = validate_document_contracts(doc)
+    if drift:
+        raise ValueError("系统本体动作契约漂移: " + "; ".join(drift[:20]))
+    return doc

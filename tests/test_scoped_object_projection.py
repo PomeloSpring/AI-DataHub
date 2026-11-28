@@ -72,19 +72,29 @@ def test_object_properties_project_from_name_key(monkeypatch):
     assert "datasource_id" not in dumped and "primary_table" not in dumped
 
 
-def test_keyword_expands_whole_object_and_declares_subset(monkeypatch):
-    """keyword 只决定命中哪些对象；命中对象的目录必须是全量并显式声明。"""
+def test_keyword_returns_matched_entries_and_declares_totals(monkeypatch):
+    """keyword 只回命中条目，但必须带该对象的全量计数与下钻出口（不得冒充全量）。
+
+    历史口径「命中即整对象补全」已退役（泛词会一次补全十几个对象 → 超预算被运行时截断成
+    读不回来的文件指针，见 scoped_metadata 的 L1/L2 注释）：现在的约定是
+    命中条目 + `*_total`（该对象一共几条）+ `keyword_note` 里的 `object=` 下钻出口。
+    """
     _patch(monkeypatch)
     out = sm.execute("get_metrics", {"keyword": "订单"}, _ctx())
 
     assert out["total"] == 1
     obj = out["objects"][0]
     assert obj["object"] == "order"
-    # 命中的只有「订单状态」，但补全后必须能看到同对象的「接单技工所」
-    assert {d["name"] for d in obj["dimensions"]} == {"订单状态", "接单技工所"}
-    marks = {d["name"]: d["matched_by_keyword"] for d in obj["dimensions"]}
-    assert marks == {"订单状态": True, "接单技工所": False}
-    assert "keyword_note" in out and "全量" in out["keyword_note"]
+    # 只回命中条目（订单量/订单状态），并用计数声明还有「接单技工所」没下发
+    assert {d["name"] for d in obj["dimensions"]} == {"订单状态"}
+    assert obj["dimension_total"] == 2 and obj["metric_total"] == 1
+    assert all(d["matched_by_keyword"] for d in obj["dimensions"])
+    assert "全量" in out["keyword_note"] and 'get_metrics(object=' in out["keyword_note"]
+
+    # 下钻出口真的能拿全量口径
+    full = sm.execute("get_metrics", {"object": "order"}, _ctx())
+    assert {d["name"] for d in full["objects"][0]["dimensions"]} == {"订单状态", "接单技工所"}
+    assert full["mode"] == "object_full"
 
 
 def test_keyword_without_hit_returns_empty_not_whole_catalog(monkeypatch):
@@ -102,3 +112,32 @@ def test_object_aliases_strip_physical_table_names(monkeypatch):
     obj = out["objects"][0]
     assert obj["aliases"] == ["Order", "订单"]
     assert "t_order_records" not in json.dumps(out, ensure_ascii=False)
+    # 发现面只回摘要；属性必须显式下钻，避免 50 对象 × 全量属性撞穿上下文。
+    assert "properties" not in obj and obj["property_count"] == 3
+    assert "object_key" in obj["properties_note"]
+
+
+def test_object_drilldown_is_budgeted_and_marks_missing_properties(monkeypatch):
+    """单对象 200 属性也只下发预算内前缀，property_count 保留全量事实。"""
+    doc = {"objects": [{
+        "key": "wide", "display_name": "宽对象", "description": "x" * 1000,
+        "properties": [{"name": f"属性{i}", "type": "string",
+                        "description": "口径说明" * 100} for i in range(200)],
+    }]}
+
+    def fake_exec(sql, params=None, fetchone=False):
+        if "adh_ontology_models" in sql:
+            return [{"id": 7, "name": "宽模型", "status": "active", "kind": "business",
+                     "datasource_id": 5, "deploy_sites": None,
+                     "json_content": json.dumps(doc, ensure_ascii=False)}]
+        return []
+
+    monkeypatch.setattr(sm, "execute_query", fake_exec)
+    out = sm.execute("get_ontology_model", {"model_id": 7, "object_key": "wide"}, _ctx())
+    obj = out["objects"][0]
+    compact_len = len(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
+    assert compact_len <= sm.MAX_TOOL_PAYLOAD_CHARS
+    assert obj["property_count"] == 200
+    assert obj["properties_truncated"] is True
+    assert 0 < len(obj["properties"]) <= sm._MAX_ONTOLOGY_PROPERTIES
+    assert obj["description_truncated"] is True

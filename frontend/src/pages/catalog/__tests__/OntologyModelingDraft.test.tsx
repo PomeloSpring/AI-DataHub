@@ -80,7 +80,7 @@ const MODEL = {
 
 /** 内存服务端：草案/生效版正文与状态互相一致，动作后必须重拉才对得上 */
 const state = {
-  hasDraft: true, baseStale: false, parseError: false,
+  hasDraft: true, baseStale: false, parseError: false, modelKind: 'business',
   effective: EFF_DOC as any,
 };
 
@@ -112,7 +112,7 @@ function mockApi() {
     if (url === '/datasources') return { data: [{ id: 5, name: 'prd-sls-cn', db_type: 'mysql' }] } as any;
     if (url === '/knowledge-bases') return { data: [] } as any;
     if (url === '/catalog/ontology/models') {
-      return { data: { items: [{ ...MODEL, has_draft: state.hasDraft }] } } as any;
+      return { data: { items: [{ ...MODEL, kind: state.modelKind, has_draft: state.hasDraft }] } } as any;
     }
     if (url === '/catalog/ontology/models/901/draft/content') {
       return {
@@ -128,7 +128,7 @@ function mockApi() {
       return { data: { graph: { state: 'synced', objects: 2 }, kb: { state: 'synced', targets: 1 } } } as any;
     }
     if (url.startsWith('/catalog/ontology/models/')) {
-      return { data: { ...MODEL, json_content: JSON.stringify(state.effective) } } as any;
+      return { data: { ...MODEL, kind: state.modelKind, json_content: JSON.stringify(state.effective) } } as any;
     }
     if (url === '/catalog/ontology/generate/tasks') return { data: { items: [] } } as any;
     // 进化中心（页内页签）挂载即拉候选/大盘/提议；缺分支会让面板进错误态
@@ -171,7 +171,7 @@ function mockApi() {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  Object.assign(state, { hasDraft: true, baseStale: false, parseError: false, effective: EFF_DOC });
+  Object.assign(state, { hasDraft: true, baseStale: false, parseError: false, modelKind: 'business', effective: EFF_DOC });
   usePermissionStore.setState({ perms: null, allowedMenus: null, unrestricted: true, loaded: false });
   mockApi();
 });
@@ -216,7 +216,7 @@ describe('本体建模 · 草案工作区（双视图 + 可视化审阅）', () 
     expect(screen.getByRole('button', { name: /^发布草案（2）$/ })).not.toBeDisabled();
     expect(screen.getAllByText('待发布').length).toBeGreaterThan(0);
     // 发布按钮的说明必须只承诺级联真做的事：对象表/部署绑定/图谱。
-    // 知识库不在发布级联里（后台 kb_sync_reconcile 周期重推 + 关系图谱页手动同步），
+    // 知识库不在发布级联里（后台 kb_sync_reconcile 周期重推 + 建模页工具栏手动同步），
     // 写成"知识库已刷新"就是假承诺（徽章还是"待同步"，用户只会以为同步坏了）。
     const publishTitle = screen.getByRole('button', { name: /^发布草案（2）$/ }).getAttribute('title') || '';
     expect(publishTitle).toContain('部署绑定');
@@ -298,19 +298,37 @@ describe('本体建模 · 草案工作区（双视图 + 可视化审阅）', () 
     expect(screen.queryByRole('button', { name: /查看草案/ })).toBeNull();
   });
 
-  it('丢弃草案 → DELETE 后回到生效版，待发布标记与变更对比页签一起消失', async () => {
+  it('撤销草案（变更对比页签）→ DELETE 后回到生效版，待发布标记与变更对比页签一起消失', async () => {
     await pickModel();
     await toChangesTab();
-    await userEvent.click(await screen.findByRole('button', { name: /丢弃草案/ }));
-    expect(await screen.findByText('草案丢弃后不可恢复；生效版与图谱/知识库不受影响。')).toBeTruthy();
+    // 撤销入口收在页面一处：托盘与审阅面板都发起同一个确认弹窗
+    const discardBtns = await screen.findAllByRole('button', { name: /撤销草案/ });
+    expect(discardBtns.length).toBeGreaterThan(0);
+    await userEvent.click(discardBtns[0]);
+    expect(await screen.findByText('草案撤销后不可恢复；生效版与图谱/知识库不受影响。')).toBeTruthy();
 
-    await userEvent.click(screen.getByRole('button', { name: /确认丢弃/ }));
+    await userEvent.click(screen.getByRole('button', { name: /确认撤销/ }));
     await waitFor(() => expect(vi.mocked(client.delete)).toHaveBeenCalledWith(
       '/catalog/ontology/models/901/draft'));
 
     await waitFor(() => expect(screen.queryByText(/待发布改动尚未生效/)).toBeNull());
     expect(screen.queryByText('待发布')).toBeNull();
     expect(screen.queryByRole('tab', { name: /变更对比/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /^草案 · / })).toBeDisabled();
+  });
+
+  it('对象画布的草案托盘也提供撤销：不必先进变更对比就能丢弃整份草案', async () => {
+    await pickModel();
+    // 默认落在对象画布（非变更对比），底部托盘是待发布改动的处置出口
+    await screen.findByText(/新增「集成记录」/);
+    const trayDiscard = (await screen.findAllByRole('button', { name: /撤销草案/ }))[0];
+    expect(trayDiscard).toBeTruthy();
+
+    await userEvent.click(trayDiscard);
+    await userEvent.click(await screen.findByRole('button', { name: /确认撤销/ }));
+    await waitFor(() => expect(vi.mocked(client.delete)).toHaveBeenCalledWith(
+      '/catalog/ontology/models/901/draft'));
+    await waitFor(() => expect(screen.queryByText('待发布')).toBeNull());
     expect(screen.getByRole('button', { name: /^草案 · / })).toBeDisabled();
   });
 
@@ -339,9 +357,9 @@ describe('本体建模 · 草案工作区（双视图 + 可视化审阅）', () 
     expect(screen.queryByRole('button', { name: /^发布草案/ })).toBeNull();
     await toChangesTab();
     expect(screen.queryByRole('button', { name: /^发布草案/ })).toBeNull();
-    // 有 save 码：审阅面板仍给编辑与丢弃（不是整页瘫掉）
+    // 有 save 码：审阅面板与托盘仍给编辑与撤销（不是整页瘫掉）
     expect(screen.getByRole('button', { name: /在草案中编辑/ })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /丢弃草案/ })).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: /撤销草案/ }).length).toBeGreaterThan(0);
   });
 
   it('基线已失效 → 明示发布会被阻断并禁用发布（不假装能一键发布）', async () => {
@@ -373,6 +391,21 @@ describe('本体建模 · 草案工作区（双视图 + 可视化审阅）', () 
     expect(screen.queryByText('待发布')).toBeNull();
     // 无草案时编辑入口照常开放（生效版即编辑基线，不存在顶掉草案的风险）
     expect(screen.getByRole('button', { name: /新建对象/ })).toBeTruthy();
+  });
+
+  it('系统本体只读：隐藏全部人工维护入口且不发起写请求', async () => {
+    state.modelKind = 'system';
+    await pickModel();
+    expect(await screen.findAllByText('系统能力本体由平台版本发布维护，只读。')).not.toHaveLength(0);
+    expect(screen.queryByRole('button', { name: /新建对象/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /编辑对象/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /生成本体/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /导入 YAML/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /发布草案/ })).toBeNull();
+    expect(screen.queryByRole('tab', { name: /变更对比/ })).toBeNull();
+    expect(vi.mocked(client.put)).not.toHaveBeenCalled();
+    expect(vi.mocked(client.post)).not.toHaveBeenCalled();
+    expect(vi.mocked(client.delete)).not.toHaveBeenCalled();
   });
 
   it('进化中心并入建模页：点左侧入口只切画布，不跳独立路由', async () => {

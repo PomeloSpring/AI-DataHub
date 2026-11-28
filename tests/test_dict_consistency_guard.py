@@ -84,6 +84,29 @@ def test_time_function_metric_is_accepted(monkeypatch):
     assert "close_time" in str(e.value)
 
 
+def test_percentile_metric_is_accepted(monkeypatch):
+    """分位/离散度口径（approx_percentile/percentile/stddev）不得被当成不存在的列拒登。
+
+    历史缺陷：_SQL_NON_COLUMN 只排了 SQL 关键字与聚合/日期函数，SLS 的
+    `approx_percentile(costTime, 0.95)` 这类「接口 P95 耗时」口径一律登记不上
+    （慢接口阈值整类指标缺失），审计还会把它误报成错口径。
+    白名单只排函数名，真错列仍必须拒。
+    """
+    monkeypatch.setattr(
+        "backend.modules.catalog.services.metrics_service._object_property_columns",
+        lambda key: (key, ["costtime", "businesstype", "responsparam"]),
+    )
+    _require_formula_matches_object(
+        "platform_request_log",
+        "approx_percentile(CASE WHEN businessType = 'SERVER' THEN costTime END, 0.95)")
+    _require_formula_matches_object("platform_request_log", "percentile(costTime, 0.99)")
+    _require_formula_matches_object("platform_request_log", "stddev(costTime)")
+    # 分位函数白名单不放宽列校验：latency 不在对象上，照旧拒
+    with pytest.raises(ValueError) as e:
+        _require_formula_matches_object("platform_request_log", "percentile(latency, 0.95)")
+    assert "latency" in str(e.value)
+
+
 def test_metric_bound_object_without_columns_is_rejected(monkeypatch):
     """归属对象无已登记物理列时不能静默放行（否则校验形同虚设）。"""
     monkeypatch.setattr(
@@ -308,14 +331,16 @@ def test_add_objects_is_append_only(monkeypatch):
     # add_ontology_objects 与 update 同口径：基于「已有草案」合并，会先读草案。
     # 本用例无待发布草案，桩 get_draft 返回空 draft → 回退到生效版（否则查元库 id=1 不存在而假失败）。
     monkeypatch.setattr(osvc, "get_draft", lambda mid: {"draft": None})
-    def _fake_draft(mid, jc, name=None, created_by=""):
+    def _fake_draft(mid, jc, name=None, created_by="", **kw):
         calls["doc"] = json.loads(jc)
+        calls["strict"] = kw.get("strict")
         return {"id": mid}
     monkeypatch.setattr(osvc, "save_draft_only", _fake_draft)
 
     result = asyncio.run(ot.add_ontology_objects({"model_id": 1, "objects": [
         {"key": "case", "display_name": "被覆盖者"},   # 已存在 → 必须跳过
-        {"key": "isv", "display_name": "集成记录"},    # 新增
+        {"key": "isv", "display_name": "集成记录",     # 新增（必须能取数：主表 + 物理列）
+         "primary_table": "t_isv", "properties": [{"name": "来源", "column": "source"}]},
     ]}))
     text = "".join(b.get("text", "") for b in result.get("content", []))
     assert result.get("isError") is not True
@@ -325,6 +350,8 @@ def test_add_objects_is_append_only(monkeypatch):
     assert case["display_name"] == "案例"
     assert any(o["key"] == "isv" for o in calls["doc"]["objects"])
     assert "isv" in text and "case" in text
+    # 追加也要 strict：已有定义会丢时当场拒写（不重演“存好了却发布不了”）
+    assert calls["strict"] is True
 
 
 def test_publish_requires_user_confirmation(monkeypatch):

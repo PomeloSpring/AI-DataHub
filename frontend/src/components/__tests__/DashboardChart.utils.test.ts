@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from 'vitest'
 import { createElement, useEffect } from 'react'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import * as G2 from '@antv/g2'
@@ -8,10 +8,12 @@ import { createRequire } from 'node:module'
 import { normalizeRows } from '../../lib/chartBlocks'
 import { applyTheme, IS_DARK, useThemeStore, type ThemeId } from '../../stores/themeStore'
 import { useDashboardStore } from '../../stores/dashboardStore'
+import i18n from '../../i18n'
 import DashboardChart, {
   detectGroupColumn,
   isTimeColumn,
   parseTime,
+  timeBucketEnd,
   aggregateTimeData,
   groupDataByColumn,
   buildG2Spec,
@@ -342,14 +344,30 @@ describe('buildG2Spec', () => {
     const gaugeRows = [{ label: 'CPU', value: 75 }]
     const spec = buildG2Spec('gauge', ['label', 'value'], gaugeRows, {}, false, 400, 300)
     expect(spec.type).toBe('gauge')
-    expect(spec.data).toEqual({ target: 75, total: 100, thresholds: [100] })
+    expect(spec.data).toEqual({ value: { target: 75, total: 100, thresholds: [100] } })
+  })
+
+  // 历史缺陷：仪表盘 data 写成扁平对象 { target, total, thresholds }，G2 5.4.8 的复合 mark 把它
+  // 当数据源描述符取 .value（扁平对象没有该键 → undefined）解包，Gauge 内部 target=undefined，
+  // 渲染期崩在 target.toString()，画布只剩一句「渲染失败」。必须包一层 value（G2 数据源形态）。
+  it('仪表盘 data 必须是 G2 数据源描述符（value 包裹），扁平对象会被解包成空数据', () => {
+    const spec = buildG2Spec('gauge', ['label', 'value'], [{ label: 'CPU', value: 0.42 }], { maxValue: 1, thresholds: [0.5, 0.8] }, false, 400, 300)
+    expect(spec.data).toEqual({ value: { target: 0.42, total: 1, thresholds: [0.5, 0.8, 1] } })
+    expect(spec.data).not.toHaveProperty('target')
+  })
+
+  // 仪表盘内部用 color 区分阈值环段（0/1/2）与指针（target），G2 会拿这些内部色值自动生成图例
+  // （mark 级 DEFAULT legend:false 拦不住）。卡片上不能出现「0 1 2 target」这种无意义图例。
+  it('仪表盘不渲染图例（0/1/2/target 是内部色值，不是业务分类）', () => {
+    const spec = buildG2Spec('gauge', ['label', 'value'], [{ label: 'CPU', value: 0.42 }], { maxValue: 1 }, false, 400, 300)
+    expect(spec.legend).toBe(false)
   })
 
   it('仪表盘按量程转换比例阈值并限制越界值', () => {
     const spec = buildG2Spec('gauge', ['label', 'value'], [{ label: 'CPU', value: 75 }], { maxValue: 100, thresholds: [0.85, 0.6, 0.6] }, true, 400, 300)
-    expect(spec.data).toEqual({ target: 75, total: 100, thresholds: [60, 85, 100] })
+    expect(spec.data.value).toEqual({ target: 75, total: 100, thresholds: [60, 85, 100] })
     const ratio = buildG2Spec('gauge', ['label', 'value'], [{ label: 'CPU', value: 0.75 }], {}, false, 400, 300)
-    expect(ratio.data).toEqual({ target: 0.75, total: 1, thresholds: [1] })
+    expect(ratio.data.value).toEqual({ target: 0.75, total: 1, thresholds: [1] })
   })
 
   it.each(['heatmap', 'calendar_heatmap'])('%s 采用字模色板', chartType => {
@@ -490,6 +508,93 @@ describe('buildG2Spec', () => {
     expect(spec.children[0].type).toBe('line')
     const texts = spec.children.filter((c: any) => c.type === 'text').map((c: any) => c.style.text).join(' ')
     expect(texts).toContain('330')
+  })
+
+  // ── big_number_trend 环比取桶：进行中周期必须跳过（假跳水修复）────────────
+  describe('big_number_trend 环比取桶', () => {
+    const trendSpec = (trendRows: any[], config: Record<string, any> = {}) =>
+      buildG2Spec('big_number_trend', ['month', 'value'], trendRows, config, false, 400, 300) as any
+    const deltaOf = (spec: any) =>
+      spec.children.filter((c: any) => c.type === 'text').map((c: any) => c.style.text)
+        .find((t: string) => /[↑↓]/.test(t))
+    // 末桶 = 当前进行中的月份（月粒度），前两桶 = 最近两个完整月
+    const ym = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`
+    const cur = new Date()
+    const prev1 = new Date(cur.getFullYear(), cur.getMonth() - 1, 1)
+    const prev2 = new Date(cur.getFullYear(), cur.getMonth() - 2, 1)
+    const ongoingRows = [
+      { month: ym(prev2), value: 100 },
+      { month: ym(prev1), value: 200 },
+      { month: ym(cur), value: 50 },   // 进行中：半截桶，怎么比都是假跳水
+    ]
+
+    beforeAll(async () => { await i18n.changeLanguage('zh-CN') })
+
+    it('末桶是进行中月份 → 跳到前两桶（完整月环比）并显式标注口径', () => {
+      const spec = trendSpec(ongoingRows, { time_grain: 'month' })
+      const delta = deltaOf(spec)
+      // 200 vs 100 → ↑100.0%（不是 50 vs 200 的 ↓75%）
+      expect(delta).toContain('↑ 100.0%')
+      expect(delta).toContain('当期未完不计')   // 换基期必须让用户看见（no-silent-degradation）
+    })
+
+    it('末桶已完结 → 正常取末两桶环比，不带标注', () => {
+      const spec = trendSpec([
+        { month: ym(prev2), value: 100 },
+        { month: ym(prev1), value: 200 },
+      ], { time_grain: 'month' })
+      const delta = deltaOf(spec)
+      expect(delta).toContain('↑ 100.0%')
+      expect(delta).not.toContain('当期未完不计')
+    })
+
+    it('仅两行且末桶进行中 → 不显示环比（宁可不给，不编数字）', () => {
+      const spec = trendSpec([
+        { month: ym(prev1), value: 200 },
+        { month: ym(cur), value: 50 },
+      ], { time_grain: 'month' })
+      expect(deltaOf(spec)).toBeUndefined()
+      expect(deltaOf(spec) ?? 'ok').toBe('ok')
+    })
+
+    it('showComparison=false → 不渲染涨幅行（显式关闭 ≠ 被裁掉）', () => {
+      const spec = trendSpec(ongoingRows, { time_grain: 'month', showComparison: false })
+      expect(spec.children.filter((c: any) => c.type === 'text')).toHaveLength(1)
+    })
+
+    it('键解析不出（如 Jan/Feb）→ 维持旧口径：仍显示环比、不标注', () => {
+      const spec = trendSpec([
+        { month: 'Jan', value: 100 },
+        { month: 'Feb', value: 200 },
+      ])
+      const delta = deltaOf(spec)
+      expect(delta).toContain('↑ 100.0%')
+      expect(delta).not.toContain('当期未完不计')
+    })
+  })
+
+  describe('timeBucketEnd：桶键 → 桶终点（判定完结性的唯一依据）', () => {
+    it('月粒度 %Y-%m：终点落在次月 1 日 0 点', () => {
+      expect(timeBucketEnd('2026-11', 'month')!.getTime()).toBe(new Date(2026, 11, 1).getTime())
+    })
+    it('季度 %Y-Q%q：终点落在次季首月 1 日', () => {
+      expect(timeBucketEnd('2026-Q4', 'quarter')!.getTime()).toBe(new Date(2027, 0, 1).getTime())
+    })
+    it('日 %Y-%m-%d：终点为次日 0 点', () => {
+      expect(timeBucketEnd('2026-11-28')!.getTime()).toBe(new Date(2026, 10, 29).getTime())
+    })
+    it('年 %Y：终点为次年 1 月 1 日', () => {
+      expect(timeBucketEnd('2026')!.getTime()).toBe(new Date(2027, 0, 1).getTime())
+    })
+    it('ISO 周 %x-%v：2026 第 1 周终点 = 该年首个周一 + 7 天', () => {
+      // 2026-01-01 是周四 → 2026 第 1 周从 2025-12-29（周一）开始，终点 2026-01-05
+      expect(timeBucketEnd('2026-01', 'week')!.getTime()).toBe(new Date(2026, 0, 5).getTime())
+    })
+    it('不可解析的键返回 null（调用方走旧行为，不猜）', () => {
+      expect(timeBucketEnd('Jan')).toBeNull()
+      expect(timeBucketEnd('')).toBeNull()
+      expect(timeBucketEnd(null)).toBeNull()
+    })
   })
 
   it('builds rose chart spec', () => {
