@@ -1321,7 +1321,7 @@ function esExtraOf(raw: any): {
   aliases: string[]; patterns: string[]; timeoutSec: string; maxRows: string;
   verifyCerts: boolean; poolSize: string; connectSec: string; readSec: string;
   maxConcurrency: string; queueWaitSec: string;
-  connectionMode: string; gatewayRef: string; remoteDatasource: string;
+  connectionMode: string; gatewayUrl: string; remoteDatasource: string; maxResponseBytes: string;
 } {
   let extra: any = raw?.extra_config ?? raw ?? {};
   if (typeof extra === 'string') {
@@ -1332,7 +1332,8 @@ function esExtraOf(raw: any): {
   return {
     aliases: (extra.allowed_aliases || []).map(String),
     connectionMode: extra.connection_mode || 'direct',
-    gatewayRef: extra.gateway_ref || '',
+    gatewayUrl: extra.gateway_url || '',
+    maxResponseBytes: num(extra.max_response_bytes),
     remoteDatasource: extra.remote_datasource || '',
     patterns: (extra.allowed_index_patterns || []).map(String),
     timeoutSec: num(extra.timeout_sec),
@@ -1349,6 +1350,14 @@ function esExtraOf(raw: any): {
 
 function dbCategoryOf(dbType: string): string {
   return DB_TYPES.find(d => d.value === dbType)?.category || 'other';
+}
+
+function sameGatewayOrigin(saved: string, entered: string): boolean {
+  try {
+    return new URL(saved).origin === new URL(entered).origin;
+  } catch {
+    return false;
+  }
 }
 
 /** 清单式录入（标签 chips + 输入框添加/删除）：ES 开放范围用它，不要求管理员手拼 JSON。 */
@@ -1463,7 +1472,7 @@ export function DatasourceTab() {
     es_verify_certs: true,
     // SQL 型专用（连接/查询超时）：同样进 extra_config，留空 = 用代码缺省
     sql_connect_timeout_sec: '',
-    connectionMode: 'direct', gatewayRef: '', remoteDatasource: '',
+    connectionMode: 'direct', gatewayUrl: '', gatewayToken: '', remoteDatasource: '', maxResponseBytes: '',
     sql_read_timeout_sec: '',
     // 取数并发闸门（ES 与 SQL 型共用，不另开两套名字）
     gate_max_concurrency: '',
@@ -1511,7 +1520,7 @@ export function DatasourceTab() {
       es_pool_size: '',
       es_verify_certs: true,
       sql_connect_timeout_sec: '',
-      connectionMode: 'direct', gatewayRef: '', remoteDatasource: '',
+      connectionMode: 'direct', gatewayUrl: '', gatewayToken: '', remoteDatasource: '', maxResponseBytes: '',
       sql_read_timeout_sec: '',
       gate_max_concurrency: '',
       gate_queue_wait_sec: '',
@@ -1541,7 +1550,9 @@ export function DatasourceTab() {
       es_verify_certs: extra.verifyCerts,
       sql_connect_timeout_sec: extra.connectSec,
       connectionMode: extra.connectionMode,
-      gatewayRef: extra.gatewayRef,
+      gatewayUrl: extra.gatewayUrl,
+      gatewayToken: '',
+      maxResponseBytes: extra.maxResponseBytes,
       remoteDatasource: extra.remoteDatasource,
       sql_read_timeout_sec: extra.readSec,
       gate_max_concurrency: extra.maxConcurrency,
@@ -1556,11 +1567,15 @@ export function DatasourceTab() {
    * 否则配上去的预算在 UI 上改不回来，只能加不能减。
    */
   const remote = formValues.db_type === 'mysql' && formValues.connectionMode === 'remote_http';
+  const savedGateway = esExtraOf(editing);
+  const keepGatewayToken = remote && savedGateway.connectionMode === 'remote_http'
+    && sameGatewayOrigin(savedGateway.gatewayUrl, formValues.gatewayUrl.trim());
   const buildPayload = () => {
     const {
       es_aliases, es_patterns, es_timeout_sec, es_max_rows, es_pool_size, es_verify_certs,
       sql_connect_timeout_sec, sql_read_timeout_sec,
-      connectionMode, gatewayRef, remoteDatasource, gate_max_concurrency, gate_queue_wait_sec, ...rest
+      connectionMode, gatewayUrl, gatewayToken, remoteDatasource, maxResponseBytes,
+      gate_max_concurrency, gate_queue_wait_sec, ...rest
     } = formValues;
     // 闸门旋钮两类源都写（同一组 extra_config 键，消费方同一处）
     const gateExtra = () => {
@@ -1579,8 +1594,10 @@ export function DatasourceTab() {
       if (sql_read_timeout_sec) extra.read_timeout_sec = Number(sql_read_timeout_sec);
       if (remote) {
         extra.connection_mode = connectionMode;
-        extra.gateway_ref = gatewayRef.trim();
+        extra.gateway_url = gatewayUrl.trim();
         extra.remote_datasource = remoteDatasource.trim();
+        if (maxResponseBytes !== '') extra.max_response_bytes = Number(maxResponseBytes);
+        if (gatewayToken) rest.gateway_token = gatewayToken;
         delete rest.host;
         delete rest.port;
         delete rest.username;
@@ -1602,9 +1619,13 @@ export function DatasourceTab() {
   };
 
   const handleSave = async () => {
-    if (remote && (!formValues.gatewayRef.trim() || !formValues.remoteDatasource.trim()
+    if (remote && (!formValues.gatewayUrl.trim() || !formValues.remoteDatasource.trim()
         || !formValues.database_name.trim())) {
       toast.error(t('remoteRequired'));
+      return;
+    }
+    if (remote && !keepGatewayToken && !formValues.gatewayToken) {
+      toast.error(t('remoteTokenRequired'));
       return;
     }
     if (isEsDbType(formValues.db_type)
@@ -1749,8 +1770,8 @@ export function DatasourceTab() {
                   <div className="space-y-1 text-sm text-muted-foreground mb-4">
                     <div className="flex items-center gap-2">
                       <Globe className="h-3 w-3" />
-                      <span>{esExtraOf(ds).connectionMode === 'remote_http'
-                        ? `${esExtraOf(ds).gatewayRef} / ${esExtraOf(ds).remoteDatasource}`
+                      <span className="break-all">{esExtraOf(ds).connectionMode === 'remote_http'
+                        ? `${esExtraOf(ds).gatewayUrl || t('remoteEndpointMissing')} / ${esExtraOf(ds).remoteDatasource}`
                         : `${ds.host}:${ds.port}`}</span>
                     </div>
                     <div className="flex items-center gap-2">
@@ -1885,10 +1906,17 @@ export function DatasourceTab() {
             )}
             {remote ? (
               <div className="grid grid-cols-2 gap-4">
+                <div className="col-span-2 space-y-2">
+                  <Label htmlFor="ds-gateway-url">{t('remoteGatewayUrl')}</Label>
+                  <Input id="ds-gateway-url" type="url" value={formValues.gatewayUrl}
+                    placeholder="https://gateway.example.com/v1/open/partner"
+                    onChange={(e) => setFormValues({ ...formValues, gatewayUrl: e.target.value })} />
+                </div>
                 <div className="space-y-2">
-                  <Label htmlFor="ds-gateway-ref">{t('remoteGatewayRef')}</Label>
-                  <Input id="ds-gateway-ref" value={formValues.gatewayRef}
-                    onChange={(e) => setFormValues({ ...formValues, gatewayRef: e.target.value })} />
+                  <Label htmlFor="ds-gateway-token">Bearer Token</Label>
+                  <Input id="ds-gateway-token" type="password" autoComplete="new-password"
+                    value={formValues.gatewayToken} placeholder={keepGatewayToken ? t('remoteKeepToken') : undefined}
+                    onChange={(e) => setFormValues({ ...formValues, gatewayToken: e.target.value })} />
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="ds-remote-name">{t('remoteSourceName')}</Label>
@@ -2005,6 +2033,14 @@ export function DatasourceTab() {
                   />
                 </div>
                 {/* 高级配置：这两个预算过去写死在代码里（不同源要给不同预算只能改代码），现按数据源可配 */}
+                {remote && (
+                  <div className="space-y-2">
+                    <Label htmlFor="ds-response-bytes">{t('remoteResponseLimit')}</Label>
+                    <Input id="ds-response-bytes" type="number" min={1} placeholder="67108864"
+                      value={formValues.maxResponseBytes}
+                      onChange={(e) => setFormValues({ ...formValues, maxResponseBytes: e.target.value })} />
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-2">
                     <Label>{t("k_6a7f252fd9")}</Label>

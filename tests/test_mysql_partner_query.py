@@ -9,7 +9,7 @@ import httpx
 import pyarrow as pa
 import pytest
 
-from backend.common import config
+from backend.common.crypto import decrypt_password, encrypt_password
 from backend.common.db import datasource_db
 from backend.common.partner_query import PartnerQueryError
 from backend.modules.catalog.services import datasource_service as service
@@ -18,39 +18,38 @@ from backend.semantics.execution.connectors import get_connector
 from backend.semantics.execution.connectors.remote_http import ARROW_STREAM
 
 
-EXTRA = {"connection_mode": "remote_http", "gateway_ref": "us", "remote_datasource": "reporting"}
-ROW = {"id": 42, "db_type": "mysql", "database_name": "sales", "extra_config": EXTRA}
+EXTRA = {"connection_mode": "remote_http", "gateway_url": "https://partner.example/custom/sql",
+         "remote_datasource": "reporting"}
+ROW = {"id": 42, "db_type": "mysql", "database_name": "sales", "extra_config": EXTRA,
+       "password": encrypt_password("test-only-token")}
 
 
 @pytest.fixture
 def gateway_url():
-    return "https://partner.example"
+    return EXTRA["gateway_url"]
 
 
 @pytest.fixture
 def gateway(monkeypatch, gateway_url):
-    monkeypatch.setattr(config, "MYSQL_PARTNER_GATEWAYS", json.dumps({
-        "us": {"base_url": gateway_url, "token_env": "TEST_PARTNER_TOKEN"},
-    }))
-    monkeypatch.setenv("TEST_PARTNER_TOKEN", "test-only-token")
     client = httpx.Client
 
     def connect(handler):
         monkeypatch.setattr(httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
-        return get_connector("mysql", config=ROW)
+        return get_connector("mysql", config={**ROW, "extra_config": {**EXTRA, "gateway_url": gateway_url}})
 
     return connect
 
 
 @pytest.mark.parametrize("values", [[], [None], [Decimal("7.25")]])
-@pytest.mark.parametrize("gateway_url", ["http://partner.example:8899", "https://partner.example"])
+@pytest.mark.parametrize("gateway_url", ["http://partner.example:8899/custom/run/?site=us",
+                                         "https://partner.example/proxy/v2/query"])
 def test_arrow_query_and_empty_schema(gateway, gateway_url, values):
     sql = "WITH s AS (SELECT amount FROM sales.orders WHERE tenant=3) SELECT amount FROM s LIMIT 5 OFFSET 1"
     expected = pa.table({"amount": pa.array(values, type=pa.decimal128(12, 2))})
 
     def handle(req):
         body = json.loads(req.content)
-        assert req.method == "POST" and str(req.url) == gateway_url + "/v1/open/partner"
+        assert req.method == "POST" and str(req.url) == gateway_url
         assert req.headers["Authorization"] == "Bearer test-only-token"
         assert req.headers["Accept"] == ARROW_STREAM
         assert len(body.pop("request_id")) == 32
@@ -123,7 +122,8 @@ def test_failure_never_becomes_an_empty_table(gateway, bad, code):
     assert len(calls) == 1
 
 
-def test_create_update_and_missing_migration(monkeypatch, gateway):
+@pytest.fixture
+def metadata_cursor(monkeypatch):
     conn = MagicMock()
     cur = conn.cursor.return_value.__enter__.return_value
     monkeypatch.setattr(service, "get_metadata_conn", lambda: conn)
@@ -132,15 +132,26 @@ def test_create_update_and_missing_migration(monkeypatch, gateway):
     monkeypatch.setattr(service, "_sync_query_gate", lambda _: None)
     monkeypatch.setattr(service, "_supports_column", lambda conn, col: True)
     cur.fetchone.return_value = None
-    data = {"name": "partner", "db_type": "mysql", "database_name": "sales", "extra_config": EXTRA}
+    return cur
+
+
+def test_create_update_and_missing_migration(monkeypatch, metadata_cursor):
+    cur = metadata_cursor
+    token = "long-token-" * 100
+    data = {"name": "partner", "db_type": "mysql", "database_name": "sales", "extra_config": EXTRA,
+            "gateway_token": token}
     asyncio.run(service.datasource_service.create_datasource(data))
     insert, args = cur.execute.call_args.args
-    assert "extra_config" in insert and args[3:7] == ("", 0, "", "")
+    assert "extra_config" in insert and args[3:6] == ("", 0, "")
+    assert decrypt_password(args[6]) == token and token not in repr(args)
     assert json.loads(args[-1]) == EXTRA
     cur.fetchone.return_value = {**ROW, "extra_config": None, "password": "old-password"}
-    asyncio.run(service.datasource_service.update_datasource(42, {"extra_config": EXTRA}))
+    with pytest.raises(ValueError, match="Token"):
+        asyncio.run(service.datasource_service.update_datasource(42, {"extra_config": EXTRA}))
+    asyncio.run(service.datasource_service.update_datasource(42, {"extra_config": EXTRA, "gateway_token": token}))
     update, args = cur.execute.call_args.args
-    assert "password = %s" in update and args[1:5] == ["", 0, "", ""]
+    assert "password = %s" in update and args[1:4] == ["", 0, ""]
+    assert decrypt_password(args[4]) == token
     assert json.loads(args[-2]) == EXTRA
     monkeypatch.setattr(service, "_supports_column", lambda conn, col: False)
     with pytest.raises(ValueError, match="extra_config"):
@@ -148,6 +159,69 @@ def test_create_update_and_missing_migration(monkeypatch, gateway):
     cur.fetchone.return_value = {"db_type": "mysql", "database_name": "sales"}
     with pytest.raises(ValueError, match="extra_config"):
         asyncio.run(service.datasource_service.update_datasource(42, {"extra_config": EXTRA}))
+
+
+def test_keep_rotate_and_clear_token(metadata_cursor):
+    cur = metadata_cursor
+    cur.fetchone.return_value = ROW.copy()
+    new_path = {**EXTRA, "gateway_url": "https://partner.example/new/path"}
+    asyncio.run(service.datasource_service.update_datasource(42, {"extra_config": new_path, "gateway_token": ""}))
+    assert "password =" not in cur.execute.call_args.args[0]
+    moved = {**EXTRA, "gateway_url": "http://another.example/api"}
+    with pytest.raises(ValueError, match="重新填写"):
+        asyncio.run(service.datasource_service.update_datasource(42, {"extra_config": moved}))
+    asyncio.run(service.datasource_service.update_datasource(42, {"extra_config": moved, "gateway_token": "rotated"}))
+    assert decrypt_password(cur.execute.call_args.args[1][4]) == "rotated"
+    asyncio.run(service.datasource_service.update_datasource(42, {"extra_config": None, "host": "db.example"}))
+    query, args = cur.execute.call_args.args
+    assert "password = %s" in query and args[2] == ""
+
+
+def test_upgrade_existing_gateway_reference(metadata_cursor):
+    legacy = {**ROW, "password": "", "extra_config": {"connection_mode": "remote_http",
+              "gateway_ref": "us", "remote_datasource": "reporting"}}
+    metadata_cursor.fetchone.return_value = legacy
+    with pytest.raises(PartnerQueryError, match="数据源页面"):
+        get_connector("mysql", config=legacy).execute_pushdown("SELECT 1")
+    asyncio.run(service.datasource_service.update_datasource(42, {"extra_config": EXTRA, "gateway_token": "new"}))
+    update, args = metadata_cursor.execute.call_args.args
+    assert update.startswith("UPDATE adh_datasources") and args[-1] == 42
+    assert json.loads(args[-2]) == EXTRA and decrypt_password(args[4]) == "new"
+
+
+@pytest.mark.parametrize("bad_url", ["", "/relative", "ftp://host/path", "http://host:99999/path",
+                                      "https://user:pass@host/run", "https://host/run#fragment"])
+def test_reject_invalid_endpoint_before_persisting(metadata_cursor, bad_url):
+    with pytest.raises(ValueError, match="地址"):
+        asyncio.run(service.datasource_service.create_datasource({
+            "name": "partner", "db_type": "mysql", "database_name": "sales", "gateway_token": "new",
+            "extra_config": {**EXTRA, "gateway_url": bad_url},
+        }))
+    metadata_cursor.execute.assert_not_called()
+
+
+def test_unreadable_token_never_leaves_backend(monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(httpx, "Client", client)
+    connector = get_connector("mysql", config={**ROW, "password": "invalid-stored-token"})
+    with pytest.raises(PartnerQueryError, match="重新保存 Bearer Token") as exc:
+        connector.execute_pushdown("SELECT 1")
+    assert "invalid-stored-token" not in str(exc.value)
+    client.assert_not_called()
+
+
+def test_public_detail_and_list_hide_credentials(metadata_cursor, monkeypatch):
+    metadata_cursor.fetchone.side_effect = lambda: ROW.copy()
+    detail = asyncio.run(service.datasource_service.get_datasource(42))
+    assert detail["password"] == "***" and detail["extra_config"] == EXTRA
+    monkeypatch.setattr(service.datasource_service, "_ensure_default_datasource", lambda: None)
+    metadata_cursor.fetchall.return_value = [{"id": 42, "extra_config": EXTRA}]
+    rows = asyncio.run(service.datasource_service.list_datasources())
+    query = metadata_cursor.execute.call_args.args[0]
+    assert "*" not in query and "password" not in query.lower()
+    assert rows[0]["extra_config"] == EXTRA
+    raw = asyncio.run(service.datasource_service.get_datasource_raw(42))
+    assert raw["password"] == ROW["password"]
 
 
 def test_federation_refused_before_first_read(gateway, monkeypatch):
@@ -228,15 +302,14 @@ def test_probe_and_explain_use_the_same_gateway(monkeypatch, gateway):
     assert seen[1]["max_rows"] == 200
 
 
-def test_deployment_controls_address_and_response_budget(monkeypatch, gateway):
+def test_datasource_controls_address_and_response_budget(gateway):
     connector = gateway(lambda req: httpx.Response(
         200, headers={"Content-Type": ARROW_STREAM}, content=to_ipc(pa.table({"x": [1]}))))
-    entry = {"base_url": "https://partner.example", "token_env": "TEST_PARTNER_TOKEN", "max_response_bytes": 16}
-    monkeypatch.setattr(config, "MYSQL_PARTNER_GATEWAYS", json.dumps({"us": entry}))
+    connector.config["extra_config"]["max_response_bytes"] = 16
     with pytest.raises(PartnerQueryError) as caught:
         connector.execute_pushdown("SELECT 1")
     assert caught.value.payload["code"] == "RESULT_TOO_LARGE"
-    monkeypatch.setattr(config, "MYSQL_PARTNER_GATEWAYS", json.dumps({"us": {**entry, "base_url": "ftp://other"}}))
+    connector.config["extra_config"]["gateway_url"] = "ftp://other"
     with pytest.raises(PartnerQueryError) as caught:
         connector.execute_pushdown("SELECT 1")
     assert caught.value.payload["code"] == "GATEWAY_CONFIG"

@@ -16,9 +16,9 @@ from backend.common.config import (
     DORIS_HOST, DORIS_PORT, DORIS_USER, DORIS_PASSWORD, DORIS_DATABASE,
 )
 from backend.common.crypto import encrypt_password, decrypt_password, is_encrypted
-from backend.common.db.datasource_db import is_remote_http, require_direct_source
+from backend.common.db.datasource_db import is_remote_http, require_direct_source, source_extra
 from backend.common.db.metadata_db import get_metadata_conn
-from backend.common.partner_query import partner_gateway
+from backend.common.partner_query import gateway_response_limit, gateway_url, validate_gateway_token
 from backend.common.ttl_cache import datasource_cache
 
 logger = logging.getLogger(__name__)
@@ -219,13 +219,13 @@ def _validated_sql_extra(db_type: Any, extra: Any) -> Optional[dict]:
     _normalized_numbers(extra, SQL_EXTRA_NUMBERS, label)
     keys = tuple(SQL_EXTRA_NUMBERS)
     if is_remote_http({"db_type": db_type, "extra_config": extra}):
-        keys += ("connection_mode", "gateway_ref", "remote_datasource")
-        for key in ("gateway_ref", "remote_datasource"):
-            value = extra.get(key)
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"远程 MySQL 数据源缺少 {key}")
-            extra[key] = value.strip()
-        partner_gateway(extra["gateway_ref"])
+        keys += ("connection_mode", "gateway_url", "remote_datasource", "max_response_bytes")
+        gateway_url(extra.get("gateway_url"))
+        gateway_response_limit(extra)
+        source = extra.get("remote_datasource")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("请填写网关中的数据源名")
+        extra["remote_datasource"] = source.strip()
     else:
         extra.pop("connection_mode", None)
     _reject_unknown_extra_keys(extra, keys, label)
@@ -506,7 +506,7 @@ class DatasourceService:
         return ds
 
     async def get_datasource_raw(self, ds_id: int) -> Optional[dict]:
-        """获取单个数据源（包含解密后的密码）。
+        """获取内部连接配置。直连密码在此解密，HTTP Token 交给连接器解密。
 
         Args:
             ds_id: 数据源 ID。
@@ -520,7 +520,7 @@ class DatasourceService:
                 with conn.cursor() as cur:
                     cur.execute("SELECT * FROM adh_datasources WHERE id = %s", (ds_id,))
                     row = cur.fetchone()
-                    if row and row.get("password"):
+                    if row and row.get("password") and not is_remote_http(row):
                         password = row["password"]
                         if is_encrypted(password):
                             try:
@@ -563,6 +563,7 @@ class DatasourceService:
         remote = (extra or {}).get("connection_mode") == "remote_http"
         if remote and not (data.get("database_name") or "").strip():
             raise ValueError("远程 MySQL 数据源需要业务库名")
+        credential = validate_gateway_token(data.get("gateway_token")) if remote else data.get("password", "")
         conn = get_metadata_conn()
         try:
             has_ssl_mode = _supports_column(conn, "ssl_mode")
@@ -589,7 +590,7 @@ class DatasourceService:
                     ("host", "" if remote else data["host"]),
                     ("port", 0 if remote else data.get("port") or (9200 if es_type else 3306)),
                     ("username", "" if remote else data.get("username", "")),
-                    ("password", "" if remote else encrypt_password(data.get("password", ""))),
+                    ("password", encrypt_password(credential)),
                     # ES 没有库名这一层（执行范围由索引别名决定），固定留空
                     ("database_name", "" if es_type else (data.get("database_name") or "")),
                     ("is_default", 1 if data.get("is_default") else 0),
@@ -646,14 +647,29 @@ class DatasourceService:
                 merged = {**current, **{k: v for k, v in data.items()
                                        if v is not None or k == "extra_config"}}
                 remote = is_remote_http(merged)
+                was_remote = is_remote_http(current)
+                password = data.get("password")
                 if remote:
                     if "extra_config" not in current:
                         raise ValueError("请先迁移 adh_datasources.extra_config 列")
                     if not (merged.get("database_name") or "").strip():
                         raise ValueError("远程 MySQL 数据源需要业务库名")
-                    data = {**data, "host": "", "port": 0, "username": "", "password": ""}
-                elif is_remote_http(current) and not (merged.get("host") or "").strip():
-                    raise ValueError("切换到直连模式需要填写主机")
+                    data = {**data, "host": "", "port": 0, "username": ""}
+                    endpoint = gateway_url(source_extra(merged).get("gateway_url"))
+                    password = data.get("gateway_token")
+                    if password is not None and password != "":
+                        password = validate_gateway_token(password)
+                    else:
+                        old_url = source_extra(current).get("gateway_url") if was_remote else None
+                        if not old_url or not current.get("password"):
+                            raise ValueError("请填写 Bearer Token")
+                        previous = gateway_url(old_url)
+                        if (previous.scheme, previous.netloc) != (endpoint.scheme, endpoint.netloc):
+                            raise ValueError("更换网关主机、端口或协议时请重新填写 Bearer Token")
+                elif was_remote:
+                    if not (merged.get("host") or "").strip():
+                        raise ValueError("切换到直连模式需要填写主机")
+                    password = password or ""
 
                 if data.get("name") is not None:
                     new_name = (data["name"] or "").strip()
@@ -679,9 +695,9 @@ class DatasourceService:
                 if data.get("username") is not None:
                     updates.append("username = %s")
                     params.append(data["username"])
-                if remote or data.get("password"):
+                if password or (was_remote and not remote):
                     updates.append("password = %s")
-                    params.append("" if remote else encrypt_password(data["password"]))
+                    params.append(encrypt_password(password) if password else "")
                 if data.get("database_name") is not None:
                     updates.append("database_name = %s")
                     params.append(data["database_name"])

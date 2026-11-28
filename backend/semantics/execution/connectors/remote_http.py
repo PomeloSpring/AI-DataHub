@@ -1,4 +1,4 @@
-"""将最终 MySQL SQL 发送到部署指定的 partner 查询端点。"""
+"""将最终 MySQL SQL 发送到数据源保存的完整 HTTP 端点。"""
 import json
 import logging
 import re
@@ -7,8 +7,9 @@ from uuid import uuid4
 import httpx
 import pyarrow as pa
 
+from backend.common.crypto import decrypt_password
 from backend.common.db.datasource_db import resolve_timeouts, source_extra
-from backend.common.partner_query import PartnerQueryError, partner_gateway
+from backend.common.partner_query import PartnerQueryError, gateway_response_limit, gateway_url, validate_gateway_token
 from backend.semantics.execution.cache import from_ipc
 
 logger = logging.getLogger(__name__)
@@ -66,12 +67,17 @@ class RemoteHttpConnector:
         request_id = uuid4().hex
         extra = source_extra(self.config)
         try:
-            url, token, byte_limit = partner_gateway(extra.get("gateway_ref"))
+            url = gateway_url(extra.get("gateway_url"))
+            byte_limit = gateway_response_limit(extra)
             source = extra.get("remote_datasource")
             if not isinstance(source, str) or not source.strip():
                 raise ValueError("缺少远端源名")
         except ValueError as exc:
             raise PartnerQueryError(503, "GATEWAY_CONFIG", str(exc), request_id) from None
+        try:
+            token = validate_gateway_token(decrypt_password(self.config.get("password") or ""))
+        except ValueError:
+            raise PartnerQueryError(503, "GATEWAY_CONFIG", "请在数据源页面重新保存 Bearer Token", request_id) from None
         connect_sec, read_sec = resolve_timeouts(self.config, timeout_sec=timeout_sec)
         body = {"request_id": request_id, "datasource": source,
                 "sql": sql, "timeout_ms": read_sec * 1000}

@@ -193,7 +193,7 @@ def get_datasource_conn(db_type: str, host: str, port: int,
 def get_datasource_by_id(ds_id: int) -> dict:
     """Look up a datasource configuration by ID.
 
-    Queries the adh_datasources table and decrypts the password if encrypted.
+    Decrypts direct database passwords. HTTP tokens stay encrypted until dispatch.
 
     Args:
         ds_id: The datasource ID to look up.
@@ -206,7 +206,7 @@ def get_datasource_by_id(ds_id: int) -> dict:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM adh_datasources WHERE id = %s", (ds_id,))
             row = cur.fetchone()
-            if row and row.get("password"):
+            if row and row.get("password") and not is_remote_http(row):
                 password = row["password"]
                 if is_encrypted(password):
                     try:
@@ -277,7 +277,7 @@ def get_datasource_by_name(name: str) -> dict:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM adh_datasources WHERE name = %s", (name,))
             row = cur.fetchone()
-            if row and row.get("password"):
+            if row and row.get("password") and not is_remote_http(row):
                 password = row["password"]
                 if is_encrypted(password):
                     try:

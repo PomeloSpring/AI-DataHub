@@ -46,11 +46,35 @@ beforeEach(() => { vi.clearAllMocks(); });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('数据源取数并发闸门录入', () => {
+  it('新建 MySQL 网关数据源时提交完整 URL 和独立的令牌字段', async () => {
+    await renderTab();
+    fireEvent.click(screen.getByRole('button', { name: '添加数据源' }));
+    fireEvent.keyDown(screen.getByLabelText('连接方式'), { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('option', { name: 'HTTP/HTTPS 查询网关' }));
+    const url = 'http://127.0.0.1:8899/partner/custom?region=us';
+    fireEvent.change(screen.getByPlaceholderText('如：生产环境 MySQL'), { target: { value: 'Sales' } });
+    fireEvent.change(screen.getByPlaceholderText('数据库名'), { target: { value: 'sales' } });
+    fireEvent.change(screen.getByLabelText('完整请求地址'), { target: { value: url } });
+    fireEvent.change(screen.getByLabelText('网关中的数据源名'), { target: { value: 'reporting' } });
+    fireEvent.change(screen.getByLabelText('Bearer Token'), { target: { value: 'sample-token' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() => expect(client.post).toHaveBeenCalledTimes(1));
+    const [path, payload] = vi.mocked(client.post).mock.calls[0] as [string, any];
+    expect(path).toBe('/datasources');
+    expect(payload.gateway_token).toBe('sample-token');
+    expect(JSON.parse(payload.extra_config)).toEqual({
+      connection_mode: 'remote_http', gateway_url: url, remote_datasource: 'reporting',
+    });
+    expect(payload).not.toHaveProperty('password');
+  });
   it('远程 MySQL 编辑后保留网关和预算，省去直连凭据', async () => {
-    const extra = { connection_mode: 'remote_http', gateway_ref: 'us', remote_datasource: 'reporting', read_timeout_sec: 45 };
+    const extra = { connection_mode: 'remote_http', gateway_url: 'http://localhost:8899/custom/query',
+      remote_datasource: 'reporting', read_timeout_sec: 45, max_response_bytes: 1048576 };
     await renderTab([row({ extra_config: JSON.stringify(extra) })]);
     await openEdit('prd-cn');
-    expect(screen.getByLabelText('部署网关标识')).toHaveValue('us');
+    expect(screen.getByLabelText('完整请求地址')).toHaveValue(extra.gateway_url);
+    expect(screen.getByLabelText('Bearer Token')).toHaveValue('');
+    expect(screen.getByLabelText('Bearer Token')).toHaveAttribute('type', 'password');
     expect(screen.queryByPlaceholderText('localhost')).toBeNull();
     fireEvent.change(screen.getByLabelText('网关中的数据源名'), { target: { value: 'sales' } });
     vi.mocked(client.put).mockResolvedValue({ data: { success: true } } as any);
@@ -58,7 +82,26 @@ describe('数据源取数并发闸门录入', () => {
     await waitFor(() => expect(client.put).toHaveBeenCalled());
     expect(JSON.parse(putPayload().extra_config)).toEqual({ ...extra, remote_datasource: 'sales' });
     expect(putPayload()).not.toHaveProperty('password');
+    expect(putPayload()).not.toHaveProperty('gateway_token');
     expect(putPayload()).not.toHaveProperty('host');
+  });
+  it('旧网关记录可原地补全地址和令牌', async () => {
+    const extra = { connection_mode: 'remote_http', gateway_ref: 'us', remote_datasource: 'reporting' };
+    await renderTab([row({ extra_config: extra })]);
+    await openEdit('prd-cn');
+    expect(screen.getByLabelText('完整请求地址')).toHaveValue('');
+    const url = 'https://gateway.example.com/custom/path/?region=us';
+    fireEvent.change(screen.getByLabelText('完整请求地址'), { target: { value: url } });
+    fireEvent.click(screen.getByRole('button', { name: '更新' }));
+    expect(client.put).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText('Bearer Token'), { target: { value: 'new-secret' } });
+    fireEvent.click(screen.getByRole('button', { name: '更新' }));
+    await waitFor(() => expect(client.put).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(client.put).mock.calls[0][0]).toBe('/datasources/1');
+    expect(putPayload().gateway_token).toBe('new-secret');
+    expect(JSON.parse(putPayload().extra_config)).toEqual({
+      connection_mode: 'remote_http', gateway_url: url, remote_datasource: 'reporting',
+    });
   });
   it('SQL 型：两个旋钮都在，且已配的值回填', async () => {
     await renderTab([row({
