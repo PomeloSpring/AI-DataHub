@@ -10,6 +10,7 @@ from typing import Optional
 from backend.common.db import DBConnection
 from backend.modules.catalog.services import metric_formula as _metric_formula
 from backend.modules.catalog.services import physical_ref as _physical_ref
+from backend.semantics.dialect import function_call_name as _function_call_name
 
 from backend.modules.catalog.services.ontology_service import object_identity_key  # noqa: F401
 
@@ -1265,11 +1266,110 @@ def create_dimension(data: dict, *, connection=None) -> dict:
     return {"id": row_id, "success": True}
 
 
+# ── 维度表达式（JSON 对象维度扩展）──────────────────────────────────────
+# target_column 允许登记白名单函数表达式（如 `json_extract_scalar(osInfo,'$.cpu')`）：
+# JSON 对象列的可分析维度由表达式提炼——站点平铺索引已更新但历史数据没索引，
+# 计算只能先走 JSON 函数（2026-11-28 拍板）。表达式不是列名，落库前必须在写入门禁
+# 挡下注入与治理绕过（宁拒勿错，不给 no-silent-degradation 留口子）：
+#   函数白名单 → 字符集白名单 → 结构（恰好一个调用、括号/字面量闭合）
+#   → 基列实存（列元数据缺失沿用既有 unverified 口径放行）→ 基列非敏感（fail-closed）。
+_DIM_EXPR_FUNCS = frozenset({"json_extract_scalar", "json_extract"})
+# 允许字符：函数名/列名/JSON 路径字面量/括号方括号/空白；`;`、`--`、`/*`、反引号、
+# 运算符一律不在集合内 → 整串拒（多语句/注释/拼接注入在字符层就出不去）。
+_DIM_EXPR_CHARS_RE = re.compile(r"[A-Za-z0-9_$.\"'(),\[\]\s]*\Z")
+# 首个实参（基列）：`func(<base>, ...)`，基列可带引号/点（SLS 嵌套列名本体）。
+_DIM_EXPR_BASE_RE = re.compile(r"^\s*[A-Za-z_]\w*\s*\(\s*([A-Za-z_][\w.$]*)")
+
+
+def _dim_expression_structure_error(expr: str) -> str:
+    """表达式结构校验：返回错误原因，空串=通过。
+
+    要求整串**恰好是一个函数调用**：首 `(` 与末 `)` 配对、深度不为负、字符串字面量
+    闭合、闭合后不得再有内容（挡 `json_extract_scalar(a,'x') OR 1=1` 这类尾部拼接）。
+    """
+    s = str(expr or "").strip()
+    depth = 0
+    quote = ""
+    for i, ch in enumerate(s):
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return "括号不配对"
+            if depth == 0 and i != len(s) - 1:
+                return "只允许单个函数调用（调用结束后不得有其它内容）"
+    if quote:
+        return "字符串字面量未闭合"
+    if depth != 0:
+        return "括号不配对"
+    return ""
+
+
+def _reject_sensitive_expression_base(base: str, table: str, ds: int) -> None:
+    """表达式基列命中敏感策略（block/mask）→ 拒绝登记（fail-closed）。
+
+    列级脱敏按**物理列名**匹配生效；表达式维度的输出是派生值，按列名的敏感裁决
+    匹配不到它 —— 登记了等于“可查询却不脱敏”的治理缺口，必须在写入时就拒。
+    策略读不到同样拒（不知道哪些列被封就不开口，与 enforcer 同口径）。
+    字典不按 workspace 分域，任一 workspace 的敏感规则都参与裁决（从严）。
+    """
+    from backend.common.db import execute_query
+    try:
+        rows = execute_query(
+            "SELECT column_name FROM adh_sensitive_fields "
+            "WHERE datasource_id IN (%s, 0) AND table_name IN (%s, '')",
+            (ds, table))
+    except Exception as e:  # noqa: BLE001 — 策略不可用时 fail-closed：宁拒勿开口
+        raise ValueError(
+            f"敏感字段策略暂不可用，无法核验表达式基列「{base}」，已拒绝写入（{e}）") from e
+    hit = next((str(r.get("column_name") or "") for r in rows or []
+                if str(r.get("column_name") or "").lower() == base.lower()), "")
+    if hit:
+        raise ValueError(
+            f"维度表达式的基列「{base}」已登记为敏感字段，已拒绝写入："
+            "表达式输出会绕过按物理列名的脱敏裁决；"
+            "请改用非敏感列，或先到「敏感数据」页调整该列策略")
+
+
+def _validate_dim_expression(col: str, table: str, ds: int, known: set) -> None:
+    """白名单表达式落库前校验；违规抛 ValueError（fail-loud，文案含原因）。"""
+    func = _function_call_name(col)
+    if func not in _DIM_EXPR_FUNCS:
+        raise ValueError(
+            f"维度表达式使用了白名单之外的函数「{func or col}」，已拒绝写入。"
+            f"当前仅支持: {', '.join(sorted(_DIM_EXPR_FUNCS))}")
+    if not _DIM_EXPR_CHARS_RE.match(str(col).strip()):
+        raise ValueError(
+            "维度表达式含非法字符（只允许字母/数字/下划线/点/引号/括号/方括号/空白），"
+            "已拒绝写入（防多语句与注入）")
+    err = _dim_expression_structure_error(col)
+    if err:
+        raise ValueError(f"维度表达式结构不合法（{err}），已拒绝写入")
+    m = _DIM_EXPR_BASE_RE.match(str(col))
+    base = (m.group(1) if m else "").strip("'\"")
+    if not base:
+        raise ValueError("维度表达式缺少基列参数，已拒绝写入")
+    if known and base.lower() not in {str(c).lower() for c in known}:
+        raise ValueError(
+            f"维度表达式的基列「{base}」在表「{table}」的实存列中不存在，已拒绝写入"
+            "（请核对列名，或先在「表 & 字段」同步该数据源这张表的列元数据）")
+    _reject_sensitive_expression_base(base, table, ds)
+
+
 def _normalize_dim_physical_binding(row: dict, payload: dict) -> None:
     """维度物理锚点（target_table/target_column）写入前的实存裁决与归一。
 
     放开白名单不等于放弃治理：错列一旦落库，planner 按 target_table 能加载到该维度、
     却生成引用不存在列的 SQL（错数比无答案危害大）。因此：
+    - **函数调用表达式**（`json_extract_scalar(...)` 等 JSON 提取）→ 走 `_validate_dim_expression`
+      白名单校验后原样落库（它不是列名，不走列身份裁决）；
     - `bad`（该表实存列里没有此列）→ `ValueError` 显式拒绝并给可诊断原因（宁阻断勿落错映射）；
     - `unverified`（目标源列元数据未同步，如跳站部署源）→ 放行并保留完整写法（不丢路径段）；
     - `ok` → 按裁决归一（「表.列」写法剥前缀、嵌套列名保留完整名）。
@@ -1295,6 +1395,12 @@ def _normalize_dim_physical_binding(row: dict, payload: dict) -> None:
             "请同时填写物理表，或先给该维度指定归属对象（由部署绑定层提供表）")
     ds = int(bds or row.get("datasource_id") or 0)
     known = _physical_ref.columns_of_table(ds, table)
+    if _function_call_name(col):
+        # 表达式维度（JSON 提取）：白名单校验通过后原样落库，不走列身份裁决
+        _validate_dim_expression(col, table, ds, known)
+        payload["target_table"] = table
+        payload["target_column"] = col
+        return
     ok_table, ok_col, verdict = _physical_ref.resolve_column_ref(col, table, known)
     if verdict == "bad":
         raise ValueError(

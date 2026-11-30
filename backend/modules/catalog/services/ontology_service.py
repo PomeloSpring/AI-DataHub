@@ -23,6 +23,7 @@ import yaml
 from backend.common.db.metadata_db import get_metadata_conn
 from backend.modules.catalog.services import metric_formula as _metric_formula
 from backend.modules.catalog.services import physical_ref as _physical_ref
+from backend.semantics.dialect import function_call_name as _function_call_name
 
 logger = logging.getLogger(__name__)
 
@@ -1684,7 +1685,12 @@ def to_palantir(doc_hydrated: dict) -> dict:
         props: list = []
         for p in o.get("properties") or []:
             col = str(p.get("column") or "")
-            pname = col.rsplit(".", 1)[-1] if col else str(p.get("name") or "")
+            # 属性列同样可能是 JSON 提取表达式（维度/属性同门禁放行）：rsplit 会把
+            # 表达式切成 `cpu')` 碎片 → 表达式用业务名，带点平铺列仍取末段
+            if _function_call_name(col):
+                pname = str(p.get("name") or "")
+            else:
+                pname = col.rsplit(".", 1)[-1] if col else str(p.get("name") or "")
             entry = {
                 "name": pname or str(p.get("name") or ""),
                 "type": str(p.get("type") or "string"),
@@ -1697,7 +1703,12 @@ def to_palantir(doc_hydrated: dict) -> dict:
             props.append(entry)
         for d in o.get("dimensions") or []:
             tc = str(d.get("target_column") or "")
-            dname = tc.rsplit(".", 1)[-1] if tc else str(d.get("name") or "")
+            # 维度可登记 JSON 提取表达式（如 json_extract_scalar(osInfo,'$.cpu')）：
+            # rsplit(".") 会把表达式切成 `cpu')` 碎片 → 表达式用业务名，带点平铺列仍取末段
+            if _function_call_name(tc):
+                dname = str(d.get("display_name") or d.get("name") or "")
+            else:
+                dname = tc.rsplit(".", 1)[-1] if tc else str(d.get("name") or "")
             entry = {
                 "name": dname,
                 "type": "string",

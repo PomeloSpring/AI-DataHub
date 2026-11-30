@@ -23,8 +23,10 @@
   以及应用中心入口 `target='apps'`（19,510 事件·4,135 人，page='/sideBar'、action='check'）；
   app 名事件一律 `action='click'`（在病例/订单详情页点击打开对应 app）；
 - 全站去重人数 5,992（同期应用中心 4,135 → 整体触达约 69%）；
-- `osInfo` 是 JSON 串，且 prd-sls-en 额外把 osInfo.cpu/gpu/os/ram/diskInfo 平铺成独立列
-  （站点不同构）→ 按本体建模规范 §2「同构假设才进 deploy_sites」，osInfo 不入契约；
+- `osInfo` 是 JSON 串，五站平铺列 osInfo.cpu/gpu/os/ram 的列元数据已同步
+  （2026-11-28 拍板：**已入契约**）→ 契约 properties 绑平铺列；历史数据没有平铺索引，
+  统计计算走 JSON 表达式维度（json_extract_scalar 提取）——覆盖缺口显式写进
+  description（no-silent-degradation），平铺列只作契约登记，待历史索引补齐再迁；
 - `region` 与本站 deploy_site 同值、`ip`/`timestamp`/`row_index`/`oss_object_key` 无分析价值
   或属基础设施字段 → 同样不登记（登记了反而诱导 AI 拿 region 过滤跨站数据）。
 
@@ -65,7 +67,7 @@ OBJECT_DISPLAY = "应用使用事件"
 OBJECT_ALIASES = ["应用使用事件", "app 使用事件", "桌面应用使用事件", "应用埋点事件",
                   "客户端遥测事件", "应用使用埋点", OBJECT_KEY]
 # 不把物理表名写进别名：上云文档会原样渲染别名清单，表名属于物理细节（护栏 §7）。
-# 同构多站（实测五站列形状一致，prd-sls-en 仅多出不入契约的 osInfo.* 平铺列）
+# 同构多站（实测五站列形状一致；osInfo.* 平铺列元数据已五站同步并入契约）
 SITE_DS = [("cn", "prd-sls-cn"), ("int", "prd-sls-en"), ("jp", "prd-sls-jp"),
            ("uk", "prd-sls-uk"), ("eu", "prd-sls-eu")]
 
@@ -125,6 +127,21 @@ PROPERTIES: list[dict] = [
      "description": "登录用户账号码（人数口径的唯一去重键）", "enum": []},
     {"column": "pcId", "name": "设备标识", "type": "string", "is_key": False,
      "description": "客户端机器标识（设备数口径的去重键）", "enum": []},
+    # 终端环境四属性（2026-11-28 拍板入契约）：绑平铺列（新采集数据有索引可直接查）。
+    # description 显式声明覆盖缺口：平铺列仅覆盖新采集数据，历史统计走 JSON 表达式维度
+    # （文案不得出现物理列名——上云文档随 description 下发，护栏 §7/测试 banned）。
+    {"column": "osInfo.cpu", "name": "终端CPU", "type": "string", "is_key": False,
+     "description": ("终端 CPU 型号（平铺列，仅覆盖新采集数据）；"
+                     "历史数据统计请用「终端CPU」维度，按终端环境信息 JSON 提取计算"), "enum": []},
+    {"column": "osInfo.gpu", "name": "终端显卡", "type": "string", "is_key": False,
+     "description": ("终端显卡型号（平铺列，仅覆盖新采集数据）；"
+                     "历史数据统计请用「终端显卡」维度，按终端环境信息 JSON 提取计算"), "enum": []},
+    {"column": "osInfo.ram", "name": "终端内存", "type": "string", "is_key": False,
+     "description": ("终端内存容量（平铺列，仅覆盖新采集数据）；"
+                     "历史数据统计请用「终端内存」维度，按终端环境信息 JSON 提取计算"), "enum": []},
+    {"column": "osInfo.os", "name": "终端操作系统", "type": "string", "is_key": False,
+     "description": ("终端操作系统（平铺列，仅覆盖新采集数据）；"
+                     "历史数据统计请用「终端操作系统」维度，按终端环境信息 JSON 提取计算"), "enum": []},
     {"column": "__time__", "name": "使用日期", "type": "date", "is_key": False,
      "description": "事件日期（引擎内置事件时间，天粒度）", "enum": []},
     {"column": "__time__", "name": "使用小时", "type": "datetime", "is_key": False,
@@ -157,6 +174,34 @@ DIMENSIONS: list[dict] = [
     {"name": "设备标识", "name_en": "pcId", "target_column": "pcId", "category": "属性",
      "aliases": ["电脑标识", "机器标识"], "value_labels": None,
      "description": "客户端机器标识（设备数去重键）"},
+    # 终端环境四维度（2026-11-28 拍板）：target_column 直存 JSON 提取表达式（写入门禁
+    # 白名单放行 + planner `_col` 透传，见 tests/test_dimension_expression.py）。
+    # 历史数据没有平铺索引，只能按 JSON 函数计算；覆盖缺口显式声明，不静默降级。
+    # gpu 是数组必须取首元素；文案不得出现物理列名（上云文档 banned 门禁）。
+    {"name": "终端CPU", "name_en": "app_cpu",
+     "target_column": "json_extract_scalar(osInfo,'$.cpu')", "category": "属性",
+     "aliases": [], "value_labels": None,
+     "description": ("终端 CPU 型号（由终端环境信息 JSON 上报提取）。"
+                     "历史数据未采集该信息，统计仅覆盖已采集窗口；"
+                     "JSON 提取口径覆盖面 ≥ 平铺列")},
+    {"name": "终端显卡", "name_en": "app_gpu",
+     "target_column": "json_extract_scalar(osInfo,'$.gpu[0]')", "category": "属性",
+     "aliases": [], "value_labels": None,
+     "description": ("终端显卡型号（由终端环境信息 JSON 上报提取，取显卡数组首项）。"
+                     "历史数据未采集该信息，统计仅覆盖已采集窗口；"
+                     "JSON 提取口径覆盖面 ≥ 平铺列")},
+    {"name": "终端内存", "name_en": "app_ram",
+     "target_column": "json_extract_scalar(osInfo,'$.ram')", "category": "属性",
+     "aliases": [], "value_labels": None,
+     "description": ("终端内存容量（由终端环境信息 JSON 上报提取，约 MB）。"
+                     "历史数据未采集该信息，统计仅覆盖已采集窗口；"
+                     "JSON 提取口径覆盖面 ≥ 平铺列")},
+    {"name": "终端操作系统", "name_en": "app_os",
+     "target_column": "json_extract_scalar(osInfo,'$.os')", "category": "属性",
+     "aliases": [], "value_labels": None,
+     "description": ("终端操作系统（由终端环境信息 JSON 上报提取）。"
+                     "历史数据未采集该信息，统计仅覆盖已采集窗口；"
+                     "JSON 提取口径覆盖面 ≥ 平铺列")},
     {"name": "使用日期", "name_en": "app_use_date", "target_column": "__time__", "category": "时间",
      "aliases": [], "value_labels": None, "description": "事件日期（天粒度，引擎内置事件时间）"},
     {"name": "使用小时", "name_en": "app_use_hour", "target_column": "__time__", "category": "时间",
@@ -271,25 +316,29 @@ def preflight(ds_ids: dict[str, int]) -> list[str]:
 
     # 名字/别名冲突（字典全局唯一口径：解析按 name/name_en/aliases 命中，重名即串味）。
     # 本对象已登记的行不算冲突（它们正是本脚本要收敛的对象行，否则重跑会被自己的产物拦下）。
-    def _occupied(table: str) -> tuple[set, dict]:
-        names, alias_owner = set(), {}
+    # 同理，本对象存量行**已持有**的别名不作拦截：后来者（设备侧等其他对象）可能已
+    # 把同名业务词登记成自己的维度名，存量别名在库里早已生效，重跑收敛不加剧串味，
+    # 拦下只会让脚本永远跑不了；**新增**别名/名字照旧全量查重（不放宽新建门禁）。
+    def _occupied(table: str) -> tuple[set, dict, set]:
+        names, alias_owner, mine_held = set(), {}, set()
         rows = execute_query(
             f"SELECT name, name_en, aliases, COALESCE(bound_object_key,'') AS bok "
             f"FROM {table} WHERE is_active = 1") or []
         for r in rows:
+            raw = r["aliases"]
+            aliases = json.loads(raw) if isinstance(raw, (str, bytes)) and raw else (raw or [])
             if str(r.get("bok") or "") == OBJECT_KEY:
+                mine_held.update(str(a).strip() for a in aliases if isinstance(aliases, list))
                 continue
             names.add(str(r["name"]).strip())
             if r.get("name_en"):
                 names.add(str(r["name_en"]).strip())
-            raw = r["aliases"]
-            aliases = json.loads(raw) if isinstance(raw, (str, bytes)) and raw else (raw or [])
             for a in aliases if isinstance(aliases, list) else []:
                 alias_owner.setdefault(str(a).strip(), r["name"])
-        return names, alias_owner
+        return names, alias_owner, mine_held
 
     for table, specs, kind in (("adh_metrics", METRICS, "指标"), ("adh_dimensions", DIMENSIONS, "维度")):
-        names, alias_owner = _occupied(table)
+        names, alias_owner, mine_held = _occupied(table)
         for s in specs:
             if s["name"] in names:
                 problems.append(f"{kind}名已存在: {s['name']}")
@@ -297,6 +346,8 @@ def preflight(ds_ids: dict[str, int]) -> list[str]:
                 # create_* 查重按 (name OR name_en) 全局判，英文句柄与别处的业务名/句柄撞了同样落不进去
                 problems.append(f"{kind}英文句柄已被占用: {s['name_en']}（{s['name']}）")
             for a in (s.get("aliases") or []):
+                if a in mine_held:
+                    continue  # 本对象存量行已持有的别名（存量生效，重跑不加剧）
                 if a in names:
                     problems.append(f"{kind}别名与既有指标/维度名冲突: {a}（{s['name']}）")
                 elif a in alias_owner:

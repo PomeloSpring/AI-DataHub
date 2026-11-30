@@ -34,7 +34,10 @@ DS_NAMES = ["prd-sls-cn", "prd-sls-en", "prd-sls-jp", "prd-sls-uk", "prd-sls-eu"
 METRIC_NAMES = ["应用使用事件数", "应用活跃用户数", "应用活跃设备数",
                 "应用中心活跃用户数", "人均使用事件数"]
 DIM_NAMES = ["事件形态", "宿主应用", "宿主应用版本", "操作目标", "界面路径",
-             "应用用户账号", "设备标识", "使用日期", "使用小时"]
+             "应用用户账号", "设备标识", "使用日期", "使用小时",
+             # 终端环境四维度（2026-11-28 拍板）：target_column 直存 JSON 提取表达式，
+             # 历史数据无平铺索引只能按 JSON 函数计算（见 tests/test_dimension_expression.py）
+             "终端CPU", "终端显卡", "终端内存", "终端操作系统"]
 
 
 def _model_row():
@@ -59,8 +62,13 @@ def test_model_is_active_business_with_contract_binding():
     # 属性必须有业务中文名且列名实存（本体建模规范 §2：照搬表名/列名即泄露物理结构）
     props = {p["name"]: p["column"] for p in obj.get("properties") or []}
     assert {"事件形态", "宿主应用", "操作目标", "应用用户账号", "设备标识"} <= set(props)
+    # 终端环境四属性绑平铺列（2026-11-28 拍板入契约；平铺列仅覆盖新采集数据，
+    # 历史统计走 JSON 表达式维度——覆盖缺口写在 description 里）
+    assert {"终端CPU": "osInfo.cpu", "终端显卡": "osInfo.gpu",
+            "终端内存": "osInfo.ram", "终端操作系统": "osInfo.os"}.items() <= props.items()
     assert set(props.values()) <= {"action", "appCode", "appVersion", "target", "page",
-                                   "userCode", "pcId", "__time__"}, props
+                                   "userCode", "pcId", "__time__",
+                                   "osInfo.cpu", "osInfo.gpu", "osInfo.os", "osInfo.ram"}, props
 
     binds = execute_query(
         "SELECT datasource_name, physical_table, column_map FROM adh_ontology_bindings "
@@ -94,6 +102,13 @@ def test_dict_rows_are_compilable_on_the_physical_table():
     assert len(dims) == len(DIM_NAMES), f"维度缺行: {sorted(set(DIM_NAMES) - {r['name'] for r in dims})}"
     for d in dims:
         assert str(d["target_table"]) == TABLE, f"{d['name']} target_table 为空 → 语义层不可编译"
+    # 终端四维度必须存 JSON 提取表达式（历史数据无平铺索引；gpu 是数组取首项）——
+    # 表达式即 col：planner `_col` 原样透传，写入门禁白名单放行（不被当列名拒登/包引号）
+    by_dim = {d["name"]: str(d["target_column"]) for d in dims}
+    assert by_dim["终端CPU"] == "json_extract_scalar(osInfo,'$.cpu')"
+    assert by_dim["终端显卡"] == "json_extract_scalar(osInfo,'$.gpu[0]')"
+    assert by_dim["终端内存"] == "json_extract_scalar(osInfo,'$.ram')"
+    assert by_dim["终端操作系统"] == "json_extract_scalar(osInfo,'$.os')"
     labels = json.loads((execute_query(
         "SELECT value_labels FROM adh_dimensions WHERE name = '操作目标'", fetchone=True
     ) or {}).get("value_labels") or "{}")
@@ -188,8 +203,24 @@ def test_cloud_doc_leaks_no_physical_identifiers():
     ambiguous = {"date", "ip", "page", "target", "tags", "region", "timestamp",
                  "properties", "parameters"}
     banned = (cols - ambiguous) | {TABLE, "osInfo", "__time__"}
+    # 「又称」段有意上云字典英文句柄 name_en（检索断链修复：用户拿英文句柄检索口径），
+    # 而历史建模的句柄恰与物理列同形（action/appCode…）→ 只豁免「又称」段内与 name_en
+    # 同形的命中；口径描述、别名、正文里出现列名照旧全拦（banned 集合本身不变，
+    # 豁免面不外溢到段外）。
+    aka_handles = {str(r["name_en"]) for r in execute_query(
+        "SELECT name_en FROM adh_dimensions WHERE bound_object_key = %s AND name_en <> '' "
+        "UNION SELECT name_en FROM adh_metrics WHERE bound_object_key = %s AND name_en <> ''",
+        (OBJECT_KEY, OBJECT_KEY)) or [] if r.get("name_en")}
+
+    def _drop_aka_handles(m):
+        seg = m.group(0)
+        for h in aka_handles:
+            seg = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(h) + r"(?![A-Za-z0-9_])", "·", seg)
+        return seg
+
+    scanned = re.sub(r"（又称: [^）]*）", _drop_aka_handles, text)
     hits = [t for t in banned
-            if re.search(r"(?<![A-Za-z0-9_])" + re.escape(t) + r"(?![A-Za-z0-9_])", text, re.I)]
+            if re.search(r"(?<![A-Za-z0-9_])" + re.escape(t) + r"(?![A-Za-z0-9_])", scanned, re.I)]
     assert not hits, f"上云文档出现物理标识 {hits}：请改用业务名描述口径"
 
 

@@ -1516,8 +1516,17 @@ class _ColumnResolver:
         带点物理列(SLS LogStore 嵌套字段)必须整体加引号: 裸写 `view.url` 被引擎
         当「行变量.字段」访问, 直接 Column cannot be resolved(探针 A/B、Q8/Q9)。
         已带引号的登记值原样透传, 不二次转义。
+
+        **函数调用表达式先于点号分支判定**(维度表达式, 如
+        `json_extract_scalar(osInfo,'$.cpu')`): 它含点但不是列名, 走点号分支会被
+        quote_alias 整体包反引号打成非法标识符(历史缺陷根因)。表达式经 quote_ident
+        原样透传(含 `()` 等表达式字符不包引号), 也不加表别名前缀——表达式不是单个
+        列引用, 前缀只能落在函数内部的基列上(单表维度无歧义; JOIN 侧若同名列歧义
+        由引擎显式报错, 不静默选边)。写入侧同口径见 dialect.function_call_name。
         """
         s = str(col or "").strip()
+        if sem_dialect.function_call_name(s):
+            return _quote_ident(s, self.dialect)
         if ("." in s and self.engine in _DOTTED_COLUMN_ENGINES
                 and not (s.startswith('"') and s.endswith('"'))):
             q = sem_dialect.quote_alias(s, self.dialect)
