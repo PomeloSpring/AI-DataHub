@@ -45,13 +45,25 @@ cleanup_frontend_nginx() {
     return 0
 }
 
+# frontend static/docker 形态（FRONTEND_STATIC_SERVER=docker）的收尾：
+# 容器用 --restart 启的，只 kill 主进程会被 docker 重新拉起；按名字 rm -f 一步到位。
+# 容器名与镜像由 frontend_port.sh 解析，与本文件不另写一份名字。
+cleanup_frontend_docker() {
+    command -v docker >/dev/null 2>&1 || return 0
+    if docker container inspect "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1; then
+        docker rm -f "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1
+    fi
+    return 0
+}
+
 stop_service() {
     local name="$1"
     local pid_file="$PID_DIR/${name}.pid"
     local pid=""
 
-    # frontend 若非 dev 形态，master 得按配置锚定（端口上拿到的是 worker）
+    # frontend 非 dev 形态时，master 得按配置/容器名锚定（端口上拿到的是 worker）
     [ "$name" = "frontend" ] && cleanup_frontend_nginx
+    [ "$name" = "frontend" ] && cleanup_frontend_docker
 
     # 尝试从 PID 文件获取
     if [ -f "$pid_file" ]; then

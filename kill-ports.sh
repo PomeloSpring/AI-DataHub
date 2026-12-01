@@ -121,8 +121,19 @@ else
     NGINX_MASTER=""
 fi
 
+# 项目自管的 static/docker 容器（FRONTEND_STATIC_SERVER=docker）：
+# 容器带 --restart 策略，杀容器主进程会被 docker 重新拉起，必须按名字 rm -f 收口。
+# 容器名由 frontend_port.sh 解析（与 start-all.sh 同源），不在这里另写一个名字。
+DOCKER_CONTAINER=""
+if command -v docker >/dev/null 2>&1 \
+    && docker container inspect "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1; then
+    DOCKER_CONTAINER="$FRONTEND_DOCKER_CONTAINER"
+    FOUND=1
+    echo "  :-- (frontend-docker)  container=${DOCKER_CONTAINER}  image=$(docker inspect -f '{{.Config.Image}}' "$DOCKER_CONTAINER" 2>/dev/null)"
+fi
+
 if [ $FOUND -eq 0 ]; then
-    log_info "目标端口与 celery 组均空闲, 无需处理"
+    log_info "目标端口、celery 组与前端容器均空闲, 无需处理"
     exit 0
 fi
 [ $STATUS_ONLY -eq 1 ] && exit 0
@@ -135,6 +146,11 @@ fi
 
 # ── 终止: 先 TERM 优雅退出, 超时再 KILL ──
 SELF_PID=$$
+# docker 容器先整体收口: 容器内 nginx 有自己的 master/worker，按端口杀 worker 只会被拉起
+if [ -n "$DOCKER_CONTAINER" ]; then
+    docker rm -f "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1 \
+        && log_info "frontend 容器已删除 (${FRONTEND_DOCKER_CONTAINER})"
+fi
 for port in "${!PORT_PIDS[@]}"; do
     name="${PORT_SERVICE[$port]:-custom}"
     for pid in ${PORT_PIDS[$port]}; do
@@ -196,4 +212,6 @@ if [ -n "$NGINX_MASTER" ]; then
     fi
 fi
 rm -f "$FRONTEND_NGINX_PID"
+# 容器收口后清 pid 登记（否则下次启会读到已死的 pid）
+[ -n "$DOCKER_CONTAINER" ] && rm -f "$PID_DIR/frontend.pid"
 log_info "完成"

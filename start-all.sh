@@ -12,7 +12,7 @@
 #   FRONTEND_MODE=dev           本地开发：vite dev server，缺省只绑 127.0.0.1
 #   FRONTEND_MODE=static        服务器部署唯一形态：npm run build → dist 由静态服务器托管
 #   FRONTEND_HOST               绑定地址（dev 缺省 127.0.0.1 / static 缺省 0.0.0.0）
-#   FRONTEND_STATIC_SERVER      nginx（缺省，配置生成在 runtime/nginx/）| preview（仅临时验证）
+#   FRONTEND_STATIC_SERVER      nginx（缺省，配置生成在 runtime/nginx/）| docker（本地镜像托管，无需装 nginx）| preview（仅临时验证）
 # 服务器上切勿用 dev 形态对外：dev server 有服务端执行面（GHSA-p4f5-76q4-ffq7）。
 # ═══════════════════════════════════════════════════════════════
 
@@ -68,6 +68,9 @@ FRONTEND_DIST="$FRONTEND_DIR/dist"
 # static 模式生成的 nginx 配置/临时目录（非 root 可跑，不碰系统 /etc/nginx）
 FRONTEND_NGINX_DIR="$PROJECT_ROOT/runtime/nginx"
 FRONTEND_NGINX_CONF="$FRONTEND_NGINX_DIR/frontend.conf"
+# docker 形态的配置副本：从 frontend/nginx.conf 派生（参数化 listen 与上游），
+# 容器名/镜像由 frontend_port.sh 解析（与 stop/kill 同源）
+FRONTEND_DOCKER_CONF="$FRONTEND_NGINX_DIR/frontend.container.conf"
 # shellcheck source=backend/scripts/frontend_port.sh
 source "$PROJECT_ROOT/backend/scripts/frontend_port.sh"
 
@@ -586,6 +589,113 @@ start_frontend_preview() {
     return 0
 }
 
+# docker 托管用的配置：不另写一份 server 块（三份必然漂移），从 frontend/nginx.conf
+# 派生——它是容器路径、SPA 回退、缓存与上传上限的唯一真源（compose 也用这一份）。
+# 只替换两处参数化值: listen 与 /api 上游。
+write_frontend_docker_conf() {
+    local backend_port="$1"
+    local src="$FRONTEND_DIR/nginx.conf"
+
+    if [ ! -f "$src" ]; then
+        log_error "缺少配置真源 $src，无法启动 docker 静态服务器"
+        return 1
+    fi
+    mkdir -p "$FRONTEND_NGINX_DIR" || return 1
+    sed -e "s|^[[:space:]]*listen 80;|    listen ${FRONTEND_HOST}:${FRONTEND_PORT};|" \
+        -e "s|http://backend:8000|http://127.0.0.1:${backend_port}|" \
+        "$src" > "$FRONTEND_DOCKER_CONF" || return 1
+
+    # 替换没命中就是口径漂移（有人改了源文件写法），必须显式失败：
+    # 否则会拿一份监听 80、上游写 backend 的配置起容器，表现为 502/打不开且难归因
+    if ! grep -q "listen ${FRONTEND_HOST}:${FRONTEND_PORT};" "$FRONTEND_DOCKER_CONF"; then
+        log_error "派生容器配置失败: listen 未按 FRONTEND_PORT=${FRONTEND_PORT} 替换（检查 $src）"
+        return 1
+    fi
+    if ! grep -q "http://127.0.0.1:${backend_port}" "$FRONTEND_DOCKER_CONF"; then
+        log_error "派生容器配置失败: 上游未替换为 127.0.0.1:${backend_port}（检查 $src 的 proxy_pass）"
+        return 1
+    fi
+    return 0
+}
+
+# static + docker: 用本地已有镜像托管同一份 dist（宿主机不装 nginx）。
+# 起完必探活: 容器 running 不等于服务可用（配置错/上游错会 502），失败即删容器不留半态。
+start_frontend_docker() {
+    local pid_file="$1"
+    local log_file="$2"
+    local backend_port
+    backend_port=$(all_service_ports | head -1)
+
+    # --network host 是本方案的前提：容器内 127.0.0.1 即宿主机，/api 才能到后端
+    if [ "$(uname -s)" != "Linux" ]; then
+        log_error "FRONTEND_STATIC_SERVER=docker 依赖 --network host（容器内 127.0.0.1 指向宿主机后端），仅支持 Linux"
+        log_error "  开发机请改用 FRONTEND_STATIC_SERVER=preview"
+        return 1
+    fi
+    if ! command -v docker >/dev/null 2>&1; then
+        log_error "FRONTEND_STATIC_SERVER=docker，但本机没有 docker 命令"
+        log_error "  装 docker；或改用 FRONTEND_STATIC_SERVER=nginx（需宿主机 nginx）"
+        return 1
+    fi
+    if ! docker image inspect "$FRONTEND_DOCKER_IMAGE" >/dev/null 2>&1; then
+        log_error "本地没有镜像 $FRONTEND_DOCKER_IMAGE（不自动 pull: 离线机器上会表现成启动超时）"
+        log_error "  先 docker pull $FRONTEND_DOCKER_IMAGE，或在 .env 设 FRONTEND_DOCKER_IMAGE=<已有镜像>"
+        return 1
+    fi
+    write_frontend_docker_conf "$backend_port" || return 1
+
+    # 同名残留容器（上次未正常收尾/手工 docker run 过）: 先清掉，避免名字冲突
+    if docker container inspect "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1; then
+        log_warn "清理同名容器 $FRONTEND_DOCKER_CONTAINER"
+        docker rm -f "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1
+    fi
+
+    log_info "启动 frontend 容器 ($FRONTEND_DOCKER_IMAGE, ${FRONTEND_HOST}:${FRONTEND_PORT}, static/docker)"
+    # --name 供 stop/kill 按名收口；:z 给 CentOS/RHEL 的 SELinux 挂载打标签
+    # 只挂产物与配置: 容器不构建，发版只需重跑 npm run build（不必重建容器/镜像）
+    {
+        echo "=== $(date '+%F %T') docker run $FRONTEND_DOCKER_CONTAINER ($FRONTEND_DOCKER_IMAGE) ==="
+        docker run -d \
+            --name "$FRONTEND_DOCKER_CONTAINER" \
+            --network host \
+            --restart unless-stopped \
+            -v "$FRONTEND_DIST:/usr/share/nginx/html:ro,z" \
+            -v "$FRONTEND_DOCKER_CONF:/etc/nginx/conf.d/default.conf:ro,z" \
+            "$FRONTEND_DOCKER_IMAGE" 2>&1
+    } | tee -a "$log_file"
+
+    local wait_max="${FRONTEND_START_TIMEOUT:-30}"
+    [[ "$wait_max" =~ ^[0-9]+$ ]] || wait_max=30
+    local probe_host="$FRONTEND_HOST"
+    [ "$probe_host" = "0.0.0.0" ] && probe_host="127.0.0.1"
+    local ok="" i
+    for i in $(seq 1 "$wait_max"); do
+        if docker container inspect -f '{{.State.Running}}' "$FRONTEND_DOCKER_CONTAINER" 2>/dev/null | grep -q true \
+            && curl -sf -m 3 -o /dev/null "http://${probe_host}:${FRONTEND_PORT}/"; then
+            ok=1
+            break
+        fi
+        sleep 1
+    done
+    if [ -z "$ok" ]; then
+        log_error "frontend(docker) 探活失败: ${wait_max}s 内 ${probe_host}:${FRONTEND_PORT} 不响应"
+        docker logs --tail 40 "$FRONTEND_DOCKER_CONTAINER" 2>&1 | sed 's/^/    /'
+        docker rm -f "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1
+        log_warn "已删除失败的容器；按上方日志修复后重跑 ./start-all.sh frontend -d"
+        return 1
+    fi
+
+    local c_pid
+    c_pid=$(docker inspect -f '{{.State.Pid}}' "$FRONTEND_DOCKER_CONTAINER" 2>/dev/null)
+    if [ -n "$c_pid" ] && [ "$c_pid" != "0" ]; then
+        echo "$c_pid" > "$pid_file"
+        log_info "frontend 启动成功 (容器: $FRONTEND_DOCKER_CONTAINER, PID: $c_pid, 端口: $FRONTEND_PORT)"
+    else
+        log_warn "容器已起但未解析到 PID，stop-all.sh 将按容器名收口"
+    fi
+    return 0
+}
+
 # static 模式总入口：先构建，再按 FRONTEND_STATIC_SERVER 选实现
 start_frontend_static() {
     local pid_file="$1"
@@ -593,12 +703,11 @@ start_frontend_static() {
 
     build_frontend || return 1
 
-    if [ "$FRONTEND_STATIC_SERVER" = "preview" ]; then
-        start_frontend_preview "$pid_file" "$log_file"
-        return $?
-    fi
-    start_frontend_nginx "$pid_file" "$log_file"
-    return $?
+    case "$FRONTEND_STATIC_SERVER" in
+        preview) start_frontend_preview "$pid_file" "$log_file" ;;
+        docker)  start_frontend_docker  "$pid_file" "$log_file" ;;
+        *)       start_frontend_nginx   "$pid_file" "$log_file" ;;
+    esac
 }
 
 start_frontend() {
@@ -624,6 +733,18 @@ start_frontend() {
         else
             rm -f "$pid_file"
         fi
+    fi
+
+    # docker 静态服务器是常驻容器: pid 文件丢了但容器在跑时，不能报“端口被占用”就退出
+    # （那会让人以为要手工清进程，实际只需重新纳管）
+    if [ "$FRONTEND_MODE" = "static" ] && [ "$FRONTEND_STATIC_SERVER" = "docker" ] \
+        && command -v docker >/dev/null 2>&1 \
+        && docker container inspect -f '{{.State.Running}}' "$FRONTEND_DOCKER_CONTAINER" 2>/dev/null | grep -q true; then
+        local running_pid
+        running_pid=$(docker inspect -f '{{.State.Pid}}' "$FRONTEND_DOCKER_CONTAINER" 2>/dev/null)
+        [ -n "$running_pid" ] && [ "$running_pid" != "0" ] && echo "$running_pid" > "$pid_file"
+        log_warn "frontend 容器已在运行 ($FRONTEND_DOCKER_CONTAINER)，重新登记 PID 后跳过启动"
+        return 0
     fi
 
     # 检查端口
@@ -738,12 +859,24 @@ cleanup_frontend_static() {
     return 0
 }
 
+# docker 形态的收尾：容器按名字锚定，rm -f 一步到位。
+# 不能只 kill 容器主进程：容器带了 --restart 策略，kill 完会被 docker 重新拉起。
+cleanup_frontend_docker() {
+    command -v docker >/dev/null 2>&1 || return 0
+    if docker container inspect "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1; then
+        docker rm -f "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1
+    fi
+    return 0
+}
+
 stop_frontend() {
     local name="frontend"
     local pid_file="$PID_DIR/${name}.pid"
 
-    # static/nginx 先按配置收尾，避免只杀到 worker 导致 master 继续拉起
+    # static/nginx 先按配置收尾，避免只杀到 worker 导致 master 继续拉起；
+    # static/docker 按容器名收口（kill 主进程会被 --restart 策略拉起）
     cleanup_frontend_static
+    cleanup_frontend_docker
 
     # 尝试从 PID 文件停止
     if [ -f "$pid_file" ]; then
@@ -883,6 +1016,12 @@ start_frontend_fg() {
     # 前台 static：先构建，再前台跑静态服务器（nginx daemon off / preview）
     if [ "$FRONTEND_MODE" = "static" ]; then
         build_frontend || return 1
+
+        if [ "$FRONTEND_STATIC_SERVER" = "docker" ]; then
+            log_error "FRONTEND_STATIC_SERVER=docker 是常驻容器，不支持前台模式（退出即删）"
+            log_error "  请用后台模式：./start-all.sh -d（或 ./start-all.sh frontend -d）"
+            return 1
+        fi
 
         if [ "$FRONTEND_STATIC_SERVER" = "preview" ]; then
             log_warn "FRONTEND_STATIC_SERVER=preview：vite preview 仅供临时验证，不是生产服务器"

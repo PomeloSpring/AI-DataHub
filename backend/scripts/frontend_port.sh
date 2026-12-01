@@ -73,21 +73,32 @@ fi
 
 # ── static 模式的静态服务器实现 ──────────────────────────────────
 #   nginx   缺省；非 root 运行项目内生成的配置（不碰系统 /etc/nginx）
+#   docker  用本机已有镜像（FRONTEND_DOCKER_IMAGE，缺省 nginx:1.27-alpine）托管同一份 dist：
+#           host 网络 + 挂载产物与配置，宿主机无需安装 nginx。镜像不自动 pull（离线机器上
+#           拉不动会表现为“启动超时”），缺失即显式失败。仅 Linux（依赖 --network host）
 #   preview vite preview；仅为“本机没有 nginx”时的临时手段，并发/缓存/超时都不是生产口径
 FRONTEND_STATIC_SERVER="${FRONTEND_STATIC_SERVER:-$(_fp_read_env FRONTEND_STATIC_SERVER nginx)}"
 case "$FRONTEND_STATIC_SERVER" in
-    nginx|preview) ;;
+    nginx|docker|preview) ;;
     *)
-        echo "[ERROR] FRONTEND_STATIC_SERVER='$FRONTEND_STATIC_SERVER' 非法：只接受 nginx | preview" >&2
+        echo "[ERROR] FRONTEND_STATIC_SERVER='$FRONTEND_STATIC_SERVER' 非法：只接受 nginx | docker | preview" >&2
         exit 1
         ;;
 esac
 
+# ── docker 静态服务器（FRONTEND_STATIC_SERVER=docker）────────────────
+# 容器名与镜像同源解析：start-all / stop-all / kill-ports 要按同一个名字收口，
+# 三处各写一个名字就会出现“启得来、停不掉”。镜像不自动 pull（离线机器上拉不动
+# 会被当成启动超时），缺镜像时由启动侧显式报错。
+FRONTEND_DOCKER_CONTAINER="${FRONTEND_DOCKER_CONTAINER:-$(_fp_read_env FRONTEND_DOCKER_CONTAINER adh-frontend)}"
+FRONTEND_DOCKER_IMAGE="${FRONTEND_DOCKER_IMAGE:-$(_fp_read_env FRONTEND_DOCKER_IMAGE nginx:1.27-alpine)}"
+
 # 直接执行时打印端口（其它键可用 --env 一并打印，供脚本/测试核对口径）
 if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
     if [ "${1:-}" = "--env" ]; then
-        printf 'FRONTEND_PORT=%s\nFRONTEND_MODE=%s\nFRONTEND_HOST=%s\nFRONTEND_STATIC_SERVER=%s\n' \
-            "$FRONTEND_PORT" "$FRONTEND_MODE" "$FRONTEND_HOST" "$FRONTEND_STATIC_SERVER"
+        printf 'FRONTEND_PORT=%s\nFRONTEND_MODE=%s\nFRONTEND_HOST=%s\nFRONTEND_STATIC_SERVER=%s\nFRONTEND_DOCKER_CONTAINER=%s\nFRONTEND_DOCKER_IMAGE=%s\n' \
+            "$FRONTEND_PORT" "$FRONTEND_MODE" "$FRONTEND_HOST" "$FRONTEND_STATIC_SERVER" \
+            "$FRONTEND_DOCKER_CONTAINER" "$FRONTEND_DOCKER_IMAGE"
     else
         echo "$FRONTEND_PORT"
     fi

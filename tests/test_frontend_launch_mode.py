@@ -33,7 +33,8 @@ def _resolve_env(extra: dict | None = None) -> dict:
     """
     env = {k: v for k, v in os.environ.items()
            if k not in {"FRONTEND_PORT", "FRONTEND_MODE", "FRONTEND_HOST",
-                        "FRONTEND_STATIC_SERVER"}}
+                        "FRONTEND_STATIC_SERVER", "FRONTEND_DOCKER_CONTAINER",
+                        "FRONTEND_DOCKER_IMAGE"}}
     env.update(extra or {})
     out = subprocess.run(["bash", str(FRONTEND_PORT_SH), "--env"],
                          capture_output=True, text=True, check=True, env=env)
@@ -120,3 +121,71 @@ def test_env_example_documents_the_mode_switch():
     text = ENV_EXAMPLE.read_text(encoding="utf-8")
     assert "FRONTEND_MODE" in text and "static" in text
     assert "GHSA-p4f5-76q4-ffq7" in text, "缺漏洞出处，后人会再次把 dev server 放出去"
+
+
+# ═══════════════════════════════════════════════════════════════════
+# FRONTEND_STATIC_SERVER=docker（本地镜像托管，宿主机不装 nginx）
+# ═══════════════════════════════════════════════════════════════════
+
+def test_docker_server_is_a_resolved_static_implementation():
+    """docker 必须是合法取值，容器名/镜像同源解析（stop/kill 不能各写一个名字）。"""
+    resolved = _resolve_env({"FRONTEND_MODE": "static",
+                             "FRONTEND_STATIC_SERVER": "docker"})
+    assert resolved["FRONTEND_STATIC_SERVER"] == "docker"
+    assert resolved["FRONTEND_DOCKER_CONTAINER"] == "adh-frontend"
+    assert resolved["FRONTEND_DOCKER_IMAGE"] == "nginx:1.27-alpine"
+
+    proc = subprocess.run(["bash", str(FRONTEND_PORT_SH), "--env"],
+                          capture_output=True, text=True,
+                          env={**os.environ, "FRONTEND_STATIC_SERVER": "pm2"})
+    assert proc.returncode != 0
+    assert "docker" in proc.stderr, "非法取值的提示未列出 docker，部署者发现不了这条路"
+
+
+def test_start_script_docker_branch_contracts():
+    """docker 分支：先构建 → run → 探活 → 失败删容器；不得静默降级到别的实现。"""
+    script = START_ALL.read_text(encoding="utf-8")
+
+    assert re.search(r'docker\)\s+start_frontend_docker', script), \
+        "static 入口未分派 docker 实现"
+    assert re.search(r"start_frontend_docker\(\)\s*\{[\s\S]{0,3000}--network host", script), \
+        "docker 未用 host 网络：容器内 127.0.0.1 指向自己，/api 会全 502"
+    assert '-v "$FRONTEND_DIST:/usr/share/nginx/html:ro,z"' in script, \
+        "未挂载构建产物（容器只托管不构建）"
+    assert '-v "$FRONTEND_DOCKER_CONF:/etc/nginx/conf.d/default.conf:ro,z"' in script, \
+        "未挂载派生配置；:z 缺失时 CentOS SELinux 会 403"
+    assert 'docker image inspect "$FRONTEND_DOCKER_IMAGE"' in script, \
+        "未在起容器前校验镜像（缺失必须显式失败，不自动 pull 也不静默换实现）"
+    # 探活失败必须回滚，不能留下 running 但 502 的容器
+    assert re.search(r"探活失败[^\n]*\n(?:[^\n]*\n){0,3}\s*docker rm -f", script), \
+        "docker 探活失败后未删除容器（留半态）"
+    # 容器是常驻服务：前台模式必须显式拒绝并指路后台模式
+    assert "常驻容器，不支持前台模式" in script
+
+
+def test_docker_conf_is_derived_from_single_source():
+    """容器配置从 frontend/nginx.conf 派生，不得另写第三份 server 块。"""
+    script = START_ALL.read_text(encoding="utf-8")
+    assert 'local src="$FRONTEND_DIR/nginx.conf"' in script, \
+        "docker 配置未从 frontend/nginx.conf 派生（会与 compose 那份漂移）"
+    assert 's|^[[:space:]]*listen 80;|' in script, "listen 未参数化到 FRONTEND_PORT"
+    assert 's|http://backend:8000|' in script, "上游未参数化（host 网络下必须指 127.0.0.1）"
+    # 替换没命中必须失败：否则会拿监听 80 的配置起容器
+    assert "listen 未按 FRONTEND_PORT=" in script
+    assert "上游未替换为 127.0.0.1:" in script
+
+    conf = (ROOT / "frontend" / "nginx.conf").read_text(encoding="utf-8")
+    assert "client_max_body_size 200m;" in conf, \
+        "缺上传上限（镜像默认 1m，大附件上传会 413）"
+    assert re.search(r'location = /index\.html \{\s*add_header Cache-Control "no-cache";', conf, re.S), \
+        "index.html 未禁缓存：发版后浏览器拿旧清单白屏"
+
+
+def test_stop_and_kill_close_docker_container_by_name():
+    """容器带 --restart，杀主进程会被拉起：必须按名 rm -f，且不各写一份名字。"""
+    for path in (STOP_ALL, KILL_PORTS):
+        text = path.read_text(encoding="utf-8")
+        assert 'docker rm -f "$FRONTEND_DOCKER_CONTAINER"' in text, \
+            f"{path.name} 未按容器名收口（只 kill 进程会被 docker 重启）"
+        assert "adh-frontend" not in text, \
+            f"{path.name} 又写死了一份容器名：口径只允许在 frontend_port.sh 解析"
