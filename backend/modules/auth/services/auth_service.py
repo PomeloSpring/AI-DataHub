@@ -555,6 +555,33 @@ def create_user(username: str, password: str, role: str = "viewer",
         return False, "创建失败", 0
 
 
+# ── 管理员底线护栏（内置种子账号 + 最后管理员）──────────────────────────
+# delete_user / update_user_status / update_user(降级) 共用：防止把活跃管理员
+# 清零导致系统锁死（无人能登录管理端救场），以及误删内置 admin 种子账号。
+_BUILTIN_ADMIN = "admin"
+
+
+def _is_admin_role_user(cur, user_id: int) -> bool:
+    """目标用户当前是否持有 admin 角色（真值源 adh_user_roles，不读显示列）。"""
+    cur.execute(
+        "SELECT r.name FROM adh_user_roles ur "
+        "JOIN adh_roles r ON r.id = ur.role_id WHERE ur.user_id = %s",
+        (user_id,),
+    )
+    return any((row or {}).get("name") == "admin" for row in (cur.fetchall() or []))
+
+
+def _active_admin_count(cur) -> int:
+    """活跃管理员数（真值源：adh_user_roles ⋈ adh_roles.name='admin' ⋈ status='active'）。"""
+    cur.execute(
+        "SELECT COUNT(DISTINCT u.id) AS n FROM adh_users u "
+        "JOIN adh_user_roles ur ON ur.user_id = u.id "
+        "JOIN adh_roles r ON r.id = ur.role_id "
+        "WHERE r.name = 'admin' AND u.status = 'active'"
+    )
+    return int((cur.fetchone() or {}).get("n") or 0)
+
+
 def update_user(user_id: int, username: str = None, email: str = None,
                 phone: str = None, role: str = None,
                 display_name: str = None) -> tuple[bool, str]:
@@ -587,6 +614,8 @@ def update_user(user_id: int, username: str = None, email: str = None,
                 updates = []
                 params = []
                 if username is not None and username != existing["username"]:
+                    if existing["username"] == _BUILTIN_ADMIN:
+                        return False, "内置 admin 账号不可改名"
                     cur.execute("SELECT id FROM adh_users WHERE username = %s AND id != %s", (username, user_id))
                     if cur.fetchone():
                         return False, "用户名已存在"
@@ -616,6 +645,14 @@ def update_user(user_id: int, username: str = None, email: str = None,
 
                 if not updates and role is None:
                     return True, "无需更新"
+
+                # 降级保护必须在任何 UPDATE 之前：拒绝路径若已改了显示列，
+                # with 正常退出会提交 = 半态（改了名却没改角色）。
+                if role is not None and role != "admin" and _is_admin_role_user(cur, user_id):
+                    if existing["username"] == _BUILTIN_ADMIN:
+                        return False, "内置 admin 账号不可降级角色"
+                    if _active_admin_count(cur) <= 1:
+                        return False, "系统至少需要保留一个活跃管理员，请先提升其他账号为管理员"
 
                 if updates:
                     updates.append("updated_at = %s")
@@ -647,9 +684,17 @@ def update_user_status(user_id: int, status: str) -> tuple[bool, str]:
     try:
         with DBConnection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT id FROM adh_users WHERE id = %s", (user_id,))
-                if not cur.fetchone():
+                cur.execute("SELECT id, username FROM adh_users WHERE id = %s", (user_id,))
+                user = cur.fetchone()
+                if not user:
                     return False, "用户不存在"
+                # 禁用保护（UPDATE 前判定）：内置种子账号不可禁用；唯一活跃管理员
+                # 禁用后活跃管理员清零，系统锁死。
+                if status == "disabled":
+                    if user["username"] == _BUILTIN_ADMIN:
+                        return False, "内置 admin 账号不可禁用"
+                    if _is_admin_role_user(cur, user_id) and _active_admin_count(cur) <= 1:
+                        return False, "系统至少需要保留一个活跃管理员，请先提升其他账号为管理员"
                 cur.execute(
                     "UPDATE adh_users SET status = %s, login_attempts = 0, locked_until = NULL, updated_at = %s WHERE id = %s",
                     (status, _now_str(), user_id),
@@ -720,6 +765,12 @@ def delete_user(user_id: int) -> tuple[bool, str]:
                 user = cur.fetchone()
                 if not user:
                     return False, "用户不存在"
+                # 删除保护（DELETE 前判定）：内置种子账号不可删；唯一活跃管理员
+                # 删除后活跃管理员清零，系统锁死。
+                if user["username"] == _BUILTIN_ADMIN:
+                    return False, "内置 admin 账号不可删除（系统种子账号）"
+                if _is_admin_role_user(cur, user_id) and _active_admin_count(cur) <= 1:
+                    return False, "系统至少需要保留一个活跃管理员，请先提升其他账号为管理员"
                 # 同事务清真值源绑定：只删 adh_users 会留悬空行（角色页 JOIN 不显示
                 # 但死数据永存，且若 id 复用会串到别人的角色）。
                 cur.execute("DELETE FROM adh_user_roles WHERE user_id = %s", (user_id,))
