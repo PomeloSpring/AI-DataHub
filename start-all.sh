@@ -422,6 +422,14 @@ http {
 
     access_log __LOG_DIR__/nginx-access.log;
 
+    # TLS 在外层终结时，本机 nginx 只监听 http：必须把外层协议透传下去。
+    # 写死 $scheme 恒为 http，会覆盖外层的 https → FastAPI「缺尾斜杠 301」
+    # 生成 http:// 绝对 Location，被浏览器按 Mixed Content 拦死。
+    map $http_x_forwarded_proto $adh_forwarded_proto {
+        default $http_x_forwarded_proto;
+        ""      $scheme;
+    }
+
     client_body_temp_path __FRONTEND_NGINX_DIR__/temp/client_body;
     proxy_temp_path       __FRONTEND_NGINX_DIR__/temp/proxy;
     fastcgi_temp_path     __FRONTEND_NGINX_DIR__/temp/fastcgi;
@@ -441,7 +449,11 @@ http {
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-            proxy_set_header X-Forwarded-Proto $scheme;
+            # 透传外层协议（见 http 块里的 map）：写 $scheme 会让 https 页面拿到 http 跳转
+            proxy_set_header X-Forwarded-Proto $adh_forwarded_proto;
+            proxy_set_header X-Forwarded-Host $host;
+            # 第二道防线：外层未传协议时上游仍会生成 http:// 绝对跳转，归一为相对路径
+            proxy_redirect ~^http://[^/]+(/.*)$ $1;
             proxy_set_header Connection '';
             proxy_buffering off;
             proxy_cache off;

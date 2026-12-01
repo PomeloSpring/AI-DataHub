@@ -189,3 +189,34 @@ def test_stop_and_kill_close_docker_container_by_name():
             f"{path.name} 未按容器名收口（只 kill 进程会被 docker 重启）"
         assert "adh-frontend" not in text, \
             f"{path.name} 又写死了一份容器名：口径只允许在 frontend_port.sh 解析"
+
+
+def test_proxy_proto_is_forwarded_not_rewritten():
+    """TLS 在外层终结时，代理只能**透传**外层协议，不得用自身 $scheme 覆盖。
+
+    历史缺陷（线上）：项目 nginx/容器只监听 http :80，`X-Forwarded-Proto $scheme`
+    恒为 http，把外层的 https 覆盖成 http → FastAPI「缺尾斜杠 → 301」生成
+    `http://host/api/metrics/` 绝对 Location，浏览器按 Mixed Content 整条拦死
+    （/api/metrics、/api/datasources、/api/admin/mcp-servers 全被 block）。
+    正确形态：map 优先取 `$http_x_forwarded_proto`（外层传的 https），
+    只有外层未传（纯 http 部署）才回落到自身 $scheme。
+    """
+    script = START_ALL.read_text(encoding="utf-8")
+    template = script.split("<<'NGINX_CONF'", 1)[1].split("NGINX_CONF\n", 1)[0]
+    container_conf = (ROOT / "frontend" / "nginx.conf").read_text(encoding="utf-8")
+
+    for label, conf in (("start-all.sh 模板", template), ("frontend/nginx.conf", container_conf)):
+        assert "map $http_x_forwarded_proto $adh_forwarded_proto" in conf, \
+            f"{label} 缺协议透传 map（无法区分外层 https 与自身 http）"
+        assert "proxy_set_header X-Forwarded-Proto $adh_forwarded_proto;" in conf, \
+            f"{label} 未透传外层协议"
+        assert "proxy_set_header X-Forwarded-Proto $scheme;" not in conf, \
+            f"{label} 仍用 $scheme 覆盖：https 页面会拿到 http 跳转（Mixed Content）"
+        assert 'default $http_x_forwarded_proto;' in conf and '""      $scheme;' in conf, \
+            f"{label} 的 map 口径错：应优先外层值、空值才回落自身 scheme"
+        assert "proxy_redirect ~^http://[^/]+(/.*)$ $1;" in conf, \
+            f"{label} 缺相对路径归一：外层传不了协议时，301 仍会把 https 页面拽到 http"
+
+    # map 是 http 层指令：模板里必须出现在 server 块之前，否则 nginx -t 直接失败
+    assert template.index("map $http_x_forwarded_proto") < template.index("    server {"), \
+        "start-all.sh 模板里的 map 落在了 server 块内/之后（nginx 语法错误）"
