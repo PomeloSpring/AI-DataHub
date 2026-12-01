@@ -23,6 +23,8 @@ runtime/qmind/qmind-*
 runtime/qmind/home/
 runtime/qmind-cli/
 runtime/.npm-cache/
+# nginx 运行目录由 start-all.sh 按 FRONTEND_MODE=static 生成（配置/pid/临时目录），不入库
+/runtime/nginx/
 
 # IDE
 .idea/

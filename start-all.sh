@@ -7,6 +7,13 @@
 #   ./start-all.sh authservice  # 前台启动指定服务
 #   ./start-all.sh celery       # 只启动 Celery worker + beat
 #   ./start-all.sh status       # 查看服务状态
+#
+# 前端形态由根 .env 的三个键决定（解析口径唯一在 backend/scripts/frontend_port.sh）：
+#   FRONTEND_MODE=dev           本地开发：vite dev server，缺省只绑 127.0.0.1
+#   FRONTEND_MODE=static        服务器部署唯一形态：npm run build → dist 由静态服务器托管
+#   FRONTEND_HOST               绑定地址（dev 缺省 127.0.0.1 / static 缺省 0.0.0.0）
+#   FRONTEND_STATIC_SERVER      nginx（缺省，配置生成在 runtime/nginx/）| preview（仅临时验证）
+# 服务器上切勿用 dev 形态对外：dev server 有服务端执行面（GHSA-p4f5-76q4-ffq7）。
 # ═══════════════════════════════════════════════════════════════
 
 PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -54,7 +61,13 @@ CELERY_PROCS=("celery-worker" "dashboard-refresh-worker" "celery-beat")
 
 # 前端服务（特殊处理）—— 端口不在本脚本写死，唯一口径见 backend/scripts/frontend_port.sh
 # （读根目录 .env 的 FRONTEND_PORT，缺省 3000；与 docker-compose.full.yml 同源）
+# 同一个文件还解析 FRONTEND_MODE（dev|static）/ FRONTEND_HOST / FRONTEND_STATIC_SERVER，
+# 三种启动形态的口径只允许存在那一份实现。
 FRONTEND_DIR="$PROJECT_ROOT/frontend"
+FRONTEND_DIST="$FRONTEND_DIR/dist"
+# static 模式生成的 nginx 配置/临时目录（非 root 可跑，不碰系统 /etc/nginx）
+FRONTEND_NGINX_DIR="$PROJECT_ROOT/runtime/nginx"
+FRONTEND_NGINX_CONF="$FRONTEND_NGINX_DIR/frontend.conf"
 # shellcheck source=backend/scripts/frontend_port.sh
 source "$PROJECT_ROOT/backend/scripts/frontend_port.sh"
 
@@ -316,6 +329,278 @@ print_log_tail() {
     echo "  ────────────────────────────"
 }
 
+# ═══════════════════════════════════════════════════════════════
+# 前端 static 模式（FRONTEND_MODE=static）：构建产物 + 静态托管
+# ═══════════════════════════════════════════════════════════════
+# 为什么 dev 与 static 必须分开：dev server 按 URL 转换任意模块、直出源码，
+# 历史上所有 Vite 高危漏洞（如 GHSA-p4f5-76q4-ffq7 的 __vite-browser-external
+# 模块 id 未转义 → import.meta.glob 服务端 eval → RCE）都只打 dev server。
+# static 只吐 dist/ 静态文件，服务端不存在执行面。
+
+# 构建产物：失败一律 fail-loud（带日志尾巴），不拿空的/旧的 dist 顶上。
+build_frontend() {
+    local log_file="$LOG_DIR/frontend-build.log"
+
+    if [ ! -d "$FRONTEND_DIR/node_modules" ]; then
+        log_error "frontend/node_modules 不存在，无法构建：先跑 ./setup-local.sh 安装依赖"
+        return 1
+    fi
+
+    log_info "构建前端 (npm run build → dist/)..."
+    # 内存预算：tsc + vite build 在 2G 默认堆下会 OOM（本仓已实测）。
+    # 仅在调用方未设 NODE_OPTIONS 时补缺省——已设值一律沿用，不掩盖外部环境问题
+    # （例如遗留的 --require preload 写错路径，必须让它报错而不是被我们默默覆盖）。
+    if ! ( cd "$FRONTEND_DIR" && {
+                if [ -z "${NODE_OPTIONS:-}" ]; then
+                    export NODE_OPTIONS="--max-old-space-size=4096"
+                fi
+                npm run build
+            } ) >> "$log_file" 2>&1; then
+        log_error "前端构建失败 (日志: $log_file)"
+        print_log_tail "$log_file"
+        return 1
+    fi
+
+    if [ ! -s "$FRONTEND_DIST/index.html" ]; then
+        log_error "构建结束但 $FRONTEND_DIST/index.html 缺失或为空：拒绝启动空白站点"
+        print_log_tail "$log_file"
+        return 1
+    fi
+    log_info "构建完成: $FRONTEND_DIST"
+    return 0
+}
+
+# 生成 nginx 配置：非 root 运行，pid/日志/临时目录全落在项目内（不碰 /etc/nginx、
+# 不碰 /var/lib/nginx）。不 include 发行版的 mime.types，避免路径差异导致启动失败。
+write_frontend_nginx_conf() {
+    local backend_port
+    backend_port=$(all_service_ports | head -1)
+    mkdir -p "$FRONTEND_NGINX_DIR/temp"
+
+    cat > "$FRONTEND_NGINX_CONF" <<'NGINX_CONF'
+# ⚠ 由 ./start-all.sh 生成（FRONTEND_MODE=static），每次启动重写，勿手改。
+worker_processes 1;
+pid __FRONTEND_NGINX_DIR__/nginx.pid;
+error_log __LOG_DIR__/nginx-error.log warn;
+
+events { worker_connections 1024; }
+
+http {
+    default_type application/octet-stream;
+    types {
+        text/html html htm;
+        text/css css;
+        text/javascript js mjs;
+        application/json json map;
+        application/xml xml;
+        image/svg+xml svg;
+        image/png png;
+        image/jpeg jpg jpeg;
+        image/gif gif;
+        image/webp webp;
+        image/x-icon ico;
+        font/woff woff;
+        font/woff2 woff2;
+        font/ttf ttf;
+        text/plain txt;
+        application/wasm wasm;
+        application/pdf pdf;
+    }
+    sendfile on;
+    tcp_nopush on;
+    keepalive_timeout 65;
+    server_tokens off;
+    # 附件/表格上传：与后端上限对齐，两处口径不得分叉
+    client_max_body_size 200m;
+
+    gzip on;
+    gzip_types text/plain text/css application/json text/javascript application/xml image/svg+xml;
+    gzip_min_length 1000;
+
+    access_log __LOG_DIR__/nginx-access.log;
+
+    client_body_temp_path __FRONTEND_NGINX_DIR__/temp/client_body;
+    proxy_temp_path       __FRONTEND_NGINX_DIR__/temp/proxy;
+    fastcgi_temp_path     __FRONTEND_NGINX_DIR__/temp/fastcgi;
+    uwsgi_temp_path       __FRONTEND_NGINX_DIR__/temp/uwsgi;
+    scgi_temp_path        __FRONTEND_NGINX_DIR__/temp/scgi;
+
+    server {
+        listen __FRONTEND_HOST__:__FRONTEND_PORT__;
+        server_name _;
+        root __FRONTEND_DIST__;
+        index index.html;
+
+        # 后端 API 与 SSE（Chat/执行流）：与 vite dev 代理同口径（/api 单条通配）
+        location /api/ {
+            proxy_pass http://127.0.0.1:__BACKEND_PORT__;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header Connection '';
+            proxy_buffering off;
+            proxy_cache off;
+            proxy_read_timeout 600s;
+        }
+
+        # 构建产物带内容 hash：长缓存
+        location ~* \.(js|mjs|css|png|jpg|jpeg|gif|ico|svg|webp|woff|woff2|ttf|eot|map)$ {
+            expires 30d;
+            add_header Cache-Control "public, immutable";
+            try_files $uri =404;
+        }
+
+        # SPA 回退：index.html 必须不缓存，否则发版后浏览器拿旧清单白屏
+        location / {
+            try_files $uri $uri/ /index.html;
+            add_header Cache-Control "no-cache";
+        }
+    }
+}
+NGINX_CONF
+
+    sed -i \
+        -e "s|__FRONTEND_NGINX_DIR__|$FRONTEND_NGINX_DIR|g" \
+        -e "s|__LOG_DIR__|$LOG_DIR|g" \
+        -e "s|__FRONTEND_HOST__|$FRONTEND_HOST|g" \
+        -e "s|__FRONTEND_PORT__|$FRONTEND_PORT|g" \
+        -e "s|__FRONTEND_DIST__|$FRONTEND_DIST|g" \
+        -e "s|__BACKEND_PORT__|$backend_port|g" \
+        "$FRONTEND_NGINX_CONF"
+    return 0
+}
+
+# static + nginx（缺省）：非 root、高位端口。对外的 80 端口由系统 nginx/安全组承接。
+start_frontend_nginx() {
+    local pid_file="$1"
+    local log_file="$2"
+
+    if ! command -v nginx >/dev/null 2>&1; then
+        log_error "FRONTEND_MODE=static + FRONTEND_STATIC_SERVER=nginx，但本机没有 nginx"
+        log_error "  ① 安装：apt-get install -y nginx（Debian/Ubuntu）| yum install -y nginx（RHEL 系）"
+        log_error "  ② 容器托管：docker compose -f docker-compose.full.yml up -d --build frontend"
+        log_error "  ③ 临时验证（非生产）：FRONTEND_STATIC_SERVER=preview ./start-all.sh -d"
+        return 1
+    fi
+
+    # 非 root 不能绑 <1024：80 应由系统 nginx 以 root 监听，再反代到本端口
+    if [ "$FRONTEND_PORT" -lt 1024 ] && [ "$(id -u)" -ne 0 ]; then
+        log_error "端口 $FRONTEND_PORT < 1024 需 root 绑定，本脚本以非 root 运行"
+        log_error "  改用高位端口（如 FRONTEND_PORT=3000），由系统 nginx 监听 80 反代过来"
+        return 1
+    fi
+
+    write_frontend_nginx_conf || return 1
+
+    log_info "校验 nginx 配置: $FRONTEND_NGINX_CONF"
+    if ! nginx -t -c "$FRONTEND_NGINX_CONF" -p "$FRONTEND_NGINX_DIR" >> "$log_file" 2>&1; then
+        log_error "nginx 配置校验失败 (日志: $log_file)"
+        print_log_tail "$log_file"
+        return 1
+    fi
+
+    log_info "启动 frontend (static/nginx, ${FRONTEND_HOST}:${FRONTEND_PORT})..."
+    if ! nginx -c "$FRONTEND_NGINX_CONF" -p "$FRONTEND_NGINX_DIR" >> "$log_file" 2>&1; then
+        log_error "nginx 启动失败 (日志: $log_file)"
+        print_log_tail "$log_file"
+        return 1
+    fi
+
+    # daemon 模式下 master pid 由配置指定；等它落盘并存活，再用它登记（不能按端口取：
+    # 端口上可能是 worker，kill worker 会被 master 重启，显得“停不掉”）。
+    local master_pid="" _i
+    for _i in $(seq 1 20); do
+        if [ -s "$FRONTEND_NGINX_DIR/nginx.pid" ]; then
+            master_pid=$(cat "$FRONTEND_NGINX_DIR/nginx.pid")
+            if [ -n "$master_pid" ] && kill -0 "$master_pid" 2>/dev/null; then
+                break
+            fi
+        fi
+        sleep 1
+    done
+
+    if [ -z "$master_pid" ] || ! kill -0 "$master_pid" 2>/dev/null; then
+        log_error "nginx 未产出有效 master pid ($FRONTEND_NGINX_DIR/nginx.pid)"
+        print_log_tail "$LOG_DIR/nginx-error.log"
+        return 1
+    fi
+
+    # 就绪探测：端口 listen 不等于站点可用（root 配错/权限不对都会 403 或 500）
+    local probe_host="$FRONTEND_HOST"
+    [ "$probe_host" = "0.0.0.0" ] && probe_host="127.0.0.1"
+    if command -v curl >/dev/null 2>&1 \
+        && ! curl -sf -o /dev/null -m 5 "http://${probe_host}:${FRONTEND_PORT}/"; then
+        log_error "nginx 已启动但 http://${probe_host}:${FRONTEND_PORT}/ 返回失败"
+        print_log_tail "$LOG_DIR/nginx-error.log"
+        kill "$master_pid" 2>/dev/null
+        return 1
+    fi
+
+    echo "$master_pid" > "$pid_file"
+    log_info "frontend 启动成功 (PID: $master_pid, ${FRONTEND_HOST}:${FRONTEND_PORT}, static/nginx)"
+    return 0
+}
+
+# static + vite preview：只是“本机没有 nginx”时的临时手段。
+# 它不跑 dev 的模块转换管道（因此不受 dev server 那类漏洞影响），但没有生产级并发/缓存，
+# 必须在启动日志里显式声明“非生产”，不得静默当生产用。
+start_frontend_preview() {
+    local pid_file="$1"
+    local log_file="$2"
+
+    log_warn "FRONTEND_STATIC_SERVER=preview：vite preview 仅供临时验证，不是生产服务器"
+    cd "$FRONTEND_DIR"
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup npm run preview -- --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" --strictPort \
+            >> "$log_file" 2>&1 < /dev/null &
+    else
+        nohup npm run preview -- --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" --strictPort \
+            >> "$log_file" 2>&1 < /dev/null &
+    fi
+    local npm_pid=$!
+
+    local wait_max="${FRONTEND_START_TIMEOUT:-60}" _i preview_pid=""
+    [[ "$wait_max" =~ ^[0-9]+$ ]] || wait_max=60
+    for _i in $(seq 1 "$wait_max"); do
+        preview_pid=$(find_listen_pid "$FRONTEND_PORT")
+        [ -n "$preview_pid" ] && break
+        if ! kill -0 "$npm_pid" 2>/dev/null; then
+            log_error "frontend(preview) 启动失败：npm 进程已退出 (日志: $log_file)"
+            print_log_tail "$log_file"
+            return 1
+        fi
+        sleep 1
+    done
+
+    if [ -z "$preview_pid" ]; then
+        log_error "frontend(preview) 启动超时：${wait_max}s 内未监听 $FRONTEND_PORT (日志: $log_file)"
+        print_log_tail "$log_file"
+        kill -- -"$npm_pid" 2>/dev/null || kill "$npm_pid" 2>/dev/null
+        return 1
+    fi
+
+    echo "$preview_pid" > "$pid_file"
+    log_info "frontend 启动成功 (PID: $preview_pid, ${FRONTEND_HOST}:${FRONTEND_PORT}, static/preview)"
+    return 0
+}
+
+# static 模式总入口：先构建，再按 FRONTEND_STATIC_SERVER 选实现
+start_frontend_static() {
+    local pid_file="$1"
+    local log_file="$2"
+
+    build_frontend || return 1
+
+    if [ "$FRONTEND_STATIC_SERVER" = "preview" ]; then
+        start_frontend_preview "$pid_file" "$log_file"
+        return $?
+    fi
+    start_frontend_nginx "$pid_file" "$log_file"
+    return $?
+}
+
 start_frontend() {
     local pid_file="$PID_DIR/frontend.pid"
     local log_file="$LOG_DIR/frontend.log"
@@ -324,8 +609,18 @@ start_frontend() {
     if [ -f "$pid_file" ]; then
         local old_pid=$(cat "$pid_file")
         if kill -0 "$old_pid" 2>/dev/null; then
-            log_warn "frontend 已在运行 (PID: $old_pid, 端口: $FRONTEND_PORT)"
-            return 0
+            # 端口/形态可能已改（FRONTEND_PORT / FRONTEND_MODE）：pid 存活但监听的不是目标端口，
+            # 属于过期登记（旧 dev server 还留在旧端口上对外，这正是要消除的安全面）。
+            local old_port=""
+            old_port=$(ss -ltnp 2>/dev/null | grep "pid=${old_pid}," \
+                | grep -oE ':[0-9]+[[:space:]]' | tr -d ':[:space:]' | head -1)
+            if [ -n "$old_port" ] && [ "$old_port" != "$FRONTEND_PORT" ]; then
+                log_warn "frontend 登记的 PID $old_pid 实际监听 $old_port（当前配置 $FRONTEND_PORT），按过期登记处理"
+                rm -f "$pid_file"
+            else
+                log_warn "frontend 已在运行 (PID: $old_pid, 端口: $FRONTEND_PORT)"
+                return 0
+            fi
         else
             rm -f "$pid_file"
         fi
@@ -344,16 +639,32 @@ start_frontend() {
         return 1
     fi
 
-    log_info "启动 frontend (端口: $FRONTEND_PORT)..."
+    # static 模式（生产/服务器部署）：构建产物 + 静态托管，dev server 不参与
+    if [ "$FRONTEND_MODE" = "static" ]; then
+        log_info "启动 frontend (static, ${FRONTEND_HOST}:${FRONTEND_PORT}, 服务器: ${FRONTEND_STATIC_SERVER})"
+        start_frontend_static "$pid_file" "$log_file"
+        return $?
+    fi
+
+    # 显式告知暴露面：dev server 对网络可达就是被利用的那个配置（不得静默）
+    if [ "$FRONTEND_HOST" != "127.0.0.1" ] && [ "$FRONTEND_HOST" != "localhost" ]; then
+        log_warn "FRONTEND_MODE=dev 且绑定 $FRONTEND_HOST：Vite dev server 已对网络暴露（源码直出 + 已知 RCE 面）"
+        log_warn "  服务器部署请改 FRONTEND_MODE=static（构建产物 + 静态服务器），并关掉对外端口"
+    fi
+
+    log_info "启动 frontend (dev, ${FRONTEND_HOST}:${FRONTEND_PORT})..."
 
     cd "$FRONTEND_DIR"
     # --port 以解析出的端口为准，--strictPort 保证被占时直接失败而不是静默换口
     # （否则下方会在错的端口上找进程，表现为“启动超时”而服务其实已在另一口跑着）
+    # --host 缺省 127.0.0.1（frontend_port.sh 解析）：dev server 一旦网络可达就是攻击面
     # setsid：让 npm 自成会话/进程组，超时清理可整组终止，不留 vite 孤儿进程
     if command -v setsid >/dev/null 2>&1; then
-        setsid nohup npm run dev -- --port "$FRONTEND_PORT" --strictPort >> "$log_file" 2>&1 < /dev/null &
+        setsid nohup npm run dev -- --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" --strictPort \
+            >> "$log_file" 2>&1 < /dev/null &
     else
-        nohup npm run dev -- --port "$FRONTEND_PORT" --strictPort >> "$log_file" 2>&1 < /dev/null &
+        nohup npm run dev -- --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" --strictPort \
+            >> "$log_file" 2>&1 < /dev/null &
     fi
     local npm_pid=$!
 
@@ -411,9 +722,28 @@ start_frontend() {
 # ═══════════════════════════════════════════════════════════════
 # 函数: 停止前端
 # ═══════════════════════════════════════════════════════════════
+# static/nginx 会话的收尾：只按“本项目生成的配置文件”锚定 master，
+# 不用裸 pkill nginx（系统 nginx 与本项目无关，误杀会打掉别的站点）。
+# 也不按端口杀：端口上通常是 worker，杀掉会被 master 重启，显得“停不掉”。
+cleanup_frontend_static() {
+    local master=""
+    if [ -s "$FRONTEND_NGINX_DIR/nginx.pid" ]; then
+        master=$(cat "$FRONTEND_NGINX_DIR/nginx.pid" 2>/dev/null)
+    fi
+    if [ -n "$master" ] && kill -0 "$master" 2>/dev/null; then
+        kill "$master" 2>/dev/null
+    fi
+    pkill -f "nginx: master process nginx -c ${FRONTEND_NGINX_CONF}" 2>/dev/null
+    rm -f "$FRONTEND_NGINX_DIR/nginx.pid"
+    return 0
+}
+
 stop_frontend() {
     local name="frontend"
     local pid_file="$PID_DIR/${name}.pid"
+
+    # static/nginx 先按配置收尾，避免只杀到 worker 导致 master 继续拉起
+    cleanup_frontend_static
 
     # 尝试从 PID 文件停止
     if [ -f "$pid_file" ]; then
@@ -542,11 +872,75 @@ start_frontend_fg() {
         return 1
     fi
 
-    log_info "启动 frontend (端口: $FRONTEND_PORT)"
+    log_info "启动 frontend (${FRONTEND_MODE}, ${FRONTEND_HOST}:${FRONTEND_PORT})"
+
+    if [ "$FRONTEND_MODE" = "dev" ] \
+        && [ "$FRONTEND_HOST" != "127.0.0.1" ] && [ "$FRONTEND_HOST" != "localhost" ]; then
+        log_warn "FRONTEND_MODE=dev 且绑定 $FRONTEND_HOST：Vite dev server 已对网络暴露（源码直出 + 已知 RCE 面）"
+        log_warn "  服务器部署请改 FRONTEND_MODE=static（构建产物 + 静态服务器）"
+    fi
+
+    # 前台 static：先构建，再前台跑静态服务器（nginx daemon off / preview）
+    if [ "$FRONTEND_MODE" = "static" ]; then
+        build_frontend || return 1
+
+        if [ "$FRONTEND_STATIC_SERVER" = "preview" ]; then
+            log_warn "FRONTEND_STATIC_SERVER=preview：vite preview 仅供临时验证，不是生产服务器"
+            (
+                cd "$FRONTEND_DIR"
+                exec npm run preview -- --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" --strictPort 2>&1
+            ) | tee -a "$LOG_DIR/frontend.log" | awk -v svc="frontend" -v c="$color" -v n="\033[0m" \
+                '{printf "%s[%-12s]%s %s\n", c, svc, n, $0; fflush()}' &
+            local ppid=$!
+            FG_PIDS+=("$ppid")
+            write_fg_port_pid "frontend" "$FRONTEND_PORT"
+            return 0
+        fi
+
+        if ! command -v nginx >/dev/null 2>&1; then
+            log_error "FRONTEND_MODE=static + FRONTEND_STATIC_SERVER=nginx，但本机没有 nginx"
+            log_error "  安装 nginx，或临时用 FRONTEND_STATIC_SERVER=preview（非生产）"
+            return 1
+        fi
+        if [ "$FRONTEND_PORT" -lt 1024 ] && [ "$(id -u)" -ne 0 ]; then
+            log_error "端口 $FRONTEND_PORT < 1024 需 root 绑定；请改用高位端口 + 前置 nginx 反代"
+            return 1
+        fi
+        write_frontend_nginx_conf || return 1
+        if ! nginx -t -c "$FRONTEND_NGINX_CONF" -p "$FRONTEND_NGINX_DIR" >> "$LOG_DIR/frontend.log" 2>&1; then
+            log_error "nginx 配置校验失败（见 $LOG_DIR/frontend.log）"
+            return 1
+        fi
+
+        (
+            exec nginx -c "$FRONTEND_NGINX_CONF" -p "$FRONTEND_NGINX_DIR" -g 'daemon off;' 2>&1
+        ) | tee -a "$LOG_DIR/frontend.log" | awk -v svc="frontend" -v c="$color" -v n="\033[0m" \
+            '{printf "%s[%-12s]%s %s\n", c, svc, n, $0; fflush()}' &
+        local npid=$!
+        FG_PIDS+=("$npid")
+
+        # 登记 nginx master（按端口会拿到 worker：kill worker 会被 master 重启，显得停不掉）
+        local master="" _i
+        for _i in $(seq 1 20); do
+            if [ -s "$FRONTEND_NGINX_DIR/nginx.pid" ]; then
+                master=$(cat "$FRONTEND_NGINX_DIR/nginx.pid")
+                if [ -n "$master" ] && kill -0 "$master" 2>/dev/null; then
+                    break
+                fi
+            fi
+            sleep 1
+        done
+        if [ -n "$master" ]; then
+            echo "$master" > "$PID_DIR/frontend.pid"
+        else
+            log_warn "nginx master PID 未解析，stop-all.sh 将按端口兜底"
+        fi
+        return 0
+    fi
 
     (
         cd "$FRONTEND_DIR"
-        exec npm run dev -- --port "$FRONTEND_PORT" --strictPort 2>&1
+        exec npm run dev -- --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" --strictPort 2>&1
     ) | tee -a "$LOG_DIR/frontend.log" | awk -v svc="frontend" -v c="$color" -v n="\033[0m" \
         '{printf "%s[%-12s]%s %s\n", c, svc, n, $0; fflush()}' &
 
@@ -660,7 +1054,11 @@ run_foreground() {
     echo ""
     log_info "${success} 个服务已启动, ${fail} 个失败"
     echo ""
-    echo -e "  ${BLUE}前端:${NC}     http://localhost:${FRONTEND_PORT}"
+    local fe_host="$FRONTEND_HOST"
+    [ "$fe_host" = "0.0.0.0" ] && fe_host="localhost"
+    local fe_desc="$FRONTEND_MODE"
+    [ "$FRONTEND_MODE" = "static" ] && fe_desc="static/${FRONTEND_STATIC_SERVER}"
+    echo -e "  ${BLUE}前端:${NC}     http://${fe_host}:${FRONTEND_PORT}  (${fe_desc})"
     echo -e "  ${BLUE}Web API:${NC}    http://localhost:8000（web 单进程，全部模块）"
     echo ""
     echo -e "  ${YELLOW}按 Ctrl+C 停止所有服务${NC}"
@@ -713,7 +1111,7 @@ show_status() {
             frontend_pid="-"
         fi
     fi
-    printf "  %-20s %-8s %-8s " "frontend" "$FRONTEND_PORT" "$frontend_pid"
+    printf "  %-20s %-8s %-8s " "frontend:${FRONTEND_MODE}" "$FRONTEND_PORT" "$frontend_pid"
     echo -e "$frontend_status"
 
     # Celery worker / beat 状态（无端口）
@@ -741,7 +1139,11 @@ show_status() {
     echo -e "  日志目录: ${LOG_DIR}"
     echo -e "  PID目录:  ${PID_DIR}"
     echo ""
-    echo -e "  前端:     http://localhost:${FRONTEND_PORT}"
+    local fe_host="$FRONTEND_HOST"
+    [ "$fe_host" = "0.0.0.0" ] && fe_host="localhost"
+    local fe_desc="$FRONTEND_MODE"
+    [ "$FRONTEND_MODE" = "static" ] && fe_desc="static/${FRONTEND_STATIC_SERVER}"
+    echo -e "  前端:     http://${fe_host}:${FRONTEND_PORT}  (${fe_desc})"
     echo -e "  Web API:  http://localhost:$(all_service_ports | head -1)"
     echo ""
 }

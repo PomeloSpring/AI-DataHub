@@ -24,7 +24,7 @@ log_error() { echo -e "${RED}[ERROR]${NC} $1"; }
 # （见 backend/scripts/frontend_port.sh），两边都不在本脚本里写死具体数字
 # （旧 8001-8007/8012 多端口与 dataengine/8082 已退役，监听口收敛为单一 web:8000）
 declare -A PORT_SERVICE=(
-    ["$FRONTEND_PORT"]="frontend-dev"
+    ["$FRONTEND_PORT"]="frontend"
 )
 if [ -f "$SCRIPT_DIR/backend/scripts/services.conf" ]; then
     while IFS=: read -r _name _module _port; do
@@ -98,6 +98,29 @@ if [ -n "$CELERY_PIDS" ]; then
     done
 fi
 
+# 项目自管的 static/nginx master（FRONTEND_MODE=static）：端口上是 worker，
+# 只杀 worker 会被 master 立即拉起（看着“杀了没死”）。只按本项目生成的配置锚定，
+# 不碰系统 nginx。
+FRONTEND_NGINX_CONF="$SCRIPT_DIR/runtime/nginx/frontend.conf"
+FRONTEND_NGINX_PID="$SCRIPT_DIR/runtime/nginx/nginx.pid"
+NGINX_MASTER=""
+if [ -s "$FRONTEND_NGINX_PID" ]; then
+    NGINX_MASTER=$(cat "$FRONTEND_NGINX_PID" 2>/dev/null)
+fi
+if [ -z "$NGINX_MASTER" ] && [ -f "$FRONTEND_NGINX_CONF" ]; then
+    # 与 stop-all.sh 同口径：按完整 cmdline 前缀锚定（真实 ps 输出为
+    # `nginx: master process nginx -c <conf> -p <dir>`），避免误杀系统 nginx。
+    # 用 index() 而非 /正则/：配置路径含 `/`，会提前终止正则定界符。
+    NGINX_MASTER=$(ps -eo pid,cmd | awk -v c="nginx: master process nginx -c $FRONTEND_NGINX_CONF" \
+        'index($0, c) > 0 {print $1}' | head -1)
+fi
+if [ -n "$NGINX_MASTER" ] && kill -0 "$NGINX_MASTER" 2>/dev/null; then
+    FOUND=1
+    echo "  :-- (frontend-nginx master)  PID=${NGINX_MASTER}"
+else
+    NGINX_MASTER=""
+fi
+
 if [ $FOUND -eq 0 ]; then
     log_info "目标端口与 celery 组均空闲, 无需处理"
     exit 0
@@ -123,6 +146,10 @@ for pid in $CELERY_PIDS; do
     [ "$pid" = "$SELF_PID" ] && continue
     kill -TERM "$pid" 2>/dev/null
 done
+# nginx master 必须先停：worker 被 TERM 后 master 会再拉起
+if [ -n "$NGINX_MASTER" ]; then
+    kill -TERM "$NGINX_MASTER" 2>/dev/null
+fi
 # 统一等待回退, 避免逐端口串行 sleep
 for i in {1..8}; do
     LEFT=0
@@ -130,6 +157,7 @@ for i in {1..8}; do
         [ -n "$(pids_on_port "$port")" ] && LEFT=1 && break
     done
     [ -n "$CELERY_PIDS" ] && [ -n "$(celery_pids)" ] && LEFT=1
+    [ -n "$NGINX_MASTER" ] && kill -0 "$NGINX_MASTER" 2>/dev/null && LEFT=1
     [ $LEFT -eq 0 ] && break
     sleep 1
 done
@@ -157,4 +185,15 @@ if [ -n "$CELERY_PIDS" ]; then
     fi
     rm -f "$PID_DIR/celery-worker.pid" "$PID_DIR/celery-beat.pid"
 fi
+
+# nginx master 收尾: 强杀残留 + 清 pid（否则下次启动会读到过期 pid）
+if [ -n "$NGINX_MASTER" ]; then
+    if kill -0 "$NGINX_MASTER" 2>/dev/null; then
+        log_warn "frontend-nginx master 未响应 TERM, 强制终止: $NGINX_MASTER"
+        kill -9 "$NGINX_MASTER" 2>/dev/null
+    else
+        log_info "frontend-nginx 已清理"
+    fi
+fi
+rm -f "$FRONTEND_NGINX_PID"
 log_info "完成"

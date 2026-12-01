@@ -40,7 +40,55 @@ if ! [[ "$FRONTEND_PORT" =~ ^[0-9]+$ ]]; then
     FRONTEND_PORT=3000
 fi
 
-# 直接执行时打印端口
+# ── 启动形态（与端口同源解析，start-all.sh / stop-all.sh / vite.config.ts 共用口径）──
+# FRONTEND_MODE:
+#   dev    Vite 开发服务器（HMR），只允许绑回环；服务器部署一律不得用它
+#   static 构建产物（npm run build → dist/）+ 静态服务器，生产/服务器部署的唯一合法形态
+#
+# 为什么必须有这个开关：dev server 会按 URL 转换任意模块、直出源码，且历史上所有高危
+# 漏洞（GHSA-p4f5-76q4-ffq7 的 __vite-browser-external 模块 id 未转义 → import.meta.glob
+# 服务端 eval → RCE 等）都只打 dev server。把“对外提供前端”与“本地开发”分成两种模式，
+# 是结构上消除这条攻击面的唯一办法；靠在 dev server 前面挂反代/改 allowedHosts 都不算。
+FRONTEND_MODE="${FRONTEND_MODE:-$(_fp_read_env FRONTEND_MODE dev)}"
+case "$FRONTEND_MODE" in
+    dev|static) ;;
+    *)
+        echo "[ERROR] FRONTEND_MODE='$FRONTEND_MODE' 非法：只接受 dev | static" >&2
+        echo "        服务器部署请设 FRONTEND_MODE=static（构建产物 + 静态服务器）" >&2
+        exit 1
+        ;;
+esac
+
+# ── 绑定地址 ─────────────────────────────────────────────────────
+# dev 缺省只绑 127.0.0.1：dev server 一旦网络可达就被打（源码直出 + 按需转换任意模块）。
+# static 缺省 0.0.0.0：静态产物没有服务端执行面，对外由前置 nginx/安全组管控。
+FRONTEND_HOST="${FRONTEND_HOST:-$(_fp_read_env FRONTEND_HOST "")}"
+if [ -z "$FRONTEND_HOST" ]; then
+    if [ "$FRONTEND_MODE" = "dev" ]; then
+        FRONTEND_HOST="127.0.0.1"
+    else
+        FRONTEND_HOST="0.0.0.0"
+    fi
+fi
+
+# ── static 模式的静态服务器实现 ──────────────────────────────────
+#   nginx   缺省；非 root 运行项目内生成的配置（不碰系统 /etc/nginx）
+#   preview vite preview；仅为“本机没有 nginx”时的临时手段，并发/缓存/超时都不是生产口径
+FRONTEND_STATIC_SERVER="${FRONTEND_STATIC_SERVER:-$(_fp_read_env FRONTEND_STATIC_SERVER nginx)}"
+case "$FRONTEND_STATIC_SERVER" in
+    nginx|preview) ;;
+    *)
+        echo "[ERROR] FRONTEND_STATIC_SERVER='$FRONTEND_STATIC_SERVER' 非法：只接受 nginx | preview" >&2
+        exit 1
+        ;;
+esac
+
+# 直接执行时打印端口（其它键可用 --env 一并打印，供脚本/测试核对口径）
 if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
-    echo "$FRONTEND_PORT"
+    if [ "${1:-}" = "--env" ]; then
+        printf 'FRONTEND_PORT=%s\nFRONTEND_MODE=%s\nFRONTEND_HOST=%s\nFRONTEND_STATIC_SERVER=%s\n' \
+            "$FRONTEND_PORT" "$FRONTEND_MODE" "$FRONTEND_HOST" "$FRONTEND_STATIC_SERVER"
+    else
+        echo "$FRONTEND_PORT"
+    fi
 fi

@@ -29,10 +29,29 @@ SERVICES=(
     "frontend"
 )
 
+# 前端 static/nginx 形态（FRONTEND_MODE=static）的收尾：
+# nginx master 不在“监听端口的进程”里（端口上是 worker），只按端口杀会杀到 worker，
+# master 会立即重新拉起（表现为“停不掉”）。只按本项目生成的配置锚定，不碰系统 nginx。
+cleanup_frontend_nginx() {
+    local conf="$PROJECT_ROOT/runtime/nginx/frontend.conf"
+    local pidf="$PROJECT_ROOT/runtime/nginx/nginx.pid"
+    local master=""
+    [ -s "$pidf" ] && master=$(cat "$pidf" 2>/dev/null)
+    if [ -n "$master" ] && kill -0 "$master" 2>/dev/null; then
+        kill "$master" 2>/dev/null
+    fi
+    pkill -f "nginx: master process nginx -c ${conf}" 2>/dev/null
+    rm -f "$pidf"
+    return 0
+}
+
 stop_service() {
     local name="$1"
     local pid_file="$PID_DIR/${name}.pid"
     local pid=""
+
+    # frontend 若非 dev 形态，master 得按配置锚定（端口上拿到的是 worker）
+    [ "$name" = "frontend" ] && cleanup_frontend_nginx
 
     # 尝试从 PID 文件获取
     if [ -f "$pid_file" ]; then
