@@ -472,7 +472,9 @@ class PermissionEnforcer:
 
         if not renderer_faithful(sql, dialect):
             result.policies_applied.append("column_restriction:result_side_fallback(renderer_unfaithful)")
-            logger.info("[enforcer] AST 重渲染不保真，列级策略改走结果侧脱敏（方言/函数形态敏感）")
+            logger.info(
+                "[enforcer] AST 重渲染不保真（整句文本往返有差异，非引擎拒绝），列级策略改走结果侧脱敏: dialect=%s engine=%s",
+                dialect, engine)
             return sql
 
         cache: dict = {}

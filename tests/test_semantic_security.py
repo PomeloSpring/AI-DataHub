@@ -87,6 +87,29 @@ def test_renderer_faithful_gates_ast_rewrite():
     assert not renderer_faithful("这不是 SQL", "mysql")
 
 
+def test_renderer_faithful_tolerates_wrapping_whitespace():
+    """数据集编译器的包裹形状只差括号后的换行，不得被当成“不保真”。
+
+    历史缺陷：`compile_dataset` 产出 `SELECT * FROM (\n正文\n) AS _ds_base`，渲染回来是
+    `FROM (正文)`，旧归一化只折叠连续空白、不消括号/逗号两侧空白 → 判不保真 →
+    每一条包装型数据集的列级 mask 全部退化到结果侧兜底（护栏 §7 要的源头脱敏被弱化）。
+    """
+    from backend.semantics.rls import renderer_faithful
+
+    wrapped = (
+        "SELECT * FROM (\n"
+        "SELECT COUNT(DISTINCT CASE WHEN online_status = 1 THEN serial_number END) AS online_count "
+        "FROM t_product_device_shadow LIMIT 5000\n"
+        ") AS _ds_base\nLIMIT 200"
+    )
+    assert renderer_faithful(wrapped, "mysql")
+    # 逗号两侧空白同样属装饰差异
+    assert renderer_faithful("select `timestamp`,action,appCode from t order by `timestamp` desc limit 100", "mysql")
+    # 但真正的语义改写仍必须被拦（`<>` 之外的函数替换在文本上不可等价）
+    assert not renderer_faithful(
+        "SELECT DATE_FORMAT(created_at, '%Y-%m') AS m FROM t LIMIT 10", "sls")
+
+
 # ── 过滤视图体生成 ──────────────────────────────────────────────
 
 
