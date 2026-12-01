@@ -692,31 +692,61 @@ _SQL_NON_COLUMN = {
 
 
 def _formula_columns(formula: str) -> set:
-    """保守抽出 formula 里引用的列名（已限定在归属对象表上，故取裸列名即可）。"""
+    """保守抽出 formula 里引用的列名（已限定在归属对象表上）。
+
+    带点 token 有两种身份（同 `physical_ref` 口径）：列名本体含点（ES 的
+    `serialNumber.keyword`、SLS 的 `view.url`）或表限定写法 `t.col`。前者必须按
+    **完整名**参与校验，否则 ES 对象的所有列都只剩尾段 `.keyword`，任何引用具体
+    字段的公式都会被判成“引用了不存在的列”（字典无法迁移到 ES 对象）。
+    故点号链同时收集完整名与尾段：完整名对齐对象列，尾段兼容表限定写法。
+
+    只剥**单引号**字符串字面量：双引号在 ES/SLS/ANSI 方言里是**标识符**
+    （实测 ES 公式形如 `COUNT(DISTINCT "serialNumber.keyword")`）。把双引号串
+    一并剥掉会让 ES/SLS 口径里的列引用全部抓不到，校验形同虚设（静默放行错列）；
+    若确有方言把双引号当字符串，宁让调用方改用单引号（宁缺勿错）。
+    """
     import re
-    text = re.sub(r"'[^']*'|\"[^\"]*\"", " ", str(formula or ""))   # 去字符串字面量
+    text = re.sub(r"'[^']*'", " ", str(formula or ""))   # 去字符串字面量（单引号）
     cols = set()
+    rest = text
     for m in re.finditer(r"([A-Za-z_][\w$]*)\s*\.\s*([A-Za-z_][\w$]*)", text):
-        cols.add(m.group(2).lower())          # t.col → col
-    for tok in re.findall(r"[A-Za-z_][\w$]*", text):
+        cols.add(f"{m.group(1)}.{m.group(2)}".lower())   # 列名本体含点（ES/SLS）
+        cols.add(m.group(2).lower())                    # t.col → col（表限定写法）
+        rest = rest.replace(m.group(0), " ", 1)
+    for tok in re.findall(r"[A-Za-z_][\w$]*", rest):
         if tok.lower() not in _SQL_NON_COLUMN:
             cols.add(tok.lower())
     return cols
 
 
 def _object_property_columns(object_key: str) -> tuple[str, list[str]]:
-    """归属对象的物理列名清单（来自 canonical doc 的 properties[].column）。"""
+    """归属对象的物理列名清单（来自 canonical doc 的 properties[].column）。
+
+    带点列名保留完整名，同时保留尾段（与 `_formula_columns` 同口径）：ES 属性列都是
+    `xxx.keyword`，只取尾段会让对象列集退化成单个 `keyword`，公式校验形同虚设。
+    """
     from backend.modules.catalog.services.ontology_service import object_identity_key
     ik = object_identity_key(str(object_key or "").strip())
     cols: list[str] = []
+    seen: set = set()
+
+    def _add(c: str) -> None:
+        key = c.lower()
+        if c and key not in seen:
+            seen.add(key)
+            cols.append(c)
+
     for doc in _iter_active_docs():
         for o in doc.get("objects") or []:
             if object_identity_key(o.get("key") or o.get("object_key") or "") != ik:
                 continue
             for p in o.get("properties") or []:
-                col = str(p.get("column") or "").split(".")[-1].strip()
-                if col and col.lower() not in [c.lower() for c in cols]:
-                    cols.append(col)
+                col = str(p.get("column") or "").strip()
+                if not col:
+                    continue
+                _add(col)
+                if "." in col:
+                    _add(col.split(".")[-1])
     return ik, cols
 
 
@@ -785,11 +815,17 @@ def update_metric(metric_id: int, data: dict, *, connection=None) -> bool:
     """
     with _write_connection(connection) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id FROM adh_metrics WHERE id = %s", (metric_id,))
-            if not cur.fetchone():
+            cur.execute("SELECT id, formula FROM adh_metrics WHERE id = %s", (metric_id,))
+            row = cur.fetchone()
+            if not row:
                 return False
             if data.get("bound_object_key"):
                 _require_object_keys(cur, [data.get("bound_object_key")])
+                # 改归属时必须连公式一起校（与 create 同口径）：只改 bound_object_key 不改公式
+                # 会让口径挂在实体不相符的对象上，取数恒 0 —— 错数比无答案危害大。
+                _require_formula_matches_object(
+                    str(data.get("bound_object_key") or ""),
+                    str(data.get("expression") or data.get("formula") or row.get("formula") or ""))
 
             fields = []
             params = []
@@ -810,6 +846,21 @@ def update_metric(metric_id: int, data: dict, *, connection=None) -> bool:
             # 改了没生效也不报错，比报错更坏（no-silent-degradation）。
             if "expression" in data or "formula" in data:
                 mapped["formula"] = data.get("expression") or data.get("formula") or ""
+            if "formula_dialects" in data:
+                # 按引擎/方言族的公式变体（semantics.dialect.pick_variant 消费）：
+                # 同一指标在 MySQL/ES 等引擎上口径写法不同时，靠它分引擎登记；
+                # 值为 null 表示“本引擎显式不支持”，planner 会跳过而不是拿别的写法凑合。
+                fd = data.get("formula_dialects")
+                if fd in (None, ""):
+                    mapped["formula_dialects"] = None
+                elif isinstance(fd, str):
+                    try:
+                        json.loads(fd)
+                    except ValueError as e:
+                        raise ValueError(f"formula_dialects 不是合法 JSON: {e}") from e
+                    mapped["formula_dialects"] = fd
+                else:
+                    mapped["formula_dialects"] = json.dumps(fd, ensure_ascii=False)
             if "is_active" in mapped:
                 # 状态列归一为 0/1：停用 = 不参与语义检索与取数（与 AS-BOT 未发布同义）。
                 # 空值/非法值显式拒，不得默默当 0 把口径下线（也不得当“未传”让调用方以为改了）。
@@ -819,7 +870,8 @@ def update_metric(metric_id: int, data: dict, *, connection=None) -> bool:
                 mapped["is_active"] = flag
             for key in ("name", "name_en", "formula", "agg_type", "unit", "description",
                         "category", "target_table", "target_column", "bound_object_key",
-                        "formula_dsl", "is_active", "default_agg", "certified", "owner"):
+                        "formula_dsl", "formula_dialects", "is_active", "default_agg",
+                        "certified", "owner"):
                 if key in mapped:
                     fields.append(f"{key} = %s")
                     params.append(mapped[key])

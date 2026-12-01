@@ -24,6 +24,35 @@ def test_formula_columns_extracts_refs_and_skips_sql_words():
     assert "abc" not in _formula_columns("SUM(x) WHERE name = 'abc'")
 
 
+def test_dotted_column_identity_for_es_objects(monkeypatch):
+    """ES/SLS 对象的列名本体含点：必须按**完整名**参与公式校验。
+
+    历史缺陷：`_formula_columns` 先把双引号串当字符串字面量剔掉，而 ES 公式的列名
+    恰好带双引号标识符（`COUNT(DISTINCT "serialNumber.keyword")`）→ 表达式里一个列
+    都抓不到，校验静默空转；`_object_property_columns` 又只取尾段 `split('.')[-1]`，
+    对象列集退化成单个 `keyword`。两处都按完整名收集后，ES 口径才可校验，跨引擎
+    写法（拿 MySQL 的 serial_number 去挂 ES 对象）也才会被拒。
+    """
+    cols = _formula_columns('COUNT(DISTINCT "serialNumber.keyword")')
+    assert "serialnumber.keyword" in cols      # 完整名（对齐 ES 对象属性列）
+    assert "keyword" in cols                   # 尾段（兼容表限定写法）
+    # 单引号字符串字面量里的词仍不算列
+    assert "crash" not in _formula_columns(
+        'SUM(CASE WHEN "level.keyword" = \'crash\' THEN 1 ELSE 0 END)')
+
+    monkeypatch.setattr(
+        "backend.modules.catalog.services.metrics_service._object_property_columns",
+        lambda key: (key, ["serialNumber.keyword", "keyword", "operationTime.keyword"]),
+    )
+    _require_formula_matches_object(
+        "cloud_es_equipment_operation_log", 'COUNT(DISTINCT "serialNumber.keyword")')
+    # MySQL 写法在 ES 对象上不存在该列 → 必须拒（错口径宁缺勿错）
+    with pytest.raises(ValueError) as e:
+        _require_formula_matches_object(
+            "cloud_es_equipment_operation_log", "COUNT(DISTINCT serial_number)")
+    assert "serial_number" in str(e.value)
+
+
 def test_metric_formula_must_match_bound_object_columns(monkeypatch):
     """口径引用了归属对象没有的列 → 必须拒绝，不得落库。"""
     monkeypatch.setattr(
@@ -294,6 +323,61 @@ def test_declared_removal_allows_only_pointed_deletions():
         _reject_destructive_overwrite(model, json.dumps(no_links, ensure_ascii=False),
                                       {"equipment": {"设备序列号"}})
     assert "关系" in str(e.value)
+
+
+def test_declared_object_removal_allows_only_pointed_objects():
+    """整对象删除的显式声明：只放行被点名的对象，其余整对象消失照旧阻断。
+
+    历史缺口：删对象没有任何声明通道 —— `_overwrite_risk` 一律按“整对象丢失”硬阻断，
+    只能靠 `allow_full_regenerate`（语义是“资产清单全量重算”）或直接改库，两者都不对。
+    声明把“人点名要下线这个对象”与“整份覆盖顺手抹掉”区分开，且只给提醒不给豁免，
+    未点名的对象照样阻断（宁阻断勿损毁不打折）。
+    """
+    import json
+    from backend.modules.catalog.services.ontology_service import (
+        _overwrite_risk, _reject_destructive_overwrite, pop_declared_object_removals)
+
+    current = json.dumps({"objects": [
+        {"key": "equipment", "properties": [{"name": "设备序列号"}],
+         "links": [{"to": "company"}]},
+        {"key": "operation_event", "properties": [{"name": "操作类型"}, {"name": "站点"}],
+         "links": [{"to": "equipment"}]},
+    ]}, ensure_ascii=False)
+    model = {"json_content": current}
+    keep_equipment = {"objects": [
+        {"key": "equipment", "properties": [{"name": "设备序列号"}],
+         "links": [{"to": "company"}]},
+    ]}
+
+    # 未声明 → 整对象丢失照旧阻断
+    with pytest.raises(ValueError) as e:
+        _reject_destructive_overwrite(model, json.dumps(keep_equipment, ensure_ascii=False))
+    assert "operation_event" in str(e.value)
+
+    # 点名 operation_event → 放行，且只在提醒项留痕（不是豁免遮罩）
+    declared = json.loads(json.dumps(keep_equipment, ensure_ascii=False))
+    declared["_declared_object_removals"] = ["operation_event"]
+    payload = json.dumps(declared, ensure_ascii=False)
+    blocking, advisory = _overwrite_risk(model, payload)
+    assert not blocking
+    # 文案必须用**原始 object_key**（`object_identity_key` 会吞掉分隔符，
+    # 显示 operationevent 会让人对不上建模页里的对象名，可诊断性缺陷）
+    assert any("按声明删除整对象" in a and "operation_event" in a for a in advisory)
+
+    # 声明键在写入前被剥离，绝不进 canonical 正文
+    removed = pop_declared_object_removals(declared)
+    assert removed == {"operationevent"}
+    assert "_declared_object_removals" not in declared
+    # 剥除后正文本身不再带豁免 → 再提交必然阻断（声明只活在当次入参里，不随正文长期生效）
+    with pytest.raises(ValueError):
+        _reject_destructive_overwrite(model, json.dumps(declared, ensure_ascii=False))
+
+    # 声明只点了 operation_event，但 equipment 也消失了 → 仍须阻断
+    declared_both = {"objects": [], "_declared_object_removals": ["operation_event"]}
+    with pytest.raises(ValueError) as e:
+        _reject_destructive_overwrite(
+            model, json.dumps(declared_both, ensure_ascii=False))
+    assert "equipment" in str(e.value)
 
 
 # ── 本体写权限化 + 草案/发布两段式（2026-10-26 拍板）──────────────

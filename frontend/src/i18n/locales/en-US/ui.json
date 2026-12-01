@@ -465,6 +465,8 @@
   "k_6579270bad": "Synchronous execution",
   "k_dashboard_refresh_kind": "Dashboard refresh",
   "k_dashboard_refresh_trigger": "Refresh now",
+  "k_dashboard_refresh_pause": "Pause automatic dashboard refresh",
+  "k_dashboard_refresh_resume": "Resume automatic dashboard refresh",
   "k_dashboard_refresh_tasks": "Dashboard refresh tasks",
   "k_dashboard_refresh_triggered": "Dashboard refresh requested",
   "k_dashboard_refresh_cache_hit": "Cache is valid; no duplicate refresh is needed",

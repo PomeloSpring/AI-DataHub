@@ -382,6 +382,8 @@
   "k_6579270bad": "同步执行",
   "k_dashboard_refresh_kind": "看板刷新",
   "k_dashboard_refresh_trigger": "立即刷新",
+  "k_dashboard_refresh_pause": "暂停看板自动刷新",
+  "k_dashboard_refresh_resume": "恢复看板自动刷新",
   "k_dashboard_refresh_tasks": "看板刷新任务",
   "k_dashboard_refresh_triggered": "看板刷新已发起",
   "k_dashboard_refresh_cache_hit": "缓存有效，无需重复刷新",

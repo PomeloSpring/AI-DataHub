@@ -3107,6 +3107,34 @@ def pop_declared_removals(doc: dict) -> dict:
     return _normalize_declared_removals(doc.pop(_REMOVALS_KEY, None))
 
 
+# 显式删除**整对象**的声明键（doc 顶层，写入前剥离，不进 canonical 正文）。
+# 为什么需要它：对象本身的删除此前没有任何声明通道（`_overwrite_risk` 一律按“整对象丢失”
+# 硬阻断），于是删对象只能靠 `allow_full_regenerate` 这种“全量重算”旁路，或去改库——
+# 前者语义不对（人工删两个对象不是资产清单重算），后者违反“本体唯一可编辑源”。
+# 该声明把**人明确点名要删的对象**与“整份覆盖顺手抹掉”的意外丢失区分开：
+# 只有声明里的对象允许消失，其余照旧阻断（宁阻断勿损毁不打折），并留 advisory 痕迹。
+_OBJ_REMOVALS_KEY = "_declared_object_removals"
+
+
+def _normalize_declared_object_removals(raw) -> set:
+    """`[对象 key…]` 或 `{对象 key: 原因}` → 归一对象身份集合；非法形态视为“未声明”。"""
+    items = list(raw.keys()) if isinstance(raw, dict) else (
+        list(raw) if isinstance(raw, (list, tuple, set, frozenset)) else [])
+    out: set = set()
+    for x in items:
+        k = object_identity_key(str(x or "").strip())
+        if k:
+            out.add(k)
+    return out
+
+
+def pop_declared_object_removals(doc: dict) -> set:
+    """取出并剥离 doc 顶层的整对象删除声明（绝不进 canonical 正文/派生视图）。"""
+    if not isinstance(doc, dict):
+        return set()
+    return _normalize_declared_object_removals(doc.pop(_OBJ_REMOVALS_KEY, None))
+
+
 # 显式删除**关系**的声明键（doc 顶层，写入前剥离，不进 canonical 正文）。
 # 为什么需要它：关系收缩此前一律阻断（页面没有删关系入口），但 AS-BOT/脚本确实需要
 # 撤掉建错的关系；不开口子就只能靠人改库。与属性删除同口径：只放行**被点名**的关系。
@@ -3161,10 +3189,11 @@ def _overwrite_risk(model: dict, json_content: str,
     若凭摘要重建一份提交，会把已有对象的属性、枚举、关系、物理列定义**整份抹掉**——
     这不是“挂错对象”，而是破坏性写入。
 
-    阻断项 = 无声丢失已有定义：整对象消失 / 属性名消失（未声明）/ 同名属性丢了 `column` 键 /
-    关系收缩（未声明）/ 主表被清空（对象将失去物理绑定，没有正当解绑场景）。
-    提醒项 = 有意动作但人必须看见：按 `_declared_removals` 点名删属性、按
-    `_declared_link_removals` 点名删关系、显式 `column: ""` 解绑物理列。
+    阻断项 = 无声丢失已有定义：整对象消失（未声明）/ 属性名消失（未声明）/ 同名属性丢了
+    `column` 键 / 关系收缩（未声明）/ 主表被清空（对象将失去物理绑定，没有正当解绑场景）。
+    提醒项 = 有意动作但人必须看见：按 `_declared_object_removals` 点名删整对象、按
+    `_declared_removals` 点名删属性、按 `_declared_link_removals` 点名删关系、显式
+    `column: ""` 解绑物理列。
     """
     try:
         current = json.loads(model.get("json_content") or "{}")
@@ -3174,6 +3203,11 @@ def _overwrite_risk(model: dict, json_content: str,
     if not isinstance(current, dict) or not isinstance(incoming, dict):
         return [], []
     cur_objs = {object_identity_key(o.get("key") or ""): o for o in (current.get("objects") or [])}
+    # 提示文案用**原始 object_key**（identity 会吞掉分隔符，`operation_event → operationevent`
+    # 会让人对不上建模页里的对象名，属于可诊断性缺陷）
+    cur_labels = {
+        object_identity_key(o.get("key") or ""): str(o.get("key") or "")
+        for o in (current.get("objects") or [])}
     if not cur_objs:
         return [], []
     new_objs = {object_identity_key(o.get("key") or ""): o for o in (incoming.get("objects") or [])}
@@ -3182,14 +3216,24 @@ def _overwrite_risk(model: dict, json_content: str,
         else incoming.get(_REMOVALS_KEY))
     declared_links = _normalize_declared_link_removals(
         incoming.get(_LINK_REMOVALS_KEY))
+    declared_objects = _normalize_declared_object_removals(
+        incoming.get(_OBJ_REMOVALS_KEY))
     lost_detail: list[str] = []
     advisory: list[str] = []
     for key, old in cur_objs.items():
+        label = cur_labels.get(key) or key
         new = new_objs.get(key)
         if new is None:
             old_props = len(old.get("properties") or [])
-            if old_props or (old.get("links") or []):
-                lost_detail.append(f"{key}(整对象丢失，含 {old_props} 个属性)")
+            if not (old_props or (old.get("links") or [])):
+                continue
+            if key in declared_objects:
+                # 点名删除是**人的明确动作**：不阻断，但必须留痕（删了哪个对象、多少定义）
+                advisory.append(
+                    f"{label}(按声明删除整对象，含 {old_props} 个属性与 "
+                    f"{len(old.get('links') or [])} 条关系)")
+            else:
+                lost_detail.append(f"{label}(整对象丢失，含 {old_props} 个属性)")
             continue
         old_p, new_p = len(old.get("properties") or []), len(new.get("properties") or [])
         old_l, new_l = len(old.get("links") or []), len(new.get("links") or [])
@@ -3208,13 +3252,13 @@ def _overwrite_risk(model: dict, json_content: str,
                 undeclared = {n for n in vanished if str(n).strip().lower() not in allowed}
                 if undeclared:
                     lost_detail.append(
-                        f"{key}(属性 {old_p}→{new_p}，丢失属性名: "
+                        f"{label}(属性 {old_p}→{new_p}，丢失属性名: "
                         + ", ".join(sorted(undeclared)[:8])
                         + (" …" if len(undeclared) > 8 else "") + ")")
                 else:
                     # 声明的删除是**人的明确动作**：不阻断，但必须留痕（谁删了哪些名字）
                     advisory.append(
-                        f"{key}(按声明删除属性: " + ", ".join(sorted(vanished)[:20]) + ")")
+                        f"{label}(按声明删除属性: " + ", ".join(sorted(vanished)[:20]) + ")")
         # 属性名没变但物理列**无声消失**：护栏按名字看不见这类损毁（历史缺陷：AS-BOT 用
         # 脱敏摘要重建对象 → 属性名齐全、column 全空，发布后 column_map 直接缺列，
         # 语义取数对这两张表静默失效）。`column` 键缺失 = 意外丢失（阻断）；
@@ -3236,11 +3280,11 @@ def _overwrite_risk(model: dict, json_content: str,
                 unbound_cols.append(f"{pname}(原 {old_col})")
         if dropped_cols:
             lost_detail.append(
-                f"{key}(属性物理列定义丢失: " + ", ".join(dropped_cols[:8])
+                f"{label}(属性物理列定义丢失: " + ", ".join(dropped_cols[:8])
                 + (" …" if len(dropped_cols) > 8 else "") + ")")
         if unbound_cols:
             advisory.append(
-                f"{key}(显式解绑属性物理列: " + ", ".join(unbound_cols[:8])
+                f"{label}(显式解绑属性物理列: " + ", ".join(unbound_cols[:8])
                 + (" …" if len(unbound_cols) > 8 else "") + ")")
         old_tbl = str(old.get("primary_table") or "").strip()
         if old_tbl and not str(new.get("primary_table") or "").strip():
@@ -3248,7 +3292,7 @@ def _overwrite_risk(model: dict, json_content: str,
             # 清空 = 对象从此查不到任何列，且没有任何「解绑主表」的正当场景/声明通道
             # → 与物理列丢失同口径，一律按丢失阻断（历史草案把 company 主表清空，
             # 若只提醒，发布会产出一个永远取不到数的对象）。
-            lost_detail.append(f"{key}(主表 {old_tbl} 被清空，对象将失去物理绑定)")
+            lost_detail.append(f"{label}(主表 {old_tbl} 被清空，对象将失去物理绑定)")
         if new_l < old_l:
             old_ids = {_link_identity(x) for x in (old.get("links") or [])}
             new_ids = {_link_identity(x) for x in (new.get("links") or [])}
@@ -3262,16 +3306,16 @@ def _overwrite_risk(model: dict, json_content: str,
             unresolved = (old_l - new_l) - len(gone)
             if unresolved > 0:
                 lost_detail.append(
-                    f"{key}(关系 {old_l}→{new_l}，有 {unresolved} 条关系消失且身份无法解析"
+                    f"{label}(关系 {old_l}→{new_l}，有 {unresolved} 条关系消失且身份无法解析"
                     "（缺 target/to），按丢失处理)")
             if undeclared_links:
                 lost_detail.append(
-                    f"{key}(关系 {old_l}→{new_l}，丢失: "
+                    f"{label}(关系 {old_l}→{new_l}，丢失: "
                     + ", ".join(sorted(undeclared_links)[:6])
                     + (" …" if len(undeclared_links) > 6 else "") + ")")
             elif not unresolved:
                 advisory.append(
-                    f"{key}(按声明删除关系: " + ", ".join(sorted(gone)[:6]) + ")")
+                    f"{label}(按声明删除关系: " + ", ".join(sorted(gone)[:6]) + ")")
     return lost_detail, advisory
 
 
@@ -3295,7 +3339,8 @@ def _reject_destructive_overwrite(model: dict, json_content: str,
               "注意读接口出于脱敏只回对象摘要（properties 为空），不能拿摘要重建整份 JSON；"
               "指标口径归并进对象 metrics[] 名字引用（指向指标字典）不计为属性丢失；"
               "修改已有对象请用 update_ontology_object 局部提交（服务端按业务名合并属性与关系，"
-              "未提交的字段与关系一律保留）；点名删除走 _declared_removals / _declared_link_removals")
+              "未提交的字段与关系一律保留）；点名删除走 _declared_removals / "
+              "_declared_link_removals / _declared_object_removals（后者=整对象删除）")
     return advisory
 
 
@@ -3329,12 +3374,16 @@ def save_draft(model_id: int, json_content: str, name: str = None,
         raise ValueError("JSON 解析失败: 顶层必须是对象")
     declared = pop_declared_removals(doc)
     declared_links = pop_declared_link_removals(doc)
+    declared_objects = pop_declared_object_removals(doc)
     if declared:
         logger.info("[ontology] 模型 %s 提交含显式删除声明（建模页删除属性）: %s",
                     model_id, {k: sorted(v) for k, v in declared.items()})
     if declared_links:
         logger.info("[ontology] 模型 %s 提交含显式关系删除声明: %s",
                     model_id, {k: sorted(v) for k, v in declared_links.items()})
+    if declared_objects:
+        logger.info("[ontology] 模型 %s 提交含显式整对象删除声明: %s",
+                    model_id, sorted(declared_objects))
     if allow_full_regenerate:
         # 不静默：谁跳了护栏、为什么跳，必须留在日志里可查
         logger.warning(

@@ -463,9 +463,12 @@ export default function TaskMonitor() {
                       <div className="flex items-center justify-end gap-1">
                         {task.kind === 'dashboard_refresh' ? (
                           <>
+                            {/* 立即刷新用 RefreshCw，与暂停/恢复的 Play/Pause 区分开：
+                                早先两者都是 Play，任务停用后一行里出现两个一模一样的 ▶（用户无法分辨哪个是跑一次）。 */}
                             <Button variant="ghost" size="sm" title={t('k_dashboard_refresh_trigger')}
-                                    onClick={() => handleTriggerDashboard(task)}><Play className="h-4 w-4" /></Button>
-                            <Button variant="ghost" size="sm" title={task.enabled ? t('k_7da47ee794') : t('k_b88b276e2a')}
+                                    onClick={() => handleTriggerDashboard(task)}><RefreshCw className="h-4 w-4" /></Button>
+                            <Button variant="ghost" size="sm"
+                                    title={task.enabled ? t('k_dashboard_refresh_pause') : t('k_dashboard_refresh_resume')}
                                     onClick={() => handleToggleDashboard(task)}>
                               {task.enabled ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
                             </Button>
