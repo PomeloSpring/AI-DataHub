@@ -23,7 +23,10 @@ from backend.eval import contract
 from backend.eval.adapters import llm as llm_adapter
 from backend.eval.gate import CAPABILITIES
 from backend.modules.mind.execution import function_tools, prompt_composer
-from backend.scripts import seed_decision_eval_cases as seed
+seed = pytest.importorskip(
+    "ops.seed_decision_eval_cases",
+    reason="ops/ 是本地运维脚本工作区（已 gitignore、不入库），缺失则跳过口径用例",
+)
 
 
 def _run(definition: dict) -> tuple[bool, str]:

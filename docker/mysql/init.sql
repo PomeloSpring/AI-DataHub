@@ -1,8 +1,15 @@
 -- AI-DataHub Tables (MySQL 8.0+ compatible)
 -- This script creates all tables with adh_ prefix for AI-DataHub.
 -- Note: 向量检索已全量移除，历史 embedding 占位列已退役（见 retire_embedding_columns_migration.sql）。
+--
+-- 排序规则口径（唯一锚点 = 库默认，见 collation_unify_migration.sql）:
+--   全库统一 utf8mb4_0900_ai_ci（MySQL 8 默认）。下方建表语句**故意不写 COLLATE**，
+--   让所有表继承库默认；任何表/列若需要不同 collation（如按字节区分大小写的业务 ID），
+--   必须是显式的 bin 列（utf8mb4_bin / ascii_bin）并在此行注明原因。
+--   反例（历史缺陷）: 老库以 unicode_ci 建库 + 建表不写 COLLATE → 克隆到 0900 库后
+--   两族并存，跨族字符串比较报 1267、UNION 混合报 1271。
 
-CREATE DATABASE IF NOT EXISTS adh DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE DATABASE IF NOT EXISTS adh DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 USE adh;
 
 -- ============================================================================

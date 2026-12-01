@@ -580,8 +580,7 @@ def test_every_config_write_site_invalidates_the_cache():
     offenders = []
     for path in sorted(BACKEND.rglob("*.py")):
         rel = str(path.relative_to(BACKEND.parent))
-        if "__pycache__" in rel or rel.startswith("backend/scripts/"):
-            # scripts 为离线迁移/播种，不在服务进程内；改动后由重启或短 TTL 生效
+        if "__pycache__" in rel:
             continue
         for name, src in _iter_functions(path):
             if not _WRITE_RE.search(src):

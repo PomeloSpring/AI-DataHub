@@ -10,7 +10,7 @@
 --       content 列**保留但退役**：迁移后一律写空串，不再作为正文来源。
 --       读路径只认 key —— key 为空而 content 非空 = 该行还没搬，显式提示跑迁移脚本，
 --       不回退去读 DB 正文（双真值源迟早飘，见 ontology-modeling §1 同一纪律）。
--- 数据搬迁：本文件只做 DDL；存量正文由 backend/scripts/migrate_report_content_to_oss.py
+-- 数据搬迁：本文件只做 DDL；存量正文由 ops/migrate_report_content_to_oss.py
 --       搬运（默认 dry-run，--apply 才写；幂等可重跑）。**先跑本迁移建列，再跑搬运脚本，
 --       最后发布应用代码** —— 顺序反了会让新代码读到空 key 而报表中心打不开。
 -- 约定：不含 USE，用 `mysql ... <METADATA_DB_DATABASE> < 本文件` 施加；

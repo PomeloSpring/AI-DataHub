@@ -1,8 +1,8 @@
 """execute_sql 多站扇出（一次调用内服务端并发）契约。
 
 背景（会话 1783069459151）：模型为了拿 5 站的同口径数字，在一轮里连发 15~20 次
-`execute_sql`，而 SDK/MCP 工具分发层对同轮并行调用是**串行**执行的 —— 探针
-`backend/scripts/probe_tool_concurrency.py` 实测：并发墙钟 ≈ 单条最大(7.3s)，
+`execute_sql`，而 SDK/MCP 工具分发层对同轮并行调用是**串行**执行的 —— 实测取证
+（探针脚本已下线）：并发墙钟 ≈ 单条最大(7.3s)，
 串行墙钟 ≈ Σ 单条(15.2s)。所以"让模型多发几条"只会把耗时线性叠进 300s 回合上限。
 解法是把扇出下沉到服务端：一次调用带 `sites`/`datasources` 清单，服务端并发跑完
 分站返回。锁定契约：
@@ -36,7 +36,8 @@ def spy(monkeypatch):
     audits = []
     state = {"fail_ds": None, "sleep": 0.25}
 
-    def fake_exec(sql, datasource_id, user_context, workspace_id, database="", federated_names=None):
+    def fake_exec(sql, datasource_id, user_context, workspace_id, database="",
+                  federated_names=None, timeout_sec=None):
         import time as _t
         _t.sleep(state["sleep"])
         calls.append({"ds": datasource_id, "user": user_context, "ws": workspace_id, "sql": sql})

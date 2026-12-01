@@ -1,8 +1,8 @@
 """AS-BOT 系统能力本体 · 声明式目录（项目版本发布，非数据驱动）。
 
 系统本体（`adh_ontology_models.kind='system'`）回答的是「平台自身有哪些能力、边界在哪」，
-不是某个业务域的数据语义。它随项目版本维护（`backend/scripts/refresh_system_ontology.py`
-合并落库），不走 AS-BOT 写通道；业务能力变化时**同批**更新本文件，避免本体与代码漂移
+不是某个业务域的数据语义。它随项目版本维护（合并落库由本地运维脚本
+`ops/refresh_system_ontology.py` 完成，该脚本不入库），不走 AS-BOT 写通道；业务能力变化时**同批**更新本文件，避免本体与代码漂移
 （历史问题：`adh_wakers` / `adh_as_bot_approvals` 两张表已不存在，本体仍在描述它们）。
 
 建模纪律：

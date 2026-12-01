@@ -337,7 +337,7 @@ flowchart LR
   `llm`(轨迹回放 trace / 真实 handler / 真实 LLM；断言该调的调了、涉密被拒、出站无泄露)。
 - **双口径门禁（正交，不得顶替）**：`baseline_ok` = 相对上次完成运行未回退；`floor_ok` = 绝对正确率下限 `floor_accuracy` **且** 活跃用例数达 `min_cases`（专门拦"删难用例刷通过率"）。历史上出现过"14 条只过 5 条却报绿"，因此发布结论一律看 `release_ok`。`passed` 由确定性断言给出，`score`（LLM 辅助）不影响 `passed`；落库失败抛 `EvalStoreError`（结果丢了却报通过 = 降级掩盖）。
 - 自进化（`evolution_service` + `adh_message_feedback`/`adh_alias_suggestions`/`adh_evolution_candidates`）：信号采集 → 定时归纳候选（每条写 `classify_reason`）→ 人工四出口审核 → 回归验证。候选 `target_ref` 为空的真实缺口（指标还没建）也可审核落库。
-- 定期巡检脚本：`backend/scripts/check_alias_projection.py`（对象 aliases 源 → 图谱 skos:altLabel 投影一致性，只报告不自动改）。
+- 定期巡检脚本：`ops/check_alias_projection.py`（对象 aliases 源 → 图谱 skos:altLabel 投影一致性，只报告不自动改）。
 
 ---
 

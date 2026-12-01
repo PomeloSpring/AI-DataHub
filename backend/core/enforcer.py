@@ -308,7 +308,7 @@ class PermissionEnforcer:
         from backend.semantics.sql_guard import extract_tables, inject_filters, dialect_of_db_type
         # 目标源方言（一次解析，供表提取/投影保护/RLS 注入统一使用）：sls→postgres 等，未知回 mysql。
         # engine 另记一份：同族不同实现的函数系不同（SLS 走 PG 协议但函数是 Presto 子集），
-        # 列级 mask 表达式必须按引擎生成（取证见 backend/scripts/probe_sls_mask_functions.py）。
+        # 列级 mask 表达式必须按引擎生成（取证见 ops/probe_sls_mask_functions.py）。
         ds_dialect, ds_engine = "mysql", ""
         if datasource_id:
             from backend.common.db import get_datasource_by_id

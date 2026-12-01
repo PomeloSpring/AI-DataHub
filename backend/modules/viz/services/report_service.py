@@ -117,8 +117,8 @@ def drop_report_content(row: dict) -> None:
 
 def body_missing_reason(row: dict) -> str:
     """key 为空时的可读原因 —— 详情与代理端点共用一句，不在两处各写一遍。"""
-    return ("该报告正文尚未迁移到对象存储，请运行 "
-            "backend/scripts/migrate_report_content_to_oss.py"
+    return ("该报告正文尚未迁移到对象存储，请由运维执行正文迁移脚本"
+            "（ops/migrate_report_content_to_oss.py，本地运维脚本、不随仓库分发）"
             if str((row or {}).get("content") or "").strip()
             else "报告正文为空，请重新生成或重新保存")
 
@@ -312,7 +312,8 @@ def get_report(report_id: int, access_token: str = None, user: dict = None) -> O
             result["content_url"] = ""
             result["access_warning"] = (
                 # 搬迁没跑完是最需要被看见的一种"读不到"：原因和出路都别的文案给不出
-                "报告正文尚未迁移到对象存储，请运行 backend/scripts/migrate_report_content_to_oss.py"
+                "报告正文尚未迁移到对象存储，请由运维执行 ops/migrate_report_content_to_oss.py"
+                "（本地运维脚本，不随仓库分发）"
                 if body_pending_migration(row) else
                 "报告正文为空，请重新保存" if is_content_report(row)
                 else data_report_block_reason(row))

@@ -89,7 +89,7 @@ description: AI-DataHub 数据与安全护栏铁律（数据护城河）。任�
     AST 改写前必过 `rls.renderer_faithful`（渲染保真门：原样重渲染 ≡ 原 SQL），Playground 的
     `rls-diff` 展示同口径，保证“所见即所执行”。
   - mask 表达式**只在 `semantics/security/masking.mask_expr` 一处生成**（按方言族 + 引擎分支，策略层不携带 SQL 片段）；
-    SLS 的函数写法以实机探针为凭（`backend/scripts/probe_sls_mask_functions.py`：`SUBSTR(x,-2)` 不报错但返回整串
+    SLS 的函数写法以实机探针为凭（`ops/probe_sls_mask_functions.py`：`SUBSTR(x,-2)` 不报错但返回整串
     → 取尾必须 `RIGHT`；`to_hex/sha2/to_utf8` 在本端点不存在 → hash 用 `MD5`）。
     **不得**对探针 tuned 的语义 SQL 做整句 AST 重渲染（`now()` 会被改写成 `CURRENT_TIMESTAMP` 等同义但 SLS 不认的形式）。
 - **禁止在出站层（`modules/mind/execution/outbound_guard.py`）hardcode 业务数据的内容形态规则**（IP 字面量、手机号、邮箱等正则）：

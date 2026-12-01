@@ -1481,13 +1481,18 @@ export function DatasourceTab() {
 
   useEffect(() => { loadDatasources(); }, []);
 
-  // 站点候选来自 adh_sites（选择框不手输代码）；加载失败只让站点框空，不拖垮列表
-  useEffect(() => {
+  // 站点候选来自 adh_sites（选择框不手输代码）；加载失败只让站点框空，不拖垮列表。
+  // 站点清单就在同页「站点管理」页签里维护：只在挂载时取一次，刚新增的站点会从归属选择框里
+  // 缺席（候选过期 = 用户选不到新站点），所以打开编辑弹窗与切回本页签时都要重取。
+  const loadSites = useCallback(() => {
     listSites({ includeAggregate: false }).then(setSites).catch(() => setSites([]));
   }, []);
 
+  useEffect(() => { loadSites(); }, [loadSites]);
+
   const openCreate = () => {
     setEditing(null);
+    loadSites();  // 候选取最新：站点可能刚在同页另一个页签里新增
     setFormValues({
       name: '',
       db_type: 'mysql',
@@ -1515,6 +1520,7 @@ export function DatasourceTab() {
 
   const openEdit = (record: any) => {
     setEditing(record);
+    loadSites();  // 同上：打开弹窗即重取，避免拿着过期清单让用户选不到新站点
     const extra = esExtraOf(record);
     setFormValues({
       name: record.name || '',
@@ -1643,7 +1649,8 @@ export function DatasourceTab() {
   };
 
   return (
-    <Tabs defaultValue="sources" className="space-y-4">
+    <Tabs defaultValue="sources" className="space-y-4"
+      onValueChange={(v) => { if (v === 'sources') loadSites(); }}>
       <TabsList>
         <TabsTrigger value="sources"><Database className="h-4 w-4 mr-2" />{t("k_a3ccf702c5")}</TabsTrigger>
         <TabsTrigger value="sites"><Globe className="h-4 w-4 mr-2" />{t("k_f40b79d76f")}</TabsTrigger>

@@ -15,7 +15,7 @@ AI 只能退到裸 SQL 猜列名（把宿主产品 appCode 当"应用"，而 app
 4. **渗透率不得登记成伪指标**：分子分母来自不同过滤集，无法编译成单表聚合 → 只登记两个
    计数指标 + 口径文字（伪指标退役时的教训：目录挂着、编译用不了）。
 
-建模型脚本：`backend/scripts/build_app_usage_ontology.py`（幂等，可重跑收敛）。
+建模型脚本：`ops/build_app_usage_ontology.py`（幂等，可重跑收敛）。
 """
 import json
 import os
@@ -46,7 +46,7 @@ def _model_row():
         "WHERE name = %s ORDER BY updated_at DESC LIMIT 1", (MODEL_NAME,), fetchone=True)
     if not row:
         pytest.fail(f"生产本体缺模型「{MODEL_NAME}」：重跑 "
-                    "venv/bin/python -m backend.scripts.build_app_usage_ontology --apply")
+                    "venv/bin/python -m ops.build_app_usage_ontology --apply")
     return row
 
 

@@ -15,7 +15,12 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from backend.scripts import build_es_platform_logs_ontology as es_builder  # noqa: E402
+import pytest  # noqa: E402
+
+es_builder = pytest.importorskip(  # noqa: E402
+    "ops.build_es_platform_logs_ontology",
+    reason="ops/ 是本地运维脚本工作区（已 gitignore、不入库），缺失则跳过口径用例",
+)
 
 _REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 _BUCKET_SQL = os.path.join(_REPO, "docker", "mysql", "app_usage_group_bucket_migration.sql")

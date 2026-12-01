@@ -102,7 +102,7 @@ async def execute_sql(args):
         return _text({"error": f"护栏: {msg}"}, is_error=True)
 
     # 多站一次调用内并发扇出（性能护栏）：SDK/MCP 工具分发层会把同一轮的并行工具调用
-    # 串行执行（探针 backend/scripts/probe_tool_concurrency.py：并发墙钟≈单条最大、
+    # 串行执行（实测取证已完成，探针脚本已下线：并发墙钟≈单条最大、
     # 串行墙钟≈Σ 单条），所以"少发几条、在服务端并发"才是有效解法。
     sites_batch = _batch_names(args.get("sites"))
     sources_batch = _batch_names(args.get("datasources"))
@@ -610,7 +610,7 @@ def _datasource_db_type(ds_id) -> str:
 
 
 # SLS(PG 协议) 端点在 SQL 未写时间谓词时按引擎自身的默认时间窗扫描。
-# 探针实测（backend/scripts/probe_sls_default_time_window.py，2026-11-04 prd-sls-cn /
+# 探针实测（ops/probe_sls_default_time_window.py，2026-11-04 prd-sls-cn /
 # observability_rum）：无谓词 37 行 ≡ `__time__ >= now()-900` 的 37 行，而 365 天是
 # 22,080,802 行 —— 默认窗就是「最近 15 分钟」。并且用 `date`/`timestamp` 列过滤
 # 不会放宽该窗口（只能收窄）—— row_count/truncated 都看不出被截断，调用方会把

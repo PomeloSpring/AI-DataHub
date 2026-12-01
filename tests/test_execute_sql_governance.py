@@ -50,12 +50,13 @@ def test_execute_sql_routes_through_governed_executor(monkeypatch):
     """正常查询也必须走 execute_query_with_permission, 且透传身份/工作空间。
 
     fake 签名与真实契约一致: (sql, datasource_id, user_context, workspace_id,
-    database, federated_names) — 旧用例曾按错误签名(query_type 参数)锁定,
-    导致调用错位(\"sql\"落 user_context)未被发现。"""
+    database, federated_names, timeout_sec) — 旧用例曾按错误签名(query_type 参数)锁定,
+    导致调用错位(\"sql\"落 user_context)未被发现; timeout_sec 是后加的执行预算参数,
+    桩漏收会把 TypeError 吞成 connectivity 失败(假错因)。"""
     captured = {}
 
     def fake_exec(sql, datasource_id, user_context, workspace_id,
-                  database="", federated_names=None):
+                  database="", federated_names=None, timeout_sec=None):
         captured.update(sql=sql, ds=datasource_id,
                         user=user_context, ws=workspace_id)
         return pd.DataFrame([{"a": 1}]), 5, 1
@@ -305,7 +306,7 @@ def test_execute_sql_dialect_failure_is_not_masked_as_retry(monkeypatch):
     monkeypatch.setattr(qt, "_huge_scan_guard", lambda sql, ds: None)
     monkeypatch.setattr(qt, "_datasource_display_name", lambda ds_id: "prd-cn")
 
-    def fail(sql, datasource_id=None, user_context=None, workspace_id=0):
+    def fail(sql, datasource_id=None, user_context=None, workspace_id=0, timeout_sec=None):
         raise RuntimeError('(1064, You have an error in your SQL syntax near \'""rum_event""\')')
 
     monkeypatch.setattr(qexec, "execute_query_with_permission", fail)

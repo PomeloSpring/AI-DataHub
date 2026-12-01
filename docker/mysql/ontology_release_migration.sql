@@ -24,5 +24,5 @@ CREATE TABLE IF NOT EXISTS adh_ontology_release_runs (
     finished_at DATETIME NULL,
     KEY idx_release_model (model_id, started_at),
     KEY idx_release_status (status)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
   COMMENT='系统本体版本化发布运行日志';

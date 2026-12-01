@@ -21,7 +21,7 @@
 --      两种写法都合法，同时保留"丢掉 `t-` 前缀的模式算扩权"这一旧护栏
 --      （`t_software_app_operation_log*` 不在登记范围内 —— 它匹配的是另一族索引）。
 --   4. **本文件不写任何凭据**（护栏 §7：凭据只在服务端）。ES 源行由
---      `backend/scripts/register_es_datasource.py` 从 backend/.env 读取并经 encrypt_password 落库。
+--      `ops/register_es_datasource.py` 从 backend/.env 读取并经 encrypt_password 落库。
 --   5. 行级策略在 ES 上的注入形态 = 谓词 **AND 进顶层 WHERE**，不是通用实现的
 --      `FROM (SELECT * FROM t WHERE p) AS t`：实机验证 ES 派生表的 `SELECT *` 不透传
 --      `.keyword` 子字段（400 Unknown column），包裹形态在本引擎根本不成立。

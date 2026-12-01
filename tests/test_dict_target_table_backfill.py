@@ -10,7 +10,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from backend.modules.catalog.services.ontology_service import _metric_safe_target
 from backend.modules.catalog.services.metrics_service import _derive_target_table
-from backend.scripts.backfill_dict_target_table import _rewrite_inline_where, _split_agg_arg
+import pytest  # noqa: E402
+
+_backfill = pytest.importorskip(  # noqa: E402
+    "ops.backfill_dict_target_table",
+    reason="ops/ 是本地运维脚本工作区（已 gitignore、不入库），缺失则跳过口径用例",
+)
+_rewrite_inline_where = _backfill._rewrite_inline_where
+_split_agg_arg = _backfill._split_agg_arg
 
 
 class _FakeCur:

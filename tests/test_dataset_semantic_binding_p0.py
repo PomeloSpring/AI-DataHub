@@ -180,9 +180,12 @@ def test_只有派生生产者传_allow_full_regenerate():
     allowed = {
         # 数据资产路由图：整份 doc 由资产清单全量重算，对象随资产消失是正确行为
         "backend/modules/catalog/services/business_asset_ontology.py",
-        # 系统能力本体：整份 doc 由声明式目录全量重算（已退役 waker/审批等概念本应消失）；
-        # 维护脚本服务端执行、不对外暴露，AI 工具通道无权设置该参数
-        "backend/scripts/refresh_system_ontology.py",
+        # 发布编排：生效 doc = 草案整份重算（快照旧版后落库级联），属派生生产者；
+        # 入参由 publish 权限码 + 版本戳把关，AI 工具通道无权设置（系统本体 refresh
+        # 运维脚本也不再自己传该参数，而是走本服务的 release_system_ontology）
+        "backend/modules/catalog/services/ontology_release_service.py",
+        # 转发壳：save_draft_only 把同名关键字参数原样透传给 save_draft，不是新的生产者
+        "backend/modules/catalog/services/ontology_service.py",
     }
     hits: set[str] = set()
     for py in (ROOT / "backend").rglob("*.py"):
