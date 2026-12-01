@@ -45,25 +45,25 @@ cleanup_frontend_nginx() {
     return 0
 }
 
-# frontend static/docker 形态（FRONTEND_STATIC_SERVER=docker）的收尾：
+# frontend static/docker 形态（FRONTEND_STATIC_SERVER=docker）的收口：
 # 容器用 --restart 启的，只 kill 主进程会被 docker 重新拉起；按名字 rm -f 一步到位。
-# 容器名与镜像由 frontend_port.sh 解析，与本文件不另写一份名字。
+# 容器名与镜像由 frontend_port.sh 解析，与本文件不另写一份名字；
+# 名字对不上时由 remove_frontend_container 按监听端口反查（不静默跳过）。
 cleanup_frontend_docker() {
-    command -v docker >/dev/null 2>&1 || return 0
-    if docker container inspect "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1; then
-        docker rm -f "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1
-    fi
-    return 0
+    remove_frontend_container "$FRONTEND_PORT"
 }
 
 stop_service() {
     local name="$1"
     local pid_file="$PID_DIR/${name}.pid"
     local pid=""
+    local docker_failed=0
 
     # frontend 非 dev 形态时，master 得按配置/容器名锚定（端口上拿到的是 worker）
-    [ "$name" = "frontend" ] && cleanup_frontend_nginx
-    [ "$name" = "frontend" ] && cleanup_frontend_docker
+    if [ "$name" = "frontend" ]; then
+        cleanup_frontend_nginx
+        cleanup_frontend_docker || docker_failed=1
+    fi
 
     # 尝试从 PID 文件获取
     if [ -f "$pid_file" ]; then
@@ -101,6 +101,15 @@ stop_service() {
     fi
 
     if [ -z "$pid" ]; then
+        if [ "$docker_failed" = "1" ]; then
+            echo -e "  ${YELLOW}${name} 容器未能删除，未真正停止${NC}"
+            return 1
+        fi
+        # frontend 的容器已被收口删除时，原来登记的 PID 也不再存在；端口无监听就是已停掉
+        if [ "$name" = "frontend" ] && ! lsof -i :"$FRONTEND_PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
+            log_info "${name} 已停止（前端容器已收口，端口 ${FRONTEND_PORT} 无监听）"
+            return 0
+        fi
         log_warn "${name} 未在运行"
         return 0
     fi
@@ -124,6 +133,25 @@ stop_service() {
     fi
 
     rm -f "$pid_file"
+
+    # 终止后核验：容器带 --restart，被 kill 的主进程会被 docker 重新拉起——
+    # 只看 kill 是否成功，就会把“停不掉”误报成“已停止”。
+    if [ "$name" = "frontend" ]; then
+        if [ "$docker_failed" = "1" ]; then
+            echo -e "  ${YELLOW}前端容器未能删除，frontend 未真正停止（见上方告警）${NC}"
+            return 1
+        fi
+        if lsof -i :"$FRONTEND_PORT" -sTCP:LISTEN -t >/dev/null 2>&1; then
+            local owner_cid=""
+            owner_cid=$(find_container_by_listening_port "$FRONTEND_PORT") || true
+            if [ -n "$owner_cid" ]; then
+                echo -e "  ${YELLOW}端口 ${FRONTEND_PORT} 仍由容器 $(docker inspect -f '{{.Name}}' "$owner_cid" 2>/dev/null | sed 's|^/||') 监听，frontend 未真正停止${NC}"
+            else
+                echo -e "  ${YELLOW}端口 ${FRONTEND_PORT} 仍被监听，frontend 未真正停止${NC}"
+            fi
+            return 1
+        fi
+    fi
     echo -e "  ${GREEN}${name} 已停止${NC}"
 }
 
@@ -139,18 +167,23 @@ case "${1:-all}" in
         echo ""
 
         for name in "${SERVICES[@]}"; do
-            stop_service "$name"
+            stop_service "$name" || stop_failed=1
         done
 
         # 兜底：开发单端口模式（start-service.sh / start-all.sh <name>）遗留的分服务进程
         if [ -f "$PROJECT_ROOT/backend/scripts/services.conf" ]; then
             while IFS=':' read -r name _module _port; do
-                [ -f "$PID_DIR/${name}.pid" ] && stop_service "$name"
+                [ -f "$PID_DIR/${name}.pid" ] && { stop_service "$name" || stop_failed=1; }
             done < <(grep -vE '^\s*(#|$)' "$PROJECT_ROOT/backend/scripts/services.conf")
         fi
 
         echo ""
-        log_info "所有服务已停止"
+        if [ "${stop_failed:-0}" = "0" ]; then
+            log_info "所有服务已停止"
+        else
+            log_warn "部分服务未能停止（见上方告警）：不要当成已停止，按提示处理后重跑"
+            exit 1
+        fi
         ;;
     *)
         # celery 别名 → 一次停 worker + beat
@@ -167,7 +200,7 @@ case "${1:-all}" in
         for name in "${targets[@]}"; do
             for known in "${known_names[@]}"; do
                 if [ "$name" = "$known" ]; then
-                    stop_service "$name"
+                    stop_service "$name" || stop_failed=1
                     found=true
                     break
                 fi
@@ -176,6 +209,10 @@ case "${1:-all}" in
         if [ "$found" = false ]; then
             echo -e "${RED}未知服务: $1${NC}"
             echo "可用服务: ${known_names[*]} celery"
+            exit 1
+        fi
+        if [ "${stop_failed:-0}" != "0" ]; then
+            log_warn "$1 未能真正停止（见上方告警）"
             exit 1
         fi
         ;;

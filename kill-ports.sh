@@ -122,14 +122,23 @@ else
 fi
 
 # 项目自管的 static/docker 容器（FRONTEND_STATIC_SERVER=docker）：
-# 容器带 --restart 策略，杀容器主进程会被 docker 重新拉起，必须按名字 rm -f 收口。
-# 容器名由 frontend_port.sh 解析（与 start-all.sh 同源），不在这里另写一个名字。
+# 容器带 --restart 策略，杀容器主进程会被 docker 重新拉起，必须按容器收口。
+# 名字由 frontend_port.sh 解析（与 start-all.sh 同源）；名字对不上时
+# （手工 docker run / compose 起的 "<项目>-frontend-1"）按监听端口反查，不静默放过。
 DOCKER_CONTAINER=""
-if command -v docker >/dev/null 2>&1 \
-    && docker container inspect "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1; then
-    DOCKER_CONTAINER="$FRONTEND_DOCKER_CONTAINER"
-    FOUND=1
-    echo "  :-- (frontend-docker)  container=${DOCKER_CONTAINER}  image=$(docker inspect -f '{{.Config.Image}}' "$DOCKER_CONTAINER" 2>/dev/null)"
+if command -v docker >/dev/null 2>&1 && docker ps -q >/dev/null 2>&1; then
+    if docker container inspect "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1; then
+        DOCKER_CONTAINER="$FRONTEND_DOCKER_CONTAINER"
+    else
+        _cid=$(find_container_by_listening_port "$FRONTEND_PORT") || true
+        if [ -n "$_cid" ]; then
+            DOCKER_CONTAINER=$(docker inspect -f '{{.Name}}' "$_cid" 2>/dev/null | sed 's|^/||')
+        fi
+    fi
+    if [ -n "$DOCKER_CONTAINER" ]; then
+        FOUND=1
+        echo "  :-- (frontend-docker)  container=${DOCKER_CONTAINER}  image=$(docker inspect -f '{{.Config.Image}}' "$DOCKER_CONTAINER" 2>/dev/null)"
+    fi
 fi
 
 if [ $FOUND -eq 0 ]; then
@@ -146,10 +155,15 @@ fi
 
 # ── 终止: 先 TERM 优雅退出, 超时再 KILL ──
 SELF_PID=$$
-# docker 容器先整体收口: 容器内 nginx 有自己的 master/worker，按端口杀 worker 只会被拉起
+# docker 容器先整体收口: 容器内 nginx 有自己的 master/worker，按端口杀 worker 只会被拉起；
+# 删不掉必须显式失败（--restart 会把被杀的主进程拉回来，看着“杀了没死”）。
+FAILED=0
 if [ -n "$DOCKER_CONTAINER" ]; then
-    docker rm -f "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1 \
-        && log_info "frontend 容器已删除 (${FRONTEND_DOCKER_CONTAINER})"
+    if remove_frontend_container "$FRONTEND_PORT"; then
+        DOCKER_CONTAINER=""
+    else
+        FAILED=1
+    fi
 fi
 for port in "${!PORT_PIDS[@]}"; do
     name="${PORT_SERVICE[$port]:-custom}"
@@ -213,5 +227,9 @@ if [ -n "$NGINX_MASTER" ]; then
 fi
 rm -f "$FRONTEND_NGINX_PID"
 # 容器收口后清 pid 登记（否则下次启会读到已死的 pid）
-[ -n "$DOCKER_CONTAINER" ] && rm -f "$PID_DIR/frontend.pid"
+rm -f "$PID_DIR/frontend.pid"
+if [ "$FAILED" = "1" ]; then
+    log_warn "前端容器未能删除：docker ps 看实际容器名后重试，或把名字写进 .env 的 FRONTEND_DOCKER_CONTAINER"
+    exit 1
+fi
 log_info "完成"

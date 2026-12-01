@@ -93,6 +93,64 @@ esac
 FRONTEND_DOCKER_CONTAINER="${FRONTEND_DOCKER_CONTAINER:-$(_fp_read_env FRONTEND_DOCKER_CONTAINER adh-frontend)}"
 FRONTEND_DOCKER_IMAGE="${FRONTEND_DOCKER_IMAGE:-$(_fp_read_env FRONTEND_DOCKER_IMAGE nginx:1.27-alpine)}"
 
+# ── 容器收口（start/stop/kill 共用）────────────────────────────────
+# 只按固定容器名 inspect 会出现「名字对不上就静默跳过」：手工 docker run 起的
+# 另一个名字、docker compose 起的 "<项目>-frontend-1" 都会漏，随后按端口 kill
+# 主进程又会被 --restart 拉回来 → 脚本打印「已停止」而容器仍在跑（假成功）。
+# host 网络的容器在 docker ps 里不显示端口映射，只能按「谁在监听该端口」
+# 反查进程的 cgroup 归属来识别。
+find_container_by_listening_port() {
+    local port="${1:-}"
+    [ -n "$port" ] || return 1
+    command -v lsof >/dev/null 2>&1 || return 1
+    local pid cid
+    for pid in $(lsof -i :"$port" -sTCP:LISTEN -t 2>/dev/null | sort -u); do
+        [ -r "/proc/$pid/cgroup" ] || continue
+        # systemd 驱动：/system.slice/docker-<id>.scope；cgroupfs 驱动：/docker/<id>
+        cid=$(sed -n 's|.*docker-\([0-9a-f]\{12,\}\)\.scope.*|\1|p' "/proc/$pid/cgroup" 2>/dev/null | head -1)
+        [ -z "$cid" ] && cid=$(sed -n 's|.*/docker/\([0-9a-f]\{12,\}\).*|\1|p' "/proc/$pid/cgroup" 2>/dev/null | head -1)
+        [ -n "$cid" ] && { printf '%s\n' "$cid"; return 0; }
+    done
+    return 1
+}
+
+# 删除前端容器，删掉后必须核验真的不在了。
+# 返回 0 = 已无该容器（或本机没有 docker，属非容器部署）；
+# 返回 1 = 容器仍存在 / docker 无权限 —— 调用方必须显式失败，不得再打印“已停止”。
+remove_frontend_container() {
+    local port="${1:-$FRONTEND_PORT}"
+    command -v docker >/dev/null 2>&1 || return 0
+    if ! docker ps -q >/dev/null 2>&1; then
+        echo "[WARN] docker 不可用或无权限（当前用户不在 docker 组？），无法停止前端容器 $FRONTEND_DOCKER_CONTAINER" >&2
+        return 1
+    fi
+    local targets="" name found_id
+    if docker container inspect "$FRONTEND_DOCKER_CONTAINER" >/dev/null 2>&1; then
+        targets="$FRONTEND_DOCKER_CONTAINER"
+    fi
+    found_id=$(find_container_by_listening_port "$port") || true
+    if [ -n "$found_id" ]; then
+        name=$(docker inspect -f '{{.Name}}' "$found_id" 2>/dev/null | sed 's|^/||')
+        if [ -z "$targets" ]; then
+            echo "[WARN] 端口 $port 由容器 $name 监听，与 FRONTEND_DOCKER_CONTAINER=$FRONTEND_DOCKER_CONTAINER 不一致；按实际容器收口（想固定就改 .env 的 FRONTEND_DOCKER_CONTAINER）" >&2
+            targets="$name"
+        elif [ -n "$name" ] && [ "$name" != "$targets" ]; then
+            targets="$targets $name"
+        fi
+    fi
+    [ -z "$targets" ] && return 0
+    local t
+    for t in $targets; do
+        docker rm -f "$t" >/dev/null 2>&1 || true
+        if docker container inspect "$t" >/dev/null 2>&1; then
+            echo "[WARN] 容器 $t 删除失败（仍存在）" >&2
+            return 1
+        fi
+        echo "[INFO] 已删除前端容器 $t" >&2
+    done
+    return 0
+}
+
 # 直接执行时打印端口（其它键可用 --env 一并打印，供脚本/测试核对口径）
 if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
     if [ "${1:-}" = "--env" ]; then
