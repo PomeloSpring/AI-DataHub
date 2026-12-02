@@ -2866,12 +2866,19 @@ def _obj_delta(old: dict, new: dict) -> dict:
     def _label(p: dict) -> str:
         return str(p.get("name") or p.get("column") or "")
 
-    props_modified = [
-        {"key": k, "name": _label(np_[k]),
-         "from": _prop_summary(op[k]), "to": _prop_summary(np_[k])}
-        for k in sorted(set(op) & set(np_))
-        if json.dumps(op[k], ensure_ascii=False, sort_keys=True)
-        != json.dumps(np_[k], ensure_ascii=False, sort_keys=True)]
+    props_modified = []
+    for k in sorted(set(op) & set(np_)):
+        if (json.dumps(op[k], ensure_ascii=False, sort_keys=True)
+                == json.dumps(np_[k], ensure_ascii=False, sort_keys=True)):
+            continue        # 无实义改动（如键序）不算变更
+        item: dict = {"key": k, "name": _label(np_[k]),
+                      "from": _prop_summary(op[k]), "to": _prop_summary(np_[k])}
+        # 计数之外必须给码值级明细：只报“枚 举 7 → 枚 举 10”等于让人自己猜改了哪几个值
+        item.update(_prop_enum_delta(op[k], np_[k]))
+        field_changes = _prop_field_changes(op[k], np_[k])
+        if field_changes:
+            item["field_changes"] = field_changes
+        props_modified.append(item)
     return {
         "properties_added": [{"key": k, "name": _label(np_[k])} for k in sorted(set(np_) - set(op))],
         "properties_removed": [{"key": k, "name": _label(op[k])} for k in sorted(set(op) - set(np_))],
@@ -2898,6 +2905,62 @@ def _prop_summary(p: dict) -> str:
     if p.get("enum"):
         parts.append(f"枚举 {len(p['enum'])}")
     return " · ".join(x for x in parts if x)
+
+
+def _code_sort_key(code: str):
+    """枚举码排序：数字码按数值、其余按字符串（0,1,2…9 而不是 0,1,10,2）。"""
+    s = str(code or "").strip()
+    try:
+        return (0, float(s), s)
+    except ValueError:
+        return (1, 0.0, s)
+
+
+def _enum_pairs(p: dict) -> dict:
+    """枚举 → {码: 业务标签}；兼容 dict 与 [{code,label}] 两种历史存法。"""
+    raw = p.get("enum")
+    out: dict = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            out[str(k).strip()] = str(v if v is not None else "").strip()
+    elif isinstance(raw, list):
+        for it in raw:
+            if not isinstance(it, dict):
+                continue
+            code = it.get("code", it.get("value", it.get("key")))
+            if code is None:
+                continue
+            out[str(code).strip()] = str(it.get("label") or it.get("name") or "").strip()
+    return out
+
+
+def _prop_enum_delta(old: dict, new: dict) -> dict:
+    """枚举码值级差异：新增/删除/标签改写逐条给出，不退化成一个计数。"""
+    oe, ne = _enum_pairs(old), _enum_pairs(new)
+    return {
+        "enum_added": [{"code": c, "label": ne[c]}
+                       for c in sorted(set(ne) - set(oe), key=_code_sort_key)],
+        "enum_removed": [{"code": c, "label": oe[c]}
+                         for c in sorted(set(oe) - set(ne), key=_code_sort_key)],
+        "enum_changed": [{"code": c, "from": oe[c], "to": ne[c]}
+                         for c in sorted(set(oe) & set(ne), key=_code_sort_key)
+                         if oe[c] != ne[c]],
+    }
+
+
+def _prop_field_changes(old: dict, new: dict) -> list:
+    """属性标量字段变化（属性名/类型/描述/是否主键）；枚举明细另由 _prop_enum_delta 出。"""
+    out: list = []
+    for field in ("name", "type", "description", "is_key"):
+        if field == "is_key":
+            ov, nv = bool(old.get(field)), bool(new.get(field))
+        else:
+            ov, nv = old.get(field) or "", new.get(field) or ""
+        if ov != nv:
+            out.append({"field": field,
+                        "from": "" if ov is None else str(ov),
+                        "to": "" if nv is None else str(nv)})
+    return out
 
 
 def _link_label(l: dict) -> str:

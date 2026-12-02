@@ -69,10 +69,24 @@ function DeltaDetail({ o }: { o: DraftObjectDiff }) {
   const { t } = useTranslation('ui');
   const d = o.delta;
   if (!d) return null;
-  const rows: { kind: 'add' | 'remove' | 'mod'; text: string; sub?: string }[] = [];
+  const rows: { kind: 'add' | 'remove' | 'mod'; text: string; sub?: string; indent?: boolean }[] = [];
+  /** 属性标量字段的业务名：后端只给字段 key，人读要文案 */
+  const fieldLabel = (f: string) => ({
+    name: t('k_f18a118e3d'), type: t('k_e4e46c7235'),
+    description: t('k_412f54dc38'), is_key: t('k_502fce2b8d'),
+  } as Record<string, string>)[f] || f;
   (d.properties_added || []).forEach((p) => rows.push({ kind: 'add', text: p.name || p.key, sub: t('k_24d67862f8') }));
   (d.properties_removed || []).forEach((p) => rows.push({ kind: 'remove', text: p.name || p.key, sub: t('k_24d67862f8') }));
-  (d.properties_modified || []).forEach((p) => rows.push({ kind: 'mod', text: p.name || p.key, sub: `${p.from || '—'} → ${p.to || '—'}` }));
+  (d.properties_modified || []).forEach((p) => {
+    rows.push({ kind: 'mod', text: p.name || p.key, sub: `${p.from || '—'} → ${p.to || '—'}` });
+    // 摘要只说“枚举 7 → 枚举 10”，具体哪个码改了必须逐条列出（否则等于让人自己猜）
+    (p.enum_added || []).forEach((e) => rows.push({ kind: 'add', text: `${e.code} = ${e.label}`, indent: true }));
+    (p.enum_removed || []).forEach((e) => rows.push({ kind: 'remove', text: `${e.code} = ${e.label}`, indent: true }));
+    (p.enum_changed || []).forEach((e) => rows.push({ kind: 'mod', text: `${e.code}：${e.from} → ${e.to}`, indent: true }));
+    (p.field_changes || []).forEach((f) => rows.push({
+      kind: 'mod', text: fieldLabel(f.field), sub: `${f.from || '—'} → ${f.to || '—'}`, indent: true,
+    }));
+  });
   (d.links_added || []).forEach((l) => rows.push({ kind: 'add', text: l.label, sub: t('k_eefd831645') }));
   (d.links_removed || []).forEach((l) => rows.push({ kind: 'remove', text: l.label, sub: t('k_eefd831645') }));
   (d.aliases_added || []).forEach((a) => rows.push({ kind: 'add', text: a, sub: t('k_ec537c546d') }));
@@ -84,12 +98,15 @@ function DeltaDetail({ o }: { o: DraftObjectDiff }) {
   return (
     <div className="mt-2 rounded-md border border-border/60 bg-muted/20 px-2.5 py-1.5">
       {rows.map((r, i) => (
-        <div key={i} className="flex items-center gap-2 py-0.5 text-xs">
+        <div key={i} className={`flex items-center gap-2 py-0.5 text-xs${r.indent ? ' pl-4' : ''}`}>
           <span className={`w-3 shrink-0 font-mono ${r.kind === 'add' ? 'text-green-600' : r.kind === 'remove' ? 'text-red-600' : 'text-blue-600'}`}>
             {r.kind === 'add' ? '+' : r.kind === 'remove' ? '−' : '~'}
           </span>
           <span className="truncate">{r.text}</span>
-          <Badge variant="outline" className="text-[10px] px-1 h-4 shrink-0 text-muted-foreground">{r.sub}</Badge>
+          {/* add/remove 的 sub 是类别（属性/关系…）；mod 的 sub 是变更值，只在右侧显示一次 */}
+          {r.kind !== 'mod' && r.sub && (
+            <Badge variant="outline" className="text-[10px] px-1 h-4 shrink-0 text-muted-foreground">{r.sub}</Badge>
+          )}
           {r.kind === 'mod' && r.sub && (
             <span className="ml-auto truncate text-[11px] text-muted-foreground font-mono">{r.sub}</span>
           )}

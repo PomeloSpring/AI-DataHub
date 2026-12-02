@@ -298,6 +298,44 @@ describe('本体建模 · 草案工作区（双视图 + 可视化审阅）', () 
     expect(screen.queryByRole('button', { name: /查看草案/ })).toBeNull();
   });
 
+  it('「变更对比」给枚举码值级明细：只报“枚举 7 → 枚举 10”等于让人自己猜', async () => {
+    const enumDelta = {
+      ...CASE_DELTA,
+      properties_added: [], aliases_added: [], aliases_removed: [],
+      properties_modified: [{
+        key: 'order_status', name: '订单状态',
+        from: 'string · 枚举 3', to: 'string · 枚举 4',
+        enum_added: [{ code: '4', label: '已拒绝' }],
+        enum_removed: [{ code: '1', label: '待确认' }],
+        enum_changed: [{ code: '3', from: '加工中', to: '已接受' }],
+        field_changes: [{ field: 'description', from: '旧口径', to: '新口径' }],
+      }],
+    };
+    const changedObj = { ...OBJ_CHANGED, delta: enumDelta };
+    mockApi();
+    const base = vi.mocked(client.get).getMockImplementation()!;
+    vi.mocked(client.get).mockImplementation(((url: string, ...rest: any[]) => {
+      if (url === '/catalog/ontology/models/901/draft') {
+        return Promise.resolve({ data: {
+          ...draftPayload(), objects: [changedObj], changed: [changedObj],
+          added: [], unchanged_count: 0,
+        } });
+      }
+      return (base as any)(url, ...rest);
+    }) as any);
+
+    await pickModel();
+    await toChangesTab();
+    const toggles = await screen.findAllByTitle('展开变更明细');
+    await userEvent.click(toggles[0]);
+
+    // 摘要之外必须落到码值：哪个码新增/删除/改标签，外加标量字段的 from → to
+    expect(await screen.findByText('4 = 已拒绝')).toBeTruthy();
+    expect(screen.getByText('1 = 待确认')).toBeTruthy();
+    expect(screen.getByText('3：加工中 → 已接受')).toBeTruthy();
+    expect(screen.getByText('旧口径 → 新口径')).toBeTruthy();
+  });
+
   it('撤销草案（变更对比页签）→ DELETE 后回到生效版，待发布标记与变更对比页签一起消失', async () => {
     await pickModel();
     await toChangesTab();

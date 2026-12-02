@@ -48,7 +48,18 @@ export type DraftObjectState = 'added' | 'changed' | 'removed' | 'unchanged';
 export interface DraftObjectDelta {
   properties_added: { key: string; name: string }[];
   properties_removed: { key: string; name: string }[];
-  properties_modified: { key: string; name: string; from: string; to: string }[];
+  properties_modified: {
+    key: string;
+    name: string;
+    from: string;
+    to: string;
+    /** 枚举码值级明细：只给计数等于让人自己猜改了哪个码 */
+    enum_added?: { code: string; label: string }[];
+    enum_removed?: { code: string; label: string }[];
+    enum_changed?: { code: string; from: string; to: string }[];
+    /** 属性标量字段级变化（属性名/类型/描述/是否主键） */
+    field_changes?: { field: string; from: string; to: string }[];
+  }[];
   links_added: { key: string; label: string }[];
   links_removed: { key: string; label: string }[];
   aliases_added: string[];
