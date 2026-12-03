@@ -293,6 +293,8 @@ def test_render_chart_fetches_by_intent_and_stores_data_object(ctx, store, spans
     body = json.loads(row["body"])
     assert body["chart_type"] == "line" and body["columns"] == ["月份", "订单量"]
     assert body["rows"] == _SEM_ROWS and body["row_count"] == 2
+    # 字段角色随数据下发：前端据此把时间列放到 X 轴（不再按"基数最大的字符串列"猜）
+    assert body["field_hints"] == {"time_col": "月份"}
     assert row["row_counts"] and json.loads(row["row_counts"])["row_count"] == 2
     # 数据不回回执（引用形态的意义）：只回列名与行数，不回 rows
     assert "rows" not in out and "2026-01" not in json.dumps(out, ensure_ascii=False)

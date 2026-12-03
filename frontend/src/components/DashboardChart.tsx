@@ -27,6 +27,11 @@ import {
   fromInputValue, maxEndFor, presetLabel, resolvePreset, toInputValue, type TimeGranularity,
 } from '@/lib/timePresets';
 import { useTranslation } from 'react-i18next';
+import { isTimeColumn } from '@/lib/chartFields';
+
+// 时间列判定与字段推断共用一份实现（lib/chartFields）：渲染侧与推断侧口径分裂时，
+// 会出现"字段推断觉得不是时间列、渲染又当时间轴处理"的错位。
+export { isTimeColumn };
 
 // Lucide icon map for chart types
 const CHART_ICON_MAP: Record<string, React.ComponentType<any>> = {
@@ -135,23 +140,6 @@ export function detectGroupColumn(columns: string[], rows: any[], config: Record
   });
 
   return candidateCols[0] || null;
-}
-
-// Helper: detect if a column contains time/date values
-export function isTimeColumn(values: any[]): boolean {
-  if (!values.length) return false;
-  const sample = values.slice(0, 10);
-  const timePatterns = [
-    /^\d{4}-\d{2}-\d{2}/,
-    /^\d{4}\/\d{2}\/\d{2}/,
-    /^\d{4}\d{2}\d{2}/,
-    /^\d{2}:\d{2}:\d{2}/,
-    /^\d{10,13}$/,
-  ];
-  return sample.every(v => {
-    const str = String(v);
-    return timePatterns.some(p => p.test(str)) || !isNaN(Date.parse(str));
-  });
 }
 
 // Helper: parse time value to Date object

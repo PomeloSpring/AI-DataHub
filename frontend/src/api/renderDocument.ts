@@ -50,6 +50,13 @@ export interface ChartDataPayload {
   rows: Record<string, any>[];
   rowCount: number;
   sql?: string;
+  /** 字段角色提示（服务端判定的时间列）：前端字段推断优先采用，不再重猜一遍 */
+  fieldHints?: ChartFieldHints;
+}
+
+/** 与 lib/chartFields 的 ChartFieldHints 同形（此文件不依赖渲染层）。 */
+export interface ChartFieldHints {
+  timeCol?: string;
 }
 
 /**
@@ -79,6 +86,13 @@ export function parseChartDataPayload(doc: RenderDocument): ChartDataPayload {
   if (!columns.length || !rows.length) {
     throw new Error(i18n.t('chat:renderDoc.emptyData'));
   }
+  // 字段角色提示可能缺失（存量文档）或指向已不在列清单里的列（脏数据）：后者忽略而不是报错，
+  // 让推断回退到值形态识别——列名对不上时信任它只会把 X 轴选成不存在的列。
+  const rawHints = body?.field_hints;
+  const hintedTime = rawHints && typeof rawHints === 'object' && typeof rawHints.time_col === 'string'
+    ? String(rawHints.time_col) : '';
+  const fieldHints: ChartFieldHints | undefined = hintedTime && columns.includes(hintedTime)
+    ? { timeCol: hintedTime } : undefined;
   return {
     chartType: typeof body.chart_type === 'string' ? body.chart_type : '',
     title: typeof body.title === 'string' ? body.title : '',
@@ -86,5 +100,6 @@ export function parseChartDataPayload(doc: RenderDocument): ChartDataPayload {
     rows,
     rowCount: Number.isFinite(Number(body?.row_count)) ? Number(body.row_count) : rows.length,
     sql: typeof body?.sql === 'string' && body.sql.trim() ? body.sql.trim() : undefined,
+    fieldHints,
   };
 }

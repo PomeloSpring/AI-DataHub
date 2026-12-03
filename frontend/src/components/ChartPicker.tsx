@@ -15,6 +15,7 @@ import { useVisLibrary } from '@/hooks/useVisLibrary';
 import { useChartDesign } from '@/hooks/useChartDesign';
 import { useMotion } from '@/hooks/useMotion';
 import { g2Animate } from '@/lib/motion';
+import { inferChartFields, type ChartFieldHints } from '@/lib/chartFields';
 import * as XLSX from 'xlsx';
 import html2canvas from 'html2canvas';
 import { toast } from '@/lib/toast';
@@ -27,6 +28,8 @@ interface Props {
   defaultType?: string;
   /** 生成该数据的查询 SQL(可选);提供时卡片内展示 SQL 视图 */
   sql?: string;
+  /** 服务端随图表数据下发的字段角色提示(如时间列)——推断口径与取数/校验同源，不重猜 */
+  fieldHints?: ChartFieldHints;
   /** 图上下钻: 点击图形元素时回传生成的下钻问题(不传则不启用) */
   onDrill?: (question: string) => void;
 }
@@ -66,7 +69,7 @@ export function resolveChartTypeSafe(llmType?: string): { type: string; requeste
   return { type, requested, degraded: !!requested && requested !== type };
 }
 
-export default function ChartPicker({ data, defaultType, sql, onDrill }: Props) {
+export default function ChartPicker({ data, defaultType, sql, fieldHints, onDrill }: Props) {
   const { t } = useTranslation(['data', 'common']);
   // 图型业务名：地图热力是 chat 专属（data 包），其余与看板同源（dashboard 包）
   const typeLabelOf = (v: string) => (v === 'map_heat' ? t('chartPicker.mapHeat') : chartTypeLabel(v));
@@ -121,28 +124,24 @@ export default function ChartPicker({ data, defaultType, sql, onDrill }: Props) 
     [columns, rows],
   );
 
-  // Auto-detect columns
+  // 字段映射：图型 + 数据形状 + 服务端提示共同决定。历史缺陷是"基数最大的字符串列当 X"，
+  // 于是「时间×对象×数量」的数据被画成「X=对象、分组=时间」，时序图与标题意图正好相反 ——
+  // 时序/趋势图型必须把时间列放到 X 轴上（见 lib/chartFields）。
+  const fieldMapping = useMemo(
+    () => inferChartFields(columns, rows, chartType, fieldHints),
+    [columns, rows, chartType, fieldHints],
+  );
+  // 用户手动改过字段就不再用自动推断覆盖；切换图型视为重新要默认映射
+  const manualFieldsRef = useRef(false);
   useEffect(() => {
-    if (!yCol && numericCols.length > 0) setYCol(numericCols[0]);
+    if (manualFieldsRef.current) return;
+    setXCol(fieldMapping.xCol);
+    setYCol(fieldMapping.yCol);
+    setSeriesCol(fieldMapping.groupCol);
+  }, [fieldMapping.xCol, fieldMapping.yCol, fieldMapping.groupCol]);
 
-    if (!xCol && stringCols.length > 0) {
-      const cardinalities = stringCols.map(c => ({
-        col: c,
-        unique: new Set(rows.map(r => r[c])).size,
-      }));
-
-      const sorted = [...cardinalities].sort((a, b) => b.unique - a.unique);
-      setXCol(sorted[0].col);
-
-      if (!seriesCol && cardinalities.length >= 2) {
-        const xVal = sorted[0].col;
-        const seriesCandidate = cardinalities
-          .filter(c => c.col !== xVal && c.unique >= 2 && c.unique <= 20)
-          .sort((a, b) => a.unique - b.unique)[0];
-        if (seriesCandidate) setSeriesCol(seriesCandidate.col);
-      }
-    }
-  }, [stringCols, numericCols, xCol, yCol, seriesCol, rows]);
+  // 系列列变了就清空系列筛选：旧勾选的名字在新系列里可能不存在，留着会让图表空掉
+  useEffect(() => { setSelectedSeries([]); }, [seriesCol]);
 
   const x = xCol || stringCols[0] || columns[0] || '';
   const y = yCol || numericCols[0] || columns[1] || '';
@@ -203,7 +202,7 @@ export default function ChartPicker({ data, defaultType, sql, onDrill }: Props) 
   if (columns.length < 2 || rows.length === 0) return null;
 
   const typeSelect = (
-    <Select value={chartType} onValueChange={setChartType}>
+    <Select value={chartType} onValueChange={(v) => { manualFieldsRef.current = false; setChartType(v); }}>
       <SelectTrigger className="w-[170px] h-8">
         <SelectValue />
       </SelectTrigger>
@@ -235,7 +234,11 @@ export default function ChartPicker({ data, defaultType, sql, onDrill }: Props) 
         {typeSelect}
 
         <span className="text-xs text-muted-foreground">X:</span>
-        <Select value={x} onValueChange={setXCol}>
+        <Select value={x} onValueChange={(v) => {
+          manualFieldsRef.current = true;
+          setXCol(v);
+          if (v === seriesCol) setSeriesCol('');
+        }}>
           <SelectTrigger className="w-[120px] h-8">
             <SelectValue />
           </SelectTrigger>
@@ -247,7 +250,7 @@ export default function ChartPicker({ data, defaultType, sql, onDrill }: Props) 
         </Select>
 
         <span className="text-xs text-muted-foreground">Y:</span>
-        <Select value={y} onValueChange={setYCol}>
+        <Select value={y} onValueChange={(v) => { manualFieldsRef.current = true; setYCol(v); }}>
           <SelectTrigger className="w-[120px] h-8">
             <SelectValue />
           </SelectTrigger>
@@ -259,7 +262,11 @@ export default function ChartPicker({ data, defaultType, sql, onDrill }: Props) 
         </Select>
 
         <span className="text-xs text-muted-foreground">{t('chartPicker.groupLabel')}</span>
-        <Select value={seriesCol || '__none__'} onValueChange={(v) => { setSeriesCol(v === '__none__' ? '' : v); setSelectedSeries([]); }}>
+        <Select value={seriesCol || '__none__'} onValueChange={(v) => {
+          manualFieldsRef.current = true;
+          setSeriesCol(v === '__none__' ? '' : v);
+          setSelectedSeries([]);
+        }}>
           <SelectTrigger className="w-[120px] h-8">
             <SelectValue />
           </SelectTrigger>

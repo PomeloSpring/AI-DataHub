@@ -393,8 +393,12 @@ async def render_chart(args):
     record_rich_chart_facts(ctx, [applied])
 
     theme = str((getattr(ctx, "extra", None) or {}).get("report_theme") or "").strip()
+    # 字段角色随数据一起下发：服务端已经判过"哪列是时间轴"（形态校验用同一份 facts），
+    # 前端再按"基数最大的字符串列"猜一次就会把时间列当系列、类别当横轴——
+    # 「时间×对象×数量」的时序图正好画反（2026-12 现网）。这里只给提示，前端仍允许用户手改。
     body = json.dumps({"chart_type": applied, "title": title, "columns": columns,
-                       "rows": rows, "row_count": row_count, "sql": sql},
+                       "rows": rows, "row_count": row_count, "sql": sql,
+                       "field_hints": {"time_col": str(facts.get("time_col") or "")}},
                       ensure_ascii=False, default=str)
     try:
         saved = docs.save_document(
@@ -592,12 +596,17 @@ async def render_report(args):
             if infer_notes:
                 notes.append(f"第 {idx + 1} 章：{infer_notes[0]}")
             section["chart_type"] = applied
-            bad, shape_notes, _ = docs.validate_chart_shape(
+            bad, shape_notes, shape_facts = docs.validate_chart_shape(
                 list((section.get("data") or {}).get("columns") or []),
                 list((section.get("data") or {}).get("rows") or []), applied)
             notes += [f"第 {idx + 1} 章：{n}" for n in shape_notes]
             if bad:
                 shape_blockers += [f"第 {idx + 1} 章：{b}" for b in bad]
+            else:
+                # 字段角色随章节数据下发（与 render_chart 同口径）：前端不必再按"基数最大"猜时间轴
+                data = section.get("data")
+                if isinstance(data, dict):
+                    data["field_hints"] = {"time_col": str(shape_facts.get("time_col") or "")}
         record_rich_chart_facts(ctx, [section.get("chart_type")] if section.get("chart_type") else [])
         row_counts.append({"index": idx + 1, "title": section["title"], "row_count": count})
 
