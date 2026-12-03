@@ -8,7 +8,7 @@
    先是一句"这个我帮不上忙"讲成平台说明书，改口后又退化成"这个不归我管哈"把问题推走）；
 3. 必须保留"知识库=口径与背景、技能=方法与交付、目录+取数=唯一数字来源"的三件套
    分工与冲突裁决（缺了就会拿知识库旧指标名去取数，或口径含糊直接猜）；
-4. 必须保留业务运营场景与"分站呈现、不把各站数字相加当全局值"的口径；
+4. 必须保留业务运营场景与"默认分站呈现、用户明确要求合计时相加并标注口径"的跨站口径；
 5. 必须保留"不写/不执行 SQL、不做数据工程"的红线（与工具授权里没有 execute_sql 一致）；
 6. 绑定技能必须含 data-analysis / arms-observability / report-delivery，且不得绑
    pro-analysis —— 其正文要求 execute_sql，能力门控会拒，绑了就是"配了用不上"的空承诺；
@@ -77,7 +77,7 @@ def test_business_operations_scope_and_site_discipline():
     body = _body()
     for scene in ("转化漏斗", "复购留存", "归因", "周报"):
         assert scene in body, f"运营场景清单缺少「{scene}」"
-    assert "相加" in body and "全局值" in body, "缺少「分站呈现、不把各站数字相加当全局值」的口径"
+    assert "相加" in body and "各站之和" in body, "缺少「默认分站呈现、用户明确要求时相加并标注口径」的跨站口径"
 
 
 def test_no_sql_and_no_data_engineering_redline():

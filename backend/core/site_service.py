@@ -794,9 +794,10 @@ def resolve_site_to_source(site_ref: Any, allowed_ids: Iterable[int],
     if int(site.get("is_aggregate") or 0):
         raise SiteError(
             f"「{site['display_name']}」是聚合态站点，不对应单一数据源："
-            f"请对每个具体站点各调一次查询（site=中国/国际/…）后**分站呈现**，"
-            f"不得把各站数字相加当作全局值（取数路径 carrier 已下线，无跨站汇总路径可走）；"
-            f"如需一个可校验的全局去重/合计口径，请在知识库文档中定义。")
+            f"请对每个具体站点各调一次查询（site=中国/国际/…）后**分站呈现**；"
+            f"用户明确要合计时，再对已回的各站数字相加并标注“各站之和（各站独立统计，非跨站去重值）”"
+            f"（取数路径 carrier 已下线，服务端不做跨站汇总）；"
+            f"统一台账（如设备）与跨站重复登记的主体（用户/企业）不得相加。")
     candidates = datasources_of_site(code, ids)
     if not candidates:
         available = "、".join(s["display_name"] for s in authorized_sites_from_ids(ids))

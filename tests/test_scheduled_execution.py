@@ -202,14 +202,14 @@ def test_named_site_narrows_to_that_site(scheduled_as_bot):
 
 
 def test_scope_guidance_tells_agent_to_split_by_site(scheduled_as_bot):
-    """逐站不相加合计这条口径必须写进提示词（无人值守没人在现场纠偏）。"""
+    """逐站分报 + 用户明确要求时才合计的口径必须写进提示词（无人值守没人在现场纠偏）。"""
     from backend.modules.mind.execution import scheduled_analysis as sa
     scheduled_as_bot["sources"] = [8, 9]
     scheduled_as_bot["sites"] = [_site("cn", "中国", datasource_ids=[8]),
                                  _site("us", "美国", datasource_ids=[9]),
                                  _site("global", "全球", aggregate=1)]
     text = sa._scope_guidance(sa.load_profile({}, IDENTITY))
-    assert "分站呈现" in text and "不得把各站数字相加" in text
+    assert "分站呈现" in text and "用户明确要合计" in text and "各站之和" in text
     single = sa.load_profile({}, IDENTITY)          # 收窄到一站
     single["site_labels"] = ["中国"]
     assert "唯一可查站点" in sa._scope_guidance(single)

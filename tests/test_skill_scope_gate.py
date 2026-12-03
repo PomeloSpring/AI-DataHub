@@ -177,5 +177,6 @@ def test_shipped_log_body_states_the_boundary():
     body = _shipped_log_skill()["system_prompt"]
     assert "不是业务对象取数" in body and "案例" in body, "正文必须自己划业务边界"
     assert "不是 RUM" in body, "页面性能/RUM 必须显式让路，否则两边口径互相冒充"
-    assert "不得相加" in body, "两站两个本体，数据不得静默相加"
+    assert "不自动相加" in body, "两站两个本体，默认分站报数、不得静默相加"
+    assert "跨本体求和" in body, "用户明确要求全球合计时必须标注为跨本体求和"
 

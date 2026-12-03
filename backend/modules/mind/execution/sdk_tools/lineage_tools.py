@@ -451,7 +451,7 @@ async def get_lineage(args):
         if len(src_names) > 1:
             payload["upstream_sources"] = src_names
             notes.append(f"该链路汇聚了 {len(src_names)} 个数据源（{('、').join(src_names)}），"
-                         "跨区域口径下应先确认是否要分站呈现再合计")
+                         "跨区域口径默认分站呈现；要合计需用户明确要求，并标注“各站之和（非跨站去重值）”")
         if not payload.get("downstream") and payload.get("direction") in ("downstream", "both"):
             notes.append("下游没有资产引用这张表：可能还没人基于它建数据集/看板，"
                          "也可能下游登记缺失（此时不能推断「没有影响面」）")

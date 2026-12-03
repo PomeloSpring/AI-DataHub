@@ -686,14 +686,15 @@ class TestPromptSiteScope:
         from backend.modules.mind.execution.prompt_composer import _datasource_topology_lines
         text = "\n".join(_datasource_topology_lines("global", self.SITES))
         assert "会话查询站点: 全球站点" in text
-        assert "各调一次" in text
-        # 拍板：默认分站呈现、不主动合计——旧文案“给合计必须标注各站合计≠去重全球数”
-        # 是在鼓励模型去做那个合计，不得回潮
-        assert "分站呈现" in text and "不得把各站数字相加" in text
-        assert "各站合计≠去重全球数" not in text
-        # 取数路径 carrier 已下线：不再有 authority 权威承载路径，全局去重口径必须落知识库文档
+        assert "试取" in text  # 聚合态：先取一个目标站点试取，通过后自动续取其余站点
+        # 拍板：默认分站呈现、不主动合计；但用户明确要求合计时，由模型对已取回的各站数字相加并标注口径
+        # （历史文案“严禁相加 + 去知识库定义口径”让明确诉求无从落地，不得回潮）
+        assert "分站呈现" in text
+        assert "用户明确要求" in text and "各站之和" in text
+        assert "严禁自行把各站相加" not in text
+        # 取数路径 carrier 已下线：服务端不做跨站汇总，合计由模型对已回数字完成
         assert "carrier" not in text and "authority=true" not in text
-        assert "知识库文档" in text
+        assert "知识库/本体" in text
         assert "中国站点(prd-cn)" in text
 
     def test_single_site_session_does_not_tell_model_to_iterate(self):
@@ -702,7 +703,8 @@ class TestPromptSiteScope:
         text = "\n".join(_datasource_topology_lines("cn", self.SITES))
         assert "会话查询站点: 中国站点" in text
         assert "会话站点=全球站点" not in text
-        assert "不做跨站合计" in text
+        assert "默认不主动合计" in text
+        assert "用户明确要求合计" in text and "各站之和" in text
 
     def test_no_site_choice_injects_nothing(self):
         """定时分析/评测等绑定单一源的链路不带 site_code → 不注入拓扑段（不鼓励逐站展开）。"""

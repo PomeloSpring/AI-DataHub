@@ -111,7 +111,8 @@ def unresolved_source_payload(ctx, object_key: str = "") -> dict:
                       "这不代表数据未建模，也不可据此宣称该站点没有数据。"),
             "hint": ("请带 datasource（源业务名）或 site（站点业务名）指定其一后重试："
                      "跨站/未归站的数据源（如云平台聚合仓）只能带 datasource（它们不属任何站点）；"
-                     "按站分布的业务对象带 site 逐站各调一次、分站呈现，不得把各站数字相加当作全局值。"
+                     "按站分布的业务对象带 site 逐站各调一次、分站呈现；用户明确要合计时再对已回的各站数字相加"
+                     "（标注“各站之和，各站独立统计、非跨站去重值”），统一台账/跨站重复登记的主体不得相加。"
                      "可查站点与源业务名见「数据源拓扑」段；不确定就问用户，不要猜名称；"
                      "不得据未命中绑定向用户回答“该站点暂无数据”。"),
             "retry_with": "datasource 或 site",
@@ -214,7 +215,7 @@ def ambiguous_source_payload(object_key: str, candidates: list[dict]) -> dict:
         "error": (f"对象「{object_key}」在多个已授权数据源上都有部署（{listing}），"
                   "当前会话未选定单一数据源，无法确定本次取哪个源（跨站同名对象不得混算）。"),
         "hint": ("请带 datasource（源业务名，即上方括号内名称）或 site（站点业务名）指定其一后重试；"
-                 "不确定就问用户，不要猜名称，也不要把多个源的结果相加。"),
+                 "不确定就问用户，不要猜名称；用户明确要合计时按站点逐站取数后再相加（不得把不同源的同一对象混成一次查询）。"),
         "retry_with": "datasource 或 site",
         "candidate_sources": names[:8],
         # 歧义不是缺失：reason=no_source 且**不进候选队列**（D4），
@@ -697,7 +698,7 @@ TOOL_SPECS = [
             '"time_window": "7d", "time_range": "last_week", "time_column": "<dim_name>", "params": {"<tpl_var>": ...}}. '
             "For multi-site/global questions: call this tool once per site with \"site\" "
             "(business name from the session '数据源拓扑' context; the server resolves it to that site's "
-            "datasource within your authorized sources) and merge results yourself — sites are NOT a "
+            "datasource within your authorized sources) and combine results yourself — sites are NOT a "
             "dimension and \"站点\" in dimensions is rejected. Never guess a site or source name. "
             "Extract all three elements (metrics / dimensions / time) from the question; NEVER drop a "
             "time expression. Relative rolling windows (e.g. last 7 days) MUST use time_window "
@@ -720,9 +721,10 @@ TOOL_SPECS = [
             "projection: leave top-level metrics/dimensions/having/computed_metrics/window empty when using it. "
             "For multi-site/global questions: call this tool once per site with \"site\" "
             "(business name shown in the session '数据源拓扑' context) and present one row per site; sites are NOT a "
-            "dimension — '站点' in dimensions is rejected with guidance. Do NOT sum per-site numbers into a single "
-            "'global' figure — always present each site separately; if a cross-site deduplicated total is needed, "
-            "explain that its caliber must be defined in the knowledge-base documentation rather than produced by summing sites. "
+            "dimension — '站点' in dimensions is rejected with guidance. Default is per-site presentation; when the user "
+            "explicitly asks for a total, SUM the per-site numbers already returned (do NOT re-query) and label it "
+            "'各站之和（各站独立统计，非跨站去重值）'. Do NOT sum when the object is a shared global ledger (the same rows "
+            "visible from every site) or when entities repeat across sites (users/companies) — give the reason and the per-site numbers. "
             "If the object is bound to a governed dataset (bind_kind=dataset), pass its declared "
             "variables via params — run knowledge_search first to see the dataset's parameter list. "
             "Rows are returned within a per-call character budget (`rows_shown` / `truncated` / "

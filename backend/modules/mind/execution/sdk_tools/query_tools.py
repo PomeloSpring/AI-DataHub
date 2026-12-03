@@ -288,7 +288,8 @@ async def _execute_sql_fanout(args, ctx, sql: str, sites: list, sources: list):
                "results": list(results) + failed,
                "ok_count": sum(1 for r in results if "error" not in r),
                "failed_count": sum(1 for r in results if "error" in r) + len(failed),
-               "guidance": "各站/各源独立口径分别呈现，不得把各行相加当作全局去重值；"
+               "guidance": "各站/各源默认分别呈现；用户明确要合计时对已回各行相加并标注"
+                           "“各站之和（非跨站去重值）”，统一台账/跨站重复登记的主体不得相加；"
                            "某站 error 不等于该站无数据，照实说明并单独重试。"}
     return _text(payload)
 
