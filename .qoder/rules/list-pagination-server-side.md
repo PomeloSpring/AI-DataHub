@@ -29,12 +29,20 @@ description:
 - **档位候选必须 ≤ 服务端 `page_size` 上限**（前端给 100、服务端 `le=50` 只会换 422 = 死选项）；改 `page_size` 时同步 `setPage(1)`。
 - 删改后重取当前页；若因删除导致当前页越界（末页删空），收敛到最后一个有效页重取，不停在空白页。
 
+### 3.1 布局：分页条必须固定可见（不允许整页滚动把它推出视口）
+- 挂分页条的清单页必须是**有界滚动容器**，不得整页滚动：页头/统计卡/页签/筛选区 `shrink-0`，表体 `relative min-h-0 flex-1 overflow-auto`（表头 `sticky top-0` 吸顶），分页条作为 **flex 尾根**（`shrink-0`）放在滚动口**之外**，页面外壳 `h-full min-h-0 flex flex-col`。
+- 用户判据只有一条：**不滚动也能看到「共 N 条 / 每页档位 / 上一页下一页」**。要滚到页面最底才看到分页条 = 缺陷（用户会误判"这页没有分页"、翻页后找不到自己在第几页）。
+- 同一页签含多段内容（如同步任务表 + DAG 运行 + 水位线）时：整段作滚动口，分页条 `sticky bottom-0 z-10`（`PaginationBar` 自带不透明底色 + 上边框）贴底，保证该列表在视内时分页条始终可见；**不得**把分页条放在会被滚走的普通文档流末尾。
+- 滚动口必须自带 `relative`（避免 `position:absolute` 后代以 ICB 为包含块越过滚动口撑高文档，见 `common_pitfalls`）；给 `TabsContent` 加 `flex` 类时依赖 `tabs.tsx` 的 `data-[state=inactive]:hidden` 护栏，否则空面板会平分高度。
+- 仍受 `PaginationBar` 自身约束：不在整页滚动页用 `sticky` 浮在行上（底栏放滚动口外作尾根即可），单页时默认仍渲染（`hideWhenSingle` 仅限确实不需要分页语义的面）。
+
 ## 4. 禁止的反模式（假分页速查）
 - ❌ 带分页条的清单接口无 `LIMIT/OFFSET`，一次返回全量，前端 `useClientPagination` 切片充数；
 - ❌ `total` 取当前页条数（或 `items.length`）而非服务端过滤后 COUNT；
 - ❌ 服务端把 `include_*`/状态全放行、靠前端 filter 出可见集（口径分裂，且全量泄露到浏览器）；
 - ❌ 排序无唯一 tiebreaker 的深分页（翻两页看到同一批行、漏掉另一些行）；
-- ❌ 前端档位/参数越过服务端边界，或让调用方直接递交 `offset`/`count_sql`（第二统计通道，见 `security-guardrails`）。
+- ❌ 前端档位/参数越过服务端边界，或让调用方直接递交 `offset`/`count_sql`（第二统计通道，见 `security-guardrails`）；
+- ❌ 分页条随整页滚动（要滚到页面底部才看得到「共 N 条 / 翻页」），或被放在表体滚动口内部；
 
 ## 5. 显式例外（不静默）
 - **选择器/下拉/兼容过滤面板需要全量在手**（如编辑器字模面板 `useVisLibrary`、图表兼容筛选）：允许同一接口**不传 `page_size` 时返回全量数组**、前端本地过滤——这类面**不挂分页条**。同一资源"管理清单要真分页、选择面板要全量"是**两档不同用途**，用"是否传 `page_size`"显式区分返回形态（信封 vs 数组），不是同一请求两种静默行为。
@@ -44,5 +52,6 @@ description:
 - 改这类接口/页面前先读服务端 `Query` 的 `ge/le` 与 service 层 `min(...)` 钳制，再定前端档位（"入口判据不得窄于/宽于服务端能力"）。
 - 后端用例必须锁：`total` 来自 COUNT（≠ 页长）、`LIMIT/OFFSET` 由服务端算、筛选/搜索**下推 SQL**、`page_size` 越界被夹、排序含唯一 tiebreaker（见 `tests/test_vis_library_pagination.py`）。
 - 前端用例必须锁：翻页带 `page`/`page_size` 重新请求、总数渲染自服务端 total、搜索防抖回第 1 页、删末页收敛不空白（见 `pages/admin/__tests__/VisLibraryPage.test.tsx` 分页桩）。
+- 前端用例还要锁 §3.1 布局：表体存在 `overflow-auto` 滚动口且表头 `sticky`、分页条**不在**该滚动口内（多段页签则为 `sticky bottom-0`）；只断言"分页条存在"抓不到整页滚动这类缺陷。
 - 触碰 `useClientPagination.ts` / `PaginationBar.tsx` / 某清单接口分页逻辑时，按对应域规则补跑回归（字模库另按 `ui-vis-library-style.md` §5 门禁）。
 - 与 `no-silent-degradation.md`：把全量拉到前端"看着能用"正是被禁止的静默掩盖——分页错配必须显式（真分页或明确的全量选择面）。

@@ -23,6 +23,14 @@ logger = logging.getLogger(__name__)
 ACTIVE_STATUSES = ("queued", "running")
 RUN_KINDS = ("scheduled", "report", "sync", "dashboard_refresh")
 
+# 定时任务清单的筛选取值（未知取值一律 fail-loud，不静默当"全部"）
+TASK_STATUS_FILTERS = ("enabled", "disabled", "stuck")
+TASK_TYPE_FILTERS = ("system_job", "dashboard_refresh", "query", "agent")
+# 同步任务清单的状态筛选
+SYNC_STATUS_FILTERS = ("active", "inactive", "running")
+# 队列实例列表的排序：started_at 之外必须带唯一 tiebreaker，否则 LIMIT/OFFSET 相邻页会重行/漏行
+_RUN_ORDER_BY = "ORDER BY started_at DESC, kind ASC, run_id DESC"
+
 # 报表生成态 → 统一运行态
 _REPORT_STATUS_MAP = {"ready": "success", "degraded": "partial", "legacy": "success",
                       "queued": "queued", "running": "running", "failed": "failed",
@@ -65,6 +73,29 @@ def _iso(row: dict, *fields):
         if hasattr(row.get(field), "isoformat"):
             row[field] = row[field].isoformat()
     return row
+
+
+def _task_matches(item: dict, keyword: str = None, status: str = None, task_type: str = None) -> bool:
+    """定时任务清单的唯一过滤口径（系统分支与用户分支共用，避免两套谓词漂移）。"""
+    if keyword:
+        key = str(keyword).strip().lower()
+        if key and key not in str(item.get("name") or "").lower() \
+                and key not in str(item.get("description") or "").lower():
+            return False
+    if status == "enabled" and not item.get("enabled"):
+        return False
+    if status == "disabled" and item.get("enabled"):
+        return False
+    if status == "stuck" and int(item.get("stuck_runs") or 0) <= 0:
+        return False
+    if task_type:
+        # 内置任务/看板刷新任务按 kind 区分，用户定时任务按 task_type（query / agent）区分
+        if task_type in ("system_job", "dashboard_refresh"):
+            if item.get("kind") != task_type:
+                return False
+        elif str(item.get("task_type") or "") != task_type:
+            return False
+    return True
 
 
 class TaskMonitorService:
@@ -130,13 +161,26 @@ class TaskMonitorService:
 
     # ── 定时任务（内置 + 用户）────────────────────────────────────────
 
-    def list_tasks(self, source: str = None, keyword: str = None) -> list:
-        """统一任务清单：source=system(内置) / user(用户创建)。"""
-        items = []
+    def list_tasks(self, source: str = None, keyword: str = None, status: str = None,
+                   task_type: str = None, page: int = 1, page_size: int = None) -> dict:
+        """统一任务清单：source=system(内置) / user(用户创建)。
+
+        过滤口径只有一份（`_task_matches`）：本清单是**三源合并视图**——看板刷新配置与系统内置
+        任务来自代码注册表/运行态表，用户定时任务来自 adh_scheduled_tasks——系统分支的同口径
+        谓词无法用一条 SQL 表达，因此过滤与分页统一在服务层完成（total 为过滤后的全量计数，
+        前端不做 filter/slice，避免假分页）。
+
+        status: enabled / disabled / stuck；task_type: system_job / dashboard_refresh / query / agent。
+        """
+        if status and status not in TASK_STATUS_FILTERS:
+            raise ValueError(f"未知任务状态筛选: {status}")
+        if task_type and task_type not in TASK_TYPE_FILTERS:
+            raise ValueError(f"未知任务类型筛选: {task_type}")
+        system_items, user_items = [], []
         if source in (None, "", "system"):
             from backend.core.task_runtime import call
             for cfg in call("dashboard_refresh.configs") or []:
-                items.append({
+                system_items.append({
                     "kind": "dashboard_refresh", "task_id": cfg["dashboard_id"],
                     "name": cfg["name"], "description": "看板默认参数整板重查",
                     "schedule": cfg.get("schedule") or "关闭", "timezone": cfg.get("timezone"),
@@ -150,7 +194,7 @@ class TaskMonitorService:
                     "stuck_runs": int(cfg.get("stuck_runs") or 0),
                 })
             for job in self.list_system_jobs():
-                items.append({
+                system_items.append({
                     "kind": "system_job", "task_id": job["job_key"], "name": job["name"],
                     "description": job.get("description", ""), "schedule": job.get("schedule_desc", ""),
                     "task_type": "system", "source": "system", "removable": False,
@@ -171,11 +215,11 @@ class TaskMonitorService:
                 " AND l.lease_expires_at<=NOW()) AS stuck_runs, "
                 "u.username AS owner_name "
                 "FROM adh_scheduled_tasks t LEFT JOIN adh_users u ON u.id=t.owner_id "
-                "ORDER BY t.created_at DESC")
+                "ORDER BY t.created_at DESC, t.id DESC")
             for row in rows or []:
                 _iso(row, "created_at", "updated_at", "last_run_at")
                 unclaimed = int(row.get("owner_id") or 0) <= 0
-                items.append({
+                user_items.append({
                     "kind": "scheduled_task", "task_id": row["id"], "name": row.get("name", ""),
                     "description": row.get("description") or "", "schedule": row.get("cron_expression", ""),
                     "timezone": row.get("timezone") or "Asia/Shanghai",
@@ -190,11 +234,16 @@ class TaskMonitorService:
                     "stuck_runs": int(row.get("stuck_runs") or 0),
                     "timeout_seconds": row.get("timeout_seconds"),
                 })
-        if keyword:
-            key = str(keyword).strip().lower()
-            items = [i for i in items if key in str(i.get("name", "")).lower()
-                     or key in str(i.get("description", "")).lower()]
-        return items
+        # 确定性排序：系统分支按 (kind, 标识) 升序；用户分支沿用 SQL 的 created_at DESC + id DESC
+        # （唯一 tiebreaker），保证分页窗口稳定、相邻页不重行/漏行。
+        system_items.sort(key=lambda i: (str(i.get("kind") or ""), str(i.get("task_id") or "")))
+        items = system_items + user_items
+        filtered = [i for i in items if _task_matches(i, keyword, status, task_type)]
+        total = len(filtered)
+        if page_size:
+            offset = max(0, (page - 1) * page_size)
+            filtered = filtered[offset:offset + page_size]
+        return {"items": filtered, "total": total, "page": page, "page_size": page_size}
 
     def get_task(self, task_id: int) -> Optional[dict]:
         rows = execute_query("SELECT * FROM adh_scheduled_tasks WHERE id=%s", (task_id,))
@@ -243,9 +292,9 @@ class TaskMonitorService:
     # ── 队列任务（执行实例）───────────────────────────────────────────
 
     def list_runs(self, kind: str = None, status: str = None, task_id: int = None,
-                  page: int = 1, size: int = 20) -> dict:
+                  keyword: str = None, page: int = 1, size: int = 20) -> dict:
         """跨队列执行实例统一列表。status: active / stuck / success / partial / failed / timeout / cancelled。
-        task_id: 按任务过滤其执行历史（任务详情弹窗消费）。
+        task_id: 按任务过滤其执行历史（任务详情弹窗消费）；keyword: 按任务名下推 SQL 过滤。
         """
         conditions, params = [], []
         if kind:
@@ -256,6 +305,9 @@ class TaskMonitorService:
         if task_id:
             conditions.append("task_id = %s")
             params.append(int(task_id))
+        if keyword and str(keyword).strip():
+            conditions.append("task_name LIKE %s")
+            params.append(f"%{str(keyword).strip()}%")
         if status == "active":
             conditions.append("raw_status IN ('queued','running')")
         elif status == "stuck":
@@ -269,7 +321,7 @@ class TaskMonitorService:
         total = int((total_rows[0] or {}).get("total") or 0)
         offset = (page - 1) * size
         rows = execute_query(
-            f"SELECT * FROM ({union}) runs {where} ORDER BY started_at DESC LIMIT %s OFFSET %s",
+            f"SELECT * FROM ({union}) runs {where} {_RUN_ORDER_BY} LIMIT %s OFFSET %s",
             tuple(params) + (size, offset))
         items = []
         for row in rows or []:
@@ -278,7 +330,7 @@ class TaskMonitorService:
             row["stuck"] = bool(row.get("is_stuck"))
             _iso(row, "started_at", "finished_at")
             items.append(row)
-        return {"items": items, "total": total}
+        return {"items": items, "total": total, "page": page, "page_size": size}
 
     @staticmethod
     def _runs_union() -> str:
@@ -406,11 +458,44 @@ class TaskMonitorService:
 
     # ── 同步任务 ─────────────────────────────────────────────────────
 
-    def list_sync_tasks(self) -> list:
-        rows = execute_query(
-            "SELECT t.*, "
-            "(SELECT COUNT(*) FROM adh_sync_logs l WHERE l.sync_task_id=t.id "
-            " AND l.status='running') AS active_runs FROM adh_sync_tasks t ORDER BY t.created_at DESC")
+    def list_sync_tasks(self, keyword: str = None, status: str = None, sync_mode: str = None,
+                        page: int = 1, page_size: int = None) -> dict:
+        """数据同步任务清单（含运行中实例计数）。
+
+        过滤/搜索全部下推 SQL，total 来自 COUNT(*)，分页用 LIMIT/OFFSET（服务端算偏移）；
+        page_size 缺省时返回全量（供不需要分页的调用方），传入则返回分页信封。
+        status: active(启用) / inactive(已停用) / running(有运行中实例)。
+        """
+        if status and status not in SYNC_STATUS_FILTERS:
+            raise ValueError(f"未知同步任务状态筛选: {status}")
+        conditions, params = [], []
+        if keyword and str(keyword).strip():
+            like = f"%{str(keyword).strip()}%"
+            conditions.append("(name LIKE %s OR COALESCE(description,'') LIKE %s)")
+            params += [like, like]
+        if status == "active":
+            conditions.append("is_active = 1")
+        elif status == "inactive":
+            conditions.append("is_active = 0")
+        elif status == "running":
+            conditions.append("active_runs > 0")
+        if sync_mode:
+            conditions.append("sync_mode = %s")
+            params.append(sync_mode)
+        base = (
+            "SELECT t.*, (SELECT COUNT(*) FROM adh_sync_logs l WHERE l.sync_task_id=t.id "
+            " AND l.status='running') AS active_runs FROM adh_sync_tasks t"
+        )
+        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        total_rows = execute_query(f"SELECT COUNT(*) AS total FROM ({base}) s{where}", tuple(params))
+        total = int((total_rows[0] or {}).get("total") or 0)
+        order = " ORDER BY created_at DESC, id DESC"
+        if page_size:
+            offset = max(0, (page - 1) * page_size)
+            rows = execute_query(f"SELECT * FROM ({base}) s{where}{order} LIMIT %s OFFSET %s",
+                                 tuple(params) + (page_size, offset))
+        else:
+            rows = execute_query(f"SELECT * FROM ({base}) s{where}{order}", tuple(params))
         items = []
         for row in rows or []:
             _iso(row, "created_at", "updated_at", "last_run_at")
@@ -418,7 +503,7 @@ class TaskMonitorService:
             row["removable"] = True
             row["active_runs"] = int(row.get("active_runs") or 0)
             items.append(row)
-        return items
+        return {"items": items, "total": total, "page": page, "page_size": page_size}
 
     def toggle_sync_task(self, task_id: int, is_active: bool) -> dict:
         changed = execute_write("UPDATE adh_sync_tasks SET is_active=%s, updated_at=NOW() WHERE id=%s",

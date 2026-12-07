@@ -123,6 +123,26 @@ export function showsSiteScope(kind?: string): boolean {
 }
 
 /**
+ * 系统能力本体（kind='system'）判定：模型清单里**恒排第一**并用专属边缘色区分。
+ *
+ * 口径唯一出口：全部模型总览与顶栏切换器都调它，不各自判 kind
+ * （两处各写 `m.kind === 'system'` 必然漂移，见 2026-11-20 M234 分域的同族教训）。
+ */
+export function isSystemModel(model?: { kind?: string } | null): boolean {
+  return model?.kind === 'system';
+}
+
+/**
+ * 模型清单排序：系统能力本体恒在最前，其余保持服务端返回顺序（Array#sort 稳定）。
+ *
+ * 返回新数组，不改入参（调用方持有的列表还要用于计数与搜索）。
+ */
+export function sortModelsSystemFirst<T extends { kind?: string }>(models: T[]): T[] {
+  return [...(models || [])].sort(
+    (a, b) => Number(isSystemModel(b)) - Number(isSystemModel(a)));
+}
+
+/**
  * doc 里已声明的行为/规则/场景条数（口径唯一来源，供徽标计数与回归用）。
  */
 export function countM234Declarations(raw: unknown): number {
