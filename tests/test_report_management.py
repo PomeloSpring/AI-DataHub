@@ -252,15 +252,26 @@ def test_update_content_report_writes_title_and_timestamp(monkeypatch):
     assert params[-2:] == (1, 7)                                # 属主条件写死在 WHERE
 
 
-def test_delete_report_owner_only_and_data_derived_guard(monkeypatch):
+def test_delete_report_owner_only_and_source_guard(monkeypatch):
     monkeypatch.setattr(reports, "load_report", lambda rid: _content_report())
     with pytest.raises(PermissionError):
         reports.delete_report(1, OTHER)
-    # 定时任务产出与执行记录一一对应，报告中心不给删（去任务调度管理）
-    monkeypatch.setattr(reports, "load_report",
-                        lambda rid: _content_report(source_type="scheduled", task_id=88))
+    # 来源分型缺失的存量行仍 fail-closed：不得因为“认不出类型”就放宽到可删
+    untyped = _content_report()
+    untyped.pop("source_type")
+    monkeypatch.setattr(reports, "load_report", lambda rid: untyped)
     with pytest.raises(ValueError):
         reports.delete_report(1, OWNER)
+    # 定时任务产出可在报告中心删（用户拍板）：只带走报告行 + 正文对象，执行记录一字不动
+    monkeypatch.setattr(reports, "load_report",
+                        lambda rid: _content_report(source_type="scheduled", task_id=88, log_id=55))
+    monkeypatch.setattr("backend.common.db.execute_query", lambda sql, params=(): [])
+    written = []
+    monkeypatch.setattr("backend.common.db.execute_write",
+                        lambda sql, params=(): written.append(sql) or 1)
+    reports.delete_report(1, OWNER)
+    assert written == ["DELETE FROM adh_reports WHERE id=%s AND owner_id=%s"]
+    assert not any("adh_scheduled_logs" in sql for sql in written)
     # 分析生成（含「用最新数据重新生成」追加的版本）不绑执行记录 → 属主可删
     monkeypatch.setattr(reports, "load_report",
                         lambda rid: _content_report(source_type="analysis"))
@@ -270,6 +281,28 @@ def test_delete_report_owner_only_and_data_derived_guard(monkeypatch):
                         lambda sql, params=(): written.append((sql, params)) or 1)
     reports.delete_report(1, OWNER)
     assert written[0][0].startswith("DELETE FROM adh_reports WHERE id=%s AND owner_id=%s")
+
+
+def test_delete_report_rejects_inflight_generation(monkeypatch):
+    """生成中（排队/执行中）一律拒删：删了行，在跑的那一轮会写进已删行并留下孤儿对象。"""
+    running = _content_report(id=1, source_type="scheduled", task_id=88, log_id=55,
+                              generation_status="running")
+    monkeypatch.setattr(reports, "load_report", lambda rid: dict(running))
+    monkeypatch.setattr("backend.common.db.execute_query", lambda sql, params=(): [])
+    written = []
+    monkeypatch.setattr("backend.common.db.execute_write",
+                        lambda sql, params=(): written.append(sql) or 1)
+    with pytest.raises(ValueError, match="正在生成中"):
+        reports.delete_report(1, OWNER)
+    assert written == []
+
+    # 整份删除（series）也一样：同归集键里只要有一版还在跑就整体拒，不做半截删除
+    queued = dict(running, id=2, generation_status="queued")
+    monkeypatch.setattr(reports, "load_report", lambda rid: dict(running))
+    monkeypatch.setattr("backend.common.db.execute_query", lambda sql, params=(): [running, queued])
+    with pytest.raises(ValueError, match="正在生成中"):
+        reports.delete_report(1, OWNER, scope="series")
+    assert written == []
 
 
 def test_delete_report_removes_whole_series(monkeypatch):

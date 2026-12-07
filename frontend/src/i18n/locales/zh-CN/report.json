@@ -92,6 +92,7 @@
     "saveFailedRetry": "保存失败，请重试",
     "deleteSeriesSuffix": "（连同 {{count}} 个历史版本一起删除）",
     "deleteSeriesConfirm": "确定删除整份报告「{{name}}」{{suffix}}？删除后不可恢复。",
+    "deleteKeepExecLog": "这份报告由定时任务产出：只删除报告本身，对应的执行记录仍保留在任务调度里。",
     "deleted": "报告已删除",
     "deleteFailedRetry": "删除失败，请重试",
     "deleteVersionConfirm1": "确定删除报告「{{name}}」的 {{label}} 这一版？",

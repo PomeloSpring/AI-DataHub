@@ -40,7 +40,8 @@ vi.mock('@/api/report', () => ({
   listReportTemplates: vi.fn(() => Promise.resolve([])),
   fetchReportTemplateSkeleton: vi.fn(), saveReportAsTemplate: vi.fn(),
   isEditableReport: () => true, isDeletableReport: () => true,
-  EDITABLE_SOURCES: ['manual', 'conversation'], DELETABLE_SOURCES: ['manual', 'conversation', 'legacy', 'analysis'],
+  EDITABLE_SOURCES: ['manual', 'conversation'],
+  DELETABLE_SOURCES: ['manual', 'conversation', 'legacy', 'analysis', 'scheduled'],
 }))
 vi.mock('@/api/scheduledTask', () => ({ triggerScheduledTask: vi.fn() }))
 vi.mock('@/lib/toast', () => ({

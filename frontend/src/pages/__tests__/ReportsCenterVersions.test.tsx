@@ -51,7 +51,7 @@ vi.mock('@/api/report', () => {
     listReportTemplates: vi.fn(() => Promise.resolve([])),
     fetchReportTemplateSkeleton: vi.fn(), saveReportAsTemplate: vi.fn(),
     isEditableReport: (r: any) => EDITABLE.includes(r.source_type),
-    isDeletableReport: (r: any) => ['manual', 'conversation', 'legacy', 'analysis'].includes(r.source_type),
+    isDeletableReport: (r: any) => ['manual', 'conversation', 'legacy', 'analysis', 'scheduled'].includes(r.source_type),
   }
 })
 vi.mock('@/api/scheduledTask', () => ({ triggerScheduledTask: vi.fn() }))

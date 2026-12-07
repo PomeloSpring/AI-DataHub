@@ -45,7 +45,7 @@ vi.mock('@/api/report', () => ({
     await h.gate;
   }),
   isEditableReport: (r: any) => ['manual', 'conversation'].includes(r.source_type),
-  isDeletableReport: (r: any) => ['manual', 'conversation', 'legacy', 'analysis'].includes(r.source_type),
+  isDeletableReport: (r: any) => ['manual', 'conversation', 'legacy', 'analysis', 'scheduled'].includes(r.source_type),
 }));
 vi.mock('@/api/scheduledTask', () => ({ triggerScheduledTask: vi.fn() }));
 vi.mock('@/lib/toast', () => ({

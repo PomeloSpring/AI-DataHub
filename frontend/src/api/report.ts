@@ -12,9 +12,12 @@ import i18n from '@/i18n';
 export type ReportSourceType = 'scheduled' | 'analysis' | 'manual' | 'conversation' | 'legacy';
 
 export const EDITABLE_SOURCES: ReportSourceType[] = ['manual', 'conversation'];
-// 可删：内容型（含 legacy 存量清理）+ 分析生成（提交式分析、「用最新数据重新生成」追加的版本）。
-// 唯 scheduled（定时任务产出）不可在报告中心删 —— 与执行记录一一对应，入口在任务调度。
-export const DELETABLE_SOURCES: ReportSourceType[] = ['manual', 'conversation', 'legacy', 'analysis'];
+// 可删：内容型（含 legacy 存量清理）+ 分析生成（提交式分析、「用最新数据重新生成」追加的版本）
+// + scheduled（定时任务产出）。定时任务报告在报告中心也能直接删（用户拍板：任务调度页只删
+// 任务与执行日志、从不删报告，报告侧不给入口就成了全站删不掉的东西）；删除只带走报告行与正文对象，
+// 对应的执行记录仍保留在任务调度里。
+export const DELETABLE_SOURCES: ReportSourceType[] =
+  ['manual', 'conversation', 'legacy', 'analysis', 'scheduled'];
 
 export interface ReportOrigin {
   channel?: string;
@@ -104,7 +107,7 @@ export function isEditableReport(r: { source_type?: ReportSourceType }): boolean
   return inSources(EDITABLE_SOURCES, r.source_type);
 }
 
-/** 可否在报告中心删除（内容型 + 分析生成；定时任务产出留给任务调度）。
+/** 可否在报告中心删除（内容型 + 分析生成 + 定时任务产出；定时任务报告的执行记录保留在任务调度）。
  *  判断口径与后端 report_access.deletable 同源，卡片身份取原始报告后靠它决定删除入口。 */
 export function isDeletableReport(r: { source_type?: ReportSourceType }): boolean {
   return inSources(DELETABLE_SOURCES, r.source_type);

@@ -5,7 +5,8 @@
 //          任务按任务归集、「用最新数据重新生成」继承来源报告、内容型一条一份、其余按标题。
 // 卡片身份取原始报告(最早一版): 会话保存的报告重跑后仍是「会话保存」，可编辑/删除。
 // 删除分两个意图（不得共用一个“删除”）：卡片垃圾桶 = 删整份报告（含全部历史版本）；
-// 详情页「删除这一版」= 只删当前选中的那一版。定时任务产出留给任务调度。
+// 详情页「删除这一版」= 只删当前选中的那一版。定时任务产出的报告同样可删（用户拍板）：
+// 只带走报告行与正文对象，对应的执行记录仍保留在任务调度里。
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate, useParams } from 'react-router-dom';
@@ -436,7 +437,10 @@ export default function ReportsCenter() {
   const removeSeries = async (s: Series) => {
     const versions = s.reports.length;
     const suffix = versions > 1 ? t('center.deleteSeriesSuffix', { count: versions }) : '';
-    if (!window.confirm(t('center.deleteSeriesConfirm', { name: s.name, suffix }))) return;
+    const lines = [t('center.deleteSeriesConfirm', { name: s.name, suffix })];
+    // 定时任务产出的报告：删的只是报告，执行记录留在任务调度 —— 后果必须在点下去之前说出来
+    if (s.reports.some(r => r.task_id)) lines.push(t('center.deleteKeepExecLog'));
+    if (!window.confirm(lines.join('\n'))) return;
     try {
       // 归集键同一组的 id 都能代删（服务端拿第一行的键反查整组），传最新一版即可
       await deleteReport(s.reports[0].id, 'series');
@@ -467,6 +471,7 @@ export default function ReportsCenter() {
     if (idx === s.reports.length - 1) {
       lines.push(t('center.deleteOriginalWarn'));
     }
+    if (r.task_id) lines.push(t('center.deleteKeepExecLog'));
     if (!window.confirm(lines.join('\n'))) return;
     const next = s.reports.find(x => x.id !== r.id);   // 清单按时间倒序 → 剩余里最新的一版
     try {
@@ -609,6 +614,14 @@ export default function ReportsCenter() {
         key: 'task', label: t('center.more.task'), icon: <CalendarClock className="h-3.5 w-3.5" />,
         title: t('center.more.taskTitle'),
         onSelect: () => setTaskDialogOpen(true),
+      },
+      {
+        // 固化下来的执行过程只在任务调度页看/改（报告与任务各改各的），这里只给跳转入口；
+        // 没关联定时任务的报告（会话保存/手写）显式置灰并写明原因，不让人以为功能没做。
+        key: 'goto-task', label: t('center.more.gotoTask'), icon: <CalendarClock className="h-3.5 w-3.5" />,
+        disabled: !detail.task_id,
+        title: detail.task_id ? t('center.more.gotoTaskTitle') : t('center.more.gotoTaskNone'),
+        onSelect: () => navigate(`/ws/${detail.workspace_id ?? wsId}/scheduled?taskId=${detail.task_id}`),
       },
       {
         // 好报告的版式不该只留在这一次：沉淀成模板后，定时任务表单与报告重跑共用同一份版式

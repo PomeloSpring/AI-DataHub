@@ -511,19 +511,27 @@ def delete_report(report_id: int, user: dict, scope: str = "version") -> dict:
      （用户实拍：点删除后连同历史版本全没了，而卡片上那个垃圾桶看上去只删当前选的这一版）；
     * ``series``：显式删整份报告（按归集键带走全部历史版本），重跑追加的版本不残留孤儿卡片。
 
-    两档都不接定时任务产出的报表：它与执行记录一一对应，只能在任务调度的执行记录里管理。
+    两档都接定时任务产出的报告（2026-12-07 用户拍板：任务调度只删任务与执行日志、从不删报告，
+    报告侧不给入口就等于全站删不掉）。删定时任务报告**只带走报告行与正文对象**，
+    对应的执行记录（``adh_scheduled_logs``）原样保留在任务调度里。
     内容型（会话保存/手写）一条即一份，所以 ``version`` 删它就是整份消失（``remaining=0``），
     调用方得把这句话说到确认文案里，而不是删完才发现卡片没了。
+
+    生成中（排队/执行中）的版本一律拒删：正文还没落对象，删掉行会让在跑的那一轮写进已删的行
+    （``finish_report`` 命中 0 行）并留下孤儿对象 —— 显式拒并给出路，不做半截删除。
     """
     if scope not in ("version", "series"):
         raise ValueError("删除范围只能是单个版本（version）或整份报告（series）")
     row = _load_owned_report(report_id, user)
     if not report_access.deletable(row):
-        raise ValueError("定时任务产出的报告与其执行记录一一对应，"
-                         "请在任务调度的执行记录中管理")
+        raise ValueError("该报告未登记来源分型（迁移前的存量数据），无法在报告中心删除")
     from backend.common.db import execute_write
     members = _series_member_rows(row, user)
     targets = [row] if scope == "version" else members
+    inflight = [m for m in targets if (m.get("generation_status") or "") in ("queued", "running")]
+    if inflight:
+        raise ValueError("该报告正在生成中（排队或执行中），不能删除："
+                         "请先在「任务监控」停止这次生成，或等它跑完再删")
     deleted = 0
     for member in targets:
         if execute_write("DELETE FROM adh_reports WHERE id=%s AND owner_id=%s",

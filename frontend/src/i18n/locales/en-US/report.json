@@ -92,6 +92,7 @@
     "saveFailedRetry": "Save failed, please retry",
     "deleteSeriesSuffix": " (together with {{count}} historical versions)",
     "deleteSeriesConfirm": "Delete the entire report \"{{name}}\"{{suffix}}? This cannot be undone.",
+    "deleteKeepExecLog": "This report was produced by a scheduled task: only the report itself is deleted; its execution record stays in Task Scheduling.",
     "deleted": "Report deleted",
     "deleteFailedRetry": "Delete failed, please retry",
     "deleteVersionConfirm1": "Delete version {{label}} of report \"{{name}}\"?",
