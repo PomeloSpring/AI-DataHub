@@ -1,6 +1,6 @@
 ---
-trigger: always_on
-description: 图可视化规范（Graph Visualization Spec）。所有 ReactFlow 图类页面（血缘图、本体图谱、DAG 编辑器、知识图谱等）的连线/节点/布局/信息层级强制标准。风格基准为 components/graph/KnowledgeGraph.tsx；与 ui-resource-display.md 互补（本规则管"图怎么画"，UI 规范管"资源怎么显示"）。
+trigger: model_decision
+description: 
 ---
 
 # 图可视化规范（Graph Visualization Spec）— 强制规范

@@ -1,6 +1,6 @@
 ---
-trigger: always_on
-description: 数据工程域（数据同步/DAG/UDF/定时物化）属人专属运维功能：对本系统集成 AI 零接入（ai_access 必为 none 且代码层硬上界，不得作为任何 AI 动作的裁决码）；元数据同步不得蹭 sync:manage；数据面与分析面围栏分离，批处理禁止静默截断、执行体回报必复核、覆盖写必原子切换。
+trigger: model_decision
+description: 
 ---
 
 # 数据工程域（同步 / DAG / 物化）：AI 零接入 + 独立执行围栏 — 强制规范

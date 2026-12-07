@@ -1,6 +1,6 @@
 ---
-trigger: always_on
-description: 带分页控件的列表/数据集必须服务端真分页（COUNT 定总数 + LIMIT/OFFSET 取页、筛选与搜索下推 SQL），禁止"拉全量到前端再切片"的假分页；选择器候选等确需全量在手的场景是显式例外。
+trigger: model_decision
+description: 
 ---
 
 # 列表真分页（服务端分页 ≠ 前端切片）— 强制规范

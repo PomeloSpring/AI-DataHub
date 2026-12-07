@@ -1,6 +1,6 @@
 ---
-trigger: always_on
-description: AS-BOT=角色智能体（与智能问数同载体、不同入口）；本体可见域按 kind 分域（system/business/source），系统能力（system 组）是**权限叠加**（admin 专属）非域互斥；本体写域仅限系统本体；写动作由工具授权 + 菜单与功能权限码把关，直执行 fail-closed。
+trigger: model_decision
+description: 
 ---
 
 # AS-BOT 定位：角色智能体统一体（权限码把关 + 直执行）— 强制规范
