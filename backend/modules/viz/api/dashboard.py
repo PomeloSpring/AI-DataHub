@@ -803,6 +803,22 @@ def get_refresh_run_endpoint(dashboard_id: int, run_id: int,
     return run
 
 
+@router.get("/{dashboard_id}/refresh-runs/{run_id}/charts")
+def list_refresh_run_charts_endpoint(dashboard_id: int, run_id: int, since: str = "",
+                                    user: dict = Depends(get_current_user)):
+    """整板刷新的渐进式进度：已写完缓存的图（图面不等整板跑完才更新）。
+
+    只回本实例启动后写过缓存的图（`data_cache_at >= run.started_at`）；
+    页面轮询后把它们先落到实时覆盖层，终态再由详情载荷统一采纳。
+    """
+    try:
+        return dashboard_refresh_service.list_run_chart_caches(run_id, dashboard_id, user, since=since)
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
 @router.put("/{dashboard_id}/layout")
 def update_layout_endpoint(
     dashboard_id: int,

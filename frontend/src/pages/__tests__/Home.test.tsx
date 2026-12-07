@@ -95,6 +95,9 @@ afterEach(() => {
 
 describe('首页 = 工作台 + 资讯流', () => {
   it('渲染四块：问候、提问框、资讯流、模块入口', async () => {
+    // 模块入口的真值源是权限码反查的菜单（menu-permission-sync）：权限未就绪时故意不渲染，
+    // 旧用例依赖“未加载也放行”，菜单改为权限驱动后一直红（2026-12-07 修）
+    withMenus(['home:feed', 'workspace:chat', 'data:browse', 'content:articles']);
     defaultRoutes();
     renderHome();
     expect(await screen.findByRole('heading', { name: /alice/ }, { timeout: 3000 })).toBeInTheDocument();
@@ -102,7 +105,9 @@ describe('首页 = 工作台 + 资讯流', () => {
     expect(screen.getByRole('heading', { name: /最新资讯/ })).toBeInTheDocument();
     // 卡片标题必须来自接口数据，不是占位文案
     expect(await screen.findByText('口内扫描精度怎么衡量')).toBeInTheDocument();
-    expect(screen.getByRole('navigation', { name: '模块入口' })).toBeInTheDocument();
+    // 底部模块入口与顶栏「切换模块」同源（menu:switcher.label），断言按真实 aria-label 取：
+    // 旧用例写的「模块入口」已不存在，改名叫「模块切换」后一直红（2026-12-07 修）
+    expect(screen.getByRole('navigation', { name: '模块切换' })).toBeInTheDocument();
   });
 
   it('旧版装饰与重复信息已移除：不再有大段"快速开始"标题与未分配提示卡', async () => {
@@ -278,7 +283,10 @@ describe('首页 = 工作台 + 资讯流', () => {
     renderHome();
     await screen.findByText('口内扫描精度怎么衡量');
     await userEvent.click(screen.getByText('看板 3'));
-    await waitFor(() => expect(screen.getByTestId('path')).toHaveTextContent('/dashboards/3'));
+    // 右栏列的是看板（dashboard id），必须落工作空间详情路由。旧域单段 /dashboards/<id>
+    // 的参数语义是**组合 id**（路由名 :groupId），走它会被当组合解析 → 报「组合不存在」，
+    // id 撞上组合时更会静默跳进别的组合（2026-12-07 修）。断言写全路径，避免 /dashboards/3 被子串误绿。
+    await waitFor(() => expect(screen.getByTestId('path')).toHaveTextContent('/ws/301/dashboards/3'));
   });
 
   it('模块入口按权限码显隐：无 data:* 菜单就不给数据中台入口', async () => {

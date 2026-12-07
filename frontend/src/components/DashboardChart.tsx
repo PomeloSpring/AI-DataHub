@@ -1900,7 +1900,11 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
   // 任务在服务端跑、浏览器不再逐图发请求，图面静止会让用户以为"点了没反应"——
   // 这里只展示状态（不发起任何查询），与单图刷新共用同一套 loading 视觉。
   const boardRefreshing = useDashboardStore(s => chartId != null && dashboardId != null && s.refreshingBoardIds.has(dashboardId));
-  const isLoading = loading ?? (refreshing || boardRefreshing);
+  // 整板刷新逐图写库、页面轮询回报进度：本图已拿到本次结果就撤蒙层，
+  // 图面随取随到；仅靠 boardRefreshing 会让每张图都被盖到整板跑完
+  //（= "所有图表一起蹦出来"，2026-12-07 用户反馈）。
+  const boardChartRefreshed = useDashboardStore(s => chartId != null && s.boardRefreshedIds.has(chartId));
+  const isLoading = loading ?? (refreshing || (boardRefreshing && !boardChartRefreshed));
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<Chart | null>(null);
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
@@ -2501,9 +2505,12 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
         const dashboard = store.dashboards.find(d => d.id === store.currentId);
         const targetChart = dashboard?.charts.find(c => c.id === targetChartId);
         if (!targetChart) { toast.error(`要导出的图表（id ${targetChartId}）已不在当前看板，请重新选择`); return; }
-        if (!targetChart.data_cache) { toast.error(`「${targetChart.name}」暂无数据，请先刷新后重试`); return; }
+        // 实时取数覆盖层优先（与图面渲染同源）：参数栏/控件上的临时查询不写看板缓存，
+        // 只看 data_cache 会把用户刚查的结果当成“没数据/旧数据”导出
+        const raw = store.chartCache[targetChartId] || targetChart.data_cache;
+        if (!raw) { toast.error(`「${targetChart.name}」暂无数据，请先刷新后重试`); return; }
         try {
-          const { columns, rows } = JSON.parse(targetChart.data_cache);
+          const { columns, rows } = JSON.parse(raw);
           const csv = [columns.join(','), ...rows.map((r: any) => columns.map((c: string) => String(r[c] ?? '')).join(','))].join('\n');
           const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
           const url = URL.createObjectURL(blob);

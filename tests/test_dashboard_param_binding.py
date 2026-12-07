@@ -234,7 +234,9 @@ class TestChartCacheKeepsFirstPageOnly(unittest.TestCase):
         def __init__(self):
             self.writes = []
 
-        def __call__(self, chart, columns, rows, extra=None):
+        def __call__(self, chart, columns, rows, extra=None, **kwargs):
+            # cache_key/cache_scope/refresh_run_id 与缓存内容无关，桩只锁内容口径（漏接这些
+            # 关键字会让本组护栏整批 TypeError 而静默失效）
             self.writes.append(dash._chart_cache_json(chart, columns, rows, extra))
 
     def _refresh(self, chart, result):

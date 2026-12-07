@@ -444,6 +444,16 @@ def _paging_extra(result: dict) -> dict:
         out["unpaged"] = True
     if isinstance(result.get("field_formats"), dict) and result["field_formats"]:
         out["field_formats"] = result["field_formats"]
+    # 参数落地诊断随缓存一起落库：整板刷新在 worker 里跑，浏览器拿不到当次响应，
+    # 只能从 data_cache 读回“本图哪些入参没给值（正按数据集自身默认口径出数）”。
+    # 少了它，整板刷新后 23 张图全 0 也只是“成功”，用户在图卡上看不到任何参数没传的提示
+    # （no-silent-degradation：静默按默认值出数必须显式暴露）。
+    if isinstance(result.get("unbound_params"), list) and result["unbound_params"]:
+        out["unbound_params"] = result["unbound_params"]
+    if isinstance(result.get("param_notes"), list) and result["param_notes"]:
+        out["param_notes"] = result["param_notes"]
+    if isinstance(result.get("default_window"), dict) and result["default_window"]:
+        out["default_window"] = result["default_window"]
     return out
 
 
@@ -615,6 +625,9 @@ def _write_chart_cache(chart: dict, columns, rows, extra: dict | None = None,
         conn.commit()
     finally:
         conn.close()
+    # 数据缓存变了，详情载荷里的 data_cache/data_cache_at（「更新于」= 数据新鲜度）也变了：
+    # 必须同批失效，否则刷新完成后 120s TTL 内页头时间与图面仍读旧载荷，用户会以为刷新没生效。
+    _invalidate_dashboard_payload(int(chart.get("dashboard_id") or 0) or None, structural=False)
 
 
 def _cache_chart_result(chart: dict, result: dict, cache_key: str | None = None,
@@ -1646,6 +1659,11 @@ class DashboardService:
                     _normalize_chart(c)
                 _normalize_dashboard(dashboard)
                 dashboard["charts"] = charts
+                # 页头「更新于」是**数据新鲜度**，不是看板配置的 updated_at：取各图缓存时间的
+                # 最新值（刷新只重查数据，不动看板行，拿 updated_at 会让用户以为刷新没生效）。
+                # 无任何数据缓存（新看板/全占位图）时为 None，由前端回退配置时间。
+                cache_times = [c["data_cache_at"] for c in charts if c.get("data_cache_at")]
+                dashboard["data_updated_at"] = max(cache_times) if cache_times else None
                 return dashboard
         finally:
             conn.close()

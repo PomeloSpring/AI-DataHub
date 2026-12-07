@@ -91,8 +91,10 @@ def _normalize_run(row: Optional[dict]) -> Optional[dict]:
 
 
 def _dashboard(dashboard_id: int) -> Optional[dict]:
+    # filters 必须一起取：页面参数（filters.pageParams）是整板刷新下发口径的一部分，
+    # 少了这一列 `_default_params` 就只能读 params 列（见该函数注释里的真实事故）
     rows = execute_query(
-        "SELECT id, name, workspace_id, params, owner_id FROM adh_dashboards WHERE id=%s",
+        "SELECT id, name, workspace_id, params, filters, owner_id FROM adh_dashboards WHERE id=%s",
         (int(dashboard_id),), fetchone=True)
     return rows
 
@@ -221,16 +223,42 @@ def _active_run(dashboard_id: int) -> Optional[dict]:
         (int(dashboard_id),), fetchone=True)
 
 
-def _default_params(dashboard: dict) -> dict:
-    params = dashboard.get("params") or []
-    if isinstance(params, str):
+def _json_or(value, default):
+    """pymysql 把 JSON/TEXT 列回读成字符串：统一按“已是对象 / 是 JSON 串 / 脏值”三档解析。"""
+    if isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, str) and value.strip():
         try:
-            params = json.loads(params)
+            return json.loads(value)
         except (TypeError, ValueError):
-            params = []
-    out = {}
+            return default
+    return default
+
+
+def _default_params(dashboard: dict) -> dict:
+    """整板刷新下发给各图的参数：**必须与页面下发口径同源**。
+
+    看板参数登记在两处（`dashboard_legacy_params_dedup_migration.sql` 已把同名项从
+    `params` 剔除）：`params` 列（控件参数）与 `filters.pageParams`（页面参数，由画布
+    控件 / 页签驱动，app_code 这类 readonly 维度值就住在这里）。
+
+    只读 `params` 会让页面参数整批丢失 → 数据集正文按自身默认值出数：
+    2026-12-07 App 单应用看板整板刷新后 23 张图全 0（app_code 丢 → 正文 `CASE WHEN
+    appCode.keyword = ''` 分子归零），用户看到的是“原有值刷新后没了”，而 run 仍报
+    23/23 成功 —— 取数确实成功，错的是下发的参数口径。
+
+    页面参数优先于同名控件参数，与前端 `{...paramValues, ...pageParamValues}` 同序。
+    """
+    out: dict = {}
+    params = _json_or(dashboard.get("params"), [])
     if isinstance(params, list):
         for item in params:
+            if isinstance(item, dict) and item.get("name"):
+                out[str(item["name"])] = item.get("default", "")
+    filters = _json_or(dashboard.get("filters"), {})
+    page_params = filters.get("pageParams") if isinstance(filters, dict) else None
+    if isinstance(page_params, list):
+        for item in page_params:
             if isinstance(item, dict) and item.get("name"):
                 out[str(item["name"])] = item.get("default", "")
     return out
@@ -466,6 +494,40 @@ def get_run(run_id: int, dashboard_id: Optional[int] = None,
     return _normalize_run(execute_query(sql, tuple(params), fetchone=True))
 
 
+def list_run_chart_caches(run_id: int, dashboard_id: int, user: dict,
+                          since: str = "") -> dict:
+    """整板刷新的**渐进式**取数：本实例启动后已写完缓存的图表（id + 缓存正文 + 时间）。
+
+    为什么需要它：整板任务在 worker 里逐图取数、逐图写 `adh_charts.data_cache`
+    （每次写都刷新 `data_cache_at`），但页面原先只在 run 终态重载一次详情载荷——
+    一块板 24 图要 40~60 秒，用户看到的就是“等很久、所有图一起蹦出来”
+    （2026-12-07 用户反馈）。轮询本接口把已完成的图先落到实时覆盖层，图面随取随到；
+    终态与成败仍以 run 状态为唯一权威。
+
+    `since` = 上一次拿到的最大 `data_cache_at`：只回该时刻及之后的图，
+    省掉重复下发缓存正文（秒级精度，取 `>=` 宁可重发一图也不漏图）。
+    """
+    # 权限与实例归属同一把门（整板刷新只有管理者可发起，也就只有管理者可看进度）
+    run = get_run(int(run_id), int(dashboard_id), user)
+    if not run:
+        raise ValueError("刷新实例不存在")
+    sql = ("SELECT c.id, c.data_cache, c.data_cache_at FROM adh_charts c "
+           "JOIN adh_dashboard_refresh_runs r ON r.id=%s AND r.dashboard_id=%s "
+           "WHERE c.dashboard_id=r.dashboard_id AND r.started_at IS NOT NULL "
+           "AND c.data_cache IS NOT NULL AND c.data_cache_at IS NOT NULL "
+           "AND c.data_cache_at >= r.started_at")
+    params: list = [int(run_id), int(dashboard_id)]
+    if since:
+        # `_iso` 给的是 'T' 分隔，MySQL DATETIME 比较要空格（不能依赖引擎兼容写法）
+        sql += " AND c.data_cache_at >= %s"
+        params.append(str(since).replace("T", " "))
+    sql += " ORDER BY c.data_cache_at, c.id"
+    rows = execute_query(sql, tuple(params)) or []
+    charts = [{"id": int(row["id"]), "data_cache": row.get("data_cache"),
+               "data_cache_at": _iso(row.get("data_cache_at"))} for row in rows]
+    return {"run_id": int(run_id), "status": run.get("status"), "charts": charts}
+
+
 def list_runs(dashboard_id: Optional[int] = None, page: int = 1, size: int = 20) -> dict:
     page = max(1, int(page or 1))
     size = max(1, min(100, int(size or 20)))
@@ -556,6 +618,13 @@ def execute_run(run_id: int, worker_id: str = "") -> dict:
         summary = f"图表刷新 {succeeded}/{total} 成功"
         if failed:
             summary += f"，{failed} 张失败"
+        # 取数成功 ≠ 口径正确：有图存在“数据集声明了入参、看板没给值”时，它正按数据集
+        # 自身默认值出数（看着正常其实没筛）。整板刷新在 worker 里跑、浏览器拿不到当次
+        # 响应，诊断只能随 data_cache 落库 + 在这里汇总成可见文案（no-silent-degradation）
+        unbound_charts = sum(1 for item in payloads.values()
+                             if isinstance(item, dict) and item.get("unbound_params"))
+        if unbound_charts:
+            summary += f"；{unbound_charts} 张图有参数未绑定（正按数据集默认口径出数）"
         _finish_run(int(run_id), status, total=total, succeeded=succeeded, failed=failed,
                     summary=summary,
                     error_code="CHART_FAILED" if failed else "",
@@ -715,6 +784,7 @@ class DashboardRefreshService:
     request_refresh = staticmethod(request_refresh)
     claim_scheduled_run = staticmethod(claim_scheduled_run)
     get_run = staticmethod(get_run)
+    list_run_chart_caches = staticmethod(list_run_chart_caches)
     list_runs = staticmethod(list_runs)
     execute_run = staticmethod(execute_run)
     cancel_run = staticmethod(cancel_run)

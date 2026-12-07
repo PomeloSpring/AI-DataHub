@@ -262,10 +262,10 @@ describe('dashboardStore', () => {
   })
 
   describe('refreshSingleChart', () => {
-    it('refreshes chart and updates data_cache', async () => {
+    it('refreshes chart into overlay only (never into board cache)', async () => {
       const chart = makeChart({ id: 1, sql_query: 'SELECT 1' })
       const dashboard = makeDashboard({ id: 10, charts: [chart] })
-      useDashboardStore.setState({ dashboards: [dashboard], currentId: 10 })
+      useDashboardStore.setState({ dashboards: [dashboard], currentId: 10, chartCache: {} })
 
       mockPost({ columns: ['a', 'b'], rows: [{ a: 1, b: 2 }] })
 
@@ -277,10 +277,12 @@ describe('dashboardStore', () => {
       expect(postArgs[2]?.signal).toBeInstanceOf(AbortSignal);
 
       const state = useDashboardStore.getState()
-      const updatedChart = state.dashboards[0].charts[0]
-      const cache = JSON.parse(updatedChart.data_cache!)
+      // 临时查询只进实时覆盖层：不得回写 dashboards[].charts[].data_cache（那是首屏缓存，
+      // 回写后会被编辑器保存落库、并把「更新于」/首屏数据污染成临时口径）
+      const cache = JSON.parse(state.chartCache[1])
       expect(cache.columns).toEqual(['a', 'b'])
       expect(cache.rows).toEqual([{ a: 1, b: 2 }])
+      expect(state.dashboards[0].charts[0].data_cache).toBeNull()
     })
 
     it('tracks refreshingChartIds', async () => {
@@ -349,6 +351,97 @@ describe('dashboardStore', () => {
       expect(state.dashboards.map(d => d.id)).toEqual([12])
       expect(state.paramValues).toEqual({ d: '2026-10-01' })
       expect(state.pageParamValues).toEqual({ p: 'x' })
+    })
+
+    it('adoptDashboard 丢弃该板的临时查询覆盖层（落库数据不得被旧临时结果盖住）', () => {
+      const board = makeDashboard({
+        id: 20,
+        charts: [makeChart({ id: 7, dashboard_id: 20 }), makeChart({ id: 8, dashboard_id: 20 })],
+      })
+      const otherBoardCache = '{"columns":["x"],"rows":[]}'
+      useDashboardStore.setState({
+        dashboards: [board],
+        currentId: 20,
+        // 7/8 = 本板两图的临时查询结果，99 = 别的板（撤层只作废本板）
+        chartCache: { 7: '{"columns":["t"],"rows":[[1]]}', 8: '{"columns":["t"],"rows":[[2]]}', 99: otherBoardCache },
+      })
+
+      useDashboardStore.getState().adoptDashboard(board)
+
+      // 整板刷新/重新打开看板都会重新登记载荷：旧覆盖层必须清掉，
+      // 否则点「刷新」看到的仍是上一次临时查询（看起来刷新没生效）
+      expect(useDashboardStore.getState().chartCache).toEqual({ 99: otherBoardCache })
+    })
+
+    it('整板刷新进度：按图落覆盖层并记"已完成"，新一轮刷新清空进度', () => {
+      const board = makeDashboard({
+        id: 20,
+        charts: [makeChart({ id: 7, dashboard_id: 20 }), makeChart({ id: 8, dashboard_id: 20 })],
+      })
+      useDashboardStore.setState({
+        dashboards: [board], currentId: 20, chartCache: {},
+        refreshingBoardIds: new Set(), boardRefreshedIds: new Set(),
+      })
+      useDashboardStore.getState().setBoardRefreshing(20, true)
+      expect(useDashboardStore.getState().boardRefreshedIds.size).toBe(0)
+
+      useDashboardStore.getState().applyBoardRefreshCharts(20, [
+        { id: 7, data_cache: '{"columns":["a"],"rows":[[1]]}' },
+        // 别的板的图：进度/覆盖层都只能收本板（防串板）
+        { id: 9, data_cache: '{"columns":["b"],"rows":[[2]]}' },
+      ])
+      const state = useDashboardStore.getState()
+      expect(JSON.parse(state.chartCache[7]).rows).toEqual([[1]])
+      expect(state.chartCache[9]).toBeUndefined()
+      expect([...state.boardRefreshedIds]).toEqual([7])
+
+      // 重新发起整板刷新：进度从零开始，上一轮的"已完成"不得继续免蒙层
+      useDashboardStore.getState().setBoardRefreshing(20, false)
+      useDashboardStore.getState().setBoardRefreshing(20, true)
+      expect(useDashboardStore.getState().boardRefreshedIds.size).toBe(0)
+    })
+
+    it('整板刷新把参数诊断随覆盖层一起落到图卡（缺参不再静默按默认值出数）', () => {
+      // 整板刷新在 worker 里跑、浏览器拿不到当次响应：诊断只能随 data_cache 落库后读回
+      const board = makeDashboard({
+        id: 20,
+        charts: [makeChart({ id: 7, dashboard_id: 20 })],
+      })
+      useDashboardStore.setState({
+        dashboards: [board], currentId: 20, chartCache: {}, paramDiagnostics: {},
+        refreshingBoardIds: new Set([20]), boardRefreshedIds: new Set(),
+      })
+      useDashboardStore.getState().applyBoardRefreshCharts(20, [
+        { id: 7, data_cache: JSON.stringify({
+          columns: ['a'], rows: [[0]],
+          unbound_params: [{ key: 'app_code', label: '应用编码' }],
+          param_notes: ['本次按数据集默认口径出数'],
+        }) },
+      ])
+      const diag = useDashboardStore.getState().paramDiagnostics[7]
+      expect(diag.unbound).toEqual([{ key: 'app_code', label: '应用编码' }])
+      expect(diag.notes).toEqual(['本次按数据集默认口径出数'])
+    })
+
+    it('adoptDashboard 按落库载荷重建诊断，并清掉上一轮临时查询留下的角标', () => {
+      const board = makeDashboard({
+        id: 20,
+        charts: [makeChart({
+          id: 7, dashboard_id: 20,
+          data_cache: JSON.stringify({
+            columns: ['a'], rows: [[1]],
+            unbound_params: [{ key: 'app_code', label: '应用编码' }],
+          }),
+        })],
+      })
+      useDashboardStore.setState({
+        dashboards: [board], currentId: 20,
+        paramDiagnostics: { 7: { unbound: [], notes: [], notice: '在排队，请稍后重试' } },
+      })
+      useDashboardStore.getState().adoptDashboard(board as any)
+      const diag = useDashboardStore.getState().paramDiagnostics[7]
+      expect(diag.unbound).toEqual([{ key: 'app_code', label: '应用编码' }])
+      expect(diag.notice).toBeUndefined()
     })
 
     it('refreshCharts 覆盖数据集图与 AS-BOT 设计图，排除控件与未绑源样式示例图', async () => {
@@ -512,7 +605,9 @@ describe('dashboardStore', () => {
       await useDashboardStore.getState().refreshSingleChart(5)
       resolveFirst({ data: { columns: ['x'], rows: [[1]] } })
       await p1
-      expect(JSON.parse(useDashboardStore.getState().dashboards[0].charts[0].data_cache!).rows).toEqual([[2]])
+      // 晚到的旧响应不得覆盖新结果（覆盖层是唯一写处，看板缓存不动）
+      expect(JSON.parse(useDashboardStore.getState().chartCache[5]).rows).toEqual([[2]])
+      expect(useDashboardStore.getState().dashboards[0].charts[0].data_cache).toBeNull()
     })
   })
 

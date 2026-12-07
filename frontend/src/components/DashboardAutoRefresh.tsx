@@ -84,6 +84,32 @@ export default function DashboardAutoRefresh({
 
   const pollRun = useCallback(async (runId: number) => {
     const token = ++pollToken.current;
+    // 渐进式进度：整板任务逐图写缓存，已完成的图先落到实时覆盖层，
+    // 不必等 run 终态才重载载荷（否则 24 图要 40~60 秒内图面一动不动）
+    let since = '';
+    // 逐图进度拉取失败不能静默：静默吞错会让“图面不逐个更新”看起来像没做
+    // （2026-12-07 真实事故：端点 500 被 catch 吞掉，用户只看到“还是一起蹦出来”）。
+    // 每个 run 只提示一次，带上可诊断原因；整板刷新的结论仍以 run 状态为准。
+    let progressiveBroken = false;
+    const pullFinished = async () => {
+      try {
+        const { data } = await client.get<{ charts: Array<{ id: number; data_cache: string | null; data_cache_at: string | null }> }>(
+          `/dashboard/${dashboardId}/refresh-runs/${runId}/charts`, { params: since ? { since } : undefined });
+        if (!mounted.current || token !== pollToken.current) return;
+        const finished = data?.charts || [];
+        if (!finished.length) return;
+        useDashboardStore.getState().applyBoardRefreshCharts(dashboardId, finished);
+        const times = finished.map(c => c.data_cache_at).filter((t): t is string => !!t);
+        if (times.length) since = times.reduce((a, b) => (a > b ? a : b));
+      } catch (error: any) {
+        if (!mounted.current || token !== pollToken.current) return;
+        const reason = error?.response?.status ? `HTTP ${error.response.status}` : String(error?.message || error);
+        console.warn('[DashboardAutoRefresh] 逐图进度拉取失败', error);
+        if (progressiveBroken) return;
+        progressiveBroken = true;
+        toast.error(t('autoRefresh.progressiveFailed', { reason }));
+      }
+    };
     while (mounted.current && token === pollToken.current) {
       const { data } = await client.get<DashboardRefreshRun>(`/dashboard/${dashboardId}/refresh-runs/${runId}`);
       if (!mounted.current || token !== pollToken.current) return;
@@ -94,9 +120,12 @@ export default function DashboardAutoRefresh({
         else if (data.status === 'success') toast.success(t('autoRefresh.refreshSuccess'));
         else if (data.status === 'partial') toast.error(data.result_summary || t('autoRefresh.partialFailed'));
         else toast.error(data.result_summary || data.error_message || t('autoRefresh.failedToast'));
+        // 没有宿主回调时（非看板页面嵌入）至少把最后一批已完成图拉下来，不丢最后几秒的结果
+        if (!onCompleted) await pullFinished();
         if (ok && onCompleted) await onCompleted();
         return;
       }
+      await pullFinished();
       await new Promise(resolve => window.setTimeout(resolve, 1000));
     }
   }, [dashboardId, onCompleted, t]);

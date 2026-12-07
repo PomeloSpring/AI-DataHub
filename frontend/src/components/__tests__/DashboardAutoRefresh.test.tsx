@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import DashboardAutoRefresh, { type DashboardRefreshConfig } from '../DashboardAutoRefresh';
 import { TooltipProvider } from '../ui/tooltip';
 import client from '@/api/client';
+import { toast } from '@/lib/toast';
 import { useDashboardStore } from '@/stores/dashboardStore';
 
 vi.mock('@/api/client', () => ({ default: { get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn() } }));
@@ -76,6 +77,54 @@ describe('服务端看板刷新控制', () => {
     fireEvent.click(screen.getByRole('button', { name: '刷新数据' }));
     await waitFor(() => expect(client.get).toHaveBeenCalledWith('/dashboard/10/refresh-runs/1'));
     await waitFor(() => expect(onCompleted).toHaveBeenCalledTimes(1));
+  });
+
+  it('刷新进行中把已完成的图先落到覆盖层（渐进式，不等整板跑完）', async () => {
+    // 看板已登记：覆盖层只接受本板图表（防串板）
+    useDashboardStore.setState({ dashboards: [{ id: 10, name: '板', charts: [{ id: 3 }, { id: 4 }] }] as any, currentId: 10 });
+    vi.mocked(client.post).mockResolvedValue({ data: { run_id: 7, status: 'queued' } });
+    vi.mocked(client.get).mockImplementation(((url: string) => {
+      if (url === '/dashboard/10/refresh-runs/7/charts') {
+        return Promise.resolve({ data: { run_id: 7, status: 'running', charts: [
+          { id: 3, data_cache: '{"columns":["a"],"rows":[[1]]}', data_cache_at: '2026-12-07T06:21:03' },
+        ] } });
+      }
+      // run 一直在跑：图面必须已能拿到已完成的那张，而不是等终态才一次蹦出
+      return Promise.resolve({ data: { run_id: 7, status: 'running' } });
+    }) as any);
+
+    renderControl();
+    fireEvent.click(screen.getByRole('button', { name: '刷新数据' }));
+    await waitFor(() => expect(client.get).toHaveBeenCalledWith(
+      '/dashboard/10/refresh-runs/7/charts', expect.anything()));
+    await waitFor(() => expect(useDashboardStore.getState().chartCache[3]).toBeTruthy());
+    expect(JSON.parse(useDashboardStore.getState().chartCache[3]).rows).toEqual([[1]]);
+    // 只回本板图表：同板未完成的 4 不得被凭空填充
+    expect(useDashboardStore.getState().chartCache[4]).toBeUndefined();
+  });
+
+  it('逐图进度拉取失败必须可见（每个 run 只提示一次），且不改变整板刷新的终态结论', async () => {
+    // 缺陷回归锁：曾把这里的失败 catch 掉静默不报，端点 500 时用户只看到“还是一起蹦出来”
+    const errorSpy = vi.spyOn(toast, 'error').mockReturnValue(1 as any);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const onCompleted = vi.fn();
+    vi.mocked(client.post).mockResolvedValue({ data: { run_id: 5, status: 'queued' } });
+    let runPolls = 0;
+    vi.mocked(client.get).mockImplementation(((url: string) => {
+      if (url.endsWith('/charts')) return Promise.reject({ response: { status: 500 }, message: 'Request failed' });
+      runPolls += 1;
+      return Promise.resolve({ data: { run_id: 5, status: runPolls >= 3 ? 'success' : 'running' } });
+    }) as any);
+
+    renderControl({ onCompleted });
+    fireEvent.click(screen.getByRole('button', { name: '刷新数据' }));
+    // 轮询间隔 1s、连跑 3 轮才到终态，默认 1s 的 waitFor 必然超时，这里放宽到 5s
+    await waitFor(() => expect(onCompleted).toHaveBeenCalledTimes(1), { timeout: 5000 });
+    // 多轮轮询都失败也只提示一次，带上可诊断原因
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(String(errorSpy.mock.calls[0][0])).toContain('HTTP 500');
+    expect(warnSpy).toHaveBeenCalled();
+    errorSpy.mockRestore(); warnSpy.mockRestore();
   });
 
   it('刷新进行中置位整板刷新状态（图表按钮据此转动），终态后清除', async () => {

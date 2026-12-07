@@ -207,8 +207,12 @@ export default function Analysis() {
       </DropdownMenuItem>)}
     </DropdownMenuContent>
   </DropdownMenu>;
-  // 页头右侧的更新时间：贴操作凹槽（用户拍板：不显示图表数，时间靠右挨着刷新按钮）
-  const updatedText = (board as any).updated_at ? new Date((board as any).updated_at).toLocaleString(i18n.language) : '';
+  // 页头右侧的更新时间：贴操作凹槽（用户拍板：不显示图表数，时间靠右挨着刷新按钮）。
+  // 「更新于」= **数据新鲜度**（各图 data_cache_at 最新值），不是看板配置的 updated_at：
+  // 刷新只重查数据、不改配置行，拿 updated_at 会让用户点刷新后看不到任何变化（2026-12-07 修）。
+  // 无任何数据缓存（新看板/全占位图）时回退配置时间，至少给出可读时间。
+  const dataUpdatedAt = (board as any).data_updated_at || (board as any).updated_at;
+  const updatedText = dataUpdatedAt ? new Date(dataUpdatedAt).toLocaleString(i18n.language) : '';
   return <div ref={root} className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
     {/* 页头不再是一片白底加一条线：card→background 的浅渐变把“工具栏”与“内容”拉开层次；
         色值一律走主题变量，9 套主题下都成立（不在组件里写裸 hex）。
@@ -240,7 +244,7 @@ export default function Analysis() {
       {/* 右侧簇：更新时间跟操作凹槽走（整簇 ml-auto 靠右，两者不会在行中间分家） */}
       <div className="ml-auto flex shrink-0 items-center gap-2">
         {!!updatedText && <span className="hidden whitespace-nowrap text-xs text-muted-foreground sm:block"
-          title={t('browse.updatedTitle', { time: updatedText })}>{t('browse.updatedAt', { time: updatedText })}</span>}
+          title={t((board as any).data_updated_at ? 'browse.dataUpdatedTitle' : 'browse.updatedTitle', { time: updatedText })}>{t('browse.updatedAt', { time: updatedText })}</span>}
         {board.cache_stale && !canManageRefresh && <span role="status" className="whitespace-nowrap text-xs text-amber-600 dark:text-amber-400">{t('autoRefresh.staleBadge')}</span>}
         <div role="toolbar" aria-label={t('browse.toolbarAria')} className="flex shrink-0 items-center gap-1 rounded-full bg-muted/60 p-1 ring-1 ring-border/60">
           <DashboardAutoRefresh key={board.id} dashboardId={board.id} refreshManageable={canManageRefresh}
