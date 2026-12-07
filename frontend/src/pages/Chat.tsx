@@ -66,6 +66,10 @@ import client from '../api/client';
 // 首页/阅读页带问题跳入问数页的一次性契约（与首页共用同一份实现，不各写一套 sessionStorage 键）
 import { consumeStashedQuestion, type StashedQuestion } from './home/shared';
 import { saveConversationAsReport, createReportDraft } from '../api/report';
+import { createSceneDraft } from '../api/scenario';
+import ScenarioEditorDialog, {
+  useScenarioFormOptions, type ScenarioPrefill,
+} from '../components/ScenarioEditorDialog';
 import { t as tr } from '@/i18n/runtime';
 
 // 附件类别文案只存 key，渲染期经 t() 取（模块顶层常量会冻结语言）
@@ -965,6 +969,49 @@ export default function Chat() {
     onSave: () => { void createReportDraftFromTurn(idx, msg); },
   } : undefined);
 
+  // ── 总结为分析场景 ────────────────────────────────────────────────
+  // 草稿**不写库**：服务端跑一轮无工具的总结回合，只预填编辑器；
+  // 存不存、可见范围选哪档，都由用户自己拍板（AI 不替用户把口径公开出去）。
+  const [sceneBusyIdx, setSceneBusyIdx] = useState<number | null>(null);
+  const [scenePrefill, setScenePrefill] = useState<ScenarioPrefill | null>(null);
+  // 候选清单只在弹窗开着时拉：问数页每进一次都多打两个请求是无谓开销
+  const sceneOptions = useScenarioFormOptions('user', scenePrefill !== null);
+
+  const createSceneDraftFromTurn = async (idx: number, msg: any) => {
+    if (!currentConvId) {
+      toast.error(t('page.sceneNotPersisted'));
+      return;
+    }
+    setSceneBusyIdx(idx);
+    try {
+      const draft = await createSceneDraft({
+        conversation_id: currentConvId, message_index: idx, message_uuid: msg?.message_uuid || '',
+      });
+      setScenePrefill({
+        origin: 'chat',
+        title: draft.title, scenario: draft.scenario, content: draft.content,
+        triggers: draft.triggers || [], subjects: draft.subjects || [],
+        notes: draft.notes || [],
+        subjectsAmbiguous: draft.subjects_ambiguous || [],
+        subjectsDropped: draft.subjects_dropped || [],
+      });
+    } catch (e: any) {
+      // 服务端给的是可解释原因（会话未落库 / 越权 / 模型没给出合规 JSON），必须原样告知
+      toast.error(e?.response?.data?.detail || t('page.sceneDraftFailed'));
+    } finally {
+      setSceneBusyIdx(null);
+    }
+  };
+
+  /**
+   * 「总结为分析场景」入口：只要这一轮有答案就给。
+   * 能不能总结由服务端判（它在服务端读这一轮的提问与回答），前端不预先猜。
+   */
+  const sceneAction = (idx: number, msg: any) => (answerMarkdownOf(msg).trim() ? {
+    busy: sceneBusyIdx === idx || loading,
+    onSave: () => { void createSceneDraftFromTurn(idx, msg); },
+  } : undefined);
+
   /**
    * 消息操作行（参照千问）：一条回答只有**一行**操作，全部左靠，不分两端也不另起一行。
    *
@@ -990,6 +1037,7 @@ export default function Chat() {
           onCreateDoc={() => { void createDocFromMessage(idx, msg); }}
           onOpenDoc={() => setDocEditorIdx(idx)}
           report={reportSaveAction(idx, msg)}
+          scene={sceneAction(idx, msg)}
           feedback={giveFeedback ? {
             value: fb,
             onUp: () => { void handleFeedback(idx, true); },
@@ -2444,6 +2492,23 @@ export default function Chat() {
           onSave={patch => saveMessageReportDraft(draftEditorIdx, patch)}
           onArchive={() => { setDraftEditorIdx(null); void archiveReportDraft(draftEditorIdx); }}
           onClose={() => setDraftEditorIdx(null)}
+        />
+      )}
+
+      {/* 总结为分析场景：草稿只预填，保存与可见范围由用户确认（AI 不写库） */}
+      {scenePrefill !== null && (
+        <ScenarioEditorDialog
+          open
+          onOpenChange={open => { if (!open) setScenePrefill(null); }}
+          options={sceneOptions}
+          surface="user"
+          prefill={scenePrefill}
+          onSaved={() => {
+            setScenePrefill(null);
+            toast.success(t('page.sceneSaved'), {
+              action: { label: t('page.sceneViewList'), onClick: () => navigate('/data/scenario') },
+            });
+          }}
         />
       )}
 

@@ -167,7 +167,8 @@
     "continueDoc": "Continue editing document",
     "toDoc": "Convert to document",
     "saveReportDraft": "Save as report draft",
-    "continueReportDraft": "Continue editing report draft"
+    "continueReportDraft": "Continue editing report draft",
+    "saveSceneDraft": "Summarize as analysis scenario"
   },
   "turnNav": {
     "aria": "Question navigation",
@@ -548,6 +549,10 @@
     "reportNotPersisted": "The conversation is not persisted yet, so a report draft cannot be created. Wait for this turn to finish and retry",
     "reportDraftWriteFailed": "The draft could not be written to the conversation record (report body not stored yet). Please retry",
     "reportDraftCreateFailed": "Failed to create the report draft; please retry",
+    "sceneNotPersisted": "The conversation is not persisted yet, so it cannot be summarized. Wait for this turn to finish and retry",
+    "sceneDraftFailed": "Failed to summarize as an analysis scenario; please retry",
+    "sceneSaved": "Saved as an analysis scenario",
+    "sceneViewList": "View",
     "reportDraftNotFound": "No report draft found for this turn. Use Save as report again",
     "archiveMarkFailed": "The report is already in the Report Center ({{title}}), but the archived flag was not written back to the conversation; clicking again won't create a duplicate",
     "alreadyArchived": "This draft was already archived: {{title}}",

@@ -222,12 +222,14 @@ def build_options(adapter, task, backend):
     allowed_subjects = scenario_access.visible_subject_keys(
         ctx.user_id, ctx.workspace_id, role=ctx.user_role or "",
         system_scope=is_system_scope(policy))
+    # 归属可见性（private/role/public）与主体门 AND 叠加：私有场景不得被触发词带进别人的提示词
+    _scene_viewer = scenario_access.viewer_from_user(ctx.user_id, ctx.user_role or "")
     _auto_hits = match_quick_paths(task.question, ctx.workspace_id, ctx.datasource_id,
-                                   allowed_subjects=allowed_subjects)
+                                   allowed_subjects=allowed_subjects, viewer=_scene_viewer)
     # 用户用 `/` 显式选中的场景：不看触发词也强制注入；被拒的连同原因交给提示词显式告知
     _pinned, _scene_rejected = paths_by_ids(
         list(ctx.extra.get("selected_scenes") or []), allowed_subjects=allowed_subjects,
-        workspace_id=ctx.workspace_id, datasource_id=ctx.datasource_id)
+        workspace_id=ctx.workspace_id, datasource_id=ctx.datasource_id, viewer=_scene_viewer)
     _seen_ids = {str(p.get("id")) for p in _pinned}
     # 合并时保留 pinned 标记（paths_by_ids 已打）且置顶：提示词据此分档措辞——
     # “用户点名的场景”不能跟“触发词猜中的建议”混成同一口径，否则模型会把它当噪音

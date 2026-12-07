@@ -167,7 +167,8 @@
     "continueDoc": "继续编辑文档",
     "toDoc": "转文档编辑",
     "saveReportDraft": "存为报告草稿",
-    "continueReportDraft": "继续编辑报告草稿"
+    "continueReportDraft": "继续编辑报告草稿",
+    "saveSceneDraft": "总结为分析场景"
   },
   "turnNav": {
     "aria": "会话提问导航",
@@ -536,6 +537,10 @@
     "reportNotPersisted": "会话尚未落库，无法生成报告草稿；请等本轮回答完成后再试",
     "reportDraftWriteFailed": "草稿没能写入会话记录（报告正文尚不存在），请重试",
     "reportDraftCreateFailed": "生成报告草稿失败，请重试",
+    "sceneNotPersisted": "会话尚未落库，无法总结为分析场景；请等本轮回答完成后再试",
+    "sceneDraftFailed": "总结为分析场景失败，请重试",
+    "sceneSaved": "已保存为分析场景",
+    "sceneViewList": "去查看",
     "reportDraftNotFound": "没找到这一轮的报告草稿，请重新「存为报告」",
     "archiveMarkFailed": "报告已在报告中心（{{title}}），但会话里的归档标记没写回；再点一次不会重复创建",
     "alreadyArchived": "这份草稿早已归档：{{title}}",

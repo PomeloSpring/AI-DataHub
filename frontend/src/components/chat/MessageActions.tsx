@@ -15,7 +15,7 @@
 import { useState } from 'react';
 import {
   Check, ChevronDown, Copy, FileBarChart, FileText, Loader2, MoreHorizontal,
-  SquarePen, ThumbsDown, ThumbsUp,
+  SquarePen, ThumbsDown, ThumbsUp, Workflow,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
@@ -49,13 +49,18 @@ interface Props {
   };
   /** 存为报告：只在服务端判定本轮 reportable 时给，且收进「更多」菜单 */
   report?: { busy?: boolean; onSave: () => void; label?: string };
+  /**
+   * 总结为分析场景：只要这一轮有答案就给（服务端自己判能不能总结），
+   * 同样收进「更多」菜单 —— 主行只留确定会出现的复制与赞踩。
+   */
+  scene?: { busy?: boolean; onSave: () => void };
 }
 
 const ICON_BTN = 'h-7 w-7 p-0 text-muted-foreground hover:text-foreground';
 
 export default function MessageActions({
   markdown, allowDoc = false, doc, docBusy = false, disabled = false, onCreateDoc, onOpenDoc,
-  feedback, report,
+  feedback, report, scene,
 }: Props) {
   const { t } = useTranslation(['chat', 'common']);
   const [copied, setCopied] = useState<'plain' | 'md' | ''>('');
@@ -177,7 +182,7 @@ export default function MessageActions({
         </>
       ))}
 
-      {(allowDoc || report) && (
+      {(allowDoc || report || scene) && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button variant="ghost" size="sm" className={`${ICON_BTN} rounded-md`}
@@ -209,6 +214,16 @@ export default function MessageActions({
                   ? <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                   : <FileBarChart className="mr-2 h-4 w-4" />}
                 {report.label || t('messageActions.saveReportDraft')}
+              </DropdownMenuItem>
+            )}
+            {/* 总结为分析场景：草稿由服务端跑一次无工具回合产出（不写库），
+                用户在编辑器里确认内容与可见范围后自己保存。 */}
+            {scene && (
+              <DropdownMenuItem disabled={scene.busy} onClick={scene.onSave}>
+                {scene.busy
+                  ? <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  : <Workflow className="mr-2 h-4 w-4" />}
+                {t('messageActions.saveSceneDraft')}
               </DropdownMenuItem>
             )}
           </DropdownMenuContent>

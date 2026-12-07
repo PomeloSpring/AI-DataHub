@@ -603,8 +603,10 @@ def _build_oneshot_options(run: "_ScheduledRun"):
     scene_subjects = scenario_access.visible_subject_keys(
         run.ctx.user_id, run.ctx.workspace_id, role=run.ctx.user_role or "",
         system_scope=is_system_scope(run.policy))
+    # 归属可见性同口径（按任务属主身份）：无人值守不得比真人在线时拿到更多场景
+    scene_viewer = scenario_access.viewer_from_user(run.ctx.user_id, run.ctx.user_role or "")
     scene_hits = match_quick_paths(run.question, run.ctx.workspace_id, run.ctx.datasource_id,
-                                   allowed_subjects=scene_subjects)
+                                   allowed_subjects=scene_subjects, viewer=scene_viewer)
     env = {k: None for k in os.environ if k not in ("PATH", "LANG", "LC_ALL")}
     env.update({"HOME": str(home), "XDG_CONFIG_HOME": str(home), "TMPDIR": str(home / "tmp"),
                 "QODERCN_CONFIG_DIR": str(home) + "/qoder-cn"})

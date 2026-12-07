@@ -315,9 +315,11 @@ def list_chat_slash_options(
         allowed_subjects = scenario_access.visible_subject_keys(
             int(user["user_id"]), int(workspace_id or 0),
             role=user.get("role") or "", system_scope=_scope)
+        _viewer = scenario_access.viewer_from_user(int(user["user_id"]), user.get("role") or "")
         scenes, scenes_hidden = list_visible_paths(
             allowed_subjects=allowed_subjects,
-            workspace_id=int(workspace_id or 0), datasource_id=datasource_id)
+            workspace_id=int(workspace_id or 0), datasource_id=datasource_id,
+            viewer=_viewer)
     except Exception as e:  # noqa: BLE001 — 场景候选不可用不能拖死整个面板，但必须可诊断
         logger.warning("slash-options 分析场景候选加载失败（技能与任务仍可用）: %s", e)
 
@@ -1045,6 +1047,35 @@ def create_report_draft(conv_id: int, req: ReportDraftRequest,
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+class SceneDraftRequest(BaseModel):
+    """分析场景草稿的定位键。正文与标题一律由服务端从已落库会话读，
+    不接受请求体传正文（护栏 §2：身份与内容都不信 body）。"""
+    message_index: Optional[int] = None
+    message_uuid: str = ""
+
+
+@router.post("/conversations/{conv_id}/scene-draft")
+async def create_scene_draft(conv_id: int, req: SceneDraftRequest,
+                             user: UserInfo = Depends(get_current_user)):
+    """把本轮分析总结成**分析场景草稿**（不写库；保存由用户确认可见范围后另行提交）。
+
+    与 ``report-draft`` 共用同一套定位与属主校验；区别是这里要跑一次**无工具** SDK 回合，
+    所以是 async 端点。失败一律显式暴露：模型没交稿 / 输出不是 JSON / 草稿带出 SQL 与
+    基础设施信息 → 502 带原因，不做兜底草稿（no-silent-degradation §1）。
+    """
+    from backend.modules.mind.execution import scene_draft
+    try:
+        return await scene_draft.build_scene_draft(
+            user=user, conversation_id=conv_id,
+            message_index=req.message_index, message_uuid=req.message_uuid)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except scene_draft.SceneDraftFailed as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
 
 
 def persist_turn_fallback(*, conversation_id: int, user_id: int, message: dict,

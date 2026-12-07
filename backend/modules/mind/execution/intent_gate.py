@@ -309,9 +309,23 @@ def _scoped_terms(datasource_id: int, workspace_id: int, user_id: int) -> list[s
     """
     terms: set[str] = set()
     try:
-        from backend.modules.mind.execution.quick_paths import _in_scope, _load_rows
+        from backend.modules.mind.execution.quick_paths import _in_scope, _load_rows, _visible_ok
+        from backend.core import scenario_access
+        # 归属可见性（private/role/public）：私有场景的触发词/标题不得进别人的意图词典
+        # （否则能用提问探测别人的私有场景存在）。主体门本路径历史上就不做，不在此改口径。
+        role = ""
+        try:
+            from backend.common.db import execute_query
+            _u = execute_query("SELECT user_role FROM adh_users WHERE id = %s",
+                               (int(user_id or 0),), fetchone=True)
+            role = str((_u or {}).get("user_role") or "")
+        except Exception as e:  # noqa: BLE001 — 读不到角色按非 admin（fail-closed）
+            logger.debug("[IntentGate] 用户角色读取失败: %s", e)
+        viewer = scenario_access.viewer_from_user(user_id, role)
         for path in _load_rows():
             if not _in_scope(path, int(workspace_id or 0), int(datasource_id or 0)):
+                continue
+            if not _visible_ok(path, None, viewer)[0]:
                 continue
             for t in path.get("triggers") or []:
                 _add_term(terms, t)
