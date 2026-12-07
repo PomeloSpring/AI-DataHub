@@ -519,14 +519,19 @@ def save_message_feedback(req: FeedbackRequest, user: UserInfo = Depends(get_cur
     可观测页(Trace 列表/满意率 KPI)能直接联表命中该回合。
     无 message_uuid 的旧消息前端不传,此处兼容生成,仅计入满意度不关联 trace。
 
-    踩 + 期望业务名会被每日归纳作业转成进化候选（待开发指标/维度/
-    待收编别名/待核绑定）；只有原因而没有期望业务名的反馈仍会保存，
-    但不会生成候选。`digest_status='new'` 是作业水位线，保证同一批
-    负反馈不被反复归类。
+    踩 + 期望业务名/说明会**立即**生成进化待办（2026-12-04 用户拍板：不再自动收集
+    聊天里的词，只认用户主动提单；点踩必须选类别并写内容）。分流口径：
+
+    * 缺指标 / 缺维度 → 语义待办（``adh_evolution_candidates``）；
+    * 结果不对 / 没理解 / 数据不全 → 知识更新提议（``adh_knowledge_update_proposals``，
+      只做记录，写入仍去目标页面用目标域权限完成）。
+
+    生成待办失败不吞：反馈已保存，响应带 ``warning`` 并保留 ``digest_status='new'``，
+    可经归纳作业补录（不允许把“没生成待办”静默成“已受理”）。
     """
     import uuid as _uuid
 
-    from backend.common.db import execute_write
+    from backend.common.db import execute_query, execute_write
     from backend.modules.catalog.services.evolution_service import FEEDBACK_REASONS
 
     reason_key = (req.dissatisfaction_reason or "").strip()
@@ -534,13 +539,46 @@ def save_message_feedback(req: FeedbackRequest, user: UserInfo = Depends(get_cur
         raise HTTPException(
             status_code=400,
             detail=f"不满意的归因取值不合法: {reason_key!r}，应为 {list(FEEDBACK_REASONS)}")
+    content = (req.reason or "").strip()
     if req.satisfied:
         # 点赞不该带"缺哪个指标"这类归因；默默收下会让后面的归纳读到脏信号
-        reason_key, expected_ref = "", ""
+        reason_key, expected_ref, content = "", "", ""
     else:
         expected_ref = (req.expected_ref or "").strip()[:128]
+        # 类别 + 内容必填：否则“记录了一条不满”对审核人毫无可操作性，
+        # 也会让无效反馈占着待办位置（用户 2026-12-04 口径）。
+        if not reason_key:
+            raise HTTPException(
+                status_code=400,
+                detail="请选择反馈类别（缺指标 / 缺维度 / 结果不对 / 没理解问题 / 数据不全）")
+        if not (content or expected_ref):
+            raise HTTPException(
+                status_code=400,
+                detail="请填写反馈内容：哪里不对，或期望的指标/维度叫什么")
 
     message_uuid = req.message_uuid or _uuid.uuid4().hex
+
+    # 改主意 / 重填：旧负反馈派生的待办必须同时作废，否则“用户已改成点赞”，
+    # 待办队列里还挂着一条他本人不认的诉求（审核人会去处理一个已被否掉的问题）。
+    # 内容未变的重复提交不撤——那是幂等重试，不是改判。
+    from backend.modules.catalog.services.evolution_service import withdraw_feedback_signals
+
+    old = execute_query(
+        "SELECT id, satisfied, dissatisfaction_reason, expected_ref, reason "
+        "FROM adh_message_feedback WHERE message_uuid = %s",
+        (message_uuid,), fetchone=True)
+    # satisfied 缺省用 -1 而不是 0：只有“明确是旧点踩（0）”才需要作废旧信号，
+    # 读不到该字段时不得当作点踩去误撤。
+    if old and int(old.get("satisfied") if old.get("satisfied") is not None else -1) == 0:
+        changed = (
+            req.satisfied
+            or (old.get("dissatisfaction_reason") or "") != reason_key
+            or (old.get("expected_ref") or "") != expected_ref
+            or (old.get("reason") or "") != content
+        )
+        if changed:
+            withdraw_feedback_signals(message_uuid, note="用户重新提交反馈，旧信号作废")
+
     tags = {"tables_used": req.tables_used, "datasource_id": req.datasource_id} if req.tables_used else None
     execute_write(
         """INSERT INTO adh_message_feedback
@@ -549,22 +587,80 @@ def save_message_feedback(req: FeedbackRequest, user: UserInfo = Depends(get_cur
             tags, digest_status)
            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'new')
            ON DUPLICATE KEY UPDATE
+             digest_status=IF(VALUES(reason) <=> reason
+                              AND VALUES(dissatisfaction_reason) <=> dissatisfaction_reason
+                              AND VALUES(expected_ref) <=> expected_ref,
+                              digest_status, 'new'),
              satisfied=VALUES(satisfied), expected_table=VALUES(expected_table),
              expected_ref=VALUES(expected_ref),
              dissatisfaction_reason=VALUES(dissatisfaction_reason),
              reason=VALUES(reason), tags=VALUES(tags),
-             digest_status='new',
              trace_id=IF(VALUES(trace_id)='', trace_id, VALUES(trace_id))""",
         (
             req.trace_id or "", req.conversation_id or 0, message_uuid,
             user["user_id"], req.workspace_id or 0,
             1 if req.satisfied else 0, req.expected_table or "", expected_ref,
-            reason_key, req.reason or "",
+            reason_key, content,
             json.dumps(tags, ensure_ascii=False) if tags else None,
         ),
     )
-    return {"ok": True, "message_uuid": message_uuid,
-            "will_be_digested": bool(not req.satisfied and expected_ref)}
+
+    result: dict = {"ok": True, "message_uuid": message_uuid,
+                    "ticket": {"action": "none", "label": ""}}
+    if not req.satisfied:
+        try:
+            from backend.modules.catalog.services.evolution_service import ingest_feedback
+
+            # 幂等：同一消息重复提交且内容未变时 digest_status 仍是旧值（SQL 里条件保留），
+            # 不再重复生成待办——否则一次点踩重试会在待办列表里堆多条同一诉求。
+            row = execute_query(
+                "SELECT id, digest_status FROM adh_message_feedback WHERE message_uuid = %s",
+                (message_uuid,), fetchone=True)
+            fid = int((row or {}).get("id") or 0)
+            if (row or {}).get("digest_status") == "new":
+                result["ticket"] = ingest_feedback(fid)
+            else:
+                result["ticket"] = {"action": "duplicate", "label": "该反馈已在待办中"}
+        except Exception as exc:  # noqa: BLE001 — 反馈已保存，但待办未生成必须显式告知
+            logger.warning("[chat.feedback] 反馈已保存但生成待办失败 message_uuid=%s: %s: %s",
+                           message_uuid, type(exc).__name__, exc)
+            result["warning"] = f"反馈已保存，但生成待办失败：{exc}"
+    return result
+
+
+@router.delete("/feedback")
+def withdraw_message_feedback(message_uuid: str, user: UserInfo = Depends(get_current_user)):
+    """撤回自己的一条赞/踩反馈（按 message_uuid 定位，幂等可重试）。
+
+    撤回必须连**未处理**的派生待办一起作废（否则进化中心会留下用户已不认的
+    幽灵诉求）；已被人处置过（采纳/驳回/已执行）的待办不回滚——那是当资产做过的
+    决定，由响应 ``warning`` 如实告知，不静默成“全都撤了”。
+    """
+    from backend.common.db import execute_query, execute_write
+    from backend.modules.catalog.services.evolution_service import withdraw_feedback_signals
+
+    uuid_ = (message_uuid or "").strip()
+    if not uuid_:
+        raise HTTPException(status_code=400, detail="message_uuid 必填")
+    row = execute_query(
+        "SELECT id, user_id, satisfied FROM adh_message_feedback WHERE message_uuid = %s",
+        (uuid_,), fetchone=True)
+    if not row:
+        raise HTTPException(status_code=404, detail="该消息没有可撤回的反馈")
+    if int(row.get("user_id") or 0) != int(user["user_id"]):
+        raise HTTPException(status_code=403, detail="只能撤回自己提交的反馈")
+
+    result: dict = {"ok": True, "removed": 0, "withdrawn": {}}
+    if int(row.get("satisfied") or 0) == 0:
+        result["withdrawn"] = withdraw_feedback_signals(uuid_, note="用户撤回反馈")
+    result["removed"] = execute_write(
+        "DELETE FROM adh_message_feedback WHERE message_uuid=%s AND user_id=%s",
+        (uuid_, user["user_id"]))
+    handled = int((result["withdrawn"] or {}).get("already_handled") or 0)
+    if handled:
+        result["warning"] = (f"反馈已撤回；另有 {handled} 条派生待办已被处理，不会随撤回回滚"
+                             "（如已采纳的字典/知识变更）")
+    return result
 
 
 # ── Conversation Management ──────────────────────────────────────

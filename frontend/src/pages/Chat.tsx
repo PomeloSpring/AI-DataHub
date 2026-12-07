@@ -431,6 +431,16 @@ export default function Chat() {
   const [refOptions, setRefOptions] = useState<{ name: string; kind: string }[]>([]);
   const [refLoading, setRefLoading] = useState(false);
 
+  // 反馈的本地瞬时态按下标存：切会话必须清空，否则旧会话的“已反馈/待填面板”
+  // 会错标到新会话同下标的另一条消息上（跨会话真值在 msg.feedback 里）。
+  useEffect(() => {
+    setFeedbackMap({});
+    setShowExpectedInput({});
+    setFeedbackReason({});
+    setFeedbackRef({});
+    setExpectedNoteInput({});
+  }, [currentConvId]);
+
   const DISSATISFACTION_REASONS: { key: string; labelKey: 'page.feedback.missing_metric' | 'page.feedback.missing_dimension'
     | 'page.feedback.wrong_answer' | 'page.feedback.not_understood' | 'page.feedback.data_incomplete' }[] = [
     { key: 'missing_metric', labelKey: 'page.feedback.missing_metric' },
@@ -480,7 +490,7 @@ export default function Chat() {
     const tablesWarning = msg.warnings?.find((w: string) => w.startsWith(tr('k_6b5a74a8d2')));
     const tablesUsed = tablesWarning ? tablesWarning.replace(tr('k_6b5a74a8d2'), '') : '';
     try {
-      await client.post('/chat/feedback', {
+      const { data } = await client.post('/chat/feedback', {
         question: msg.question || msg.content || '',
         tables_used: tablesUsed,
         datasource_id: selectedDsId,
@@ -488,7 +498,7 @@ export default function Chat() {
         // 期望值一律用**业务名**（来自字典清单选择框），不再收集物理表名
         expected_ref: opts?.ref || '',
         dissatisfaction_reason: opts?.reason || '',
-        // Agent/对话输出的自由补充说明
+        // 点踩必填的具体内容：服务端按类别分流成「语义待办」或「知识待补」
         reason: opts?.note || '',
         // 可观测关联键:有 trace 时反馈能在 Trace 列表/详情回显
         trace_id: msg.trace_id || '',
@@ -496,15 +506,63 @@ export default function Chat() {
         conversation_id: currentConvId || 0,
         workspace_id: selectedWorkspaceId || 0,
       });
-      // Persist feedback in message
-      updateMessageFeedback(idx, satisfied ? 'up' : 'down', opts?.ref || opts?.note);
+      // Persist feedback in message（message_uuid 一并写回：服务端对旧消息会新生成主键，
+      // 不回写的话这次提交的反馈之后无法定位撤回）
+      updateMessageFeedback(idx, satisfied ? 'up' : 'down', opts?.ref || opts?.note, data?.message_uuid);
       setFeedbackMap(prev => ({ ...prev, [idx]: satisfied ? 'up' : 'down' }));
       setShowExpectedInput(prev => ({ ...prev, [idx]: false }));
-      toast.success(satisfied
-        ? t('page.feedback.thanksUp')
-        : t('page.feedback.recordedDown'));
+      // 本次输入已提交，清空避免在另一条消息上误提交同一段内容
+      setFeedbackReason(prev => ({ ...prev, [idx]: '' }));
+      setFeedbackRef(prev => ({ ...prev, [idx]: '' }));
+      setExpectedNoteInput(prev => ({ ...prev, [idx]: '' }));
+      if (data?.warning) {
+        // 反馈已保存但待办未生成：必须让人看到（不静默成“已受理”）
+        toast.warning(String(data.warning));
+        return;
+      }
+      const ticket = data?.ticket || {};
+      if (satisfied) { toast.success(t('page.feedback.thanksUp')); return; }
+      if (ticket.action === 'candidate') toast.success(t('page.feedback.ticketCandidate', { label: ticket.label || '' }));
+      else if (ticket.action === 'proposal') toast.success(t('page.feedback.ticketProposal', { label: ticket.label || '' }));
+      else if (ticket.action === 'duplicate') toast.info(t('page.feedback.ticketDuplicate'));
+      else toast.success(t('page.feedback.ticketNone'));
     } catch (e: any) {
       toast.error(e?.response?.data?.detail || t('page.feedback.submitFailed'));
+    }
+  };
+
+  /**
+   * 撤回已提交的反馈：服务端删行并作废仍待处理的派生待办（已处置的不回滚，会带 warning）。
+   * 旧消息可能没有 message_uuid（本次改动前的提交，服务端当时的随机主键前端不知道）——
+   * 那种情况只能清本地标记，且必须说清楚服务端那条无法定位，不假装撤回了。
+   */
+  const clearFeedbackLocal = (idx: number) => {
+    updateMessageFeedback(idx, undefined);
+    setFeedbackMap(prev => { const next = { ...prev }; delete next[idx]; return next; });
+    setShowExpectedInput(prev => ({ ...prev, [idx]: false }));
+  };
+
+  const handleWithdrawFeedback = async (idx: number) => {
+    const msg = messages[idx];
+    if (!msg) return;
+    if (!msg.message_uuid) {
+      clearFeedbackLocal(idx);
+      toast.warning(t('page.feedback.withdrawNoKey'));
+      return;
+    }
+    try {
+      const { data } = await client.delete('/chat/feedback', {
+        params: { message_uuid: msg.message_uuid },
+      });
+      clearFeedbackLocal(idx);
+      if (data?.warning) {
+        // 部分派生待办已被处理：撤回成功但不如实告知就变成了“全撤了”的假承诺
+        toast.warning(String(data.warning));
+        return;
+      }
+      toast.success(t('page.feedback.withdrawn'));
+    } catch (e: any) {
+      toast.error(e?.response?.data?.detail || t('page.feedback.withdrawFailed'));
     }
   };
 
@@ -808,12 +866,21 @@ export default function Chat() {
     setMentionQuery(null);
   };
 
-  // 点踩后的归因区：展开在操作行下方（不属于操作行本身）。原因走固定清单、
-  // 期望业务名走字典清单选择，不让人手输表名/字段名。
-  const renderFeedbackPanel = (idx: number, fb?: string) => (
+  // 点踩后的提单区：类别必选、内容必填（否则审核人无法行动，也会让垃圾反馈占待办位）；
+  // 期望业务名可选（缺指标/缺维度时更精确），一律从字典清单选，不让人手输表名/字段名。
+  const renderFeedbackPanel = (idx: number, fb?: string) => {
+    const pickedReason = feedbackReason[idx] || '';
+    const note = (expectedNoteInput[idx] || '').trim();
+    const canSubmit = !!pickedReason && !!note;
+    return (
     <>
-        {showExpectedInput[idx] && !fb && (
+        {showExpectedInput[idx] && (
           <div className="mt-2 w-full space-y-2 border border-border/60 rounded-md p-2 bg-muted/20">
+            {fb && (
+              <div className="text-[10px] text-muted-foreground">
+                {t('page.feedback.resubmitHint')}
+              </div>
+            )}
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-xs text-muted-foreground shrink-0">{t('page.feedback.whatWrong')}</span>
               {DISSATISFACTION_REASONS.map(r => (
@@ -852,29 +919,40 @@ export default function Chat() {
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-2">
-              <Input
+            <div className="space-y-1">
+              <span className="text-xs text-muted-foreground">{t('page.feedback.noteLabel')}</span>
+              <textarea
+                rows={2}
                 value={expectedNoteInput[idx] || ''}
                 onChange={(e) => setExpectedNoteInput(prev => ({ ...prev, [idx]: e.target.value }))}
                 placeholder={t('page.feedback.notePlaceholder')}
-                className="h-7 text-xs flex-1"
+                className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-xs resize-y focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] text-amber-600">
+                {!pickedReason ? t('page.feedback.reasonRequired') : (!note ? t('page.feedback.noteRequired') : '')}
+              </span>
+              <div className="flex-1" />
               <Button size="sm" variant="default" className="h-7 text-xs"
-                disabled={!feedbackReason[idx] && !feedbackRef[idx] && !expectedNoteInput[idx]}
+                disabled={!canSubmit}
                 onClick={() => handleFeedback(idx, false, {
-                  reason: feedbackReason[idx], ref: feedbackRef[idx], note: expectedNoteInput[idx],
+                  reason: pickedReason, ref: feedbackRef[idx], note,
                 })}>
-                {t('common:action.submit')}
+                {fb ? t('page.feedback.resubmit') : t('common:action.submit')}
               </Button>
+              {/* 取消 = 不提交，只收起面板（旧实现用空归因调接口，必被服务端 400）；
+                  已反馈时取消修改、不动原反馈 */}
               <Button size="sm" variant="ghost" className="h-7 text-xs"
-                onClick={() => { handleFeedback(idx, false); setShowExpectedInput(prev => ({ ...prev, [idx]: false })); }}>
-                {t('page.feedback.skip')}
+                onClick={() => setShowExpectedInput(prev => ({ ...prev, [idx]: false }))}>
+                {t('common:action.cancel')}
               </Button>
             </div>
           </div>
         )}
     </>
-  );
+    );
+  };
 
   /**
    * 会话内「存为报告草稿」动作（消息操作行与交付文档卡共用一份）：
@@ -916,9 +994,12 @@ export default function Chat() {
             value: fb,
             onUp: () => { void handleFeedback(idx, true); },
             onDown: () => {
-              setShowExpectedInput(prev => ({ ...prev, [idx]: !prev[idx] }));
-              if (!showExpectedInput[idx]) void loadRefOptions();
+              // 点踩必填归因：只开面板，不直接提交（直接提交必被服务端 400）。
+              // 已反馈时“改判”也走这里，面板带上会话内上次填写的内容。
+              setShowExpectedInput(prev => ({ ...prev, [idx]: true }));
+              if (!refOptions.length && !refLoading) void loadRefOptions();
             },
+            onWithdraw: fb ? () => { void handleWithdrawFeedback(idx); } : undefined,
           } : undefined}
         />
         {renderFeedbackPanel(idx, fb)}

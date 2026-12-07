@@ -66,6 +66,21 @@ FEEDBACK_REASONS: tuple[str, ...] = (
     "missing_dimension", "data_incomplete",
 )
 
+#: 回答质量类反馈（结果不对/没理解/数据不全）不是"缺词"，硬塞进术语缓冲等于
+#: 把用户的纠正降级成黑话。它们一律落「知识更新提议」（补口径/补说明），
+#: 由人在知识库/场景/本体说明里用目标域权限写入。
+FEEDBACK_REASON_KNOWLEDGE: tuple[str, ...] = (
+    "wrong_answer", "not_understood", "data_incomplete",
+)
+
+FEEDBACK_REASON_LABEL: dict[str, str] = {
+    "missing_metric": "缺指标",
+    "missing_dimension": "缺维度",
+    "wrong_answer": "结果不对",
+    "not_understood": "没理解问题",
+    "data_incomplete": "数据不全",
+}
+
 #: 形态线索：只在**没有结构化信号**时才用，且必须把用到的线索写进 classify_reason。
 _METRIC_SHAPE = re.compile(
     r"(数|总量|总额|金额|率|占比|均价|均值|单价|时长|环比|同比|gmv|dau|mau|uv|pv|"
@@ -531,59 +546,180 @@ def _term_still_unresolved(object_key: str, field: str, term: str,
     return term in terms or bool(observed.get("unresolved_terms"))
 
 
-def consume_feedback(*, limit: int = 300) -> dict:
-    """把点踩反馈归类成候选。取不到的信号一律显式计数，不静默丢弃。
+#: 负反馈单条查询：问句从 trace 关联取（反馈表本身不存问句副本，
+#: 回合事实源只有一个）；数据源优先用服务端 trace，回退客户端 tags。
+_FEEDBACK_SELECT = (
+    "SELECT f.id, f.expected_ref, f.dissatisfaction_reason, f.reason, "
+    "       f.conversation_id, f.trace_id, f.message_uuid, f.workspace_id, f.tags, "
+    "       t.question, t.datasource_id AS trace_datasource_id "
+    "FROM adh_message_feedback f "
+    "LEFT JOIN adh_llm_traces t ON t.message_uuid = f.message_uuid "
+)
 
-    问句与数据源从 ``adh_llm_traces`` 按 ``message_uuid`` 关联取：
-    ``adh_message_feedback`` 本身**没存 question**（而 chat 入口收了 ``question``
-    字段却从未落库），而 ``tags.datasource_id`` 是客户端上报的，不可信也不得当权威。
-    不在这里存问句副本 —— 回合的事实源只有一个。
+
+def _feedback_datasource(row: dict) -> str:
+    ds_id = int(row.get("trace_datasource_id") or 0)
+    if not ds_id:
+        ds_id = int((_loads(row.get("tags"), {}) or {}).get("datasource_id") or 0)
+    return datasource_name_by_id(ds_id)
+
+
+def _ingest_feedback_row(row: dict) -> tuple[str, str]:
+    """单条负反馈 → 一条待办。返回 ``(action, label)``。
+
+    action：``candidate`` 语义缺口（缺指标/维度，带上已有归属的别名/绑定归一类）·
+    ``proposal`` 知识更新（回答质量类纠正）· ``ignored`` 无可用信号。
+
+    "内容"口径（2026-12-04 用户拍板）：类别必填，内容必填 ——
+    缺指标/维度用**期望的业务名**作为内容（``expected_ref`` 或用户说明）；
+    其余类别用**用户说明**作为纠正正文。
+    """
+    reason = _clean(row.get("dissatisfaction_reason"), 32)
+    ref = _clean(row.get("expected_ref"), 128)
+    note = _clean(row.get("reason"), 300)
+    question = _clean(row.get("question"), 300)
+    ds_name = _feedback_datasource(row)
+
+    if reason in FEEDBACK_REASON_KNOWLEDGE:
+        if not note:
+            return ("ignored", "")
+        from backend.modules.catalog.services import knowledge_update_service as kus
+        title = ref or question or "用户反馈"
+        kus.create_proposal(
+            target_type="kb_doc", title=title, content=note,
+            rationale=(f"用户点踩「{FEEDBACK_REASON_LABEL.get(reason, reason)}」；"
+                       f"原问句：{question or '—'}"),
+            target_hint=ref, datasource_name=ds_name, source="chat",
+            origin_conversation_id=int(row.get("conversation_id") or 0),
+            origin_message_uuid=_clean(row.get("message_uuid"), 64))
+        return ("proposal", title)
+
+    term = ref or (note if reason in ("missing_metric", "missing_dimension") else "")
+    if not term:
+        return ("ignored", "")
+    cls = classify_term(term, origin="feedback", feedback_reason=reason,
+                        datasource_name=ds_name)
+    upsert_candidate(
+        term=term, kind=cls["kind"], source="feedback", datasource_name=ds_name,
+        object_hint=cls["target_ref"] if cls["kind"] == "alias" else "",
+        target_ref=cls["target_ref"], target_type=cls["target_type"],
+        classify_reason=cls["classify_reason"],
+        evidence={"question": question,
+                  "trace_id": _clean(row.get("trace_id"), 64),
+                  "message_uuid": _clean(row.get("message_uuid"), 64),
+                  "feedback_reason": reason, "expected_ref": ref,
+                  "user_note": note},
+        delta_hits=1,
+        origin_conversation_id=int(row.get("conversation_id") or 0),
+        origin_message_uuid=_clean(row.get("message_uuid"), 64))
+    return ("candidate", term)
+
+
+def ingest_feedback(feedback_id: int) -> dict:
+    """提交即生成待办（Chat 点踩的同步路径）。
+
+    用户明确要求"不再自动收集聊天里的词，只通过 chat 提单"，所以负反馈不再等
+    每日作业：点踩提交后立刻按类别分流成候选或知识更新提议，人当天就能看见。
+    失败直接抛给调用方（反馈行仍保留 ``digest_status='new'``）——不允许把
+    "没生成待办"静默成"已受理"。
+    """
+    fid = int(feedback_id or 0)
+    if fid <= 0:
+        return {"action": "none", "label": ""}
+    rows = _q(_FEEDBACK_SELECT + "WHERE f.id = %s AND f.satisfied = 0", (fid,))
+    if not rows:
+        return {"action": "none", "label": ""}
+    action, label = _ingest_feedback_row(rows[0])
+    _w("UPDATE adh_message_feedback SET digest_status=%s WHERE id=%s",
+       ("consumed" if action != "ignored" else "ignored", fid))
+    return {"action": action, "label": label}
+
+
+def withdraw_feedback_signals(message_uuid: str, *, note: str = "用户撤回反馈") -> dict:
+    """作废某条消息的**未处理**派生待办（赞踩改主意 / 重填时同步失效旧信号）。
+
+    为什么必须连待办一起撤：点踩提交即建待办，用户随后改成点赞或改了内容，
+    旧待办就是一条“用户已经不认的诉求”；只删反馈行会把幽灵诉求留在待办队列里，
+    让审核人去处理一个已被否掉的问题。
+
+    边界（不许假装全撤了）：
+    * 知识提议：只把 ``pending`` 改 ``superseded``（留痕，不删行），
+      ``applied/rejected`` 是当资产处置过的结论，不回滚；
+    * 候选：按词聚合（多个反馈可能贡献同一词），所以 ``hit_count`` 减一，
+      减到 0 才删除；``converted/rejected/...`` 同样不回滚，计入 ``already_handled``。
+    调用方必须把 ``already_handled`` 告知用户（no-silent-degradation）。
+    """
+    msg = _clean(message_uuid, 64)
+    out = {"proposals_withdrawn": 0, "candidates_removed": 0,
+           "candidates_decayed": 0, "already_handled": 0}
+    if not msg:
+        return out
+
+    # 候选是聚合行：一列记首次来源、evidence.last_origin 记最近一次来源，
+    # 两者任一命中本消息即视为“这条反馈贡献过它”。
+    origin = ("(origin_message_uuid = %s OR "
+              "JSON_UNQUOTE(JSON_EXTRACT(evidence, '$.last_origin.message_uuid')) = %s)")
+
+    row = _q("SELECT COUNT(*) AS n FROM adh_knowledge_update_proposals "
+             "WHERE origin_message_uuid=%s AND status<>'pending'", (msg,))
+    out["already_handled"] += int((row[0].get("n") if row else 0) or 0)
+    row = _q("SELECT COUNT(*) AS n FROM adh_evolution_candidates "
+             f"WHERE source='feedback' AND {origin} AND status<>'pending'", (msg, msg))
+    out["already_handled"] += int((row[0].get("n") if row else 0) or 0)
+
+    out["proposals_withdrawn"] = _w(
+        "UPDATE adh_knowledge_update_proposals SET status='superseded', "
+        "decided_by=%s, decided_at=NOW(), decided_note=%s "
+        "WHERE origin_message_uuid=%s AND status='pending'",
+        ("system:feedback_withdraw", _clean(note, 500), msg))
+
+    rows = _q("SELECT id, hit_count FROM adh_evolution_candidates "
+              f"WHERE source='feedback' AND status='pending' AND {origin}", (msg, msg))
+    for r in rows:
+        cid = int(r.get("id") or 0)
+        if cid <= 0:
+            continue
+        if int(r.get("hit_count") or 0) <= 1:
+            _w("DELETE FROM adh_evolution_candidates WHERE id=%s AND status='pending'", (cid,))
+            out["candidates_removed"] += 1
+        else:
+            _w("UPDATE adh_evolution_candidates SET hit_count=hit_count-1 WHERE id=%s", (cid,))
+            out["candidates_decayed"] += 1
+    return out
+
+
+def consume_feedback(*, limit: int = 300) -> dict:
+    """补录历史负反馈（旧行在新版提交时没有同步生成待办）。
+
+    新提交的反馈在接口内已即时生成待办；这里只兜底 ``digest_status='new'``
+    的历史行（以及新版接口写库后生成待办失败、保留为 new 的行）。
+    取不到的信号一律显式计数，不静默丢弃。
     """
     rows = _q(
-        """SELECT f.id, f.expected_ref, f.dissatisfaction_reason, f.reason,
-                  f.trace_id, f.message_uuid, t.question,
-                  t.datasource_id AS trace_datasource_id
-           FROM adh_message_feedback f
-           LEFT JOIN adh_llm_traces t ON t.message_uuid = f.message_uuid
-           WHERE f.satisfied = 0 AND f.digest_status = 'new'
-           ORDER BY f.id DESC LIMIT %s""", (int(limit),))
-    created, skipped_no_signal, consumed_ids = 0, 0, []
+        _FEEDBACK_SELECT +
+        "WHERE f.satisfied = 0 AND f.digest_status = 'new' "
+        "ORDER BY f.id DESC LIMIT %s", (int(limit),))
+    created, proposals, skipped, done_ids, ignored_ids = 0, 0, 0, [], []
     for r in rows:
-        # 数据源：用服务端记录的 trace，回退到客户端上报的 tags（旧行可能两者皆空）
-        ds_id = int(r.get("trace_datasource_id") or 0)
-        if not ds_id:
-            ds_id = int((_loads(r.get("tags"), {}) or {}).get("datasource_id") or 0)
-        ds_name = datasource_name_by_id(ds_id)
-        reason = _clean(r.get("dissatisfaction_reason"), 32)
-        ref = _clean(r.get("expected_ref"), 128)
-        # 术语只取用户声明的期望业务名：拿自由文本问句分词去猜"他缺什么"
-        # 会产出一堆伪候选，把审核成本转嫁给人（regex 猜词不是归纳）
-        term = ref
-        if not term:
-            skipped_no_signal += 1
-            _w("UPDATE adh_message_feedback SET digest_status='ignored' WHERE id=%s",
-               (int(r["id"]),))
-            continue
-        cls = classify_term(term, origin="feedback", feedback_reason=reason,
-                            datasource_name=ds_name)
-        upsert_candidate(
-            term=term, kind=cls["kind"], source="feedback", datasource_name=ds_name,
-            object_hint=cls["target_ref"] if cls["kind"] == "alias" else "",
-            target_ref=cls["target_ref"], target_type=cls["target_type"],
-            classify_reason=cls["classify_reason"],
-            evidence={"question": _clean(r.get("question"), 300),
-                      "trace_id": _clean(r.get("trace_id"), 64),
-                      "message_uuid": _clean(r.get("message_uuid"), 64),
-                      "feedback_reason": reason, "expected_ref": ref,
-                      "user_note": _clean(r.get("reason"), 300)},
-            delta_hits=1)
-        created += 1
-        consumed_ids.append(int(r["id"]))
-    if consumed_ids:
+        action, _label = _ingest_feedback_row(r)
+        rid = int(r["id"])
+        if action == "candidate":
+            created += 1
+            done_ids.append(rid)
+        elif action == "proposal":
+            proposals += 1
+            done_ids.append(rid)
+        else:
+            skipped += 1
+            ignored_ids.append(rid)
+    if done_ids:
         _w(f"UPDATE adh_message_feedback SET digest_status='consumed' "
-           f"WHERE id IN ({','.join(map(str, consumed_ids))})")
+           f"WHERE id IN ({','.join(map(str, done_ids))})")
+    if ignored_ids:
+        _w(f"UPDATE adh_message_feedback SET digest_status='ignored' "
+           f"WHERE id IN ({','.join(map(str, ignored_ids))})")
     return {"feedback_rows": len(rows), "candidates_touched": created,
-            "skipped_no_signal": skipped_no_signal}
+            "proposals_created": proposals, "skipped_no_signal": skipped}
 
 
 def recheck_verification() -> dict:
@@ -637,7 +773,8 @@ def run_digest(*, limit: int = 300) -> dict:
                  "WHERE status='pending' GROUP BY kind")
     by_kind = {r["kind"]: int(r["n"]) for r in pending}
     summary = (f"反馈行 {fb['feedback_rows']}→候选 {fb['candidates_touched']}"
-               f"（无可归纳术语 {fb['skipped_no_signal']}）; "
+               f"/知识提议 {fb['proposals_created']}"
+               f"（无可归纳内容 {fb['skipped_no_signal']}）; "
                f"复核 {rc['rechecked']}：已修好 {rc['resolved']}/仍开放 {rc['still_open']}"
                f"/无法自动复核 {rc['unverifiable']}/过期 {rc['expired']}; "
                f"闭环复查 {vc['checked']} 条：已验证 {vc['verified']}/未生效 {vc['stale']}; "

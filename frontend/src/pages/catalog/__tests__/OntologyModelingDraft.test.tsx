@@ -456,9 +456,9 @@ describe('本体建模 · 草案工作区（双视图 + 可视化审阅）', () 
     // 未选模型也必须可达（跨模型视图），所以入口是 tab 而不是 link
     const entry = await screen.findByRole('tab', { name: /进化中心/ });
     await userEvent.click(entry);
-    // 画布就地渲染进化中心：候选分诊 + 字典待办（原建模待办内容）在同一页
-    expect(await screen.findByRole('tab', { name: '待建' })).toBeTruthy();
-    expect(screen.getByRole('tab', { name: '字典待办' })).toBeTruthy();
+    // 画布就地渲染进化中心（2026-12-04 四页签）：语义待办（含原「待建/核绑定」）与字典缺口同页
+    expect(await screen.findByRole('tab', { name: '语义待办' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: '字典缺口' })).toBeTruthy();
     // 旧入口（/data/asset-pool 独立页）已不存在，页内渲染不依赖任何旧路由
     expect(screen.queryByText('建模待办')).toBeNull();
   });

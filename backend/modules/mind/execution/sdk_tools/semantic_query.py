@@ -29,18 +29,6 @@ from backend.semantics.contract import (
 logger = logging.getLogger(__name__)
 
 
-def _origin_message_uuid() -> str:
-    """本回合消息标识，仅用于候选回链定位（与兜底落库同一口径）。
-
-    观测未开启时为空串——回链列允许为空（空=未知/非对话），不参与任何唯一性判定，
-    也绝不因拿不到它而影响本轮取数。
-    """
-    try:
-        from backend import observability
-        return str(observability.message_uuid() or "")[:64]
-    except Exception:  # noqa: BLE001 — 定位信息拿不到不影响取数
-        return ""
-
 _MAX_ROWS = 200
 # 单次工具调用的**行载荷字符预算**（含批量：各条均分，见 run_semantic_query）。
 # 为什么行数上限不够：_MAX_ROWS 只管条数，200 行高基数维度（如「页面URL」）序列化后仍是
@@ -404,23 +392,11 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
                      f"unresolved={len(plan_unresolved)}"),
     )
 
-    # 进化候选入口（自进化闭环）：被拒近似词/未解析词自动落入待审队列。
-    # 写入失败不得影响取数主链（FDE §4 旁路约束），但也不能静默：按 warning 带
-    # 可诊断信息落日志，且落库失败会让“信号没收到”在服务端可查（不假成功）。
-    _terms = (p.provenance or {}).get("unresolved_terms")
-    if _terms:
-        try:
-            from backend.modules.catalog.services.evolution_service import record_parse_fail_terms
-            # 回链只做定位：conversation_id 取服务端会话上下文（0=无会话），
-            # message_uuid 与兜底落库同源。两者都不进幂等键，不会因缺失而多建行。
-            await asyncio.to_thread(record_parse_fail_terms,
-                                    int(q.datasource_id or 0), _terms, q.object,
-                                    int(((ctx.extra if ctx else None) or {})
-                                        .get("conversation_id") or 0),
-                                    _origin_message_uuid())
-        except Exception as e:  # noqa: BLE001 — 旁路不阻断，但必须留可诊断痕迹
-            logger.warning("[run_semantic_query] 未解析词未能落入进化候选队列（取数不受影响，"
-                           "但本轮自进化信号已丢）: %s: %s", type(e).__name__, e)
+    # 自进化入口（2026-12-04 用户拍板：**不再自动收集**）：解析失败/近似被拒的词
+    # 过去会直接落入进化候选队列，结果是聊天里任何黑话/错字都会变成待办，
+    # "垃圾话"淹没真信号。现在只认用户主动提单（Chat 点踩必填类别+内容），
+    # 工具层只把缺口回给模型（`unresolved`），由模型如实告知用户并可点踩提单。
+    # 保留 `evolution_service.record_parse_fail_terms` 供脚本/人工补录，但不在主链路调用。
 
     # 本次的缺口（planner 产出，只做白名单裁剪）：三个下游分支共用同一份，
     # 保证“失败也能说清是哪个词”在护栏拒绝/ 闸门拒绝/ 部分成功三条路上口径一致。

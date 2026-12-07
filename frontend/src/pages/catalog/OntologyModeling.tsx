@@ -634,7 +634,7 @@ export default function OntologyModeling() {
       return;
     }
     if (k === 'evolution') {
-      // 进化中心（原「建模待办」位置，2026-11-21 拍板）：候选分诊 + 知识更新 + 字典待办
+      // 进化中心（原「建模待办」位置，2026-11-21 拍板）：语义待办 / 知识待补 / 字典缺口 / 处理记录
       setTab('evolution');
       return;
     }
@@ -847,7 +847,7 @@ export default function OntologyModeling() {
         onLocate={locateFromHealth} onSummary={setHealthCount} />
     </div>
   ) : activeTab === 'evolution' ? (
-    // 进化中心（含字典待办）：候选分诊 / 知识更新 / 历史大盘就地处理，不跳独立页（2026-11-21 拍板并入）
+    // 进化中心（含字典缺口）：语义待办 / 知识待补 / 处理记录就地处理，不跳独立页（2026-11-21 拍板并入）
     <div className="h-full overflow-auto p-2">
       <EvolutionCenter embedded onOpenModel={() => setTab('hub')} />
     </div>

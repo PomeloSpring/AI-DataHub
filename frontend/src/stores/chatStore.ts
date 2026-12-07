@@ -523,7 +523,7 @@ interface ChatState {
   waitForExecutionRelease: (conversationId: number) => Promise<void>;
   respondToAsk: (requestId: string, response: string) => Promise<void>;
   cancelAsk: (requestId: string) => void;
-  updateMessageFeedback: (idx: number, feedback: 'up' | 'down', expectedTable?: string) => void;
+  updateMessageFeedback: (idx: number, feedback: 'up' | 'down' | undefined, expectedTable?: string, messageUuid?: string) => void;
   /**
    * 写回某条回答的文档并持久化（「转文档编辑」的自动保存走这里）。
    * 返回是否真的落库：面板要据此显示「已保存 / 保存失败」，不能默默假装成功。
@@ -2091,11 +2091,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
     return await saveMessages(state.currentConvId, msgs);
   },
 
-  updateMessageFeedback: (idx, feedback, expectedTable) => {
+  updateMessageFeedback: (idx, feedback, expectedTable, messageUuid) => {
     const state = get();
     const msgs = [...state.messages];
     if (msgs[idx]) {
-      msgs[idx] = { ...msgs[idx], feedback, expected_table: expectedTable };
+      msgs[idx] = {
+        ...msgs[idx], feedback, expected_table: expectedTable,
+        // 服务端对旧消息可能新生成主键：写回后“撤回/重填”才有可定位的键
+        ...(messageUuid ? { message_uuid: messageUuid } : {}),
+      };
       set({ messages: msgs });
       // Persist to backend
       if (state.currentConvId) {
