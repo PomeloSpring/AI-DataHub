@@ -945,6 +945,10 @@ TOOL_SPECS = [
     {
         "name": "search_ontology",
         "action_key": "ontology.search",
+        # label 是动作的中文业务名：注册表是唯一真值源，capability_contracts 派生契约、
+        # 系统能力本体 actions[].label、图谱 Action/FlowStep 节点与上云文档都读它。
+        # 缺了它会被兜底成 action_key（英文），AS-BOT 与用户看到的是 `ontology.search` 而不是「搜索本体对象」。
+        "label": "搜索本体对象",
         "perm_code": "ontology:read",
         "object_key": "ontology_model",
         "description": (
@@ -966,6 +970,7 @@ TOOL_SPECS = [
     {
         "name": "get_ontology_model",
         "action_key": "ontology.get_model",
+        "label": "查看本体模型",
         "perm_code": "ontology:read",
         "object_key": "ontology_model",
         "description": (
@@ -986,6 +991,7 @@ TOOL_SPECS = [
     {
         "name": "list_ontology_models",
         "action_key": "ontology.list_models",
+        "label": "列出本体模型",
         "perm_code": "ontology:read",
         "object_key": "ontology_model",
         "description": (
@@ -1002,6 +1008,7 @@ TOOL_SPECS = [
     {
         "name": "get_metadata_summary",
         "action_key": "ontology.metadata_summary",
+        "label": "查看元数据摘要",
         "perm_code": "ontology:read",
         "object_key": "ontology_model",
         "description": (
@@ -1018,6 +1025,7 @@ TOOL_SPECS = [
     {
         "name": "generate_ontology_draft",
         "action_key": "ontology.generate_material",
+        "label": "获取本体归纳素材",
         "perm_code": "ontology:generate",
         "object_key": "ontology_model",
         "description": (
@@ -1037,6 +1045,7 @@ TOOL_SPECS = [
     {
         "name": "save_ontology_draft",
         "action_key": "ontology.save_draft",
+        "label": "保存归纳草案",
         "perm_code": "ontology:generate",
         "object_key": "ontology_model",
         "description": (
@@ -1057,6 +1066,7 @@ TOOL_SPECS = [
     {
         "name": "save_ontology_model",
         "action_key": "ontology.save_model",
+        "label": "保存本体模型",
         "perm_code": "ontology:save",
         "object_key": "ontology_model",
         "description": (
@@ -1078,6 +1088,7 @@ TOOL_SPECS = [
     {
         "name": "activate_ontology_model",
         "action_key": "ontology.activate",
+        "label": "激活本体模型",
         "perm_code": "ontology:activate",
         "object_key": "ontology_model",
         "description": (
@@ -1093,6 +1104,7 @@ TOOL_SPECS = [
     {
         "name": "import_ontology_yaml",
         "action_key": "ontology.import_yaml",
+        "label": "导入 Palantir YAML",
         "perm_code": "ontology:import",
         "object_key": "ontology_model",
         "description": (
@@ -1107,6 +1119,7 @@ TOOL_SPECS = [
     {
         "name": "add_ontology_objects",
         "action_key": "ontology.create_object",
+        "label": "新增本体对象",
         "perm_code": "ontology:create",
         "object_key": "ontology_model",
         "description": (
@@ -1129,6 +1142,7 @@ TOOL_SPECS = [
     {
         "name": "update_ontology_object",
         "action_key": "ontology.update_object",
+        "label": "修改本体对象",
         "perm_code": "ontology:save",
         "object_key": "ontology_model",
         "description": (
@@ -1157,6 +1171,7 @@ TOOL_SPECS = [
     {
         "name": "publish_ontology_model",
         "action_key": "ontology.publish",
+        "label": "发布本体草案",
         "perm_code": "ontology:publish",
         "object_key": "ontology_model",
         "description": (
@@ -1175,6 +1190,7 @@ TOOL_SPECS = [
     {
         "name": "save_metric",
         "action_key": "dict.save_metric",
+        "label": "保存指标",
         "perm_code": "ontology:save",
         "object_key": "metric",
         "description": (
@@ -1207,6 +1223,7 @@ TOOL_SPECS = [
     {
         "name": "save_dimension",
         "action_key": "dict.save_dimension",
+        "label": "保存维度",
         "perm_code": "ontology:save",
         "object_key": "dimension",
         "description": (

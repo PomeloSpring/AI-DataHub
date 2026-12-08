@@ -235,6 +235,24 @@ export default function Chat() {
   } = useChatStore();
   const modelPickerRef = useRef<HTMLDivElement>(null);
   const convListRef = useRef<HTMLDivElement>(null);
+  // 「已加载 / 共 N 个会话」沉在列表底边，但只在滚动时浮现、停手 1.5s 后隐去：
+  // 静止时它不该在清单里占一行（列表不满屏时更像悬在半空），只在用户翻的时候告诉人到底没有、还差多少。
+  const [convScrolling, setConvScrolling] = useState(false);
+  const convScrollIdleTimer = useRef<number | null>(null);
+  useEffect(() => {
+    const viewport = convListRef.current?.querySelector('[data-radix-scroll-area-viewport]') as HTMLElement | null;
+    if (!viewport) return;
+    const onScroll = () => {
+      setConvScrolling(true);
+      if (convScrollIdleTimer.current) window.clearTimeout(convScrollIdleTimer.current);
+      convScrollIdleTimer.current = window.setTimeout(() => setConvScrolling(false), 1500);
+    };
+    viewport.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      viewport.removeEventListener('scroll', onScroll);
+      if (convScrollIdleTimer.current) window.clearTimeout(convScrollIdleTimer.current);
+    };
+  }, []);
   // 会话历史滚动加载：滚到离底 40px 内就续下一页。
   // 不用 IntersectionObserver 自动续载：一屏放得下 20 条时哨兵立即可见，会把“默认 20 条”
   // 悄悄变成“能装多少装多少”。没滚动条时靠列表末尾的「加载更多」按钮兜底。
@@ -1602,7 +1620,8 @@ export default function Chat() {
             <span className="text-muted-foreground">{t('page.selectedCount', { selected: selectedIds.length, total: conversations.length })}</span>
           </div>
         )}
-        <ScrollArea ref={convListRef} className="flex-1 min-h-0 p-2">
+        <div className="relative flex-1 min-h-0">
+        <ScrollArea ref={convListRef} className="h-full p-2">
           {conversationError && <p role="alert" className="p-2 text-xs text-destructive">{conversationError}<Button variant="link" size="sm" onClick={() => void loadConversations()}>{t('common:action.retry')}</Button></p>}
           {!conversationError && conversations.length === 0 && (
             <div className="text-center py-12 text-muted-foreground">{t('page.noConversations')}</div>
@@ -1714,12 +1733,18 @@ export default function Chat() {
               </Button>
             </div>
           )}
-          {!convHasMore && conversations.length > 0 && (
-            <div className="px-3 py-2 text-center text-xs text-muted-foreground">
-              {t('page.convLoadedCount', { loaded: conversations.length, total: Math.max(convTotal, conversations.length) })}
-            </div>
-          )}
         </ScrollArea>
+        {/* 到底计数沉在列表底边（不随会话一起滚动）：滚动时浮现，停手 1.5s 后隐去；
+            静止时不占位也不挡点击（pointer-events-none），不盖住最后一条会话的删除入口 */}
+        {!convHasMore && conversations.length > 0 && (
+          <div
+            aria-hidden={!convScrolling}
+            className={`pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-background/90 px-3 py-2 text-center text-xs text-muted-foreground backdrop-blur-sm transition-opacity duration-200 ${convScrolling ? 'opacity-100' : 'opacity-0'}`}
+          >
+            {t('page.convLoadedCount', { loaded: conversations.length, total: Math.max(convTotal, conversations.length) })}
+          </div>
+        )}
+        </div>
         {batchMode && (
           <div className="flex items-center gap-2 p-2 border-t bg-background">
             <Button variant="outline" size="sm" className="h-8 text-xs" onClick={exitBatch} disabled={batchDeleting}>{t('common:action.cancel')}</Button>

@@ -1,5 +1,6 @@
 import dagre from 'dagre';
 import type { Node, Edge } from '@xyflow/react';
+import { buildAnchorClusters } from './clusters';
 
 // ── 连接点方向：本地镜像 ReactFlow 的 Position 枚举值 ────────────────────
 // Position 是纯字符串枚举（top/right/bottom/left），值与 @xyflow/react 完全一致。
@@ -181,20 +182,25 @@ export function applyForceLayout(
         .sort((a, b) => (degree.get(b.id)! - degree.get(a.id)!) || a.id.localeCompare(b.id))
         .slice(0, Math.max(1, Math.round(Math.sqrt(nodes.length) / 2)))
         .map((n) => n.id);
-  const anchorSet = new Set(anchorIds);
 
-  // ── 2) 成员归属最近的簇心（取第一个命中的锚点，保证一个节点只在一个簇里） ──
+  // ── 2) 成员归属最近的簇心（多源 BFS，与 KnowledgeGraph 骨架展开/收起同一口径） ──
+  // 隔两跳以上的语义节点（TaskFlow→场景、FlowStep→任务流）也必须进簇：口径若与渲染侧
+  // 不一致，收起时它们留在原地、展开时又不在簇里，布局与骨架状态对不上。
+  const { clusterOf, strayIds } = buildAnchorClusters(
+    nodes.map((n) => n.id),
+    edges,
+    anchorIds,
+  );
   const members = new Map<string, string[]>(anchorIds.map((id) => [id, []]));
-  const stray: string[] = [];
-  for (const n of nodes) {
-    if (anchorSet.has(n.id)) continue;
-    const hit = adjacency.get(n.id)!.find((x) => anchorSet.has(x));
-    if (hit) members.get(hit)!.push(n.id);
-    else stray.push(n.id);
-  }
+  clusterOf.forEach((anchor, leaf) => {
+    members.get(anchor)?.push(leaf);
+  });
+  const stray: string[] = strayIds;
   // 簇内按类型分组（指标/维度/属性各成一段，同色成片更好读）
   const typeRank: Record<string, number> = {
     Metric: 0, Dimension: 1, Property: 2, Term: 3, Table: 4, Column: 5,
+    Action: 6, Rule: 7, Scenario: 8, TaskFlow: 9, FlowStep: 10,
+    StateMachine: 11, State: 12, Transition: 13, EdgeCase: 14, Note: 15,
   };
   members.forEach((list) =>
     list.sort(

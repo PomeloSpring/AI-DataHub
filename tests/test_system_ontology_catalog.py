@@ -237,6 +237,31 @@ def test_bound_codes_exist_in_registry():
 # ══════════════════════════════════════════════════════════════════
 
 _PERM_CODE_RE = re.compile(r"^[a-z][a-z0-9_-]*(:[a-z][a-z0-9_-]*)+")
+_ACTION_KEY_LIKE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*\.[A-Za-z0-9_.]+$")
+
+
+def test_action_labels_are_business_names_not_keys():
+    """动作与 flow 步骤的中文业务名不得退化成 action_key。
+
+    历史缺陷：ontology_tools.TOOL_SPECS 全部缺 `label`，capability_contracts 兜底成
+    action_key，_attach_action_bindings 又用契约覆盖掉目录里手写的中文名 —— 结果
+    系统本体 14 个动作（ontology.* 与 dict.save_*）在 doc、图谱 Action/FlowStep 节点
+    与上云文档里全是英文 key，AS-BOT 看到的是 `dict.save_metric` 而不是「保存指标」。
+    注册表是唯一真值源：spec 缺 label 就必须在这里判红。
+    """
+    doc = catalog.build_system_ontology_doc()
+    bad: list[str] = []
+    for obj in doc["objects"]:
+        for act in (obj.get("actions") or []):
+            label = str(act.get("label") or "")
+            if not label or _ACTION_KEY_LIKE.match(label):
+                bad.append(f"{obj['key']}.{act.get('key')} -> {label!r}")
+    for scn in doc["scenarios"]:
+        for st in (scn.get("flow") or []):
+            label = str(st.get("action_label") or "")
+            if not label or _ACTION_KEY_LIKE.match(label):
+                bad.append(f"flow {scn['key']}#{st.get('order')} -> {label!r}")
+    assert bad == [], "动作业务名退化为 action_key（注册表 spec 缺 label）: " + "; ".join(bad)
 
 
 def test_every_action_declares_perm_and_channel():

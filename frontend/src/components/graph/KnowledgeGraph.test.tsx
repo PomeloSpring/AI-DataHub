@@ -165,6 +165,92 @@ describe('千级节点渲染性能', () => {
   });
 });
 
+/** 多跳语义链：对象 ← 场景 ← 任务流 ← 流程步骤（TaskFlow/FlowStep 隔 2~3 跳），外加一个孤立术语。 */
+function buildFlowGraph() {
+  const nodes: any[] = [
+    { id: '订单', label: 'Object', properties: { label: '订单' } },
+    { id: '客户', label: 'Object', properties: { label: '客户' } },
+    { id: '商品', label: 'Object', properties: { label: '商品' } },
+    { id: 'scenario:ops', label: 'Scenario', properties: { label: '指标口径认证' } },
+    { id: 'flow:ops', label: 'TaskFlow', properties: { label: '指标口径认证' } },
+    { id: 'step:1', label: 'FlowStep', properties: { label: '保存指标' } },
+    { id: 'step:2', label: 'FlowStep', properties: { label: '保存维度' } },
+    { id: 'term:孤立', label: 'Term', properties: { label: '孤立术语' } },
+  ];
+  const edges: any[] = [
+    { id: 'e-uses-object', source: 'scenario:ops', target: '订单', type: '场景对象', properties: {} },
+    { id: 'e-flow-of', source: 'flow:ops', target: 'scenario:ops', type: '任务流', properties: {} },
+    { id: 'e-step-1', source: 'step:1', target: 'flow:ops', type: '流程步骤', properties: {} },
+    { id: 'e-step-2', source: 'step:2', target: 'flow:ops', type: '流程步骤', properties: {} },
+  ];
+  return { nodes, edges };
+}
+
+describe('多跳语义节点也归簇（任务流/流程步骤）', () => {
+  it('全部展开/全部收起管得住隔两跳以上的任务流与流程步骤', async () => {
+    const g = buildFlowGraph();
+    graphData.nodes = g.nodes as any;
+    graphData.edges = g.edges as any;
+    renderGraph({ defaultCollapsed: true });
+    await screen.findByTestId('node-订单');
+
+    // 默认收起：只画 3 个对象骨架；场景/任务流/步骤全部收起，hub 上明示还有 4 项没展开
+    expect(screen.queryByTestId('node-scenario:ops')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('node-flow:ops')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('node-step:1')).not.toBeInTheDocument();
+    expect(screen.getByText('+4')).toBeInTheDocument();
+    expect(screen.getByText(/渲染 4\/8 节点/)).toBeInTheDocument();
+    // 无归属的孤立术语不假装被收起：始终可见
+    expect(screen.getByTestId('node-term:孤立')).toBeInTheDocument();
+
+    // 全部展开 → 多跳叶子全部出现
+    fireEvent.click(screen.getByRole('button', { name: '全部展开' }));
+    await waitFor(() => expect(screen.getByTestId('node-step:2')).toBeInTheDocument());
+    expect(screen.getByTestId('node-flow:ops')).toBeInTheDocument();
+    expect(screen.getByTestId('node-scenario:ops')).toBeInTheDocument();
+    expect(screen.getByText(/渲染 8\/8 节点/)).toBeInTheDocument();
+
+    // 全部收起 → 回到骨架，一个都不留
+    fireEvent.click(screen.getByRole('button', { name: '全部收起' }));
+    await waitFor(() => expect(screen.queryByTestId('node-flow:ops')).not.toBeInTheDocument());
+    expect(screen.queryByTestId('node-step:1')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('node-scenario:ops')).not.toBeInTheDocument();
+  });
+
+  it('点对象也能展开它的多跳簇（点哪个展开哪个）', async () => {
+    const g = buildFlowGraph();
+    graphData.nodes = g.nodes as any;
+    graphData.edges = g.edges as any;
+    renderGraph({ defaultCollapsed: true });
+    await screen.findByTestId('node-订单');
+    fireEvent.click(screen.getByTestId('node-订单'));
+    await waitFor(() => expect(screen.getByTestId('node-step:1')).toBeInTheDocument());
+    expect(screen.getByTestId('node-flow:ops')).toBeInTheDocument();
+    // 订单展开后它自己不再挂「+N」；其余对象本来就没有明细，不受影响
+    expect(screen.queryByText('+4')).not.toBeInTheDocument();
+    expect(screen.getByText(/已展开 1\/3 个对象/)).toBeInTheDocument();
+  });
+
+  it('图例与节点类型显示中文业务名，不得回退成英文裸类型名', async () => {
+    const g = buildFlowGraph();
+    graphData.nodes = g.nodes as any;
+    graphData.edges = g.edges as any;
+    renderGraph({ defaultCollapsed: true });
+    await screen.findByTestId('node-订单');
+
+    expect(screen.getByRole('button', { name: /任务流/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /流程步骤/ })).toBeInTheDocument();
+    expect(screen.queryByText('TaskFlow')).not.toBeInTheDocument();
+    expect(screen.queryByText('FlowStep')).not.toBeInTheDocument();
+
+    // 骨架收起导致当前不在画布上 → 图例必须如实置灰（不显示却看着是开的 = 静默少画）
+    const flowLegend = screen.getByRole('button', { name: /任务流/ });
+    expect(flowLegend).toHaveAttribute('data-off', 'collapsed');
+    fireEvent.click(flowLegend);
+    await waitFor(() => expect(screen.getByTestId('node-flow:ops')).toBeInTheDocument());
+  });
+});
+
 describe('骨架默认收起（看哪个选哪个）', () => {
   it('默认只画对象骨架并显式标出未展开项，点击对象展开/收起，工具栏可全部展开/收起', async () => {
     const big = buildSkeletonGraph();

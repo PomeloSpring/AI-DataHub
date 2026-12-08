@@ -400,6 +400,7 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
     }
     // 属性排最前：这是用户点开对象最想看的东西
     const order = ['Property', 'Metric', 'Dimension', 'Action', 'Rule', 'Scenario',
+      'TaskFlow', 'FlowStep', 'StateMachine', 'State', 'Transition', 'EdgeCase', 'Note',
       'Term', 'Object', 'Table', 'Column', 'DataSource', 'ETLTask'];
     const rank = (type: string) => {
       const i = order.indexOf(type);

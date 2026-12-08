@@ -25,6 +25,7 @@ import { Loader2, ZoomIn, ZoomOut, Maximize2, RefreshCw, Tags } from 'lucide-rea
 import { useGraphStore } from '@/stores/graphStore';
 import type { LayoutOptions } from './utils/layout';
 import { mergePositions, runLayout } from './utils/layoutClient';
+import { buildAnchorClusters } from './utils/clusters';
 import GraphMiniMap, { type GraphMiniMapHandle } from './GraphMiniMap';
 
 // ── 图数据库风格基准：分类着色圆形节点 + 顶部图例 + 力导向布局 ──────────
@@ -69,6 +70,16 @@ export const NODE_CONFIG: Record<string, { color: string; label: string }> = {
   Property: { color: '#22c55e', label: '属性' },
   Rule: { color: '#f59e0b', label: '规则' },
   Scenario: { color: '#8b5cf6', label: '场景' },
+  // 任务流 / 流程步骤（scenarios[].flow 投影）：与场景(紫)、行为(玫红)同图出现，
+  // 用天蓝系与它们拉开，两级之间靠深浅区分（任务流深、步骤浅）。
+  TaskFlow: { color: '#0284c7', label: '任务流' },
+  FlowStep: { color: '#38bdf8', label: '流程步骤' },
+  // 对象级动态语义：状态流转/状态/状态迁移走品红系，长尾边界用黄绿，口径说明用中性灰。
+  StateMachine: { color: '#a21caf', label: '状态流转' },
+  State: { color: '#e879f9', label: '状态' },
+  Transition: { color: '#f472b6', label: '状态迁移' },
+  EdgeCase: { color: '#84cc16', label: '长尾边界' },
+  Note: { color: '#94a3b8', label: '口径说明' },
   // 资产血缘层（数据产品/数据集/图表/报表）：与上列色板同一事实源，
   // 血缘页的图例与节点颜色都从这里取，不另造一套配色（图可视化规范 §2）。
   Product: { color: '#0891b2', label: '数据产品' },
@@ -106,6 +117,13 @@ export function leafDotSize(type?: string): number {
     case 'Dataset': return 20;
     case 'Chart': return 18;
     case 'Report': return 18;
+    case 'TaskFlow': return 18;
+    case 'FlowStep': return 14;
+    case 'StateMachine': return 20;
+    case 'State': return 16;
+    case 'Transition': return 14;
+    case 'EdgeCase': return 14;
+    case 'Note': return 12;
     default: return 16;
   }
 }
@@ -340,6 +358,15 @@ const nodeTypes: Record<string, React.ComponentType<any>> = {
   Property: circleOf('Property'),
   Rule: circleOf('Rule'),
   Scenario: circleOf('Scenario'),
+  // 未在 nodeTypes 登记的类型会被 ReactFlow 静默回退成内置 default 矩形节点（不是圆节点），
+  // 图例也会退化成英文裸类型名 —— 新增语义类型必须两处同批登记。
+  TaskFlow: circleOf('TaskFlow'),
+  FlowStep: circleOf('FlowStep'),
+  StateMachine: circleOf('StateMachine'),
+  State: circleOf('State'),
+  Transition: circleOf('Transition'),
+  EdgeCase: circleOf('EdgeCase'),
+  Note: circleOf('Note'),
 };
 
 const edgeTypes: Record<string, React.ComponentType<any>> = {
@@ -436,32 +463,17 @@ function KnowledgeGraphInner({
     return ids;
   }, [focusedId, adjacency]);
 
-  // ── 簇归属：叶子 → 第一个相邻的对象 hub（与 layout.ts 的归属口径一致） ──
+  // ── 簇归属：叶子 → 最近的对象 hub（多跳可达，与 layout.ts 的归属口径同源） ──
+  // 口径统一在 utils/clusters.ts：隔两跳以上的语义节点（TaskFlow→场景、FlowStep→任务流）
+  // 也必须归簇，否则骨架态的「全部展开 / 全部收起」和点 hub 都管不到它们。
   const clusters = useMemo(() => {
     const hubIds: string[] = [];
-    const hubSet = new Set<string>();
     for (const node of nodes) {
-      if (node.type === 'Object') {
-        hubIds.push(node.id);
-        hubSet.add(node.id);
-      }
+      if (node.type === 'Object') hubIds.push(node.id);
     }
-    const clusterOf = new Map<string, string>();
-    const counts = new Map<string, number>();
-    if (!hubSet.size) return { hubIds, clusterOf, counts };
-    for (const node of nodes) {
-      if (hubSet.has(node.id)) continue;
-      let hit: string | undefined;
-      for (const other of adjacency.get(node.id) ?? EMPTY_SET) {
-        if (hubSet.has(other)) { hit = other; break; }
-      }
-      // 无归属（孤立术语/桥接表）不收进任何簇：始终可见，否则它们连入口都没有
-      if (!hit) continue;
-      clusterOf.set(node.id, hit);
-      counts.set(hit, (counts.get(hit) ?? 0) + 1);
-    }
-    return { hubIds, clusterOf, counts };
-  }, [nodes, adjacency]);
+    const built = buildAnchorClusters(nodes.map((node) => node.id), edges, hubIds);
+    return { hubIds, clusterOf: built.clusterOf, counts: built.counts };
+  }, [nodes, edges]);
 
   const collapsedIds = useMemo(() => {
     if (!skeleton) return EMPTY_SET;
@@ -719,14 +731,15 @@ function KnowledgeGraphInner({
       && hubCount >= SKELETON_MIN_HUBS
       && leafCount >= hubCount * SKELETON_LEAF_RATIO
       && flowNodes.length >= SKELETON_MIN_NODES;
-    // 骨架只在“真有叶子可收”时成立：搜索结果图（edges 为空）没有任何簇归属，
-    // 此时全量渲染才是诚实口径（否则会出现「已展开 0/N 个对象」却什么都没收的假状态）。
-    const hubIdSet = new Set(flowNodes.filter((n) => n.type === 'Object').map((n) => n.id));
-    const hasClusterableLeaf = flowEdges.some((edge) => {
-      const fromHub = hubIdSet.has(edge.source);
-      const toHub = hubIdSet.has(edge.target);
-      return fromHub !== toHub; // 一端是对象、另一端是叶子 = 可收进簇
-    });
+    // 骨架只在“真有叶子可收”时成立：按簇归属判定（多跳可达也算，与渲染期 collapsedIds 同口径）。
+    // 搜索结果图（edges 为空）没有任何簇归属，此时全量渲染才是诚实口径
+    //（否则会出现「已展开 0/N 个对象」却什么都没收的假状态）。
+    const skeletonClusters = buildAnchorClusters(
+      flowNodes.map((n) => n.id),
+      flowEdges,
+      flowNodes.filter((n) => n.type === 'Object').map((n) => n.id),
+    );
+    const hasClusterableLeaf = skeletonClusters.clusterOf.size > 0;
     const useSkeleton = (defaultCollapsed ?? autoSkeleton) && hasClusterableLeaf;
     setSkeleton(useSkeleton);
 
