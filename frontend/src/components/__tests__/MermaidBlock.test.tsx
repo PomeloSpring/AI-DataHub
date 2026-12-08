@@ -48,7 +48,7 @@ vi.mock('@/lib/toast', () => ({
   },
 }));
 
-import MermaidBlock, { resolveExportBackground, resolveSvgSize, withIntrinsicSize } from '../MermaidBlock';
+import MermaidBlock, { computeFitScale, resolveExportBackground, resolveSvgSize, withIntrinsicSize } from '../MermaidBlock';
 
 const CODE = 'graph TD; A-->B';
 
@@ -122,7 +122,7 @@ afterEach(() => {
 describe('MermaidBlock 流程图控件', () => {
   it('无标题也常驻右上角工具条：缩小 / 放大 / 还原 / 展开 / 下载', async () => {
     const { container } = await renderBlock();
-    for (const label of ['缩小', '放大', '还原大小', '展开全屏查看', '下载 SVG', '下载 PNG']) {
+    for (const label of ['缩小', '放大', '适应全貌', '展开全屏查看', '下载 SVG', '下载 PNG']) {
       expect(within(container).getByLabelText(label)).toBeInTheDocument();
     }
   });
@@ -138,7 +138,7 @@ describe('MermaidBlock 流程图控件', () => {
     fireEvent.click(within(container).getByLabelText('放大'));
     expect(host(container).style.width).toBe('120%');
 
-    fireEvent.click(within(container).getByLabelText('还原大小'));
+    fireEvent.click(within(container).getByLabelText('适应全貌'));
     expect(host(container).style.width).toBe('100%');
   });
 
@@ -146,7 +146,7 @@ describe('MermaidBlock 流程图控件', () => {
     const { container } = await renderBlock();
     const zoomOut = within(container).getByLabelText('缩小');
     for (let i = 0; i < 12; i += 1) fireEvent.click(zoomOut);
-    expect(host(container).style.width).toBe('20%');
+    expect(host(container).style.width).toBe('10%');
 
     const zoomIn = within(container).getByLabelText('放大');
     for (let i = 0; i < 20; i += 1) fireEvent.click(zoomIn);
@@ -364,5 +364,72 @@ describe('含 foreignObject 的图：导出前必须净化', () => {
     expect(errors).toHaveLength(1);
     expect(String(errors[0].options?.description)).toContain('下载 SVG');
     expect(anchorClick).not.toHaveBeenCalled();
+  });
+});
+
+// 很高的图（纵向状态机）：默认必须缩到一屏看全貌
+const TALL_SVG = '<svg id="m3" width="100%" xmlns="http://www.w3.org/2000/svg" '
+  + 'style="max-width: 136px;" viewBox="-8 -8 136 800"></svg>';
+// 很宽的图（横向流程图）：默认不放大超过容器宽度
+const WIDE_SVG = '<svg id="m4" width="100%" xmlns="http://www.w3.org/2000/svg" '
+  + 'style="max-width: 800px;" viewBox="-8 -8 800 136"></svg>';
+
+/** jsdom 没有布局：给容器宽度与视口高度，让自适应算得出来。 */
+const stubLayout = (clientWidth: number, viewportHeight: number) => {
+  Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => clientWidth });
+  const prev = window.innerHeight;
+  Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: viewportHeight });
+  return () => {
+    delete (HTMLElement.prototype as any).clientWidth;
+    Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prev });
+  };
+};
+
+describe('默认自适应：一屏看全貌，细节交给放大 / 全屏', () => {
+  it('图比一屏高：默认缩到整张图落在可用高度内，而不是 100%', async () => {
+    mermaidSvg.current = TALL_SVG;
+    const restore = stubLayout(900, 900);
+    try {
+      const { container } = await renderBlock();
+      const width = Number.parseInt(host(container).style.width, 10);
+      expect(width).toBeLessThan(100);
+
+      const size = resolveSvgSize(TALL_SVG)!;
+      const renderedHeight = (900 - 24) * (width / 100) * (size.height / size.width);
+      expect(renderedHeight).toBeLessThanOrEqual(Math.round(900 * 0.65));
+    } finally { restore(); }
+  });
+
+  it('放大以自适应值为基数；「适应全貌」回到自适应值（不是固定 100%）', async () => {
+    mermaidSvg.current = TALL_SVG;
+    const restore = stubLayout(900, 900);
+    try {
+      const { container } = await renderBlock();
+      const fitWidth = host(container).style.width;
+      expect(fitWidth).toBe('11%');
+
+      fireEvent.click(within(container).getByLabelText('放大'));
+      expect(host(container).style.width).toBe('31%');
+
+      fireEvent.click(within(container).getByLabelText('适应全貌'));
+      expect(host(container).style.width).toBe(fitWidth);
+    } finally { restore(); }
+  });
+
+  it('宽图不放大：算出的 scale > 1 时夹到 100%', async () => {
+    mermaidSvg.current = WIDE_SVG;
+    const restore = stubLayout(900, 900);
+    try {
+      const { container } = await renderBlock();
+      expect(host(container).style.width).toBe('100%');
+    } finally { restore(); }
+  });
+
+  it('computeFitScale：量不到尺寸（无 viewBox / 容器未布局）返回 1，不猜', () => {
+    expect(computeFitScale({ viewBoxWidth: 0, viewBoxHeight: 800, containerWidth: 876, viewportHeight: 900 })).toBe(1);
+    expect(computeFitScale({ viewBoxWidth: 136, viewBoxHeight: 800, containerWidth: 0, viewportHeight: 900 })).toBe(1);
+    expect(computeFitScale({ viewBoxWidth: 136, viewBoxHeight: 800, containerWidth: 876, viewportHeight: 900 })).toBe(0.11);
+    // 超长图夹到下限，不会缩到看不见
+    expect(computeFitScale({ viewBoxWidth: 136, viewBoxHeight: 20000, containerWidth: 876, viewportHeight: 900 })).toBe(0.1);
   });
 });

@@ -21,9 +21,14 @@ interface Props {
   title?: string;
 }
 
-const MIN_SCALE = 0.2;
+const MIN_SCALE = 0.1;
 const MAX_SCALE = 3;
 const SCALE_STEP = 0.2;
+/** 默认自适应：图高不超过视口高度的 65%（上下还要留给消息气泡与输入框），且不小于 240px。 */
+const FIT_VIEWPORT_RATIO = 0.65;
+const FIT_MIN_HEIGHT = 240;
+/** 内容区左右内边距（px-3 × 2），算图宽时必须扣掉。 */
+const HOST_PADDING_X = 24;
 const PNG_PIXEL_RATIO = 2;
 
 const svgRootTag = (markup: string): string => markup.match(/<svg\b[^>]*>/i)?.[0] ?? '';
@@ -68,6 +73,29 @@ export function withIntrinsicSize(markup: string, width: number, height: number)
       .replace(/max-width\s*:\s*[^;"]+;?/gi, '');
     return `<svg${cleaned} width="${Math.round(width)}" height="${Math.round(height)}">`;
   });
+}
+
+export interface FitScaleInput {
+  viewBoxWidth: number;
+  viewBoxHeight: number;
+  /** 图宿主可用宽度（已扣掉内容区内边距） */
+  containerWidth: number;
+  viewportHeight: number;
+}
+
+/**
+ * 默认缩放 = 让整张图**一屏看全貌**。
+ *
+ * 图宿主按宽度百分比缩放、高度随 viewBox 比例走，所以「图高 ≤ 可用高度」等价于
+ * `containerWidth * (h / w) * scale ≤ availableHeight`。宽图（横向流程图）算出的 scale > 1，
+ * 一律夹到 1——默认不放大超过容器宽度，细节交给「放大」与「全屏」。
+ * 量不到尺寸（无 viewBox / 容器尚未布局）时返回 1，不猜。
+ */
+export function computeFitScale({ viewBoxWidth, viewBoxHeight, containerWidth, viewportHeight }: FitScaleInput): number {
+  if (!(viewBoxWidth > 0) || !(viewBoxHeight > 0) || !(containerWidth > 0)) return 1;
+  const available = Math.max(FIT_MIN_HEIGHT, Math.round(viewportHeight * FIT_VIEWPORT_RATIO));
+  const renderedHeight = containerWidth * (viewBoxHeight / viewBoxWidth);
+  return Math.min(1, Math.max(MIN_SCALE, Number((available / renderedHeight).toFixed(2))));
 }
 
 const TRANSPARENT_BG = /^(transparent|rgba\(0,\s*0,\s*0,\s*0\))$/i;
@@ -144,11 +172,16 @@ export default function MermaidBlock({ code, title }: Props) {
   const { t } = useTranslation('chat');
   const [svg, setSvg] = useState('');
   const [error, setError] = useState('');
-  const [scale, setScale] = useState(1);
+  const [fitScale, setFitScale] = useState(1);
+  const [manualScale, setManualScale] = useState(1);
+  const [autoFit, setAutoFit] = useState(true);
+  const scale = autoFit ? fitScale : manualScale;
   const [loading, setLoading] = useState(true);
   const [expanded, setExpanded] = useState(false);
   const [downloading, setDownloading] = useState<'png' | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const fullRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -190,9 +223,39 @@ export default function MermaidBlock({ code, title }: Props) {
     };
   }, [expanded]);
 
-  const zoomIn = () => setScale((s) => Math.min(Number((s + SCALE_STEP).toFixed(2)), MAX_SCALE));
-  const zoomOut = () => setScale((s) => Math.max(Number((s - SCALE_STEP).toFixed(2)), MIN_SCALE));
-  const resetZoom = () => setScale(1);
+  // 默认自适应：图比一屏高就缩到「看得到全貌」，细节交给放大 / 全屏；
+  // 容器尺寸或视口变化（侧栏开合、窗口缩放、全屏切换）时重算。
+  useEffect(() => {
+    const measure = () => {
+      const size = resolveSvgSize(svg);
+      const box = expanded ? fullRef.current : cardRef.current;
+      setFitScale(computeFitScale({
+        viewBoxWidth: size?.width ?? 0,
+        viewBoxHeight: size?.height ?? 0,
+        containerWidth: (box?.clientWidth ?? 0) - HOST_PADDING_X,
+        viewportHeight: window.innerHeight,
+      }));
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    const box = expanded ? fullRef.current : cardRef.current;
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    if (observer && box) observer.observe(box);
+    return () => {
+      window.removeEventListener('resize', measure);
+      observer?.disconnect();
+    };
+  }, [svg, expanded]);
+
+  /** 手动缩放以「当前生效的 scale」为基数：从自适应值接着加减，只有「还原」才回到自适应。 */
+  const stepZoom = (delta: number) => {
+    const base = autoFit ? fitScale : manualScale;
+    setAutoFit(false);
+    setManualScale(Math.min(MAX_SCALE, Math.max(MIN_SCALE, Number((base + delta).toFixed(2)))));
+  };
+  const zoomIn = () => stepZoom(SCALE_STEP);
+  const zoomOut = () => stepZoom(-SCALE_STEP);
+  const resetZoom = () => setAutoFit(true);
 
   const exportPng = async () => {
     const size = resolveSvgSize(svg);
@@ -298,7 +361,7 @@ export default function MermaidBlock({ code, title }: Props) {
       </div>
 
       {/* 无标题时工具条直接浮在图上，会压住流程图右上角——把内容区顶部让出来 */}
-      <div className={`overflow-auto px-3 pb-3 ${title ? 'pt-3' : 'pt-11'}`} style={{ minHeight: 100 }}>
+      <div ref={cardRef} className={`overflow-auto px-3 pb-3 ${title ? 'pt-3' : 'pt-11'}`} style={{ minHeight: 100 }}>
         {loading ? (
           <div className="flex items-center justify-center h-32 text-muted-foreground text-sm">{t('mermaid.rendering')}</div>
         ) : error ? (
@@ -347,7 +410,7 @@ export default function MermaidBlock({ code, title }: Props) {
               </Button>
             </div>
           </div>
-          <div className="flex-1 overflow-auto p-4">
+          <div ref={fullRef} className="flex-1 overflow-auto p-4">
             <DiagramHost svg={svg} scale={scale} />
           </div>
         </div>,

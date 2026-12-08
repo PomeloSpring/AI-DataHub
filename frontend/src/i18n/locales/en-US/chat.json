@@ -772,7 +772,7 @@
     "failedTitle": "Mermaid render failed",
     "zoomIn": "Zoom in",
     "zoomOut": "Zoom out",
-    "resetZoom": "Reset zoom",
+    "resetZoom": "Fit to screen",
     "expand": "Expand to full screen",
     "collapse": "Exit full screen",
     "downloadPng": "Download PNG",
