@@ -86,9 +86,14 @@ def test_start_script_has_both_launch_modes():
     # dev 分支：绑定地址必须显式传给 vite（否则 CLI 缺省会退回 0.0.0.0 口径外的行为）
     assert re.search(r'npm run dev -- --host "\$FRONTEND_HOST" --port "\$FRONTEND_PORT"', script), \
         "dev 启动未把 FRONTEND_HOST 传给 vite"
-    # static 分支：必须先构建（不得直接拿旧 dist 顶上）
-    assert re.search(r"start_frontend_static\(\)\s*\{[^}]*build_frontend\s*\|\|\s*return 1", script, re.S), \
-        "static 入口未强制先构建"
+    # static 分支：必须先确保产物与当前源码一致（命中预构建包则免编译，未命中按
+    # FRONTEND_DIST_SOURCE 决定回落编译还是失败）——不变式仍是“不得直接拿旧 dist 顶上”
+    assert re.search(r"start_frontend_static\(\)\s*\{[^}]*ensure_frontend_dist\s*\|\|\s*return 1", script, re.S), \
+        "static 入口未先确保产物与源码一致"
+    assert 'source "$PROJECT_ROOT/backend/scripts/frontend_dist.sh"' in script, \
+        "未接入预构建包解析：FRONTEND_DIST_SOURCE 会静默失效"
+    assert script.count("ensure_frontend_dist") >= 2, \
+        "前台 static 分支漏接预构建包（只有后台分支生效会让两种模式行为不同）"
     # 没有 nginx 时必须 fail-loud 并给出可操作选项，不得静默改用 dev server
     assert "但本机没有 nginx" in script
     assert "FRONTEND_STATIC_SERVER=preview" in script, "缺 preview 这一显式临时选项的指引"

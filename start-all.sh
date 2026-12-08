@@ -13,6 +13,10 @@
 #   FRONTEND_MODE=static        服务器部署唯一形态：npm run build → dist 由静态服务器托管
 #   FRONTEND_HOST               绑定地址（dev 缺省 127.0.0.1 / static 缺省 0.0.0.0）
 #   FRONTEND_STATIC_SERVER      nginx（缺省，配置生成在 runtime/nginx/）| docker（本地镜像托管，无需装 nginx）| preview（仅临时验证）
+# static 形态的 dist 来源（实现见 backend/scripts/frontend_dist.sh）：
+#   FRONTEND_DIST_SOURCE=auto   有与当前源码指纹一致的 dist-bundles/dist-<fp>.tar.gz 就安装，否则本地编译
+#   FRONTEND_DIST_SOURCE=bundle 服务器推荐：必须命中包，否则启动失败（永不在服务器编译，不会 OOM）
+#   FRONTEND_DIST_SOURCE=build  永远本地编译
 # 服务器上切勿用 dev 形态对外：dev server 有服务端执行面（GHSA-p4f5-76q4-ffq7）。
 # ═══════════════════════════════════════════════════════════════
 
@@ -73,6 +77,9 @@ FRONTEND_NGINX_CONF="$FRONTEND_NGINX_DIR/frontend.conf"
 FRONTEND_DOCKER_CONF="$FRONTEND_NGINX_DIR/frontend.container.conf"
 # shellcheck source=backend/scripts/frontend_port.sh
 source "$PROJECT_ROOT/backend/scripts/frontend_port.sh"
+# shellcheck source=backend/scripts/frontend_dist.sh
+# 依赖顺序：必须在 frontend_port.sh 之后（复用它解析出的 FRONTEND_DIST_* 键）
+source "$PROJECT_ROOT/backend/scripts/frontend_dist.sh"
 
 # ═══════════════════════════════════════════════════════════════
 # 函数: 启动单个服务
@@ -713,12 +720,15 @@ start_frontend_docker() {
     return 0
 }
 
-# static 模式总入口：先构建，再按 FRONTEND_STATIC_SERVER 选实现
+# static 模式总入口：先确保 dist 与源码一致（预构建包优先，按 FRONTEND_DIST_SOURCE 决定
+# 是否允许回落编译），再按 FRONTEND_STATIC_SERVER 选实现。
+# “禁止直接拿旧 dist 顶上”的不变式不变：产物必须来自命中指纹的包或本次构建。
 start_frontend_static() {
     local pid_file="$1"
     local log_file="$2"
 
-    build_frontend || return 1
+    ensure_frontend_dist || return 1
+    log_info "前端产物来源: ${FRONTEND_DIST_LABEL}"
 
     case "$FRONTEND_STATIC_SERVER" in
         preview) start_frontend_preview "$pid_file" "$log_file" ;;
@@ -1046,9 +1056,10 @@ start_frontend_fg() {
         log_warn "  服务器部署请改 FRONTEND_MODE=static（构建产物 + 静态服务器）"
     fi
 
-    # 前台 static：先构建，再前台跑静态服务器（nginx daemon off / preview）
+    # 前台 static：先确保产物（预构建包/编译），再前台跑静态服务器（nginx daemon off / preview）
     if [ "$FRONTEND_MODE" = "static" ]; then
-        build_frontend || return 1
+        ensure_frontend_dist || return 1
+        log_info "前端产物来源: ${FRONTEND_DIST_LABEL}"
 
         if [ "$FRONTEND_STATIC_SERVER" = "docker" ]; then
             log_error "FRONTEND_STATIC_SERVER=docker 是常驻容器，不支持前台模式（退出即删）"
@@ -1285,6 +1296,14 @@ show_status() {
     fi
     printf "  %-20s %-8s %-8s " "frontend:${FRONTEND_MODE}" "$FRONTEND_PORT" "$frontend_pid"
     echo -e "$frontend_status"
+
+    # 产物来源（bundle/build + 指纹前 12 位）：排查“改了代码没生效”时第一眼看这里
+    if [ "$FRONTEND_MODE" = "static" ] && [ -f "$FRONTEND_DIR/.dist-provenance" ]; then
+        local prov_src prov_fp
+        prov_src=$(sed -n 's/^source=//p' "$FRONTEND_DIR/.dist-provenance" | head -1)
+        prov_fp=$(sed -n 's/^fingerprint=//p' "$FRONTEND_DIR/.dist-provenance" | head -1)
+        echo -e "  前端产物: ${prov_src:-未知}(${prov_fp:0:12})"
+    fi
 
     # Celery worker / beat 状态（无端口）
     # 前台模式不写 pid 文件（只靠 pid 判会误报"未运行"，而启动汇总又说"成功"——两套口径），

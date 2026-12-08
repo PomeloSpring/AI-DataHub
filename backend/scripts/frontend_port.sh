@@ -93,6 +93,26 @@ esac
 FRONTEND_DOCKER_CONTAINER="${FRONTEND_DOCKER_CONTAINER:-$(_fp_read_env FRONTEND_DOCKER_CONTAINER adh-frontend)}"
 FRONTEND_DOCKER_IMAGE="${FRONTEND_DOCKER_IMAGE:-$(_fp_read_env FRONTEND_DOCKER_IMAGE nginx:1.27-alpine)}"
 
+# ── 构建产物来源（预构建包 / 本地编译）────────────────────────────
+# 服务器上 tsc+vite 会吃满内存；dist 不内联环境变量，本地构建的产物可直接用。
+#   auto   缺省：有与当前源码指纹一致的包就安装，否则本地编译（回落显式打日志）
+#   bundle 服务器推荐：必须命中，否则启动失败——永不在服务器上编译，也就不会 OOM，
+#          漏传包的报错直接给出要上传的文件名
+#   build  永远本地编译（原行为）
+# 指纹与安装实现在 backend/scripts/frontend_dist.sh（由 start-all.sh source）。
+FRONTEND_DIST_SOURCE="${FRONTEND_DIST_SOURCE:-$(_fp_read_env FRONTEND_DIST_SOURCE auto)}"
+case "$FRONTEND_DIST_SOURCE" in
+    auto|bundle|build) ;;
+    *)
+        echo "[ERROR] FRONTEND_DIST_SOURCE='$FRONTEND_DIST_SOURCE' 非法：只接受 auto | bundle | build" >&2
+        exit 1
+        ;;
+esac
+
+FRONTEND_DIST_BUNDLES_DIR="${FRONTEND_DIST_BUNDLES_DIR:-$(_fp_read_env FRONTEND_DIST_BUNDLES_DIR "$_fp_root/frontend/dist-bundles")}"
+# 显式指定单个包（排查/回滚）；非空即必须存在，缺失不回落（防路径拼错被静默掩盖）
+FRONTEND_DIST_BUNDLE="${FRONTEND_DIST_BUNDLE:-$(_fp_read_env FRONTEND_DIST_BUNDLE "")}"
+
 # ── 容器收口（start/stop/kill 共用）────────────────────────────────
 # 只按固定容器名 inspect 会出现「名字对不上就静默跳过」：手工 docker run 起的
 # 另一个名字、docker compose 起的 "<项目>-frontend-1" 都会漏，随后按端口 kill
@@ -154,9 +174,10 @@ remove_frontend_container() {
 # 直接执行时打印端口（其它键可用 --env 一并打印，供脚本/测试核对口径）
 if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
     if [ "${1:-}" = "--env" ]; then
-        printf 'FRONTEND_PORT=%s\nFRONTEND_MODE=%s\nFRONTEND_HOST=%s\nFRONTEND_STATIC_SERVER=%s\nFRONTEND_DOCKER_CONTAINER=%s\nFRONTEND_DOCKER_IMAGE=%s\n' \
+        printf 'FRONTEND_PORT=%s\nFRONTEND_MODE=%s\nFRONTEND_HOST=%s\nFRONTEND_STATIC_SERVER=%s\nFRONTEND_DOCKER_CONTAINER=%s\nFRONTEND_DOCKER_IMAGE=%s\nFRONTEND_DIST_SOURCE=%s\nFRONTEND_DIST_BUNDLES_DIR=%s\nFRONTEND_DIST_BUNDLE=%s\n' \
             "$FRONTEND_PORT" "$FRONTEND_MODE" "$FRONTEND_HOST" "$FRONTEND_STATIC_SERVER" \
-            "$FRONTEND_DOCKER_CONTAINER" "$FRONTEND_DOCKER_IMAGE"
+            "$FRONTEND_DOCKER_CONTAINER" "$FRONTEND_DOCKER_IMAGE" \
+            "$FRONTEND_DIST_SOURCE" "$FRONTEND_DIST_BUNDLES_DIR" "$FRONTEND_DIST_BUNDLE"
     else
         echo "$FRONTEND_PORT"
     fi
