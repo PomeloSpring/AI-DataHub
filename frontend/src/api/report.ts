@@ -28,6 +28,12 @@ export interface ReportOrigin {
   question?: string;
   /** 归位说明：非空 = 这句不是本轮原话（本轮只换交付形态），按会话取数事实归位来的 */
   question_note?: string;
+  /** 属主确认/换算过的可变量口径变更说明（非空 = 口径变过，必须看得见，不得静默） */
+  variables_note?: string;
+  /** 问题被改写前的原句（口径变过时的追溯依据；只留新口径就没法回到最初那句） */
+  question_original?: string;
+  /** 任务描述被属主改写过（true = 当前 question 不是存报告时登记的那句） */
+  question_edited?: boolean;
   /** 新建时套用的报告模板（服务端登记，报告上能追溯“套的哪个模板”） */
   template_key?: string;
   template_name?: string;
@@ -98,6 +104,79 @@ export interface ReportEvidence {
   /** as_queried = 按查询条件全量；sample_only = 结果被行数上限截断 */
   completeness?: string;
   reasons?: string[];
+}
+
+// ── 可变量（固化/重跑前必须与人对齐的参数）─────────────────────────────
+// 判据唯一在服务端 `analysis_process.detect_variables`，前端只渲染选择框、不自己识别。
+// 为什么必须问：把「2026-01-01 至 2026-11-17」原样固化，重跑就永远停在那一天
+// （真机：报告连续两版都写着「截至 11 月 17 日」）。
+
+export interface ReportVariableOption {
+  value: string;
+  /** 选项显示名（站点为业务名；不得把内部标识当名称显示） */
+  label: string;
+}
+
+export interface ReportVariable {
+  /** 变量 id：`variables` 入参的键，原样回传，不得自己编 */
+  id: string;
+  kind: 'time_range' | 'site' | 'limit' | 'filter_literal' | string;
+  label: string;
+  scope: 'intent' | 'question' | string;
+  step: number;
+  /** 现在固化的是什么（人话） */
+  current: string;
+  current_start?: string;
+  current_end?: string;
+  /** 与原区间等长的相对窗口（仅起止齐全时有）；只是**推荐项**，选不选由属主定 */
+  auto?: string;
+  auto_label?: string;
+  options?: ReportVariableOption[];
+  /** true = 必须由人确认才能继续（所有绝对时间区间都是） */
+  must_confirm: boolean;
+  why: string;
+  /** 必须改选的提示（如固定站点已不在可查范围内）；非空时不得沿用原值 */
+  note?: string;
+}
+
+/** 属主确认的口径：`{变量 id: {mode, value | start, end}}`；mode=keep 表示沿用原值。 */
+export interface VariableChoice {
+  mode: 'keep' | 'relative' | 'absolute' | 'set';
+  value?: string | number | string[];
+  start?: string;
+  end?: string;
+}
+export type VariableChoices = Record<string, VariableChoice>;
+
+export interface ReportVariablesResult {
+  report_id: number;
+  workspace_id: number;
+  question: string;
+  /** 有没有固化既定执行过程（false = 只有问题原文可复跑） */
+  process_fixed: boolean;
+  variables: ReportVariable[];
+  /** 必须确认的变量 id 列表；非空时不确认就继续 = 服务端 409 */
+  must_confirm: string[];
+}
+
+/** 服务端 409（还有参数必须由人确认）：带结构化清单，供调用方弹确认框而非“清重试”。 */
+export class VariablesNeedConfirmError extends Error {
+  variables: ReportVariable[];
+  constructor(message: string, variables: ReportVariable[]) {
+    super(message);
+    this.name = 'VariablesNeedConfirmError';
+    this.variables = variables;
+  }
+}
+
+/** 报告登记的可复跑口径里有哪些可变量（确认弹窗的数据源，只读） */
+export async function getReportVariables(reportId: number): Promise<ReportVariablesResult> {
+  const { data } = await client.get(`/reports/${reportId}/variables`);
+  return {
+    ...data,
+    variables: Array.isArray(data?.variables) ? data.variables : [],
+    must_confirm: Array.isArray(data?.must_confirm) ? data.must_confirm : [],
+  };
 }
 
 const inSources = (list: ReportSourceType[], s?: ReportSourceType) => !!s && list.includes(s);
@@ -210,6 +289,20 @@ export async function updateReport(reportId: number, patch: {
   return data;
 }
 
+/**
+ * 改这份报告的**任务描述**（存报告时登记的可复跑问题）。
+ *
+ * 它决定「用最新数据重新生成 / 创建为定时任务」时 AI 到底去查什么，与正文是两件事：
+ * 正文不可改的报告（定时任务/分析来源产出）也能改描述。定时任务产出的报告服务端会拒并指路
+ * （重跑走所属任务）。`process_kept` = 已固化的执行过程不随描述改动，必须如实告知用户。
+ */
+export async function updateReportQuestion(reportId: number, question: string): Promise<{
+  report_id: number; question: string; updated: boolean; process_kept: boolean;
+}> {
+  const { data } = await client.put(`/reports/${reportId}/question`, { question });
+  return data;
+}
+
 /** 删除报表。两个意图必须分开传（旧写法一次带走整份报告的全部历史版本）：
  *  - `version`（默认）：只删这一版，同系列其余历史版本保留；
  *  - `series`：删整份报告（全部历史版本）。 */
@@ -272,20 +365,33 @@ export interface RefreshStreamEvent {
 export async function refreshReportStream(reportId: number, handlers: {
   onEvent: (event: RefreshStreamEvent) => void;
   signal: AbortSignal;
+  /** 属主在确认弹窗里选定的可变量口径；不带则服务端按未确认拦下并回 409 清单 */
+  variables?: VariableChoices;
 }): Promise<void> {
   const token = localStorage.getItem('token');
   const response = await fetch(`/api/reports/${reportId}/refresh-stream`, {
     method: 'POST',
     signal: handlers.signal,
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ variables: handlers.variables || {} }),
   });
   if (!response.ok || !response.body) {
     let reason = '';
+    let variables: ReportVariable[] | null = null;
     try {
       const body = await response.json();
       const d = body?.detail ?? body?.message;
       if (typeof d === 'string') reason = d;
+      else if (d && typeof d === 'object') {
+        reason = String(d.message || '');
+        // 409 的结构化清单：必须交给调用方弹确认框，不得压成一句“失败请重试”
+        if (Array.isArray(d.variables)) variables = d.variables;
+      }
     } catch { /* 非 JSON 响应体（如网关错误页）：只剩状态码 */ }
+    if (variables) throw new VariablesNeedConfirmError(reason, variables);
     throw new Error(reason ? i18n.t('report:api.refreshStartFailedReason', { status: response.status, reason })
                             : i18n.t('report:api.refreshStartFailed', { status: response.status }));
   }
@@ -327,6 +433,8 @@ export async function createTaskFromReport(reportId: number, payload: {
   notify_on_success?: boolean; notify_on_failure?: boolean;
   /** 选定后任务每次执行都按该模板版式出报告（值=字模 id，显示一律用 name） */
   report_template_key?: string;
+  /** 属主确认过的可变量口径；不带则服务端拦下必须确认的项并回 409 清单 */
+  variables?: VariableChoices;
 }): Promise<{ task_id: number; name: string }> {
   const { data } = await client.post(`/reports/${reportId}/create-task`, payload);
   return data;

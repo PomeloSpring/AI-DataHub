@@ -165,6 +165,18 @@ def list_scheduled_tasks(
         owner_id=user["user_id"])
 
 
+@router.get("/skill-options")
+def list_skill_options(workspace_id: int = Query(0, description="Workspace ID"),
+                       user: dict = Depends(get_current_user)):
+    """当前用户角色 AS-BOT 绑定的技能清单 —— 编辑任务「既定执行过程」时的候选。
+
+    任务不持有 AS-BOT，候选按**当前用户角色**实时解析（与执行时的 SKILL_NOT_BOUND
+    判定同源）。没有候选时 `reason` 给出原因，前端不得静默显示一个空选择框。
+    """
+    return get_callback("mind.skill_options")(
+        {"user_id": user["user_id"], "workspace_id": workspace_id})
+
+
 @router.get("/tasks/{task_id}")
 def get_scheduled_task(task_id: int):
     """Get a single scheduled task by ID."""

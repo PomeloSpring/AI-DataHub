@@ -179,6 +179,8 @@ _TOOL_LABELS = {
     "search_metadata": "元数据搜索", "get_table_schema": "表结构", "list_datasources": "数据源列表",
     "knowledge_search": "知识检索", "get_metrics": "指标", "get_glossary": "术语",
     "query_by_tags": "标签查询", "run_semantic_query": "语义查询",
+    # 多跳业务网络：与知识检索/语义查询同卡（category 跟组=data），不归 _TOOL_CATEGORY_OVERRIDES
+    "traverse_business_network": "业务网络",
     "check_sql": "SQL 校验", "execute_sql": "执行 SQL",
     "search_ontology": "搜索本体", "get_ontology_model": "模型详情", "list_ontology_models": "模型列表",
     "get_metadata_summary": "元数据摘要", "generate_ontology_draft": "取归纳素材", "save_ontology_draft": "提交草案*",

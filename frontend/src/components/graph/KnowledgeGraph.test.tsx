@@ -1,10 +1,11 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import KnowledgeGraphView from './KnowledgeGraph';
 import { t } from '@/i18n/runtime';
 
-const { graphData, fitView } = vi.hoisted(() => ({
+const { graphData, fitView, lastProps } = vi.hoisted(() => ({
   fitView: vi.fn(),
+  lastProps: {} as any,
   graphData: {
     nodes: ['订单', '客户', '商品'].map((name) => ({
       id: name, label: 'Object', properties: { label: name, object_key: name },
@@ -15,87 +16,239 @@ const { graphData, fitView } = vi.hoisted(() => ({
     ],
   },
 }));
+
+/** 骨架门槛的图：4 个对象 + 160 个指标（叶子 ≥ hub×3 且总节点 ≥ 150）。 */
+function buildSkeletonGraph() {
+  const nodes: any[] = [];
+  const edges: any[] = [];
+  const hubs = ['订单', '客户', '商品', '设备'];
+  hubs.forEach((name) => nodes.push({ id: name, label: 'Object', properties: { label: name } }));
+  for (let i = 0; i < 160; i++) {
+    const id = `metric:${i}`;
+    nodes.push({ id, label: 'Metric', properties: { label: `指标${i}` } });
+    edges.push({ id: `e-${id}`, source: hubs[i % hubs.length], target: id, type: '定义', properties: {} });
+  }
+  edges.push({ id: 'order-customer', source: '订单', target: '客户', type: '属于', properties: {} });
+  return { nodes, edges };
+}
+
 vi.mock('@/stores/graphStore', () => ({ useGraphStore: () => ({ graphData }) }));
+// jsdom 没有 canvas 2d 上下文，缩略图每帧绘制会刷屏 "Not implemented: getContext"；
+// 缩略图本身无断言（视口框走 imperative style），这里只把它从渲染面摘掉。
+vi.mock('./GraphMiniMap', async () => {
+  const { forwardRef } = await import('react');
+  return { __esModule: true, default: forwardRef(() => null) };
+});
 vi.mock('@xyflow/react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@xyflow/react')>();
   return {
     ...actual,
-    useReactFlow: () => ({ fitView, zoomIn: vi.fn(), zoomOut: vi.fn() }),
+    useReactFlow: () => ({
+      fitView, zoomIn: vi.fn(), zoomOut: vi.fn(),
+      setViewport: vi.fn(), setCenter: vi.fn(), getZoom: () => 1,
+    }),
     ReactFlowProvider: ({ children }: any) => <>{children}</>,
     EdgeLabelRenderer: ({ children }: any) => <>{children}</>,
     Handle: ({ position, type }: any) => <i data-testid={`handle-${type}`} data-position={position} />,
     Background: () => null,
     Controls: () => null,
     MiniMap: () => null,
-    ReactFlow: ({ nodes, edges, nodeTypes, edgeTypes, children, ...handlers }: any) => (
-      <div>
-        <button onClick={handlers.onPaneClick}>{t("k_06aa7a8aff")}</button>
-        {nodes.map((node: any) => {
-          const Component = nodeTypes[node.type];
-          return <div key={node.id} data-testid={`node-${node.id}`} style={node.style}
-            onClick={(event) => handlers.onNodeClick(event, node)}
-            onMouseEnter={(event) => handlers.onNodeMouseEnter?.(event, node)}
-            onMouseLeave={(event) => handlers.onNodeMouseLeave?.(event, node)}>
-            <Component {...node} />
-          </div>;
-        })}
-        {edges.map((edge: any) => {
-          const Component = edgeTypes[edge.type];
-          return <svg key={edge.id} data-testid={`edge-${edge.id}`}>
-            <Component {...edge} sourceX={10} sourceY={10} targetX={200} targetY={200}
-              sourcePosition={actual.Position.Bottom} targetPosition={actual.Position.Top} />
-          </svg>;
-        })}
-        {children}
-      </div>
-    ),
+    ReactFlow: ({ nodes, edges, nodeTypes, edgeTypes, children, ...handlers }: any) => {
+      Object.assign(lastProps, handlers, { nodes, edges });
+      return (
+        <div>
+          <button onClick={handlers.onPaneClick}>{t("k_06aa7a8aff")}</button>
+          {nodes.map((node: any) => {
+            const Component = nodeTypes[node.type];
+            return <div key={node.id} data-testid={`node-${node.id}`} style={node.style}
+              onClick={(event) => handlers.onNodeClick(event, node)}
+              onMouseEnter={(event) => handlers.onNodeMouseEnter?.(event, node)}
+              onMouseLeave={(event) => handlers.onNodeMouseLeave?.(event, node)}>
+              <Component {...node} />
+            </div>;
+          })}
+          {edges.map((edge: any) => {
+            const Component = edgeTypes[edge.type];
+            return <svg key={edge.id} data-testid={`edge-${edge.id}`}>
+              <Component {...edge} sourceX={10} sourceY={10} targetX={200} targetY={200}
+                sourcePosition={actual.Position.Bottom} targetPosition={actual.Position.Top} />
+            </svg>;
+          })}
+          {children}
+        </div>
+      );
+    },
   };
 });
 
 afterEach(cleanup);
 
-const renderGraph = () => render(<KnowledgeGraphView graphType="ontology-overview" viewMode="edit" isLoading={false} />);
+const renderGraph = (props: Partial<React.ComponentProps<typeof KnowledgeGraphView>> = {}) =>
+  render(<KnowledgeGraphView graphType="ontology-overview" viewMode="edit" isLoading={false} {...props} />);
 
 describe('图谱可读性', () => {
-  it('连线明确禁用填充并保持细线，避免曲线被填成黑色块', () => {
+  it('连线明确禁用填充并保持细线，避免曲线被填成黑色块', async () => {
     renderGraph();
-    const path = document.getElementById('order-customer')!;
+    await screen.findByTestId('edge-order-customer');
+    const path = document.getElementById('order-customer');
+    expect(path).not.toBeNull();
     expect(path).toHaveStyle({ fill: 'none', strokeWidth: '1.2' });
     expect(path).toHaveClass('react-flow__edge-path');
   });
 
-  it('纵向布局的卡片使用上下连接点', () => {
+  it('纵向布局的卡片使用上下连接点', async () => {
     renderGraph();
+    await waitFor(() => expect(screen.getAllByTestId('handle-source').length).toBeGreaterThan(0));
     screen.getAllByTestId('handle-source').forEach((handle) => expect(handle).toHaveAttribute('data-position', 'bottom'));
     screen.getAllByTestId('handle-target').forEach((handle) => expect(handle).toHaveAttribute('data-position', 'top'));
   });
 
-  it('默认不堆叠关系名，可切换显示全部关系名且不删除任何边', () => {
+  it('默认不堆叠关系名，可切换显示全部关系名且不删除任何边', async () => {
     renderGraph();
+    await waitFor(() => expect(screen.getAllByTestId(/^edge-/)).toHaveLength(2));
     expect(screen.queryByText('属于 · N:1')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '显示全部关系名' }));
-    expect(screen.getByText('属于 · N:1')).toBeInTheDocument();
+    expect(await screen.findByText('属于 · N:1')).toBeInTheDocument();
     expect(screen.getByText('关注')).toBeInTheDocument();
     expect(screen.getAllByTestId(/^edge-/)).toHaveLength(2);
   });
 
-  it('选中节点聚焦直接关系，点击空白恢复总览', () => {
+  it('选中节点聚焦直接关系，点击空白恢复总览', async () => {
     renderGraph();
-    fireEvent.click(screen.getByTestId('node-订单'));
-    expect(screen.getByText('属于 · N:1')).toBeInTheDocument();
+    fireEvent.click(await screen.findByTestId('node-订单'));
+    expect(await screen.findByText('属于 · N:1')).toBeInTheDocument();
     expect(screen.queryByText('关注')).not.toBeInTheDocument();
     expect(document.getElementById('customer-product')).toHaveStyle({ opacity: '0.12' });
     expect(screen.getByTestId('node-商品')).toHaveStyle({ opacity: '0.3' });
     fireEvent.click(screen.getByRole('button', { name: '画布空白' }));
-    expect(screen.queryByText('属于 · N:1')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('属于 · N:1')).not.toBeInTheDocument());
     expect(document.getElementById('customer-product')).toHaveStyle({ opacity: '0.65' });
   });
 
-  it('悬停节点临时显示相关关系，移出后恢复', () => {
+  it('悬停节点临时显示相关关系，移出后恢复', async () => {
     renderGraph();
-    fireEvent.mouseEnter(screen.getByTestId('node-订单'));
-    expect(screen.getByText('属于 · N:1')).toBeInTheDocument();
+    fireEvent.mouseEnter(await screen.findByTestId('node-订单'));
+    expect(await screen.findByText('属于 · N:1')).toBeInTheDocument();
     fireEvent.mouseLeave(screen.getByTestId('node-订单'));
-    expect(screen.queryByText('属于 · N:1')).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('属于 · N:1')).not.toBeInTheDocument());
+  });
+});
+
+describe('千级节点渲染性能', () => {
+  it('开启视口裁剪：只挂载视口内的节点与边', async () => {
+    renderGraph();
+    await screen.findByTestId('node-订单');
+    expect(lastProps.onlyRenderVisibleElements).toBe(true);
+  });
+
+  it('只读视图不渲染连接点（每节点省 2 个 DOM）', async () => {
+    renderGraph({ viewMode: 'view' });
+    await screen.findByTestId('node-订单');
+    expect(screen.queryAllByTestId('handle-source')).toHaveLength(0);
+    expect(screen.queryAllByTestId('handle-target')).toHaveLength(0);
+  });
+
+  it('派生层引用稳定：图例隐藏某一类型时，其余节点对象保持同一引用（不触发全量重渲染）', async () => {
+    const big = buildSkeletonGraph();
+    graphData.nodes = big.nodes as any;
+    graphData.edges = big.edges as any;
+    renderGraph({ defaultCollapsed: false });
+    await screen.findByTestId('node-metric:0');
+    const before = new Map<string, any>(
+      (lastProps.nodes as any[]).map((node) => [node.id, node]),
+    );
+    fireEvent.click(screen.getByRole('button', { name: /指标/ }));
+    await waitFor(() => expect(screen.queryByTestId('node-metric:0')).not.toBeInTheDocument());
+    const after = lastProps.nodes as any[];
+    expect(after).toHaveLength(4);
+    after.forEach((node) => expect(node).toBe(before.get(node.id)));
+  });
+});
+
+describe('骨架默认收起（看哪个选哪个）', () => {
+  it('默认只画对象骨架并显式标出未展开项，点击对象展开/收起，工具栏可全部展开/收起', async () => {
+    const big = buildSkeletonGraph();
+    graphData.nodes = big.nodes as any;
+    graphData.edges = big.edges as any;
+    renderGraph();
+    // 骨架：只有 4 个对象在画布上，叶子不渲染但计数徽标写明还有多少项
+    await screen.findByTestId('node-订单');
+    expect(screen.queryByTestId('node-metric:0')).not.toBeInTheDocument();
+    expect(screen.getAllByText('+40')).toHaveLength(4);
+    expect(screen.getByText(/渲染 4\/164 节点/)).toBeInTheDocument();
+    expect(screen.getByText(/已展开 0\/4 个对象/)).toBeInTheDocument();
+
+    // 点对象 = 展开它的明细
+    fireEvent.click(screen.getByTestId('node-订单'));
+    await waitFor(() => expect(screen.getAllByTestId(/^node-metric:/)).toHaveLength(40));
+    expect(screen.getAllByText('+40')).toHaveLength(3);
+    expect(screen.getByText(/已展开 1\/4 个对象/)).toBeInTheDocument();
+
+    // 再点一次 = 收起
+    fireEvent.click(screen.getByTestId('node-订单'));
+    await waitFor(() => expect(screen.queryAllByTestId(/^node-metric:/)).toHaveLength(0));
+
+    // 工具栏一键全展开 / 全收起
+    fireEvent.click(screen.getByRole('button', { name: '全部展开' }));
+    await waitFor(() => expect(screen.getAllByTestId(/^node-metric:/)).toHaveLength(160));
+    expect(screen.getByText(/已展开 4\/4 个对象/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '全部收起' }));
+    await waitFor(() => expect(screen.queryAllByTestId(/^node-metric:/)).toHaveLength(0));
+  });
+
+  it('小图不套骨架：没有足够叶子时保持全展开', async () => {
+    graphData.nodes = ['订单', '客户', '商品'].map((name) => ({
+      id: name, label: 'Object', properties: { label: name, object_key: name },
+    })) as any;
+    graphData.edges = [
+      { id: 'order-customer', source: '订单', target: '客户', type: '属于', properties: { cardinality: 'N:1' } },
+      { id: 'customer-product', source: '客户', target: '商品', type: '关注', properties: {} },
+    ] as any;
+    renderGraph();
+    await screen.findByTestId('node-订单');
+    expect(screen.queryByRole('button', { name: '全部展开' })).not.toBeInTheDocument();
+    expect(screen.getByText(/3 节点 · 2 关系/)).toBeInTheDocument();
+  });
+
+  it('搜索结果图（无关系边）不套骨架：没有可收的叶子就全量渲染，不出「已展开 0/N」的假状态', async () => {
+    const big = buildSkeletonGraph();
+    graphData.nodes = big.nodes as any;
+    graphData.edges = [] as any;
+    renderGraph();
+    await screen.findByTestId('node-订单');
+    expect(screen.queryByRole('button', { name: '全部展开' })).not.toBeInTheDocument();
+    expect(screen.getAllByTestId(/^node-metric:/)).toHaveLength(160);
+    expect(screen.getByText(/164 节点 · 0 关系/)).toBeInTheDocument();
+  });
+
+  it('图例如实置灰未显示的类型：骨架收起 → 点击展示该类型明细 → 再点为隐藏', async () => {
+    const big = buildSkeletonGraph();
+    graphData.nodes = big.nodes as any;
+    graphData.edges = big.edges as any;
+    renderGraph();
+    await screen.findByTestId('node-订单');
+
+    const objectLegend = screen.getByRole('button', { name: /业务对象/ });
+    const metricLegend = screen.getByRole('button', { name: /指标/ });
+    // 对象在画布上 → 开启；指标被骨架收起 → 必须置灰关闭（不显示却看着是开的 = 静默少画）
+    expect(objectLegend).toHaveAttribute('aria-pressed', 'true');
+    expect(metricLegend).toHaveAttribute('aria-pressed', 'false');
+    expect(metricLegend).toHaveAttribute('data-off', 'collapsed');
+    expect(screen.queryByTestId('node-metric:0')).not.toBeInTheDocument();
+
+    // 点击 → 展示该类型明细（展开所有含它的簇）
+    fireEvent.click(metricLegend);
+    await waitFor(() => expect(screen.getAllByTestId(/^node-metric:/)).toHaveLength(160));
+    expect(metricLegend).toHaveAttribute('aria-pressed', 'true');
+    expect(metricLegend).not.toHaveAttribute('data-off');
+
+    // 再点 → 隐藏（用户手动隐藏态，带删除线记号，与骨架收起可分辨）
+    fireEvent.click(metricLegend);
+    await waitFor(() => expect(screen.queryAllByTestId(/^node-metric:/)).toHaveLength(0));
+    expect(metricLegend).toHaveAttribute('data-off', 'hidden');
+
+    // 再点 → 取消隐藏并重新展示
+    fireEvent.click(metricLegend);
+    await waitFor(() => expect(screen.getAllByTestId(/^node-metric:/)).toHaveLength(160));
   });
 });

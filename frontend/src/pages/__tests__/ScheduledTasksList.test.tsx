@@ -5,12 +5,15 @@
 // 是"按我的角色"，不是某个内部 AS-BOT key 或数据源编号（那两者对用户是黑盒）。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, cleanup } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import ScheduledTasks from '@/pages/admin/ScheduledTasks';
 import * as api from '@/api/scheduledTask';
 
 vi.mock('@/api/scheduledTask', () => ({
   listScheduledTasks: vi.fn(), deleteScheduledTask: vi.fn(),
   toggleScheduledTask: vi.fn(), triggerScheduledTask: vi.fn(),
+  // 报告中心跳过来时带 ?taskId= 才会调；本用例不带参数，只为让模块导出齐全
+  getScheduledTask: vi.fn(),
 }));
 vi.mock('@/pages/admin/ScheduledTaskForm', () => ({ default: () => null }));
 vi.mock('@/pages/admin/ScheduledTaskLogs', () => ({ default: () => null }));
@@ -33,15 +36,18 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 
 describe('任务调度列表', () => {
+  // 页面读 URL 上的 ?taskId=（报告中心跳过来），因此必须在 Router 里渲染
+  const renderList = () => render(<MemoryRouter><ScheduledTasks /></MemoryRouter>);
+
   it('没有任务类型列，改为执行身份列', async () => {
-    render(<ScheduledTasks />);
+    renderList();
     await screen.findByText('每日销售分析');
     expect(screen.queryByRole('columnheader', { name: /类型/ })).not.toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: '执行身份' })).toBeInTheDocument();
   });
 
   it('执行身份只写「按角色权限执行」，不外泄 AS-BOT key 与数据源标识', async () => {
-    render(<ScheduledTasks />);
+    renderList();
     const badge = await screen.findByText('按角色权限执行');
     expect(badge.getAttribute('title')).toMatch(/角色/);
     const row = (await screen.findByText('每日销售分析')).closest('tr');

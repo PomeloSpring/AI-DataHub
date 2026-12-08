@@ -30,6 +30,9 @@ import ActionOverflowMenu, { type OverflowItem } from '@/components/ActionOverfl
 import ReportContent from '@/components/ReportContent';
 import ReportExportMenu from '@/components/ReportExportMenu';
 import ReportTaskDialog from '@/components/ReportTaskDialog';
+import ReportVariablesDialog from '@/components/ReportVariablesDialog';
+import ReportQuestionDialog from '@/components/ReportQuestionDialog';
+import ReportCaliberNote from '@/components/ReportCaliberNote';
 import ReportPromoteDialog from '@/components/ReportPromoteDialog';
 import { useContentPerms } from '@/pages/content/shared';
 import ArticleReader, { type ArticleExportSource } from '@/pages/home/ArticleReader';
@@ -38,8 +41,9 @@ import { triggerScheduledTask } from '@/api/scheduledTask';
 import {
   listReports, getReportDetail, updateReport, deleteReport,
   refreshReportStream, fetchReportContent, isEditableReport, isDeletableReport,
-  saveReportAsTemplate,
+  saveReportAsTemplate, getReportVariables, VariablesNeedConfirmError,
   type ReportSummary, type ReportDetail, type ReportSourceType, type RefreshStreamEvent,
+  type ReportVariable, type VariableChoices,
 } from '@/api/report';
 import { getToolLabel } from '@/lib/toolLabel';
 import { evidenceNote, layoutBadge, layoutNote } from '@/lib/reportLayout';
@@ -181,6 +185,11 @@ export default function ReportsCenter() {
   const refreshNewId = useRef(0);
   const refreshOutcome = useRef<RefreshStreamEvent | null>(null);
   const [taskDialogOpen, setTaskDialogOpen] = useState(false);
+  // 任务描述编辑：与正文编辑是两件事（正文不可改的报告也要能改它），所以单独一个弹窗
+  const [questionOpen, setQuestionOpen] = useState(false);
+  // 重跑/固化前的可变量确认：清单以服务端为准（同一份 detect_variables），这里只摆选择框
+  const [varDialog, setVarDialog] = useState<{ open: boolean; variables: ReportVariable[] | null }>(
+    { open: false, variables: null });
   // 提交到内容管理审核（报告 → 内容提升通道）：入口按 article:manage 置灰，原因写进 title
   const [promoteOpen, setPromoteOpen] = useState(false);
   const { has: hasPerm, loaded: contentPermsLoaded } = useContentPerms();
@@ -545,7 +554,7 @@ export default function ReportsCenter() {
     });
   }, []);
 
-  /** 按最新数据重新生成：报告自己可重跑就在本报告下直播过整一轮，产出一个历史版本；
+  /** 按最新数据重新生成：报告自己可重跑就在本报告下直播过整轮，产出一个历史版本；
    *  任务产出的报告去触发所属任务（不另开一条链路）。 */
   const refreshWithLatest = async () => {
     if (!detail) return;
@@ -561,18 +570,38 @@ export default function ReportsCenter() {
       }
       return;
     }
+    // 先问服务端有没有必须由人确认的可变量（写死的时间区间等）：有就弹窗选，
+    // 不替属主猜一个窗口（真机：原样固化后每次都停在“截至 11 月 17 日”）。
+    try {
+      const res = await getReportVariables(detail.id);
+      if (res.must_confirm.length) { setVarDialog({ open: true, variables: res.variables }); return; }
+    } catch (e: any) {
+      // 拉不到清单不得静默继续：缺了必选项直接重跑只会拿到一个必拒的 409
+      toast.error(e?.response?.data?.detail || t('variables.loadFailed'));
+      return;
+    }
+    await startRefresh({});
+  };
+
+  const startRefresh = async (variables: VariableChoices) => {
+    if (!detail) return;
     const controller = new AbortController();
     refreshCtrl.current = controller;
     refreshNewId.current = 0;
     refreshOutcome.current = null;
     setRefresh({ active: true, note: t('center.preparing'), steps: [] });
     try {
-      await refreshReportStream(detail.id, { onEvent: onRefreshEvent, signal: controller.signal });
+      await refreshReportStream(detail.id, { onEvent: onRefreshEvent, signal: controller.signal, variables });
     } catch (e: any) {
       if (controller.signal.aborted) return;   // 用户自己点的停止，不再补一句错误
-      toast.error(e?.message || t('center.refreshStartFailedFallback'));
-      setRefresh(EMPTY_REFRESH);
       refreshCtrl.current = null;
+      setRefresh(EMPTY_REFRESH);
+      // 服务端 409：还有必须确认的可变量 → 弹窗让人选（清单以服务端为准）
+      if (e instanceof VariablesNeedConfirmError) {
+        setVarDialog({ open: true, variables: e.variables });
+        return;
+      }
+      toast.error(e?.message || t('center.refreshStartFailedFallback'));
       return;
     }
     if (controller.signal.aborted) return;
@@ -979,6 +1008,40 @@ export default function ReportsCenter() {
                   )}
                 </div>
               )}
+              {/* 任务描述：「用最新数据重新生成 / 创建为定时任务」时 AI 实际拿到的那句话。
+                  放在正文之前且不受正文加载状态影响 —— 正文取不到时也得能看见并改它。 */}
+              {detail && (
+                <div data-testid="report-question" className="mb-4 rounded-lg border bg-muted/30 px-3 py-2">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-medium text-muted-foreground">{t('question.title')}</p>
+                      <p data-testid="report-question-text" className="mt-0.5 text-xs break-words">
+                        {detail.origin?.question || t('question.empty')}
+                      </p>
+                      {detail.origin?.question_note && (
+                        <p data-testid="report-question-note"
+                          className="mt-1 text-[11px] text-muted-foreground">
+                          {detail.origin.question_note}
+                        </p>
+                      )}
+                    </div>
+                    {!detail.task_id && (
+                      <Button variant="outline" size="sm" className="h-7 text-xs shrink-0"
+                        data-testid="report-question-edit"
+                        onClick={() => setQuestionOpen(true)}>
+                        {t('question.edit')}
+                      </Button>
+                    )}
+                  </div>
+                  {detail.task_id && (
+                    <p data-testid="report-question-from-task"
+                      className="mt-1 text-[11px] text-muted-foreground">
+                      {t('question.fromTask')}
+                    </p>
+                  )}
+                  <ReportCaliberNote origin={detail.origin} />
+                </div>
+              )}
               {error ? (
                 <p className="text-sm text-destructive">{error}</p>
               ) : detailLoading || !detail ? (
@@ -1120,6 +1183,32 @@ export default function ReportsCenter() {
         report={detail}
         workspaceId={detail?.workspace_id || wsId}
         onClose={() => setTaskDialogOpen(false)}
+      />
+
+      {/* 重跑/固化前的可变量确认：确认后带 choices 发起重跑（服务端 409 也走这里） */}
+      <ReportVariablesDialog
+        open={varDialog.open}
+        reportId={detail?.id ?? 0}
+        variables={varDialog.variables}
+        origin={detail?.origin}
+        onClose={() => setVarDialog({ open: false, variables: null })}
+        onConfirm={choices => {
+          setVarDialog({ open: false, variables: null });
+          void startRefresh(choices);
+        }}
+      />
+
+      {/* 任务描述编辑：保存后重拉清单与详情（口径变过要在头部与版本里都看得见） */}
+      <ReportQuestionDialog
+        open={questionOpen}
+        reportId={detail?.id ?? 0}
+        question={detail?.origin?.question || ''}
+        note={detail?.origin?.question_note}
+        onClose={() => setQuestionOpen(false)}
+        onSaved={() => {
+          void reload();
+          if (detail) loadDetail(detail.id);
+        }}
       />
 
       {/* 提升通道：归集预判在点下去之前就要看得见（服务端算，前端不猜） */}

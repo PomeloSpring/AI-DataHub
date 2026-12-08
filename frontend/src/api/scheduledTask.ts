@@ -39,6 +39,58 @@ export interface TaskConfig {
   /** 可选的业务站点提示；不填=按角色授权自动/逐站取数（不是数据源标识） */
   site_code?: string;
   max_iterations?: number;
+  /** 任务固化的「既定执行过程」（个人 AI 分析过程）；形状由服务端 core.analysis_process 唯一裁决 */
+  process?: AnalysisProcess;
+}
+
+/** 固化步骤里的声明式意图：只有业务名（对象/指标/维度/时间/站点），不得含 SQL 与内部标识 */
+export interface ProcessIntent {
+  object?: string;
+  metrics?: string[];
+  dimensions?: string[];
+  filters?: unknown;
+  having?: unknown;
+  computed_metrics?: unknown;
+  nest?: unknown;
+  order?: unknown;
+  limit?: number;
+  time_grain?: string;
+  time_window?: string;
+  time_range?: unknown;
+  time_column?: string;
+  site?: string;
+  datasource?: string;
+  params?: unknown;
+  window?: unknown;
+}
+
+export interface ProcessStep {
+  tool: string;
+  intent: ProcessIntent;
+}
+
+export interface AnalysisProcess {
+  version: number;
+  skills: string[];
+  steps: ProcessStep[];
+  sql_steps: number;
+  incomplete: boolean;
+  steps_omitted: number;
+}
+
+/** 编辑固化过程时的技能候选（当前用户角色 AS-BOT 绑定的技能） */
+export interface SkillOption {
+  name: string;
+  display_name: string;
+  description: string;
+}
+
+export interface SkillOptionsResponse {
+  items: SkillOption[];
+  /** 绑定名全集：候选里没有、但过程点名了它 = 绑了却没有作业正文 */
+  bound: string[];
+  /** 非空 = 没有候选的原因（不得静默显示空选择框） */
+  reason: string;
 }
 
 export interface TaskQuestion {
@@ -158,6 +210,14 @@ export async function triggerScheduledTask(id: number): Promise<{ status: 'queue
 
 export async function regenerateWebhookToken(id: number): Promise<{ webhook_token: string }> {
   const { data } = await client.post(`/scheduled-tasks/tasks/${id}/regenerate-webhook-token`);
+  return data;
+}
+
+/** 当前用户角色 AS-BOT 绑定的技能候选（任务不持有 AS-BOT，按角色实时解析） */
+export async function listSkillOptions(workspaceId?: number): Promise<SkillOptionsResponse> {
+  const { data } = await client.get('/scheduled-tasks/skill-options', {
+    params: workspaceId ? { workspace_id: workspaceId } : {},
+  });
   return data;
 }
 

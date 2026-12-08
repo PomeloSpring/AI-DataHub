@@ -12,6 +12,8 @@ import logging
 import re
 import time
 
+from backend.core.analysis_process import summarize_tool_input
+
 logger = logging.getLogger(__name__)
 
 # ── 工具输出展示限长 ──────────────────────────────────────────────
@@ -176,7 +178,8 @@ class ToolEventTracker:
         """ToolUseBlock → tool_start 事件."""
         tool_call_id = getattr(block, "id", "") or f"tc_{self.count + 1}"
         name = getattr(block, "name", "") or "unknown"
-        arguments = cap_arguments(getattr(block, "input", None))
+        raw_input = getattr(block, "input", None)
+        arguments = cap_arguments(raw_input)
         self.count += 1
         self._t0[tool_call_id] = time.time()
         self._names[tool_call_id] = name
@@ -189,6 +192,13 @@ class ToolEventTracker:
             "error": None,
             "elapsed": None,
         }
+        # 既定过程的采集点：必须在**原始入参**上派生业务层意图摘要（白名单字段，不含 SQL）。
+        # `cap_arguments` 会把 intent_json 截成半截 JSON，从落库后的 arguments 反推意图
+        # 等于拿残缺口径当"属主跑通过的过程"（no-silent-degradation §1）。摘要随 record
+        # 落库（project_message 只裁 result），存报表/建定时任务时据此固化。
+        summaries = summarize_tool_input(name, raw_input)
+        if summaries:
+            record["intent_summary"] = summaries
         self._records[tool_call_id] = record
         self.calls.append(record)
         logger.info("[ExecLayer] tool start #%d: %s (%s)", self.count, name, tool_call_id)

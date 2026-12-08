@@ -103,6 +103,8 @@ _CALLBACKS: dict[str, str | Callable[..., Any]] = {
     # 无人值守分析域（mind）
     "mind.analyze_question": "backend.modules.mind.execution.scheduled_analysis:analyze_question",
     "mind.validate_task_as_bot": "backend.modules.mind.execution.scheduled_analysis:validate_task_as_bot",
+    # 任务表单编辑「既定执行过程」时的技能候选（与执行时 SKILL_NOT_BOUND 判定同源）
+    "mind.skill_options": "backend.modules.mind.execution.scheduled_analysis:skill_options",
     # 治理域（gov）
     "gov.persist_sql_lineage": "backend.modules.gov.services.lineage_service:persist_sql_lineage",
     "gov.execute_quality_rule": "backend.modules.gov.services.quality_engine:execute_single_rule",

@@ -42,7 +42,7 @@ function backend(notes: ReleaseNote[], states: Record<string, GuideStateItem> = 
 const read = () =>
   waitFor(() => expect(useGuideStore.getState().loaded).toBe(true));
 
-function renderHost(path = '/') {
+function renderHost(path = '/home') {
   return render(<MemoryRouter initialEntries={[path]}><OnboardingHost /></MemoryRouter>);
 }
 
@@ -50,6 +50,9 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(client.put).mockResolvedValue({ data: { success: true } } as never);
   backend([], {});
+  // 手动入口(startGuide)读的是 window.location 而不是 MemoryRouter 的 location:
+  // 首页已迁到 /home, 根路径 '/' 是进工作空间的入口, 不再命中首页引导
+  window.history.replaceState(null, '', '/home');
   useAuthStore.setState({ token: 'fake-token', user: { id: 1, username: 'tester', role: 'analyst' } as never });
   usePermissionStore.setState({ loaded: true, unrestricted: true, allowedMenus: null, perms: null });
   useGuideStore.setState({
@@ -106,7 +109,7 @@ describe('首次登录', () => {
 
   it('一次登录只骚扰一遍：关掉后不因状态回流再弹', async () => {
     backend([], {});
-    renderHost('/');
+    renderHost('/home');
     await screen.findByText('欢迎使用 AI-DataHub');
     act(() => { useGuideStore.getState().closeWelcome(); });
     await new Promise(r => setTimeout(r, 20));
@@ -146,7 +149,7 @@ describe('全局静音(guide:all)', () => {
 
   it('静音状态下点欢迎总览的手动入口仍然打开弹窗', async () => {
     backend([], { [GUIDE_ALL_KEY]: { status: 'skipped' } });
-    renderHost('/');
+    renderHost('/home');
     await read();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     act(() => { useGuideStore.getState().startGuide('welcome'); });

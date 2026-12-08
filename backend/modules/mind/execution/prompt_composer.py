@@ -519,8 +519,17 @@ def _select_skill_bodies(skills: list, capabilities: dict | None,
                                 reasons)
         loaded_ids = {id(s) for s in loaded}
         for s in capable:
-            if id(s) not in loaded_ids and _skill_key(s) not in reasons:
-                reasons[_skill_key(s)] = "本轮未指定且未命中该技能的触发词"
+            if id(s) in loaded_ids or _skill_key(s) in reasons:
+                continue
+            # 已点名却没展开的，必须说清是“名额不够”而不是“未命中触发词”：
+            # 旧文案对点名技能归因错误，排查时会去找触发词（问题在名额上），
+            # 固化任务下更严重 —— 它会让人以为这份口径本轮根本不会送达。
+            specified = any(str(s.get(k) or "") in matched for k in ("name", "display_name")) \
+                or _skill_key(s) in matched
+            reasons[_skill_key(s)] = (
+                f"已指定但超出本轮常驻名额（最多 {MAX_SKILL_BODIES} 份）；"
+                "正文将在首次用到该域工具时随结果附带"
+                if specified else "本轮未指定且未命中该技能的触发词")
         return loaded, reasons, missing
     if len(skills) == 1:
         return capable, reasons, missing          # 规则 2：单职责角色始终展开
@@ -1172,8 +1181,10 @@ def compose_system_prompt(
             单一数据源的链路不受影响）
         question: 本轮用户问题。多技能绑定时用于决定展开哪几个技能正文（见
             _select_skill_bodies）;空问题与未命中一样只保留清单行。单技能角色不看此参数。
-        force_all_skill_bodies: 无人值守链路（定时分析/评测）置 True：跳过触发词收窄，
-            展开全部能力可用的技能正文。交互聊天不得传 True。
+        force_all_skill_bodies: 展开全部能力可用的技能正文（跳过触发词收窄）。**交互聊天与
+            定时分析都不得传 True**：定时分析自 2026-12-07 起改走与 Chat 同一套渐进披露
+            （全量常驻实测 180,943 字节撞 argv 单参数上限，CLI 子进程起不来）；
+            定时任务的必达口径改由 `skill_tools.PINNED_KEY` 保证。仅评测等离线链路可用。
         pinned_skills: 用户在聊天输入框用 `/` 点名的技能名（仅交互链路）；
             命中已绑定且能力可用的技能时强制展开其正文，未绑定的不静默丢弃而是
             在提示词里显式标注（见 _select_skill_bodies 规则 4）。

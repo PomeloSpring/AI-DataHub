@@ -1196,8 +1196,35 @@ def _aka_text(entry: dict) -> str:
     return f"（又称: {'、'.join(names)}）" if names else ""
 
 
+def _cloud_action_semantics_md(a: dict, object_labels: dict = None,
+                               rule_statements: dict = None) -> list[str]:
+    """动作的业务过程语义（谁做 / 前置条件 / 涉及对象 / 受哪些规则约束）。
+
+    只出人话：对象反查 display_name、规则反查 statement——模型拿 key 对不上业务名，
+    拿不到语义就只剩一个动作名（这正是「无法理解数据变换过程」的根因）。
+    """
+    out: list[str] = []
+    actors = [str(x).strip() for x in (a.get("actors") or []) if str(x).strip()]
+    if actors:
+        out.append(f"  · 谁来做：{'、'.join(actors)}")
+    pre = [str(x).strip() for x in (a.get("preconditions") or []) if str(x).strip()]
+    if pre:
+        out.append("  · 前置条件：" + "；".join(pre))
+    rel = [str((object_labels or {}).get(str(x).strip()) or str(x).strip())
+           for x in (a.get("related_objects") or []) if str(x).strip()]
+    if rel:
+        out.append(f"  · 涉及对象：{'、'.join(rel)}")
+    rks = [str(x).strip() for x in (a.get("rules") or []) if str(x).strip()]
+    if rks:
+        stmts = [str((rule_statements or {}).get(k) or k).rstrip("。") for k in rks]
+        out.append("  · 受规则约束：" + "；".join(stmts))
+    return out
+
+
 def _cloud_object_md(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
-                     dict_dimensions: dict = None) -> str:
+                     dict_dimensions: dict = None,
+                     action_natures: dict = None, action_labels: dict = None,
+                     object_labels: dict = None, rule_statements: dict = None) -> str:
     """单个对象的对外 MD 段(白名单渲染, 不含物理标识)。"""
     lines = [f"## 业务对象: {obj.get('display_name', obj.get('key', ''))} ({obj.get('key', '')})"]
     aliases = obj.get("aliases") or []
@@ -1278,6 +1305,68 @@ def _cloud_object_md(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
         lines.append("### 属性(业务名)")
         lines.extend(rendered_props)
 
+    # ── 状态流转（objects[].state_machines[] / state_machine）：static 与 dynamic 的公共语义层 ──
+    # 只出业务标签与触发/条件人话；by_action 反查动作性质，区分「AI 可触发」与
+    # 「业务上由人或外部系统触发」——不区分，模型就会把做不到的说成做完了。
+    # 多维度（dimension）逐段渲染：同一对象常有相互独立的状态维度（如「可用状态」与
+    # 「资质认证状态」），挤成一段会让模型把两套值域混为一谈。
+    for sm in _iter_state_machines(obj):
+        if not isinstance(sm, dict):
+            continue
+        sm_props = _sm_props(sm)
+        sm_dim = str(sm.get("dimension") or "").strip()
+        sm_trans = [t for t in (sm.get("transitions") or []) if isinstance(t, dict)]
+        sm_states = [s for s in (sm.get("states") or []) if isinstance(s, dict)]
+        if not sm_props or not (sm_trans or sm_states):
+            continue
+        sm_prop = " + ".join(sm_props)
+        lines.append("")
+        head = f"### 状态流转（属性「{sm_prop}」）"
+        if sm_dim:
+            head = f"### 状态流转·{sm_dim}（属性「{sm_prop}」）"
+        if len(sm_props) > 1:
+            head += "（组合派生）"
+        lines.append(head)
+        deriv = _sm_derivation(sm)
+        if deriv:
+            lines.append(f"派生规则：{deriv}")
+        # 显式状态字典：初始态/终态可能没有任何迁移边，只看 transitions 会把它们整条丢掉
+        if sm_states:
+            lines.append("状态清单：")
+            for st in sm_states:
+                nm = str(st.get("name") or "").strip()
+                if not nm:
+                    continue
+                seg = f"- {nm}"
+                if st.get("is_initial") is True:
+                    seg += "（初始态）"
+                if st.get("meaning"):
+                    seg += f"：{st['meaning']}"
+                lines.append(seg)
+        for t in sm_trans:
+            frm = str(t.get("from") or "").strip()
+            to = str(t.get("to") or "").strip()
+            if not frm or not to:
+                continue
+            seg = f"- {frm} → {to}"
+            if t.get("reversible") is False:
+                seg += "（不可逆）"
+            sm_extras: list[str] = []
+            if t.get("trigger"):
+                sm_extras.append(f"触发：{t['trigger']}")
+            if t.get("condition"):
+                sm_extras.append(f"条件：{t['condition']}")
+            by = str(t.get("by_action") or "").strip()
+            if by:
+                by_label = str((action_labels or {}).get(by) or by)
+                if str((action_natures or {}).get(by) or "").strip().lower() == "dynamic":
+                    sm_extras.append(f"由动作「{by_label}」触发（AI 可执行）")
+                else:
+                    sm_extras.append(f"由业务动作「{by_label}」触发（AI 不可执行）")
+            if sm_extras:
+                seg += "（" + "；".join(sm_extras) + "）"
+            lines.append(seg)
+
     links = obj.get("links") or []
     if links:
         lines.append("")
@@ -1332,18 +1421,51 @@ def _cloud_object_md(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
                 seg += f"（{e['description']}）"
             lines.append(seg)
 
-    # ── 行为（M2）：只渲染 label/effect，params_schema 不上云（含参数细节）──
-    acts = obj.get("actions") or []
-    if acts:
+    # ── 行为（M2）：按 nature 分档渲染，static 绝不能看起来可执行 ──
+    # dynamic = 可执行动作（出执行通道与权限码，模型知道能不能自己做）；
+    # static  = 业务过程描述（AI 不可执行，只用于理解口径）——渲染成可执行就是空承诺。
+    # params_schema / input_schema 一律不上云（含参数细节）。
+    acts = [a for a in (obj.get("actions") or []) if isinstance(a, dict)]
+    dyn_acts = [a for a in acts if str(a.get("nature") or "").strip().lower() == "dynamic"]
+    sta_acts = [a for a in acts if str(a.get("nature") or "").strip().lower() != "dynamic"]
+    if dyn_acts:
         lines.append("")
-        lines.append("### 行为(可执行动作)")
-        for a in acts:
+        lines.append("### 可执行动作")
+        for a in dyn_acts:
             seg = f"- {a.get('label') or a.get('key', '')}"
             if a.get("effect"):
                 seg += f"：{a['effect']}"
+            act_tags: list[str] = []
+            channel = str(a.get("channel") or "")
+            if channel == "ai":
+                act_tags.append("AI 可直接执行")
+            elif channel == "human":
+                act_tags.append("需人工到界面完成")
+            if a.get("perm_code"):
+                act_tags.append(f"权限码 {a['perm_code']}")
             if a.get("read_only", False):
-                seg += "（只读）"
+                act_tags.append("只读")
+            if act_tags:
+                seg += "（" + "｜".join(act_tags) + "）"
             lines.append(seg)
+            lines.extend(_cloud_action_semantics_md(a, object_labels, rule_statements))
+    if sta_acts:
+        lines.append("")
+        lines.append("### 业务动作（业务过程，AI 不可执行，仅用于理解口径）")
+        for a in sta_acts:
+            seg = f"- {a.get('label') or a.get('key', '')}"
+            if a.get("effect"):
+                seg += f"：{a['effect']}"
+            act_extras: list[str] = []
+            if a.get("trigger"):
+                act_extras.append(f"何时发生：{a['trigger']}")
+            if a.get("affects"):
+                act_extras.append("影响属性："
+                                  + "、".join(str(x) for x in a["affects"] if str(x).strip()))
+            if act_extras:
+                seg += "（" + "；".join(act_extras) + "）"
+            lines.append(seg)
+            lines.extend(_cloud_action_semantics_md(a, object_labels, rule_statements))
 
     # ── 派生字段（对象级 metrics，非口径）────────────────────────
     derived = obj.get("metrics") or []
@@ -1384,6 +1506,38 @@ def _cloud_object_md(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
                 seg += f"：{d['description']}"
             lines.append(seg)
 
+    # ── 口径说明与长尾边界（对象级）────────────────────────────────
+    # 长尾边界回答「异常/罕见情况下业务怎么处理」——没有它，模型遇到例外只能自行推测处置口径。
+    notes = [str(x).strip() for x in (obj.get("notes") or []) if str(x).strip()]
+    if notes:
+        lines.append("")
+        lines.append("### 口径说明")
+        lines.extend(f"- {n}" for n in notes)
+    ecs = [e for e in (obj.get("edge_cases") or []) if isinstance(e, dict)]
+    if ecs:
+        lines.append("")
+        lines.append("### 长尾边界（异常与例外情况的业务处置）")
+        for ec in ecs:
+            nm = str(ec.get("name") or "").strip()
+            if not nm:
+                continue
+            seg = f"- {nm}"
+            if ec.get("situation"):
+                seg += f"：{ec['situation']}"
+            if ec.get("handling"):
+                seg += f" → 处理：{ec['handling']}"
+            ec_extras: list[str] = []
+            rs = [str(x).strip() for x in (ec.get("related_states") or []) if str(x).strip()]
+            if rs:
+                ec_extras.append(f"相关状态：{'、'.join(rs)}")
+            rr = [str(x).strip() for x in (ec.get("related_rules") or []) if str(x).strip()]
+            if rr:
+                stmts = [str((rule_statements or {}).get(k) or k).rstrip("。") for k in rr]
+                ec_extras.append("相关规则：" + "；".join(stmts))
+            if ec_extras:
+                seg += "（" + "；".join(ec_extras) + "）"
+            lines.append(seg)
+
     return "\n".join(lines)
 
 
@@ -1413,12 +1567,15 @@ def _cloud_path_md(path) -> str:
     return seg
 
 
-def _cloud_flow_md(flow, action_labels: dict, rule_statements: dict) -> list[str]:
+def _cloud_flow_md(flow, action_labels: dict, rule_statements: dict,
+                   action_natures: dict = None) -> list[str]:
     """任务流的上云投影（白名单）：只出业务名、步骤用途、执行通道与权限码。
 
     不上云的内容：params_schema、enforcement、物理列——与对象段同一白名单口径。
     channel 必须显式写明：AI 能直接做的步骤与必须人去界面做的步骤不区分，
     模型会把“做不了”说成“做完了”（no-silent-degradation）。
+    业务本体的步骤没有执行通道（static 动作不可执行），此时**必须**出「业务过程（AI 不可执行）」
+    而不是留空——标题写着「AI 与人工分工显式」却没有标签，模型会自行推测能不能做。
     """
     if not isinstance(flow, list) or not flow:
         return []
@@ -1443,6 +1600,10 @@ def _cloud_flow_md(flow, action_labels: dict, rule_statements: dict) -> list[str
             tags.append("AI 可直接执行")
         elif channel == "human":
             tags.append("需人工到界面完成")
+        elif str((action_natures or {}).get(action) or "").strip().lower() == "static":
+            tags.append("业务过程（AI 不可执行）")
+        else:
+            tags.append("执行通道未声明（不得声称该步骤可由 AI 完成）")
         if st.get("perm_code"):
             tags.append(f"权限码 {st['perm_code']}")
         if tags:
@@ -1504,8 +1665,30 @@ def to_cloud_md(doc: dict, dataset_vars_fn=None, dict_metrics: dict = None,
                 seg += f"：{t['description']}"
             parts.append(seg)
         parts.append("")
+    # 动作 key → 业务名 / 性质：对象段的状态机与场景段的任务流都要反查（不手写第二份清单）
+    action_labels = {
+        str(a.get("key") or ""): str(a.get("label") or "")
+        for o in (doc.get("objects") or []) for a in (o.get("actions") or [])
+        if isinstance(a, dict)
+    }
+    action_natures = {
+        str(a.get("key") or ""): str(a.get("nature") or "").strip().lower()
+        for o in (doc.get("objects") or []) for a in (o.get("actions") or [])
+        if isinstance(a, dict)
+    }
+    # 引用一律反查业务名/口径：模型看的是人话，key 只会在文档里变成噪声
+    object_labels = {
+        str(o.get("key") or ""): str(o.get("display_name") or o.get("key") or "")
+        for o in (doc.get("objects") or [])
+    }
+    rule_statements = {
+        str(r.get("key") or ""): str(r.get("statement") or "")
+        for r in (doc.get("rules") or [])
+    }
     for obj in doc.get("objects", []):
-        parts.append(_cloud_object_md(obj, dataset_vars_fn, dict_metrics, dict_dimensions))
+        parts.append(_cloud_object_md(obj, dataset_vars_fn, dict_metrics, dict_dimensions,
+                                      action_natures, action_labels,
+                                      object_labels, rule_statements))
         parts.append("")
     # ── M3 规则：只出 statement（人话），enforcement 不上云（可能含过滤表达式/物理列）──
     rules = doc.get("rules") or []
@@ -1516,21 +1699,29 @@ def to_cloud_md(doc: dict, dataset_vars_fn=None, dict_metrics: dict = None,
             if r.get("source"):
                 seg += f"（依据: {r['source']}）"
             parts.append(seg)
+            # 规则管哪片业务（状态/动作/对象）：模型问「这个状态受什么约束」时靠它定位
+            r_extras: list[str] = []
+            if str(r.get("category") or "").strip():
+                r_extras.append(f"分类: {str(r['category']).strip()}")
+            gs = [str(x).strip() for x in (r.get("governs_states") or []) if str(x).strip()]
+            if gs:
+                r_extras.append(f"约束状态: {'、'.join(gs)}")
+            ga = [str(action_labels.get(str(x).strip()) or str(x).strip())
+                  for x in (r.get("governs_actions") or []) if str(x).strip()]
+            if ga:
+                r_extras.append(f"约束动作: {'、'.join(ga)}")
+            ro = [str(object_labels.get(str(x).strip()) or str(x).strip())
+                  for x in (r.get("related_objects") or []) if str(x).strip()]
+            if ro:
+                r_extras.append(f"涉及对象: {'、'.join(ro)}")
+            if r_extras:
+                parts.append("  · " + "；".join(r_extras))
         parts.append("")
     # ── M4 场景：只出 title/goal + 引用名，eval_seed 等内部建模信息不上云；
     # 路由场景额外渲染数据源清单与跨源关联说明（name 级，join_hint 是人话不含物理 JOIN）──
     scenarios = doc.get("scenarios") or []
     if scenarios:
         parts.append("### 典型使用场景")
-        # 任务流需要把 action key 反查到业务名，规则门反查到业务人话（不上 enforcement）
-        action_labels = {
-            str(a.get("key") or ""): str(a.get("label") or "")
-            for o in (doc.get("objects") or []) for a in (o.get("actions") or [])
-        }
-        rule_statements = {
-            str(r.get("key") or ""): str(r.get("statement") or "")
-            for r in (doc.get("rules") or [])
-        }
         for s in scenarios:
             seg = f"- {s.get('title') or s.get('key', '')}"
             # 业务别名必须上云：模型是拿口语名（如「看板发布」）问的，不知道别名就找不到场景
@@ -1540,12 +1731,20 @@ def to_cloud_md(doc: dict, dataset_vars_fn=None, dict_metrics: dict = None,
             if s.get("goal"):
                 seg += f"：{s['goal']}"
             parts.append(seg)
+            s_actors = [str(x).strip() for x in (s.get("actors") or []) if str(x).strip()]
+            if s_actors:
+                parts.append(f"  · 参与方：{'、'.join(s_actors)}")
+            if str(s.get("trigger") or "").strip():
+                parts.append(f"  · 何时发生：{str(s['trigger']).strip()}")
+            if str(s.get("result") or "").strip():
+                parts.append(f"  · 最终结果：{str(s['result']).strip()}")
             # 行为路径：只渲染业务名步骤序列（dataset_ref/谓词/物理列一律不上云）
             seg = _cloud_path_md(s.get("path"))
             if seg:
                 parts.append(seg)
             # 任务流：场景→有序步骤→（动作/权限码/规则门）；channel 显式区分 AI 可执行与需人工
-            parts.extend(_cloud_flow_md(s.get("flow"), action_labels, rule_statements))
+            parts.extend(_cloud_flow_md(s.get("flow"), action_labels, rule_statements,
+                                        action_natures))
             sroute = s.get("route") or {}
             for e in (sroute.get("sources") or []):
                 e = e or {}
@@ -3600,7 +3799,8 @@ def save_draft(model_id: int, json_content: str, name: str = None,
             warnings += [f"字典行绑定到不存在的对象, 激活前需修正: {o}" for o in orphans]
     try:
         # M2/M3/M4 建模位：引用悬空/结构非法 → 草案告警、激活硬阻断（§4 同口径）
-        for it in find_m234_issues(doc):
+        # kind 必须随传：动作 nature 的允许范围按 kind 分（系统本体全 dynamic，其余禁 dynamic）
+        for it in find_m234_issues(doc, model.get("kind")):
             if it["severity"] == "error":
                 warnings.append(f"[{it['category']}] {it['message']}")
     except Exception as e:  # noqa: BLE001 — 校验不影响保存主链路
@@ -3668,6 +3868,15 @@ def save_draft(model_id: int, json_content: str, name: str = None,
             "可手动触发 POST /api/graph/sync 重建，或调 GRAPH_BUILD_DEADLINE_S / "
             "GRAPH_WRITE_CHUNK 后重试")
 
+    if graph_rebuild is not None:
+        # 重建结果随返回值出去（只带成功标记与计数，不带原始异常文本，避免内部细节进接口响应）；
+        # 失败原因仍走上面的 validation_warnings。发布报告曾固定打印「图谱重建=未返回」——
+        # 本函数从不返回那个键，读起来像失败，实则成功也这样显示（误导性报告）。
+        updated["graph_rebuild"] = {
+            "success": bool(graph_rebuild.get("success")),
+            "tables": int(graph_rebuild.get("tables") or 0),
+            "relations": int(graph_rebuild.get("relations") or 0),
+        }
     if warnings:
         updated["validation_warnings"] = warnings
     if assets:
@@ -4182,9 +4391,24 @@ RULE_TYPES = {"permission", "metric_constraint", "business_constraint", "quality
 PERMISSION_LEVELS = {"allow", "require_approval", "deny"}
 ACTION_RISKS = {"low", "medium", "high"}
 
+#: 动作性质（用户 2026-12-07 拍板）：分域只落在**动作级** nature 上，不按模型 kind 分——
+#: 同一个业务本体里可以既有静态过程描述、又有未来经 MCP 接进来的可执行动作。
+#:   static  = 静态描述：说明对象属性 / 业务过程，不对应任何可执行能力，AI 不可执行；
+#:   dynamic = 动态描述：对应真实可执行能力（平台工具 / 未来 MCP 业务系统），AI 或人可执行。
+#: 性质必填，缺省即 error：不声明就无从判断这个动作能不能被执行（渲染与裁决都会靠猜）。
+ACTION_NATURES = {"static", "dynamic"}
+
+#: 执行契约字段：只允许出现在 dynamic 动作上。static 动作带这些字段 = 「看起来可执行」的假动作，
+#: 上云后模型会声称能做/已做（空承诺），保存与激活一律拒。
+_EXEC_CONTRACT_FIELDS = (
+    "perm_code", "required_perm_codes", "channel", "executor_ref", "qualified_name",
+    "tool_name", "input_schema", "output_schema", "params_schema", "idempotency",
+    "timeout_ms", "auto_executable", "human_entry_ref", "error_codes", "contract_digest",
+)
+
 
 def _m234_action_keys(doc: dict) -> set:
-    """doc 内全部对象级 action key（供规则/场景引用校验）。"""
+    """doc 内全部对象级 action key（供规则/场景/状态机引用校验）。"""
     return {
         str(a.get("key") or "").strip()
         for o in (doc.get("objects") or [])
@@ -4193,13 +4417,186 @@ def _m234_action_keys(doc: dict) -> set:
     }
 
 
-def validate_actions(doc: dict) -> list:
-    """M2 行为建模校验。返回 issues [{category, severity, message}]。"""
+def _m234_rule_keys(doc: dict) -> set:
+    """doc 内全部规则 key（供动作/长尾边界引用校验）。"""
+    return {
+        str(r.get("key") or "").strip()
+        for r in (doc.get("rules") or [])
+        if str(r.get("key") or "").strip()
+    }
+
+
+def _m234_object_keys(doc: dict) -> set:
+    """doc 内全部对象 key（供动作/规则引用校验）。"""
+    return {
+        str(o.get("key") or "").strip()
+        for o in (doc.get("objects") or [])
+        if str(o.get("key") or "").strip()
+    }
+
+
+def _check_str_list(value, field: str, owner: str, issues: list, category: str) -> None:
+    """人话字符串数组校验（actors / preconditions / notes 等）：要么不写，要么给非空业务名。"""
+    if value is None:
+        return
+    if not isinstance(value, list):
+        issues.append({"category": category, "severity": "error", "object": owner,
+                       "message": f"{owner} 的 {field} 必须是字符串数组"})
+        return
+    if any(not str(v or "").strip() for v in value):
+        issues.append({"category": category, "severity": "error", "object": owner,
+                       "message": f"{owner} 的 {field} 含空项（要么给业务名，要么不写）"})
+
+
+def _check_refs(value, field: str, owner: str, valid: set, label: str,
+                issues: list, category: str, lower: bool = False) -> None:
+    """引用一致性校验（§4 宁阻断勿悬空）。lower=True 时与既有 uses_* 一样大小写不敏感。"""
+    pool = {str(x).lower() for x in valid} if lower else valid
+    for ref in (value or []):
+        rk = str(ref or "").strip()
+        if not rk:
+            continue
+        if (rk.lower() if lower else rk) not in pool:
+            issues.append({"category": category, "severity": "error", "object": owner,
+                           "message": f"{owner} 的 {field} 引用了不存在的{label} {rk!r}（悬空引用）"})
+
+
+def _iter_state_machines(obj: dict) -> list:
+    """归一对象级状态机声明。
+
+    `state_machines[]` 是规范形态（同一对象可有多个相互独立的状态维度，用 dimension 区分）；
+    `state_machine`（单维度简写）继续被接受，视为 dimension 为空的那一项。
+    """
+    out: list = []
+    sms = obj.get("state_machines")
+    if isinstance(sms, list):
+        out.extend([s for s in sms if isinstance(s, dict)])
+    sm = obj.get("state_machine")
+    if isinstance(sm, dict):
+        out.append(sm)
+    return out
+
+
+def _sm_props(sm: dict) -> list:
+    """状态机流转的属性业务名清单（归一 `property` / `properties`）。
+
+    `property` 是单属性形态；`properties[]` 是**组合派生**形态——状态由多个属性共同决定
+    （如「是否已发布」×「状态」→ 待发布/已发布/已停用），这类状态不是任何单个属性的枚举值，
+    所以不能用单属性 enum 值域校验，必须另带 `derivation` 说明组合规则。
+    二者同时存在由 validate_state_machines 判 error（两份口径）；此处只做归一，
+    供校验 / 上云渲染 / 检索 / 图谱投影共用同一份属性清单，避免各处各读一套。
+    """
+    out: list = []
+    props = sm.get("properties")
+    if isinstance(props, list):
+        for p in props:
+            n = str(p or "").strip()
+            if n and n not in out:
+                out.append(n)
+    single = str(sm.get("property") or "").strip()
+    if single and single not in out:
+        out.append(single)
+    return out
+
+
+def _sm_is_composite(sm: dict) -> bool:
+    """组合派生态：流转状态由多个属性共同决定（不是任何单属性的枚举值）。"""
+    return len(_sm_props(sm)) > 1
+
+
+def _sm_derivation(sm: dict) -> str:
+    """组合派生规则（人话，业务名；组合态必填，缺了模型无法把状态名对应到实际数据）。"""
+    return str(sm.get("derivation") or "").strip()
+
+
+def _sm_state_names(sm: dict) -> set:
+    """该状态机声明的全部状态业务名：显式 states[].name ∪ transitions 的 from/to。
+
+    显式 states 是必要的：初始态可能没有入边、终态可能没有出边（例如设备「已注销」），
+    只看 transitions 会把它们整条丢掉，模型就不知道这个状态存在、也不知道它的含义。
+    """
+    names: set = set()
+    for st in (sm.get("states") or []):
+        if isinstance(st, dict):
+            n = str(st.get("name") or "").strip()
+            if n:
+                names.add(n)
+    for t in (sm.get("transitions") or []):
+        if isinstance(t, dict):
+            for f in ("from", "to"):
+                v = str(t.get(f) or "").strip()
+                if v:
+                    names.add(v)
+    return names
+
+
+def _doc_state_names(doc: dict) -> set:
+    """doc 内全部对象声明的状态业务名（供规则 governs_states / 长尾边界引用校验）。"""
+    out: set = set()
+    for o in (doc.get("objects") or []):
+        for sm in _iter_state_machines(o):
+            out |= _sm_state_names(sm)
+    return out
+
+
+def _renderable_prop_names(obj: dict) -> set:
+    """会上云渲染的属性业务名集合（与 `_cloud_object_md` 同口径）。
+
+    无业务名、或业务名照搬物理列名的属性不渲染（护栏 §7：渲染出去就是物理列名泄露），
+    所以状态机与 affects 只能引用**会被渲染**的属性，否则上云后引用悬空。
+    """
+    out: set = set()
+    for p in (obj.get("properties") or []):
+        if not isinstance(p, dict):
+            continue
+        biz = str(p.get("name") or "").strip()
+        col = str(p.get("column") or "").strip().rsplit(".", 1)[-1]
+        if not biz or biz == col:
+            continue
+        out.add(biz)
+    return out
+
+
+def _prop_enum_labels(obj: dict, prop_name: str) -> set:
+    """该属性枚举的**业务标签**集合（`{code: label}` 取 value，list 取元素）。
+
+    状态机的 from/to 一律用业务标签：上云文档只能出人话（护栏 §7），码值不是业务名。
+    """
+    for p in (obj.get("properties") or []):
+        if not isinstance(p, dict) or str(p.get("name") or "").strip() != prop_name:
+            continue
+        enum = p.get("enum")
+        if isinstance(enum, dict):
+            return {str(v).strip() for v in enum.values() if str(v).strip()}
+        if isinstance(enum, list):
+            return {str(v).strip() for v in enum if str(v).strip()}
+        return set()
+    return set()
+
+
+def validate_actions(doc: dict, kind: str = "") -> list:
+    """M2 行为建模校验，按 nature 分档。返回 issues [{category, severity, message}]。
+
+    - `static`（静态描述）：不要求 risk / requires_approval（那是平台审批语义，业务动作套上去
+      是语义污染），且**禁止**携带任何执行契约字段。
+    - `dynamic`（动态描述）：保留 risk / requires_approval 口径。
+    - kind 交叉约束：系统本体的动作必须全是 dynamic（`capability_runtime` 只消费系统本体契约，
+      标 static 等于把能力从契约里摘掉）；其它 kind 当前**禁止** dynamic——业务执行通道尚未接入，
+      写 dynamic 就是空承诺（未来经 MCP 对接业务系统时同批放开，并补执行通道与权限码）。
+    """
     issues: list = []
     seen: dict = {}          # action_key -> 首次出现的对象（doc 级唯一）
+    is_system = str(kind or "").strip().lower() == "system"
+    object_keys = _m234_object_keys(doc)
+    rule_keys = _m234_rule_keys(doc)
     for o in (doc.get("objects") or []):
         okey = str(o.get("key") or "")
+        prop_names = _renderable_prop_names(o)
         for a in (o.get("actions") or []):
+            if not isinstance(a, dict):
+                issues.append({"category": "action", "severity": "error", "object": okey,
+                               "message": f"对象 {okey} 存在非对象结构的行为声明"})
+                continue
             akey = str(a.get("key") or "").strip()
             if not akey:
                 issues.append({"category": "action", "severity": "error", "object": okey,
@@ -4208,30 +4605,78 @@ def validate_actions(doc: dict) -> list:
             if akey in seen:
                 issues.append({"category": "action", "severity": "error", "object": okey,
                                "message": f"行为 key 重复: {akey!r}（{seen[akey]} 与 {okey}）；"
-                                          f"action_key 是审批通道注册键，必须全局唯一"})
+                                          f"动作 key 在本体内必须全局唯一（规则/场景/状态机按它引用）"})
             else:
                 seen[akey] = okey
             if not str(a.get("label") or "").strip():
                 issues.append({"category": "action", "severity": "warn", "object": okey,
                                "message": f"行为 {akey!r} 缺 label（对外展示名）"})
-            ps = a.get("params_schema")
-            if ps is not None and not isinstance(ps, dict):
+            nature = str(a.get("nature") or "").strip().lower()
+            if nature not in ACTION_NATURES:
                 issues.append({"category": "action", "severity": "error", "object": okey,
-                               "message": f"行为 {akey!r} 的 params_schema 必须是对象结构"})
+                               "message": f"行为 {akey!r} 未声明 nature"
+                                          f"（{'/'.join(sorted(ACTION_NATURES))}）；"
+                                          "不声明性质就无从判断它是否可执行"})
+                continue   # 性质不明时不再往下判，避免连带误报
+            if is_system and nature != "dynamic":
+                issues.append({"category": "action", "severity": "error", "object": okey,
+                               "message": f"系统本体的行为 {akey!r} 必须 nature=dynamic"
+                                          "（capability_runtime 只消费系统本体契约）"})
+            if not is_system and nature == "dynamic":
+                issues.append({"category": "action", "severity": "error", "object": okey,
+                               "message": f"行为 {akey!r} 声明 nature=dynamic，但当前模型"
+                                          f"（kind={kind or '未声明'}）没有业务执行通道；"
+                                          "业务可执行动作需经 MCP 对接后同批放开，"
+                                          "现在写 dynamic 只会让模型声称能做、实际做不了"})
+            if not str(a.get("effect") or "").strip():
+                issues.append({"category": "action", "severity": "error", "object": okey,
+                               "message": f"行为 {akey!r} 缺 effect（业务后果的人话说明）；"
+                                          "模型靠它理解这个动作在业务上意味着什么"})
             risk = str(a.get("risk") or "")
             if risk and risk not in ACTION_RISKS:
                 issues.append({"category": "action", "severity": "error", "object": okey,
                                "message": f"行为 {akey!r} 的 risk={risk!r} 不合法"
                                           f"（允许: {'/'.join(sorted(ACTION_RISKS))}）"})
-            if not a.get("read_only", False):
-                # 写动作必须声明风险级与审批要求——没风险声明的动作无法决定要不要人确认
-                if not risk:
-                    issues.append({"category": "action", "severity": "warn", "object": okey,
-                                   "message": f"写行为 {akey!r} 未声明 risk，无法确定审批要求"
-                                              f"（高危写动作应 requires_approval=true）"})
-                if not isinstance(a.get("requires_approval"), bool):
-                    issues.append({"category": "action", "severity": "warn", "object": okey,
-                                   "message": f"写行为 {akey!r} 未声明 requires_approval（true/false）"})
+            if nature == "static":
+                leaked = [f for f in _EXEC_CONTRACT_FIELDS
+                          if a.get(f) not in (None, "", {}, [], 0, False)]
+                if leaked:
+                    issues.append({"category": "action", "severity": "error", "object": okey,
+                                   "message": f"静态行为 {akey!r} 携带执行契约字段 {leaked}；"
+                                              "static 不可执行，带这些字段会被当成可执行动作（空承诺）"})
+            else:
+                ps = a.get("params_schema")
+                if ps is not None and not isinstance(ps, dict):
+                    issues.append({"category": "action", "severity": "error", "object": okey,
+                                   "message": f"行为 {akey!r} 的 params_schema 必须是对象结构"})
+                if not a.get("read_only", False):
+                    # 写动作必须声明风险级与审批要求——没风险声明的动作无法决定要不要人确认
+                    if not risk:
+                        issues.append({"category": "action", "severity": "warn", "object": okey,
+                                       "message": f"写行为 {akey!r} 未声明 risk，无法确定审批要求"
+                                                  f"（高危写动作应 requires_approval=true）"})
+                    if not isinstance(a.get("requires_approval"), bool):
+                        issues.append({"category": "action", "severity": "warn", "object": okey,
+                                       "message": f"写行为 {akey!r} 未声明 requires_approval（true/false）"})
+            for ref in (a.get("affects") or []):
+                rk = str(ref or "").strip()
+                if rk and rk not in prop_names:
+                    issues.append({"category": "action", "severity": "error", "object": okey,
+                                   "message": f"行为 {akey!r} 的 affects 引用了本对象不存在"
+                                              f"（或不会上云）的属性业务名 {rk!r}（悬空引用）"})
+            # ── 业务过程语义（static/dynamic 通用）：谁做、前置条件、涉及对象、受哪些规则约束 ──
+            # 这些字段回答「这个动作在业务上是怎么发生的」，是模型理解数据变换过程的关键；
+            # 缺了它们，模型只能从 effect 一句话推测谁在什么条件下做、会被哪些规则拦住。
+            _check_str_list(a.get("actors"), "actors", f"行为 {akey!r}", issues, "action")
+            _check_str_list(a.get("preconditions"), "preconditions", f"行为 {akey!r}", issues, "action")
+            _check_refs(a.get("related_objects"), "related_objects", f"行为 {akey!r}",
+                        object_keys, "对象", issues, "action")
+            _check_refs(a.get("rules"), "rules", f"行为 {akey!r}",
+                        rule_keys, "规则", issues, "action")
+            if nature == "static" and not str(a.get("trigger") or "").strip():
+                issues.append({"category": "action", "severity": "warn", "object": okey,
+                               "message": f"静态行为 {akey!r} 缺 trigger（业务上何时发生）；"
+                                          "static 不可执行，模型只能靠它判断这个业务过程何时出现"})
     return issues
 
 
@@ -4247,6 +4692,7 @@ def validate_rules(doc: dict) -> list:
     action_keys = _m234_action_keys(doc)
     object_keys = {str(o.get("key") or "") for o in (doc.get("objects") or [])}
     scenario_keys = {str(s.get("key") or "") for s in (doc.get("scenarios") or [])}
+    state_names = _doc_state_names(doc)
     seen: set = set()
     for r in (doc.get("rules") or []):
         rkey = str(r.get("key") or "").strip()
@@ -4267,6 +4713,19 @@ def validate_rules(doc: dict) -> list:
         if not str(r.get("statement") or "").strip():
             issues.append({"category": "rule", "severity": "warn", "object": rkey,
                            "message": f"规则 {rkey!r} 缺 statement（可解释给用户的人话）"})
+        # ── 规则的业务语义落点（两种形态通用）：管哪些状态、管哪些动作、涉及哪些对象 ──
+        # governs_* 是「规则 → 状态/动作」的反向索引：模型问「这个状态受什么约束」时，
+        # 只有 trigger.on 是不够的（那是「规则什么时候触发」，不是「规则管哪片业务」）。
+        cat = r.get("category")
+        if cat is not None and not str(cat).strip():
+            issues.append({"category": "rule", "severity": "error", "object": rkey,
+                           "message": f"规则 {rkey!r} 的 category 为空（要么给业务分类，要么不写）"})
+        _check_refs(r.get("governs_states"), "governs_states", f"规则 {rkey!r}",
+                    state_names, "状态", issues, "rule")
+        _check_refs(r.get("governs_actions"), "governs_actions", f"规则 {rkey!r}",
+                    action_keys, "行为", issues, "rule")
+        _check_refs(r.get("related_objects"), "related_objects", f"规则 {rkey!r}",
+                    object_keys, "对象", issues, "rule")
         trig = r.get("trigger")
         if isinstance(trig, dict):
             # 新语义：规则 = 触发条件，必须精确绑到存在的动作/对象/场景
@@ -4317,12 +4776,94 @@ def validate_rules(doc: dict) -> list:
     return issues
 
 
+def _flow_issues(s: dict, skey: str, action_keys: set, rule_keys: set,
+                  principle_keys: set) -> list:
+    """场景任务流（`scenarios[].flow`）通用校验，与系统本体 `_flow_errors` 同口径（§10.3）。
+
+    flow 是「串联」层而非平铺清单：步序必须连续、动作/规则门必须可解析且已列入 uses_*
+    （两套清单必然漂移）、consumes 必须由更早步骤的 produces 提供（断了就不是串联）。
+    业务本体同样适用——flow 会上云渲染，未校验的 flow 等于把悬空引用写进知识库。
+    步骤不校验 perm_code/channel：二者由系统本体 `_attach_flow_bindings` 从
+    `ACTION_PERM_CODES` 派生，业务本体的 static 动作没有执行契约，本就不该有。
+    """
+    issues: list = []
+    flow = s.get("flow")
+    if flow is None:
+        return issues
+    if not isinstance(flow, list) or not flow:
+        issues.append({"category": "flow", "severity": "error", "object": skey,
+                       "message": f"场景 {skey!r} 的 flow 必须是非空数组（无步骤请直接不写 flow）"})
+        return issues
+    uses_actions = {str(x).strip().lower() for x in (s.get("uses_actions") or [])}
+    uses_rules = {str(x).strip().lower() for x in (s.get("uses_rules") or [])}
+    uses_principles = {str(x).strip().lower() for x in (s.get("uses_principles") or [])}
+    orders: list = []
+    produced: set = set()
+    for i, st in enumerate(flow, start=1):
+        if not isinstance(st, dict):
+            issues.append({"category": "flow", "severity": "error", "object": skey,
+                           "message": f"场景 {skey!r} 的 flow 第 {i} 步不是对象结构"})
+            continue
+        action = str(st.get("action") or "").strip()
+        if not action:
+            issues.append({"category": "flow", "severity": "error", "object": skey,
+                           "message": f"场景 {skey!r} 的 flow 第 {i} 步缺 action"})
+        elif action.lower() not in action_keys:
+            issues.append({"category": "flow", "severity": "error", "object": skey,
+                           "message": f"场景 {skey!r} 的 flow 第 {i} 步引用了不存在的行为 {action!r}（悬空引用）"})
+        elif action.lower() not in uses_actions:
+            issues.append({"category": "flow", "severity": "error", "object": skey,
+                           "message": f"场景 {skey!r} 的 flow 第 {i} 步动作 {action!r} 未列在 uses_actions"
+                                      "（两套清单会漂移，图谱/检索按 uses_actions 走）"})
+        if not str(st.get("purpose") or "").strip():
+            issues.append({"category": "flow", "severity": "error", "object": skey,
+                           "message": f"场景 {skey!r} 的 flow 第 {i} 步缺 purpose（用户要看到的这步在做什么）"})
+        raw = st.get("order")
+        try:
+            orders.append(int(raw if raw is not None else i))
+        except (TypeError, ValueError):
+            issues.append({"category": "flow", "severity": "error", "object": skey,
+                           "message": f"场景 {skey!r} 的 flow 第 {i} 步 order={raw!r} 非整数"})
+        for pk in (st.get("gated_by_principles") or []):
+            pkk = str(pk or "").strip().lower()
+            if pkk and pkk not in principle_keys:
+                issues.append({"category": "flow", "severity": "error", "object": skey,
+                               "message": f"场景 {skey!r} 的 flow 第 {i} 步 gated_by_principles "
+                                          f"引用了不存在的权限原则 {pk!r}（悬空引用）"})
+            elif pkk and pkk not in uses_principles:
+                issues.append({"category": "flow", "severity": "error", "object": skey,
+                               "message": f"场景 {skey!r} 的 flow 第 {i} 步的原则门 {pk!r} 未列在 uses_principles"})
+        for rk in (st.get("gated_by") or []):
+            rkk = str(rk or "").strip().lower()
+            if rkk and rkk not in rule_keys:
+                issues.append({"category": "flow", "severity": "error", "object": skey,
+                               "message": f"场景 {skey!r} 的 flow 第 {i} 步 gated_by "
+                                          f"引用了不存在的规则 {rk!r}（悬空引用）"})
+            elif rkk and rkk not in uses_rules:
+                issues.append({"category": "flow", "severity": "error", "object": skey,
+                               "message": f"场景 {skey!r} 的 flow 第 {i} 步的规则门 {rk!r} 未列在 uses_rules"})
+        need = str(st.get("consumes") or "").strip()
+        if need and need not in produced:
+            issues.append({"category": "flow", "severity": "error", "object": skey,
+                           "message": f"场景 {skey!r} 的 flow 第 {i} 步要消费「{need}」，"
+                                      "但更早步骤没有 produces 它（串联断了：下一步拿不到上一步的产出）"})
+        got = str(st.get("produces") or "").strip()
+        if got:
+            produced.add(got)
+    if orders and orders != list(range(1, len(orders) + 1)):
+        issues.append({"category": "flow", "severity": "error", "object": skey,
+                       "message": f"场景 {skey!r} 的 flow 步序必须从 1 连续不重复（实得 {orders}）"})
+    return issues
+
+
 def validate_scenarios(doc: dict) -> list:
     """M4 场景建模校验：场景是引用（对象/行为/规则 key），引用悬空即 error。"""
     issues: list = []
     obj_keys = {str(o.get("key") or "").strip().lower() for o in (doc.get("objects") or [])}
     action_keys = {k.lower() for k in _m234_action_keys(doc)}
     rule_keys = {str(r.get("key") or "").strip().lower() for r in (doc.get("rules") or [])}
+    principle_keys = {str(p.get("key") or "").strip().lower()
+                      for p in (doc.get("permission_principles") or []) if isinstance(p, dict)}
     seen: set = set()
     for s in (doc.get("scenarios") or []):
         skey = str(s.get("key") or "").strip()
@@ -4346,6 +4887,17 @@ def validate_scenarios(doc: dict) -> list:
                 if rk and rk not in valid:
                     issues.append({"category": "scenario", "severity": "error", "object": skey,
                                    "message": f"场景 {skey!r} 的 {field} 引用了不存在的{label} {ref!r}"})
+        # 场景的业务语义：谁参与、什么情况下发生（模型靠它们判断这个场景适用不适用）
+        _check_str_list(s.get("actors"), "actors", f"场景 {skey!r}", issues, "scenario")
+        if s.get("trigger") is not None and not str(s.get("trigger") or "").strip():
+            issues.append({"category": "scenario", "severity": "error", "object": skey,
+                           "message": f"场景 {skey!r} 的 trigger 为空（要么给人话触发条件，要么不写）"})
+        # 最终结果：这条业务链路走完得到什么。缺了它，模型只能从步骤自己推结果，
+        # 而“推出来的结果”与已登记的业务结论不一致时，错的是模型（宁缺勿错）。
+        if s.get("result") is not None and not str(s.get("result") or "").strip():
+            issues.append({"category": "scenario", "severity": "error", "object": skey,
+                           "message": f"场景 {skey!r} 的 result 为空（要么给人话最终结果，要么不写）"})
+        issues.extend(_flow_issues(s, skey, action_keys, rule_keys, principle_keys))
     return issues
 
 
@@ -4420,11 +4972,229 @@ def validate_paths(doc: dict) -> list:
     return issues
 
 
-def find_m234_issues(doc: dict) -> list:
-    """M2/M3/M4 建模位全部校验（行为/规则/场景/路径），供 quality/save_draft/activate 共用。
+def validate_state_machines(doc: dict) -> list:
+    """对象级状态流转校验（规范形态 `objects[].state_machines[]`，单维度简写 `state_machine`）。
 
-    旧模型无这三层字段时返回空——存量零影响。"""
-    return validate_actions(doc) + validate_rules(doc) + validate_scenarios(doc) + validate_paths(doc)
+    状态机是 static 与 dynamic 的**公共语义层**：static 时解释「业务上状态怎么变」（AI 只读，
+    用来分析流转与卡点）；dynamic 时告诉模型「调这个动作会让状态从 A 变到 B」（AI 可做但知道后果）。
+    引用一致性按 §4 宁阻断勿悬空：`property` 必须是本对象会上云渲染的属性业务名；
+    `from`/`to` 必须落在该属性的枚举**业务标签**内（声明了 `states[]` 时还必须在状态名单内）；
+    `by_action` 必须指向本 doc 已声明的动作。
+    """
+    issues: list = []
+    action_keys = _m234_action_keys(doc)
+    for o in (doc.get("objects") or []):
+        okey = str(o.get("key") or "")
+        has_list = isinstance(o.get("state_machines"), list) and bool(o.get("state_machines"))
+        if has_list and isinstance(o.get("state_machine"), dict):
+            issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                           "message": f"对象 {okey} 同时声明了 state_machine 与 state_machines，"
+                                      "会形成两份口径；请只保留 state_machines（多维度）"})
+        # 结构非法必须报错而不是静默丢弃：归一函数只收 dict，
+        # 若不拦，写错形状的状态机会被当成“本对象没建状态机”而上云漏掉（no-silent-degradation）
+        raw_list = o.get("state_machines")
+        if raw_list is not None and not isinstance(raw_list, list):
+            issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                           "message": f"对象 {okey} 的 state_machines 必须是数组"})
+        elif isinstance(raw_list, list):
+            for i, item in enumerate(raw_list, start=1):
+                if not isinstance(item, dict):
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的 state_machines 第 {i} 项不是对象结构"})
+        raw_single = o.get("state_machine")
+        if raw_single is not None and not isinstance(raw_single, dict):
+            issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                           "message": f"对象 {okey} 的 state_machine 不是对象结构"
+                                      "（应为 {property, transitions[]}；多维度请用 state_machines[]）"})
+        sms = _iter_state_machines(o)
+        if not sms:
+            continue
+        prop_names = _renderable_prop_names(o)
+        dims: set = set()
+        props: set = set()
+        seen_keys: set = set()
+        for si, sm in enumerate(sms, start=1):
+            dim = str(sm.get("dimension") or "").strip()
+            tag = f"状态机「{dim}」" if dim else f"状态机#{si}"
+            if dim:
+                if dim in dims:
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的状态维度 {dim!r} 重复声明"
+                                              "（同一维度只能有一个状态机，否则模型无法判断看哪个）"})
+                dims.add(dim)
+            raw_props = sm.get("properties")
+            sm_props = _sm_props(sm)
+            if str(sm.get("property") or "").strip() and isinstance(raw_props, list) and raw_props:
+                issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                               "message": f"对象 {okey} 的 {tag} 同时声明了 property 与 properties，"
+                                          "会形成两份口径；组合派生请只保留 properties"})
+            if not sm_props:
+                issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                               "message": f"对象 {okey} 的 {tag} 缺 property（流转的是哪个属性）；"
+                                          "组合派生用 properties[]"})
+                continue
+            dangling = [p for p in sm_props if p not in prop_names]
+            if dangling:
+                issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                               "message": f"对象 {okey} 的 {tag} 属性 {dangling!r} 不是本对象"
+                                          f"会上云渲染的属性业务名（悬空引用；可选: "
+                                          f"{'、'.join(sorted(prop_names)) or ' 无'}）"})
+                continue   # 属性对不上，后面的枚举值域校验无意义
+            for p in sm_props:
+                if p in props:
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的属性「{p}」被两个状态维度共用；"
+                                              "同一属性的值域不能同时被两套状态机解释"})
+                props.add(p)
+            # 展示名：单属性=属性名；组合派生=「A」+「B」（后续文案与迁移 key 复用）
+            prop = " + ".join(sm_props)
+            composite = len(sm_props) > 1
+            # 组合派生态不是任何单属性的枚举值 → 不做单属性 enum 值域校验，改为强制要求
+            # derivation（缺了模型无法把状态名对应到实际数据，属宁阻断勿悬空）。
+            labels = set() if composite else _prop_enum_labels(o, sm_props[0])
+            if composite:
+                if not _sm_derivation(sm):
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag} 是组合派生（properties="
+                                              f"{sm_props!r}）但缺 derivation——这些状态由多个属性"
+                                              "怎么组合出来的？缺了模型无法把状态名对应到实际数据"})
+            elif not labels:
+                issues.append({"category": "state_machine", "severity": "warn", "object": okey,
+                               "message": f"属性「{prop}」没有声明 enum，状态名无法校验值域，"
+                                          "模型可能猜错状态名"})
+            # 显式状态字典：名称必须在值域内，重复即 error
+            declared: set = set()
+            for st in (sm.get("states") or []):
+                if not isinstance(st, dict):
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag}.states 含非对象结构项"})
+                    continue
+                n = str(st.get("name") or "").strip()
+                if not n:
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag}.states 含无 name 的状态"})
+                    continue
+                if n in declared:
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag} 状态名重复: {n!r}"})
+                declared.add(n)
+                if not str(st.get("meaning") or "").strip():
+                    issues.append({"category": "state_machine", "severity": "warn", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag} 状态 {n!r} 缺 meaning"
+                                              "（这个状态在业务上意味着什么）；缺了模型只能从状态名猜"})
+                if st.get("is_initial") is not None and not isinstance(st.get("is_initial"), bool):
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag} 状态 {n!r} 的 is_initial 必须是 true/false"})
+                if labels and n not in labels:
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag} 状态 {n!r} 不在属性"
+                                              f"「{prop}」的枚举业务标签内（可选: "
+                                              f"{'、'.join(sorted(labels))}）"})
+            transitions = sm.get("transitions") or []
+            if not isinstance(transitions, list) or not transitions:
+                issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                               "message": f"对象 {okey} 的 {tag} 缺 transitions（至少 1 条迁移）"})
+                continue
+            # 声明了 states 就以它为准（避免迁移里出现一个从未声明的状态），否则回退到枚举标签
+            allowed = declared or labels
+            for i, t in enumerate(transitions, start=1):
+                if not isinstance(t, dict):
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag} 第 {i} 条迁移不是对象结构"})
+                    continue
+                frm = str(t.get("from") or "").strip()
+                to = str(t.get("to") or "").strip()
+                if not frm or not to:
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag} 第 {i} 条迁移缺 from/to"
+                                              "（用业务标签，不是码值）"})
+                    continue
+                if allowed:
+                    for val, fld in ((frm, "from"), (to, "to")):
+                        if val not in allowed:
+                            issues.append({"category": "state_machine", "severity": "error",
+                                           "object": okey,
+                                           "message": f"对象 {okey} 的 {tag} 状态迁移 {fld}={val!r} "
+                                                      f"不在属性「{prop}」的"
+                                                      f"{'已声明状态' if declared else '枚举业务标签'}内"
+                                                      f"（可选: {'、'.join(sorted(allowed))}）"})
+                if frm == to:
+                    issues.append({"category": "state_machine", "severity": "warn", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag} 状态迁移 {frm!r} → {to!r} 是自环，"
+                                              "确认是否真要登记"})
+                tkey = str(t.get("key") or f"{dim or prop}:{frm}->{to}").strip()
+                if tkey in seen_keys:
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的状态迁移 key 重复: {tkey!r}"})
+                seen_keys.add(tkey)
+                by = str(t.get("by_action") or "").strip()
+                if by and by not in action_keys:
+                    issues.append({"category": "state_machine", "severity": "error", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag} 状态迁移 by_action={by!r} "
+                                              "指向不存在的行为（悬空引用）"})
+                if not str(t.get("trigger") or "").strip():
+                    issues.append({"category": "state_machine", "severity": "warn", "object": okey,
+                                   "message": f"对象 {okey} 的 {tag} 状态迁移 {frm} → {to} 缺 trigger"
+                                              "（人话触发条件）"})
+    return issues
+
+
+def validate_edge_cases(doc: dict) -> list:
+    """对象级长尾边界（`objects[].edge_cases[]`）与口径说明（`objects[].notes[]`）校验。
+
+    长尾边界回答「异常/罕见情况下业务怎么处理」——没有它，模型遇到例外只能自行推测处置口径。
+    related_states / related_rules 引用悬空即 error（§4 宁阻断勿悬空）。
+    """
+    issues: list = []
+    rule_keys = _m234_rule_keys(doc)
+    for o in (doc.get("objects") or []):
+        okey = str(o.get("key") or "")
+        _check_str_list(o.get("notes"), "notes", f"对象 {okey}", issues, "edge_case")
+        ecs = o.get("edge_cases")
+        if ecs is None:
+            continue
+        if not isinstance(ecs, list):
+            issues.append({"category": "edge_case", "severity": "error", "object": okey,
+                           "message": f"对象 {okey} 的 edge_cases 必须是数组"})
+            continue
+        state_names: set = set()
+        for sm in _iter_state_machines(o):
+            state_names |= _sm_state_names(sm)
+        seen: set = set()
+        for i, ec in enumerate(ecs, start=1):
+            if not isinstance(ec, dict):
+                issues.append({"category": "edge_case", "severity": "error", "object": okey,
+                               "message": f"对象 {okey} 的第 {i} 条长尾边界不是对象结构"})
+                continue
+            name = str(ec.get("name") or "").strip()
+            if not name:
+                issues.append({"category": "edge_case", "severity": "error", "object": okey,
+                               "message": f"对象 {okey} 的第 {i} 条长尾边界缺 name"})
+                continue
+            if name in seen:
+                issues.append({"category": "edge_case", "severity": "error", "object": okey,
+                               "message": f"对象 {okey} 的长尾边界名称重复: {name!r}"})
+            seen.add(name)
+            if not str(ec.get("situation") or "").strip():
+                issues.append({"category": "edge_case", "severity": "error", "object": okey,
+                               "message": f"长尾边界 {name!r} 缺 situation（什么情况下会发生）"})
+            if not str(ec.get("handling") or "").strip():
+                issues.append({"category": "edge_case", "severity": "error", "object": okey,
+                               "message": f"长尾边界 {name!r} 缺 handling（业务上怎么处理）"})
+            _check_refs(ec.get("related_states"), "related_states", f"长尾边界 {name!r}",
+                        state_names, "状态", issues, "edge_case")
+            _check_refs(ec.get("related_rules"), "related_rules", f"长尾边界 {name!r}",
+                        rule_keys, "规则", issues, "edge_case")
+    return issues
+
+
+def find_m234_issues(doc: dict, kind: str = "") -> list:
+    """M2/M3/M4 建模位全部校验（行为/规则/场景/路径/状态机/长尾边界），供 quality/save_draft/activate 共用。
+
+    kind 决定动作 nature 的允许范围（见 validate_actions）；缺省按非系统本体处理。
+    旧模型无这些字段时返回空——存量零影响。"""
+    return (validate_actions(doc, kind) + validate_rules(doc) + validate_scenarios(doc)
+            + validate_paths(doc) + validate_state_machines(doc) + validate_edge_cases(doc))
 
 
 def _active_source_ontology_index() -> dict:
@@ -4748,10 +5518,11 @@ def activate(model_id: int) -> dict:
             + "; ".join(orphans[:10]) + (" 等" if len(orphans) > 10 else ""))
 
     # M2/M3/M4 建模位引用一致性（§4 宁阻断勿悬空）：悬空引用/结构非法拒绝激活
-    m234_errors = [it for it in find_m234_issues(doc) if it["severity"] == "error"]
+    m234_errors = [it for it in find_m234_issues(doc, model.get("kind"))
+                   if it["severity"] == "error"]
     if m234_errors:
         raise ValueError(
-            "行为/规则/场景建模存在引用悬空或结构非法, 拒绝激活: "
+            "行为/规则/场景/状态机建模存在引用悬空或结构非法, 拒绝激活: "
             + "; ".join(f"[{it['category']}] {it['message']}" for it in m234_errors[:10])
             + (" 等" if len(m234_errors) > 10 else ""))
 
@@ -5070,8 +5841,8 @@ def check_doc_quality(doc: dict) -> dict:
             "category": "duplicate", "severity": "error", "object": dup["keys"][0],
             "message": f"对象 key 重复（不区分大小写与分隔符）: {' / '.join(dup['keys'])}"})
 
-    # 6) M2/M3/M4 建模位（行为/规则/场景）：引用悬空/结构非法 + 建模建议
-    issues.extend(find_m234_issues(doc))
+    # 6) M2/M3/M4 建模位（行为/规则/场景/状态机）：引用悬空/结构非法 + 建模建议
+    issues.extend(find_m234_issues(doc, doc.get("kind")))
 
     # 7) 业务本体路由化（kind=business 或已声明 route 的对象）：路由索引层校验
     if str(doc.get("kind") or "").lower() == "business" or any(

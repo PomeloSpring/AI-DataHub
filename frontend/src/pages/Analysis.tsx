@@ -168,7 +168,7 @@ export default function Analysis() {
                 <Button size="sm" onClick={() => navigate('/system/dashboards')}>{t('browse.goConfigure')}</Button>
               )}
               {!!listPath && <Button size="sm" variant="outline" onClick={() => navigate(listPath)}>{t('browse.backToList')}</Button>}
-              <Button size="sm" variant="ghost" onClick={() => navigate('/')}>{t('browse.backHome')}</Button>
+              <Button size="sm" variant="ghost" onClick={() => navigate('/home')}>{t('browse.backHome')}</Button>
             </div>
           </>
         ) : (
@@ -177,7 +177,7 @@ export default function Analysis() {
             <div className="flex items-center gap-2">
               {error && <Button size="sm" variant="outline" onClick={() => (managementPreview ? void loadDetail(dashboardId) : void loadGroups())}>{t('common:action.retry')}</Button>}
               {!!listPath && <Button size="sm" variant="link" onClick={() => navigate(listPath)}>{managementPreview ? t('browse.backToManageList') : t('browse.backToList')}</Button>}
-              {!managementPreview && <Button size="sm" variant="link" onClick={() => navigate('/')}>{t('browse.backHome')}</Button>}
+              {!managementPreview && <Button size="sm" variant="link" onClick={() => navigate('/home')}>{t('browse.backHome')}</Button>}
             </div>
           </>
         )}

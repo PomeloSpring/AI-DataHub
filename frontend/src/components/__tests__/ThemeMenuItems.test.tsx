@@ -83,7 +83,8 @@ describe('当前主题的主题包被禁用后的显式收口', () => {
       loading: false, error: null, loaded: true, refresh: vi.fn(),
     } as any);
     render(<GuardProbe />);
-    expect(useThemeStore.getState().theme).toBe('dark');
+    // 菜单首项（亮色）是回退目标：与 THEMES 顺序同源
+    expect(useThemeStore.getState().theme).toBe('light');
     expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining('已在 UI 字模库禁用'),
       expect.objectContaining({ description: expect.stringContaining('重新启用') }));
   });

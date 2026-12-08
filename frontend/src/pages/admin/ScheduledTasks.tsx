@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useSearchParams } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react';
 import {
   listScheduledTasks,
+  getScheduledTask,
   deleteScheduledTask,
   toggleScheduledTask,
   triggerScheduledTask,
@@ -70,6 +72,9 @@ export default function ScheduledTasks() {
   const [formOpen, setFormOpen] = useState(false);
   const [editTask, setEditTask] = useState<ScheduledTask | null>(null);
   const [logsTaskId, setLogsTaskId] = useState<number | null>(null);
+  // 报告中心「查看所属定时任务」跳过来时带 ?taskId=：直接打开该任务的编辑弹窗看/改固化过程
+  const [searchParams, setSearchParams] = useSearchParams();
+  const focusTaskId = searchParams.get('taskId');
 
   const loadTasks = useCallback(async () => {
     setLoading(true);
@@ -87,6 +92,30 @@ export default function ScheduledTasks() {
   }, [page, pageSize]);
 
   useEffect(() => { loadTasks(); }, [loadTasks]);
+
+  // 定位指定任务：不靠列表分页里碰运气，直接取详情（服务端对非属主一律 404，不泄露存在性）
+  useEffect(() => {
+    if (!focusTaskId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const task = await getScheduledTask(Number(focusTaskId));
+        if (!cancelled) { setEditTask(task); setFormOpen(true); }
+      } catch {
+        // 显式告知：任务不存在 / 不属于你 / 已删（不得静默什么都不发生）
+        if (!cancelled) toast.error(t('schedule.focusTaskMissing'));
+      } finally {
+        if (!cancelled) {
+          const next = new URLSearchParams(searchParams);
+          next.delete('taskId');
+          setSearchParams(next, { replace: true });
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+    // searchParams 只用于删参数，刻意不进依赖避免循环
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusTaskId, setSearchParams, t]);
 
   const handleToggle = async (task: ScheduledTask) => {
     try {

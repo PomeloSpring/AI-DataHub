@@ -8,6 +8,10 @@
 // 看不见也管不到的内部标识，既不可读，也把平台职责推给了使用者。
 // 唯一选得出的是**报告模板**（版式资产，不是资源）：选了就每次执行按模板版式出报告，
 // 不选则按平台通用版式输出；选项显示模板名，字模 id 只当值用。
+//
+// 可变量（写死的时间区间等）在固化前必须由属主选：清单由服务端
+// `GET /reports/{id}/variables` 给（与重跑同一份判据），这里只渲染选择框。
+// 不选就点下去会拿到一个必拒的 409，所以提交键在还有必选项没选时置灰。
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -23,9 +27,13 @@ import {
 } from '@/components/ui/select';
 import { toast } from '@/lib/toast';
 import CronInput from '@/components/CronInput';
+import ReportCaliberNote from '@/components/ReportCaliberNote';
+import ReportVariablesFields, {
+  buildChoices, initialRows, pendingIds, type VariableRows,
+} from '@/components/ReportVariablesFields';
 import {
-  createTaskFromReport, listReportTemplates,
-  type ReportDetail, type ReportTemplateOption,
+  createTaskFromReport, listReportTemplates, getReportVariables,
+  type ReportDetail, type ReportTemplateOption, type ReportVariable,
 } from '@/api/report';
 import { triggerScheduledTask } from '@/api/scheduledTask';
 import i18n from '@/i18n';
@@ -46,6 +54,9 @@ export default function ReportTaskDialog({ open, report, onClose, onCreated }: {
   const [saving, setSaving] = useState(false);
   const [templateKey, setTemplateKey] = useState('');
   const [templates, setTemplates] = useState<ReportTemplateOption[]>([]);
+  const [variables, setVariables] = useState<ReportVariable[]>([]);
+  const [rows, setRows] = useState<VariableRows>({});
+  const [varError, setVarError] = useState('');
 
   // 登记值只当预填：没登记（手写/历史报告）也让人现场写一句，不再把入口堵死
   const registered = report?.origin?.question || '';
@@ -59,10 +70,21 @@ export default function ReportTaskDialog({ open, report, onClose, onCreated }: {
     setCron('0 9 * * *');
     setRunNow(false);
     setTemplateKey('');
+    setVariables([]);
+    setRows({});
+    setVarError('');
     listReportTemplates()
       .then(rows => setTemplates(rows.filter(t => t.usable)))
       .catch(() => setTemplates([]));
+    if (report?.id) {
+      getReportVariables(report.id)
+        .then(res => { setVariables(res.variables); setRows(initialRows(res.variables)); })
+        // 拉不到清单不得静默当“没有变量”：缺了必选项就提交只会拿到一个必拒的 409
+        .catch(() => setVarError(i18n.t('report:variables.loadFailed')));
+    }
   }, [open, report?.id, report?.title, registered]);
+
+  const pending = pendingIds(variables, rows);
 
   const submit = async () => {
     if (!report) return;
@@ -71,11 +93,14 @@ export default function ReportTaskDialog({ open, report, onClose, onCreated }: {
     if (!cron.trim()) { toast.error(t('task.cronRequired')); return; }
     setSaving(true);
     try {
+      // 没有需要选的就完全不传（服务端缺省即沿用），不递一个空对象上去“看起来传了”
+      const choices = buildChoices(variables, rows);
       const { task_id, name: created } = await createTaskFromReport(report.id, {
         name: name.trim(),
         cron_expression: cron.trim(),
         question: asked,
         report_template_key: templateKey || undefined,
+        variables: Object.keys(choices).length ? choices : undefined,
       });
       if (runNow) {
         try { await triggerScheduledTask(task_id); } catch {
@@ -89,7 +114,15 @@ export default function ReportTaskDialog({ open, report, onClose, onCreated }: {
       onCreated?.(task_id);
       onClose();
     } catch (e: any) {
-      toast.error(e?.response?.data?.detail || t('task.createFailed'));
+      const detail = e?.response?.data?.detail;
+      // 服务端 409：还有必须确认的可变量（清单以服务端为准，重新摆出来让人选）
+      if (e?.response?.status === 409 && detail && Array.isArray(detail.variables)) {
+        setVariables(detail.variables);
+        setRows(initialRows(detail.variables));
+        toast.error(detail.message || t('variables.needConfirm'));
+        return;
+      }
+      toast.error(detail || t('task.createFailed'));
     } finally {
       setSaving(false);
     }
@@ -129,6 +162,22 @@ export default function ReportTaskDialog({ open, report, onClose, onCreated }: {
 
         <CronInput value={cron} onChange={setCron} />
 
+        {varError && (
+          <p className="text-[11px] text-destructive" data-testid="task-variables-error">
+            {varError}
+          </p>
+        )}
+        {/* 口径变过必须看得见：上次确认/换算的结果与原句都在这里 */}
+        <ReportCaliberNote origin={report?.origin} />
+        {variables.length > 0 && (
+          <div className="space-y-2">
+            <Label>{t('variables.sectionTitle')}</Label>
+            <p className="text-[11px] text-muted-foreground">{t('variables.sectionNote')}</p>
+            <ReportVariablesFields variables={variables} rows={rows} onChange={setRows}
+              disabled={saving} />
+          </div>
+        )}
+
         <div className="space-y-1.5">
           <Label>{t('task.template')}</Label>
           <Select value={templateKey || '__none__'} onValueChange={v => setTemplateKey(v === '__none__' ? '' : v)}>
@@ -161,8 +210,11 @@ export default function ReportTaskDialog({ open, report, onClose, onCreated }: {
 
         <DialogFooter>
           <Button variant="outline" onClick={onClose} disabled={saving}>{t('common:action.cancel')}</Button>
-          <Button onClick={submit} disabled={saving || !question.trim()}>
-            {saving ? t('task.creating') : t('task.submit')}
+          <Button onClick={submit} data-testid="task-submit"
+            disabled={saving || !question.trim() || !!varError || pending.length > 0}>
+            {saving ? t('task.creating')
+              : pending.length > 0 ? t('variables.pendingCount', { count: pending.length })
+                : t('task.submit')}
           </Button>
         </DialogFooter>
       </DialogContent>

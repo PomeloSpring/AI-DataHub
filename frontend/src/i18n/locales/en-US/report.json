@@ -142,7 +142,10 @@
       "deleteVersionTitle": "Delete only the selected version; the other {{count}} historical versions of the series are kept",
       "deleteAll": "Delete entire report ({{count}} versions)",
       "deleteAllTitle": "Delete this report together with all its historical versions; this cannot be undone",
-      "deleteTitle": "Delete this report; this cannot be undone"
+      "deleteTitle": "Delete this report; this cannot be undone",
+      "gotoTask": "View owning scheduled task",
+      "gotoTaskTitle": "Jump to the scheduled task that produced this report to view and adjust its pinned process",
+      "gotoTaskNone": "This report has no scheduled task (saved from chat or written by hand)"
     },
     "subtitle": "Reports follow your account and are viewed online in real time; every report is an analysis artifact (saved from chat or produced by a scheduled task), grouped by version; published Content Center items are shown here too",
     "allSources": "All sources",
@@ -255,5 +258,53 @@
     "submitReview": "Submit for content review immediately after saving (unchecked = draft only; submit later under \"Content center → My drafts\")",
     "submitting": "Submitting",
     "submit": "Submit to content management"
+  },
+  "variables": {
+    "title": "Confirm execution scope",
+    "desc": "The scope registered for this report contains hard-coded parameters. Freezing them as-is makes every run stop at the same range; choose what each future run should cover.",
+    "sectionTitle": "What should each run cover? (required)",
+    "sectionNote": "Options are shown in business terms; keeping the original range is a valid choice. A relative window rolls its end with each run.",
+    "scopeQuestion": "(question text)",
+    "scopeStep": "(step {{step}})",
+    "mustConfirm": "required",
+    "current": "Currently frozen as: {{current}}",
+    "rollingNote": "Already a rolling window; the end follows each run, no confirmation needed.",
+    "pickPlaceholder": "Select",
+    "recommended": " (recommended)",
+    "customRange": "Specify start and end dates",
+    "keepRange": "Keep original range ({{start}} to {{end}}, every run stops here)",
+    "keepSite": "Keep current site ({{site}})",
+    "keepValue": "Keep original value ({{value}})",
+    "changeValue": "Change to a new value",
+    "newValuePlaceholder": "New value",
+    "startDate": "Start date",
+    "endDate": "End date",
+    "to": "to",
+    "confirm": "Confirm and continue",
+    "pendingCount": "{{count}} item(s) still to choose",
+    "needConfirm": "Some parameters must be confirmed before continuing",
+    "loadFailed": "Failed to load the variable list; retry (continuing without confirming will be rejected)",
+    "none": "No variables need confirmation for this report."
+  },
+  "caliberNote": {
+    "title": "The execution caliber of this report has been confirmed or adjusted",
+    "original": "Original question before the rewrite: {{original}}"
+  },
+  "question": {
+    "title": "Task description",
+    "empty": "This report has no task description registered (hand-written or pre-migration report), so it cannot be regenerated with the latest data",
+    "edit": "Edit",
+    "fromTask": "This report is produced by a scheduled task: regeneration runs that task. Edit the task's question in Scheduled Tasks instead"
+  },
+  "questionDialog": {
+    "title": "Task description",
+    "desc": "This is the task description the AI actually receives when you regenerate with the latest data or create a scheduled task. Editing it does not change the report body.",
+    "label": "Task description",
+    "placeholder": "Describe what to query in business terms, e.g. case count for the last 3 months",
+    "required": "Task description cannot be empty (it decides what regeneration queries)",
+    "saveFailed": "Save failed, please retry",
+    "saved": "Task description saved; the next regeneration runs with it",
+    "processKept": "Note: the execution process already frozen for this report still follows the original description and was not changed. If the new description is a different analysis, re-freeze it or ask again.",
+    "done": "Got it"
   }
 }

@@ -68,8 +68,15 @@ def ontology_json_to_turtle(json_content: str | dict, datasource_id: int = 0) ->
     lines.append("")
 
     # Process each object → owl:Class
-    for obj in model.get("objects", []):
-        _emit_class(lines, obj, model_name)
+    objects = model.get("objects") or []
+    # 状态索引必须先于对象循环建好：规则 governs_states / 长尾边界 related_states
+    # 只给状态业务名，要靠它反查 state IRI（跨对象同名状态不能串味）。
+    state_index = _collect_state_index(objects)
+    for obj in objects:
+        _emit_class(lines, obj, model_name, state_index)
+    state_by_label: dict = {}
+    for (_okey, _label), _s_iri in state_index.items():
+        state_by_label.setdefault(_label, []).append(_s_iri)
 
     # ── M3 规则 / M4 场景节点（图谱知识图谱化：规则作用域与场景编排可视觉追踪）──
     for rule in (model.get("rules") or []):
@@ -81,7 +88,12 @@ def ontology_json_to_turtle(json_content: str | dict, datasource_id: int = 0) ->
         stmt = _escape(str(rule.get("statement") or rkey))[:120]
         lines.append(f'    rdfs:label "{stmt}"@zh ;')
         rtype = _escape(str(rule.get("type") or ""))
-        lines.append(f'    adh:ruleType "{rtype}"^^xsd:string .')
+        lines.append(f'    adh:ruleType "{rtype}"^^xsd:string ;')
+        cat = str(rule.get("category") or "").strip()
+        if cat:
+            lines.append(f'    adh:ruleCategory "{_escape(cat)}"^^xsd:string ;')
+        lines[-1] = lines[-1].rstrip(" ;") + " ."
+        # 旧形态 enforcement：规则约束哪些对象 / 管控哪个动作
         enf = rule.get("enforcement") or {}
         for tgt in (enf.get("applies_to") or []):
             tgt_iri = _class_iri(str(tgt))
@@ -89,6 +101,46 @@ def ontology_json_to_turtle(json_content: str | dict, datasource_id: int = 0) ->
         act_ref = str(enf.get("action") or "").strip()
         if act_ref and act_ref != "*":
             lines.append(f"{r_iri} adh:controls adh:act:{_safe_uri(act_ref)} .")
+        # 新形态 trigger{on_kind, on, phase}：规则 = 触发条件。
+        # 历史缺口：只投影 enforcement.applies_to，而规则实际用的是 trigger.on →
+        # 规则↔对象在图上**一条边都没连**，「这个对象受什么规则约束」图检索查不到。
+        owner_keys: list = []
+        trig = rule.get("trigger")
+        if isinstance(trig, dict):
+            on_kind = str(trig.get("on_kind") or "").strip()
+            on = trig.get("on")
+            if isinstance(on, (list, tuple)):
+                ons = [str(x).strip() for x in on if str(x).strip()]
+            else:
+                ons = [str(on).strip()] if str(on or "").strip() else []
+            phase = str(trig.get("phase") or "").strip()
+            if phase:
+                lines.append(f'{r_iri} adh:rulePhase "{_escape(phase)}"^^xsd:string .')
+            for t in ons:
+                if on_kind == "object":
+                    lines.append(f"{r_iri} adh:triggerOn {_class_iri(t)} .")
+                    # 反向归属边（对象→规则）：总览图按「被归属」过滤节点，规则若只作主语
+                    # 会整类不入图，连带规则↔状态/动作的边全被悬空剪枝（历史缺口）。
+                    lines.append(f"{_class_iri(t)} adh:hasRule {r_iri} .")
+                    owner_keys.append(t)
+                elif on_kind == "action":
+                    lines.append(f"{r_iri} adh:triggerAction adh:act:{_safe_uri(t)} .")
+                elif on_kind == "scenario":
+                    lines.append(f"{r_iri} adh:triggerScenario adh:scenario:{_safe_uri(t)} .")
+        for ro in (rule.get("related_objects") or []):
+            rk = str(ro).strip()
+            if rk:
+                lines.append(f"{r_iri} adh:ruleObject {_class_iri(rk)} .")
+                lines.append(f"{_class_iri(rk)} adh:hasRule {r_iri} .")
+                owner_keys.append(rk)
+        for ga in (rule.get("governs_actions") or []):
+            gk = str(ga).strip()
+            if gk:
+                lines.append(f"{r_iri} adh:governsAction adh:act:{_safe_uri(gk)} .")
+        for gs in (rule.get("governs_states") or []):
+            for s_iri in _resolve_state_iris(state_index, state_by_label,
+                                             owner_keys, str(gs).strip()):
+                lines.append(f"{r_iri} adh:governsState {s_iri} .")
     if model.get("rules"):
         lines.append("")
     for scn in (model.get("scenarios") or []):
@@ -102,6 +154,17 @@ def ontology_json_to_turtle(json_content: str | dict, datasource_id: int = 0) ->
         if scn.get("goal"):
             sgoal = _escape(str(scn["goal"]))
             lines.append(f'    adh:effect "{sgoal}"^^xsd:string ;')
+        # 场景的业务语义：何时发生 / 谁参与 / 走完得到什么。
+        # 缺了它们，图上只有「场景→对象/动作」的结构，问「这条链路什么情况下走、
+        # 结果是什么」查不到。
+        if str(scn.get("trigger") or "").strip():
+            lines.append(f'    adh:scenarioTrigger "{_escape(str(scn["trigger"]).strip())}"^^xsd:string ;')
+        if str(scn.get("result") or "").strip():
+            lines.append(f'    adh:scenarioResult "{_escape(str(scn["result"]).strip())}"^^xsd:string ;')
+        for actor in (scn.get("actors") or []):
+            a = str(actor).strip()
+            if a:
+                lines.append(f'    adh:scenarioActor "{_escape(a)}"^^xsd:string ;')
         lines[-1] = lines[-1].rstrip(" ;") + " ."
         for tgt in (scn.get("uses_objects") or []):
             lines.append(f"{s_iri} adh:usesObject {_class_iri(str(tgt))} .")
@@ -268,6 +331,9 @@ def _emit_flows(lines: list[str], scenarios: list) -> None:
             lines.append(f'    rdfs:label "{_escape(label)}"@zh ;')
             lines.append(f"    adh:stepOfFlow {f_iri} ;")
             lines.append(f'    adh:stepOrder "{order}"^^xsd:integer .')
+            # 反向归属边（任务流→步骤）：与 hasRule 同因——步骤只作主语时会被
+            # 「被归属」过滤整类丢掉，任务流在总览图上就断成孤点。
+            lines.append(f"{f_iri} adh:hasFlowStep {s_iri} .")
             act = str(st.get("action") or "").strip()
             if act:
                 lines.append(f"{s_iri} adh:stepAction adh:act:{_safe_uri(act)} .")
@@ -288,6 +354,251 @@ def _emit_flows(lines: list[str], scenarios: list) -> None:
             prev_iri = s_iri
     if emitted:
         lines.append("")
+
+
+def _iter_state_machines(obj: dict) -> list:
+    """归一对象级状态机声明（与 ontology_service._iter_state_machines 同口径）。
+
+    `state_machines[]` 是规范形态（同一对象可有多个相互独立的状态维度，用 dimension 区分）；
+    `state_machine`（单维度简写）继续被接受。此处不 import 服务层：rdf 属 common，
+    不得反向依赖 modules。
+    """
+    out: list = []
+    sms = obj.get("state_machines")
+    if isinstance(sms, list):
+        out.extend([s for s in sms if isinstance(s, dict)])
+    sm = obj.get("state_machine")
+    if isinstance(sm, dict):
+        out.append(sm)
+    return out
+
+
+def _sm_states(sm: dict) -> list:
+    """状态机的状态清单；**列表序号即 state IRI 后缀**，索引与投影必须同源。
+
+    显式 states[] 优先；缺省时从 transitions 的 from/to 派生（与校验器
+    `_sm_state_names` 同口径）——否则只有迁移没有状态节点，规则 governs_states /
+    长尾边界 related_states 引用的状态在图上查不到。
+    """
+    out: list = []
+    seen: set = set()
+    for st in (sm.get("states") or []):
+        if not isinstance(st, dict):
+            continue
+        n = str(st.get("name") or "").strip()
+        if not n or n in seen:
+            continue
+        seen.add(n)
+        out.append(st)
+    if out:
+        return out
+    for tr in (sm.get("transitions") or []):
+        if not isinstance(tr, dict):
+            continue
+        for f in ("from", "to"):
+            n = str(tr.get(f) or "").strip()
+            if n and n not in seen:
+                seen.add(n)
+                out.append({"name": n})
+    return out
+
+
+def _resolve_state_iris(state_index: dict, by_label: dict, owner_keys: list, label: str) -> list:
+    """规则 governs_states 的状态标签 → state IRI（对象限定优先，不猜）。
+
+    governs_states 只给业务标签（校验口径 = doc 内存在即可），不给对象。
+    先在规则自己绑定的对象（trigger.on / related_objects）里找；找不到再看全图——
+    全图同名多于一个说明同名状态跨对象存在（如「已启用」）而规则没说清是哪个，
+    此时**不连边**（宁缺勿错）并记 warning，避免图上出现「规则约束了错误对象的状态」
+    这种假关联。
+    """
+    if not label:
+        return []
+    hits = list(dict.fromkeys(
+        state_index[(k, label)] for k in owner_keys if (k, label) in state_index
+    ))
+    if hits:
+        return hits
+    cands = by_label.get(label) or []
+    if len(cands) == 1:
+        return cands
+    if len(cands) > 1:
+        logger.warning("规则约束的状态 %r 在 %d 个对象上同名且规则未限定对象，"
+                       "不投影 governsState 边（避免假关联）", label, len(cands))
+    return []
+
+
+def _sm_props(sm: dict) -> list:
+    """状态机流转的属性业务名清单（与 ontology_service._sm_props 同口径）。
+
+    `property` 单属性 / `properties[]` 组合派生二选一（同时存在由校验器判 error）。
+    此处不 import 服务层：rdf 属 common，不得反向依赖 modules。
+    """
+    out: list = []
+    props = sm.get("properties")
+    if isinstance(props, list):
+        for p in props:
+            n = str(p or "").strip()
+            if n and n not in out:
+                out.append(n)
+    single = str(sm.get("property") or "").strip()
+    if single and single not in out:
+        out.append(single)
+    return out
+
+
+def _sm_key(obj_key: str, prop_name: str) -> str:
+    """状态机 local key：对象 key + 属性业务名（同对象可有多维度状态机）。"""
+    return _safe_uri(f"{obj_key}.{prop_name}")
+
+
+def _collect_state_index(objs: list) -> dict:
+    """扫全部对象的状态机，建立 (对象key, 状态标签) → state IRI 索引。
+
+    规则 governs_states / 长尾边界 related_states 只给**状态标签**（字典业务名），
+    不给对象；同名状态跨对象存在（如「已启用」），必须按对象限定才不会串味。
+    """
+    idx: dict = {}
+    for obj in (objs or []):
+        if not isinstance(obj, dict):
+            continue
+        okey = _object_class_key(obj)
+        for sm in _iter_state_machines(obj):
+            props = _sm_props(sm)
+            if not props:
+                continue
+            prop_name = "+".join(props)
+            smk = _sm_key(okey, prop_name)
+            for i, st in enumerate(_sm_states(sm)):
+                idx[(okey, str(st["name"]).strip())] = f"adh:state:{smk}.{i}"
+    return idx
+
+
+def _emit_state_machines(lines: list[str], obj: dict, key: str) -> None:
+    """把对象级 state_machines[] 投影成可遍历的状态流转图。
+
+    canonical 位置: objects[].state_machines[] = {dimension?, property, states[],
+    transitions[{from, to, trigger?, by_action?}]}。
+    投影后 adh:nextState（状态→状态）可直接回答「下一步是什么」，加上
+    adh:transitionByAction 就能回答「哪个动作推动这一步」——这正是「状态流转的
+    业务逻辑」在图上可检索的形态。
+    只写业务名：property 是属性业务名、状态名是字典标签，物理列不上图（护栏 §7）。
+    """
+    for sm in _iter_state_machines(obj):
+        props = _sm_props(sm)
+        states = _sm_states(sm)
+        if not props or not states:
+            continue
+        prop_name = "+".join(props)
+        smk = _sm_key(key, prop_name)
+        sm_iri = f"adh:sm:{smk}"
+        dim = str(sm.get("dimension") or "").strip()
+        deriv = str(sm.get("derivation") or "").strip()
+        lines.append(f"{sm_iri} a adh:StateMachine ;")
+        lines.append(f'    rdfs:label "{_escape(prop_name)}状态流转"@zh ;')
+        # 组合派生：每个属性各投一条 smProperty（单属性形态仍是一条，口径不变）
+        for p in props:
+            lines.append(f'    adh:smProperty "{_escape(p)}"^^xsd:string ;')
+        if dim:
+            lines.append(f'    adh:smDimension "{_escape(dim)}"^^xsd:string ;')
+        if deriv:
+            lines.append(f'    adh:smDerivation "{_escape(deriv)}"^^xsd:string ;')
+        lines[-1] = lines[-1].rstrip(" ;") + " ."
+        lines.append(f"{_class_iri(key)} adh:hasStateMachine {sm_iri} .")
+
+        # 状态节点：序号保证 IRI 唯一（状态名 safe_uri 后可能撞车），label 用业务名
+        state_iri: dict[str, str] = {}
+        for i, st in enumerate(states):
+            label = str(st.get("name") or "").strip()
+            if not label:
+                continue
+            s_iri = f"adh:state:{smk}.{i}"
+            state_iri[label] = s_iri
+            lines.append(f"{s_iri} a adh:State ;")
+            lines.append(f'    rdfs:label "{_escape(label)}"@zh ;')
+            if st.get("meaning"):
+                lines.append(f'    adh:effect "{_escape(str(st["meaning"]))}"^^xsd:string ;')
+            lines.append(f'    adh:isInitial "{1 if st.get("is_initial") else 0}"^^xsd:boolean .')
+            lines.append(f"{sm_iri} adh:hasState {s_iri} .")
+
+        # 迁移：具化节点（携带 trigger / by_action）+ 派生可遍历 nextState 边
+        for j, tr in enumerate(sm.get("transitions") or []):
+            if not isinstance(tr, dict):
+                continue
+            frm = str(tr.get("from") or "").strip()
+            to = str(tr.get("to") or "").strip()
+            f_iri, t_iri = state_iri.get(frm), state_iri.get(to)
+            if not f_iri or not t_iri:
+                continue
+            t_iri_node = f"adh:trans:{smk}.{j}"
+            lines.append(f"{t_iri_node} a adh:Transition ;")
+            lines.append(f'    rdfs:label "{_escape(frm)} → {_escape(to)}"@zh ;')
+            if tr.get("trigger"):
+                lines.append(f'    adh:effect "{_escape(str(tr["trigger"]))}"^^xsd:string ;')
+            if tr.get("condition"):
+                lines.append(f'    adh:transitionCondition "{_escape(str(tr["condition"]))}"^^xsd:string ;')
+            lines[-1] = lines[-1].rstrip(" ;") + " ."
+            lines.append(f"{sm_iri} adh:hasTransition {t_iri_node} .")
+            lines.append(f"{t_iri_node} adh:transitionFrom {f_iri} .")
+            lines.append(f"{t_iri_node} adh:transitionTo {t_iri} .")
+            by = str(tr.get("by_action") or "").strip()
+            if by:
+                lines.append(f"{t_iri_node} adh:transitionByAction adh:act:{_safe_uri(by)} .")
+            lines.append(f"{f_iri} adh:nextState {t_iri} .")
+        lines.append("")
+
+
+def _emit_edge_cases(lines: list[str], obj: dict, key: str, state_index: dict) -> None:
+    """把对象级 edge_cases[]（长尾边界）投影成节点 + 指向状态/规则的边。
+
+    canonical 位置: objects[].edge_cases[] = {name, situation, handling,
+    related_states[]?, related_rules[]?}。related_states 只给本对象状态标签，
+    按 (对象key, 标签) 查索引，避免跨对象同名状态串味。
+    """
+    for i, ec in enumerate(obj.get("edge_cases") or []):
+        if not isinstance(ec, dict):
+            continue
+        name = str(ec.get("name") or "").strip()
+        if not name:
+            continue
+        ec_iri = f"adh:ec:{_safe_uri(key)}.{i}"
+        lines.append(f"{ec_iri} a adh:EdgeCase ;")
+        lines.append(f'    rdfs:label "{_escape(name)}"@zh ;')
+        if ec.get("situation"):
+            lines.append(f'    adh:situation "{_escape(str(ec["situation"]))}"^^xsd:string ;')
+        if ec.get("handling"):
+            lines.append(f'    adh:effect "{_escape(str(ec["handling"]))}"^^xsd:string ;')
+        lines[-1] = lines[-1].rstrip(" ;") + " ."
+        lines.append(f"{_class_iri(key)} adh:hasEdgeCase {ec_iri} .")
+        for st in (ec.get("related_states") or []):
+            s_iri = state_index.get((key, str(st).strip()))
+            if s_iri:
+                lines.append(f"{ec_iri} adh:edgeCaseState {s_iri} .")
+            else:
+                # 长尾边界挂在对象上，「相关状态」只认本对象状态机；引用了别对象的状态
+                # 时不连边（宁缺勿错）但必须可诊断，不能静默丢。
+                logger.warning("对象 %s 的长尾边界 %r 引用状态 %r 不在本对象状态机内，"
+                               "未投影 edgeCaseState 边", key, name, str(st).strip())
+        for rk in (ec.get("related_rules") or []):
+            rkey = str(rk).strip()
+            if rkey:
+                lines.append(f"{ec_iri} adh:edgeCaseRule adh:rule:{_safe_uri(rkey)} .")
+
+
+def _emit_notes(lines: list[str], obj: dict, key: str) -> None:
+    """把对象级 notes[]（口径说明）投影成节点。
+
+    canonical 位置: objects[].notes[] = [str, ...]。纯文字口径，不带物理信息。
+    """
+    for i, note in enumerate(obj.get("notes") or []):
+        text = str(note or "").strip()
+        if not text:
+            continue
+        n_iri = f"adh:note:{_safe_uri(key)}.{i}"
+        lines.append(f"{n_iri} a adh:Note ;")
+        lines.append(f'    rdfs:label "{_escape(text[:60])}"@zh ;')
+        lines.append(f'    adh:effect "{_escape(text)}"^^xsd:string .')
+        lines.append(f"{_class_iri(key)} adh:hasNote {n_iri} .")
 
 
 def _class_iri(key: str) -> str:
@@ -336,7 +647,7 @@ def ontology_class_keys(model: dict | str) -> set[str]:
     return keys
 
 
-def _emit_class(lines: list[str], obj: dict, model_name: str):
+def _emit_class(lines: list[str], obj: dict, model_name: str, state_index: dict | None = None):
     """Emit an ontology object as an owl:Class plus its traversable links.
 
     Accepts the canonical ontology_service schema
@@ -446,14 +757,31 @@ def _emit_class(lines: list[str], obj: dict, model_name: str):
         lines.append(f'    rdfs:label "{_escape(str(act.get("label") or akey))}"@zh ;')
         lines.append(f'    adh:actionKey "{_escape(akey)}"^^xsd:string ;')
         lines.append(f'    adh:readOnly "{1 if act.get("read_only") else 0}"^^xsd:boolean ;')
+        # nature：static=业务过程描述（只读用于分析）/ dynamic=可执行。动作性质必须上图，
+        # 否则 AI 无法区分「能分析」与「能代做」。
+        if act.get("nature"):
+            lines.append(f'    adh:actionNature "{_escape(str(act["nature"]))}"^^xsd:string ;')
         if act.get("risk"):
             risk_val = _escape(str(act["risk"]))
             lines.append(f'    adh:risk "{risk_val}"^^xsd:string ;')
         if act.get("effect"):
             effect_val = _escape(str(act["effect"]))
             lines.append(f'    adh:effect "{effect_val}"^^xsd:string ;')
+        if act.get("trigger"):
+            lines.append(f'    adh:actionTrigger "{_escape(str(act["trigger"]))}"^^xsd:string ;')
+        for actor in (act.get("actors") or []):
+            lines.append(f'    adh:actionActor "{_escape(str(actor))}"^^xsd:string ;')
+        for pre in (act.get("preconditions") or []):
+            lines.append(f'    adh:actionPrecondition "{_escape(str(pre))}"^^xsd:string ;')
         lines[-1] = lines[-1].rstrip(" ;") + " ."
         lines.append(f"{class_iri} adh:hasAction {act_iri} .")
+        # 动作↔对象 / 动作↔规则：图上可回答「这个动作涉及谁、受哪些规则约束」
+        for ro in (act.get("related_objects") or []):
+            lines.append(f"{act_iri} adh:actionObject {_class_iri(str(ro))} .")
+        for rk in (act.get("rules") or []):
+            rkey = str(rk).strip()
+            if rkey:
+                lines.append(f"{act_iri} adh:actionRule adh:rule:{_safe_uri(rkey)} .")
     for prop in (obj.get("properties") or []):
         pname = str(prop.get("name") or "").strip()
         pcol = str(prop.get("column") or "").strip()
@@ -481,6 +809,13 @@ def _emit_class(lines: list[str], obj: dict, model_name: str):
     # Links → traversable instance edges + reified join expressions.
     for rel in (obj.get("links") or obj.get("relations") or []):
         _emit_link_instance(lines, class_iri, key, rel)
+
+    # ── 状态流转 / 长尾边界 / 口径说明（对象级动态语义）──
+    # 状态机与长尾边界是业务知识主干，必须上图：否则「设备状态流转的业务逻辑是什么」
+    # 在图检索里查不到（历史缺口：只投影 enum 值，没有流转与推进动作）。
+    _emit_state_machines(lines, obj, key)
+    _emit_edge_cases(lines, obj, key, state_index or {})
+    _emit_notes(lines, obj, key)
 
 
 def _emit_link_instance(lines: list[str], src_iri: str, src_key: str, rel: dict):

@@ -142,7 +142,10 @@
       "deleteVersionTitle": "只删当前选中的这一版，同系列其余 {{count}} 个历史版本保留",
       "deleteAll": "删除整份报告（含 {{count}} 个版本）",
       "deleteAllTitle": "连同这份报告的全部历史版本一起删除，不可恢复",
-      "deleteTitle": "删除这份报告，不可恢复"
+      "deleteTitle": "删除这份报告，不可恢复",
+      "gotoTask": "查看所属定时任务",
+      "gotoTaskTitle": "跳到产出这份报告的定时任务，可查看并调整它固化的执行过程",
+      "gotoTaskNone": "这份报告没有关联的定时任务（会话保存或手写）"
     },
     "subtitle": "报告跟随账号，在线实时查看；报告都是分析产物（会话存为报告 / 定时任务产出），按版本归集；另展示内容中心已发布内容",
     "allSources": "全部来源",
@@ -255,5 +258,53 @@
     "submitReview": "保存后立即提交内容审核（不勾 = 只存草稿，回头在「内容中心 → 我的草稿」提交）",
     "submitting": "提交中",
     "submit": "提交到内容管理"
+  },
+  "variables": {
+    "title": "确认执行口径",
+    "desc": "这份报告登记的口径里有写死的参数。按原样固化，每次执行都会停在同一段区间；请在这里选定以后每次执行取哪一段。",
+    "sectionTitle": "每次执行取哪一段（必选）",
+    "sectionNote": "候选按业务说法显示；沿用原区间也是合法选择（就是要看那段时间）。选了相对窗口后，终点随每次执行时刻滚动。",
+    "scopeQuestion": "（问题原文）",
+    "scopeStep": "（第 {{step}} 步取数）",
+    "mustConfirm": "必选",
+    "current": "现在固化的是：{{current}}",
+    "rollingNote": "已是滚动口径，重跑时终点随执行时刻滚动，无需确认。",
+    "pickPlaceholder": "请选择",
+    "recommended": "（推荐）",
+    "customRange": "指定起止日期",
+    "keepRange": "沿用原区间（{{start}} 至 {{end}}，每次都停在这一段）",
+    "keepSite": "沿用当前站点（{{site}}）",
+    "keepValue": "沿用原值（{{value}}）",
+    "changeValue": "改成新值",
+    "newValuePlaceholder": "填新值",
+    "startDate": "起始日期",
+    "endDate": "结束日期",
+    "to": "至",
+    "confirm": "确认并继续",
+    "pendingCount": "还有 {{count}} 项要选",
+    "needConfirm": "还有参数需要确认后才能继续",
+    "loadFailed": "读取可变量清单失败，请重试（不确认就继续会拿到一个必拒的结果）",
+    "none": "这份报告的口径里没有需要确认的可变量。"
+  },
+  "caliberNote": {
+    "title": "这份报告的执行口径被确认/调整过",
+    "original": "改写前的问题原文：{{original}}"
+  },
+  "question": {
+    "title": "任务描述",
+    "empty": "这份报告没有登记任务描述（手写报告或改造前的历史报告），无法按最新数据重新生成",
+    "edit": "修改",
+    "fromTask": "这份报告由定时任务产出：下次重新生成走的是所属任务，请到「任务调度」里改那个任务的问题"
+  },
+  "questionDialog": {
+    "title": "任务描述",
+    "desc": "这句话是「用最新数据重新生成」和「创建为定时任务」时 AI 实际拿到的任务描述；改它不会改正文。",
+    "label": "任务描述",
+    "placeholder": "用业务语言写清要查什么，例如：统计近 3 个月的案例数量",
+    "required": "任务描述不能为空（它决定重新生成时去查什么）",
+    "saveFailed": "保存失败，请重试",
+    "saved": "任务描述已保存，下次重新生成按它执行",
+    "processKept": "注意：这份报告已固化的执行过程仍按原描述执行，没有随描述改动。若新描述与原分析不是一回事，请重新固化或重新提问。",
+    "done": "知道了"
   }
 }

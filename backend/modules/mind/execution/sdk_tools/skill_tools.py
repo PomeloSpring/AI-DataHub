@@ -17,8 +17,8 @@ metadata（name+description，常驻）→ instructions（正文，模型判断�
   也不落任何数据（护栏 §1 约束的是返回数据行的路径）。
 - **只回当前助手绑定的技能**：未绑定的剧本属于别的角色/助手，不对外可读；命中不到回
   **可加载清单**（业务名），不猜名字（与报告模板同一口径）。
-- **正文已在上下文里就不重复下发**：pinned 指定、单职责角色、无人值守链路仍走常驻展开，
-  那些回合调本工具只会拿到"已在上下文"的说明，省掉整份正文的 token。
+- **正文已在上下文里就不重复下发**：pinned 指定、单职责角色仍走常驻展开，那些回合调本工具
+  只会拿到"已在上下文"的说明，省掉整份正文的 token。
 - **记账**：每次加载写 `skill_guide` span（加载了哪个、是否已在上下文、正文字数），并把
   实际取回的技能名落进回合上下文（`FETCHED_KEY` → `meta.skills_fetched`，与 compose 落下的
   `meta.skills_loaded`=常驻正文、`guide_block_for_tool` 落下的 `meta.skills_attached`=工具边界
@@ -26,8 +26,9 @@ metadata（name+description，常驻）→ instructions（正文，模型判断�
   复盘"模型到底有没有读细则"两处都能看，不再依赖观测开关。
 
 正文到达模型的三条通道（同一份细则，一个回合只走第一条命中的）：
-1. **常驻**（`prompt_composer`）：只给用户 `/` 点名的技能、只绑 1 个技能的单职责角色、无人值守
-   `force_all` —— 这些场景不能拿产出口径冒险换字数；
+1. **常驻**（`prompt_composer`）：只给用户 `/` 点名的技能、只绑 1 个技能的单职责角色 —— 这些场景不能拿产出口径冒险换字数；
+   （无人值守链路自 2026-12-07 起不再 `force_all`：全量常驻实测 180,943 字节撞 argv 单参数上限，
+   改为与 Chat 同一套渐进披露，固化技能靠 `PINNED_KEY` 必达）
 2. **工具边界附带**（`guide_block_for_tool`，由 `compat.guarded` 在首次调用该域工具时挂进结果）：
    多技能角色的常规通道。**实测**（会话 1783069459335/336/337 与 340 的纠正轮）只给一句话契约、
    指望模型自己调 `load_skill_guide`，它一次都没调过 → 口径整轮丢失。工具边界是确定性的：
@@ -63,6 +64,11 @@ ATTACHED_KEY = "attached_skill_bodies"
 # 本回合已通过工具边界送达的**互斥组**（一份组内细则就够，同组第二份不再附带）。
 # 只在进程内使用，不进回合 meta（侧栏要的是"哪份细则到过模型"，组名是实现细节）。
 ATTACHED_GROUP_KEY = "attached_skill_groups"
+# 本回合**必达**的技能名（无人值守任务固化的既定过程点名）。与 attach_scope 的区别：
+# 作用域闸是防“问错域”（业务问题不拿观测剧本），而固化任务点名的是属主真跑通过的域，
+# 口径到不了模型就等于让定时任务拿不到口径去产出一份“以为按原过程”的报告 ——
+# 所以必达名单直接绕闸（是否绑定仍由 _bound_skill_names 与 load_profile 裁决）。
+PINNED_KEY = "pinned_skill_names"
 
 
 def _ctx():
@@ -285,9 +291,10 @@ def guide_block_for_tool(ctx, tool_suffix: str) -> str:
     域→技能的绑定沿用 frontmatter `requires_any`（与 `_select_skill_bodies` 的能力门控、
     `load_skill_guide` 的缺工具提醒同一份口径），不另造第二套映射。
 
-    作用域（frontmatter `attach_scope`，可选）是**同一个工具被多个域共用**时的隔离阀：
+    作用域（frontmatter `attach_scope`，可选）是**同一个工具被多个域共用**时的隔离闸：
     声明了它且本轮问题一个词都没命中 → 不附带（如「案例有多少」不该拿到 ARMS 观测口径）。
     这是“问错域”的隔离，不是对失败的降级：正文可由模型显式取回，取回时会被提示作用域不符。
+    固化任务点名的必达技能（`PINNED_KEY`）不受此闸限制 —— 它点名的是属主真跑通过的域。
     """
     if not tool_suffix:
         return ""
@@ -296,6 +303,8 @@ def guide_block_for_tool(ctx, tool_suffix: str) -> str:
         return ""
     delivered = set(_delivered_skill_names(ctx))
     delivered_groups = set(_delivered_groups(ctx))
+    pinned = {str(x).strip() for x in ((getattr(ctx, "extra", None) or {}).get(PINNED_KEY) or [])
+              if str(x).strip()}
     from backend.modules.mind.execution import as_bots
     for name in bound:
         if name in delivered:
@@ -303,7 +312,7 @@ def guide_block_for_tool(ctx, tool_suffix: str) -> str:
         skill = (as_bots.load_skills([name]) or [{}])[0]
         scope = [str(x).strip() for x in (skill.get("attach_scope") or []) if str(x).strip()]
         question = _turn_question(ctx)
-        if scope and question and not _scope_hits(skill, question):
+        if scope and question and not _scope_hits(skill, question) and name not in pinned:
             # 作用域外不附带。典型场景：ARMS 可观测与业务数据分析共用 run_semantic_query，
             # 「案例有多少」这类业务取数问题不该拿到观测口径（历史缺陷：业务问题被 RUM 剧本带偏）。
             # 问题为空时不判（宁附带也不静默丢口径）；模型仍可显式 load_skill_guide 取回，
@@ -337,6 +346,40 @@ def guide_block_for_tool(ctx, tool_suffix: str) -> str:
             note += f"（正文超过 {SKILL_GUIDE_MAX_CHARS} 字符已截断，截断部分未下发）"
         return f"## 技能作业细则 · {title}\n{note}\n\n{body}"
     return ""
+
+
+def named_guide_block(ctx, name: str, *, note: str = "") -> str:
+    """按**技能名**取作业细则块（handler 自己在拒收时点名，不靠工具边界匹配）；不给回空串。
+
+    与 ``guide_block_for_tool`` 的区别与理由：那份靠 frontmatter ``requires_any`` 与本次
+    调用的工具名匹配，而**错误结果根本走不到那里** —— ``compat.guarded`` 对 ``isError``
+    提前 return（只保留第一个文本块），``attach_to_result`` 不会被调用。所以"被拒收的
+    那一刻必须拿到口径"这条只能由 handler 自己放进结果里。
+
+    未绑定当前助手 → 回空串（与 ``load_skill_guide`` 同一口径：别的角色的剧本不外借）；
+    本回合已送达过 → 也回空串（不重复付费）。调用方给的业务契约必须**自足**，
+    不得依赖本函数一定送达。
+    """
+    hit = _match_bound(name, _bound_skill_names(ctx))
+    if not hit or hit in _delivered_skill_names(ctx):
+        return ""
+    from backend.modules.mind.execution import as_bots
+    skill = (as_bots.load_skills([hit]) or [{}])[0]
+    body = str(skill.get("system_prompt") or "").strip()
+    if not body:
+        return ""
+    truncated = len(body) > SKILL_GUIDE_MAX_CHARS
+    if truncated:
+        body = body[:SKILL_GUIDE_MAX_CHARS]
+    group = str(skill.get("exclusive_group") or "").strip()
+    _record_attached(ctx, hit, group=group)
+    _record_guide(ctx, skill=hit, status="success", started_at=time.time(),
+                  attached_via="handler", guide_chars=len(body), truncated=truncated)
+    title = str(skill.get("display_name") or hit)
+    head = note or "以上是该技能的作业细则（方法文字，**不是查询结果**，不得当数据引用）。"
+    if truncated:
+        head += f"（正文超过 {SKILL_GUIDE_MAX_CHARS} 字符已截断，截断部分未下发）"
+    return f"## 技能作业细则 · {title}\n{head}\n\n{body}"
 
 
 def attach_to_result(ctx, tool_suffix: str, result, max_chars: int | None = None):

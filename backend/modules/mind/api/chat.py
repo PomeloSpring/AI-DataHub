@@ -9,7 +9,7 @@ import mimetypes
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -28,8 +28,13 @@ router = APIRouter()
 
 # ── 会话缓存辅助 ────────────────────────────────────────────────────────
 
-def _conv_list_key(user_id: int, workspace_id: int, as_bot_key: str) -> str:
-    return f"list:{user_id}:{workspace_id}:{as_bot_key}"
+def _conv_list_key(user_id: int, workspace_id: int, as_bot_key: str,
+                   limit: int = 0, offset: int = 0) -> str:
+    """列表缓存键必须带分页口径：漏了会把「第一页 20 条」当整份缓存住，翻页永远读不到旧页。
+
+    前缀 `list:{user_id}:` 是失效锚点（`_invalidate_conv_cache` 按前缀清），后缀只加不改前缀。
+    """
+    return f"list:{user_id}:{workspace_id}:{as_bot_key}|{int(limit)}|{int(offset)}"
 
 
 def _conv_detail_key(conv_id: int, msg_limit: int = 0, before_seq: int = -1) -> str:
@@ -735,13 +740,26 @@ def get_render_document(doc_id: str, user: UserInfo = Depends(get_current_user))
 def list_conversations(
     workspace_id: int = Query(0, description="Filter by workspace"),
     as_bot_key: str = Query("", description="按归属 AS-BOT 过滤"),
+    limit: Annotated[int, Query(ge=0, le=200,
+                                description="分页窗口大小；0=旧行为（一次回最近 50 条的裸数组）")] = 0,
+    offset: Annotated[int, Query(ge=0, description="分页起点，仅在传了 limit 时生效")] = 0,
     user: UserInfo = Depends(get_current_user),
 ):
     """List user's conversations, optionally filtered by workspace and AS-BOT.
 
     会话历史合并共用（AS-BOT 面板与智能问数同一载体、不同入口），不再按入口区分。
+
+    双模契约（消费方各取所需，不互相牵连）：
+    - 不传 ``limit``（AS-BOT 面板等旧客户端）：返回裸数组，一次取最近 50 条 —— 行为零变化。
+    - 传 ``limit``（Chat 会话历史滚动加载）：返回信封
+      ``{items, total, limit, offset, has_more}``，前端据此决定是否继续往下滚。
+
+    排序钉死 ``updated_at DESC, id DESC``：只按 updated_at 排时同秒并列的行序由引擎自定，
+    OFFSET 翻页会跨页重行/漏行（会话列表恰好大量同秒写入）。
     """
-    cache_key = _conv_list_key(user["user_id"], workspace_id, as_bot_key)
+    paged = limit > 0
+    cache_key = _conv_list_key(user["user_id"], workspace_id, as_bot_key,
+                               limit if paged else 0, offset if paged else 0)
     cached = conversation_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -760,11 +778,26 @@ def list_conversations(
             if as_bot_key:
                 where.append("as_bot_key = %s")
                 params.append(as_bot_key)
-            cur.execute(
-                f"SELECT {cols} FROM adh_conversations "
-                f"WHERE {' AND '.join(where)} ORDER BY updated_at DESC LIMIT 50",
-                tuple(params),
-            )
+            where_sql = " AND ".join(where)
+            total = 0
+            if paged:
+                cur.execute(
+                    f"SELECT COUNT(*) AS cnt FROM adh_conversations WHERE {where_sql}",
+                    tuple(params),
+                )
+                count_row = cur.fetchone() or {}
+                total = int(count_row.get("cnt") or 0)
+                cur.execute(
+                    f"SELECT {cols} FROM adh_conversations "
+                    f"WHERE {where_sql} ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s",
+                    tuple(params + [limit, offset]),
+                )
+            else:
+                cur.execute(
+                    f"SELECT {cols} FROM adh_conversations "
+                    f"WHERE {where_sql} ORDER BY updated_at DESC, id DESC LIMIT 50",
+                    tuple(params),
+                )
             rows = cur.fetchall()
             for r in rows:
                 for k in ("created_at", "updated_at"):
@@ -777,8 +810,19 @@ def list_conversations(
             usage = conversation_store.skill_usage_by_conversation([r.get("id") for r in rows])
             for r in rows:
                 r["skill_usage"] = usage.get(int(r.get("id") or 0), {})
-            conversation_cache.set(cache_key, rows)
-            return rows
+            if not paged:
+                conversation_cache.set(cache_key, rows)
+                return rows
+            next_offset = offset + len(rows)
+            result = {
+                "items": rows,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": next_offset < total,
+            }
+            conversation_cache.set(cache_key, result)
+            return result
     finally:
         conn.close()
 

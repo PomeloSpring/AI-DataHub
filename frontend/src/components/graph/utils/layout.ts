@@ -1,5 +1,14 @@
 import dagre from 'dagre';
-import { Node, Edge, Position } from '@xyflow/react';
+import type { Node, Edge } from '@xyflow/react';
+
+// ── 连接点方向：本地镜像 ReactFlow 的 Position 枚举值 ────────────────────
+// Position 是纯字符串枚举（top/right/bottom/left），值与 @xyflow/react 完全一致。
+// 这里刻意**不**从 '@xyflow/react' 取运行时值：布局算法要能进 Web Worker
+// （见 layout.worker.ts / layoutClient.ts），而运行时 import 整个 ReactFlow 会把
+// React 与 DOM 依赖一起带进 worker 上下文。类型侧仍用 Node['sourcePosition'] 对齐。
+const Position = { Top: 'top', Right: 'right', Bottom: 'bottom', Left: 'left' } as const;
+type Pos = (typeof Position)[keyof typeof Position];
+const asNodePos = (p: Pos) => p as unknown as Node['sourcePosition'];
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -88,8 +97,8 @@ export function applyDagreLayout(
     };
 
     // Set source and target positions based on direction
-    let sourcePosition = Position.Bottom;
-    let targetPosition = Position.Top;
+    let sourcePosition: Pos = Position.Bottom;
+    let targetPosition: Pos = Position.Top;
 
     if (opts.direction === 'LR') {
       sourcePosition = Position.Right;
@@ -105,10 +114,14 @@ export function applyDagreLayout(
     return {
       ...node,
       position,
-      sourcePosition,
-      targetPosition,
+      sourcePosition: asNodePos(sourcePosition),
+      targetPosition: asNodePos(targetPosition),
       // 自定义节点的 Handle 读取 data；只设置 Node 顶层方向不会改变其连接点。
-      data: { ...node.data, sourcePosition, targetPosition },
+      data: {
+        ...node.data,
+        sourcePosition: asNodePos(sourcePosition),
+        targetPosition: asNodePos(targetPosition),
+      },
     };
   });
 
@@ -409,8 +422,8 @@ export function applyForceLayout(
   }
 
   // Apply positions to nodes (力导向无固定方向, 连接点沿用 TB 口径)
-  const sourcePosition = Position.Bottom;
-  const targetPosition = Position.Top;
+  const sourcePosition: Pos = Position.Bottom;
+  const targetPosition: Pos = Position.Top;
   const layoutedNodes = nodes.map((node) => {
     const center = positions.get(node.id)!;
     const half = sizeOf(node) / 2;
@@ -418,10 +431,14 @@ export function applyForceLayout(
       ...node,
       // position 是节点左上角（碰撞模型用的是圆心），必须回退半径，否则整体偏移半径
       position: { x: center.x - half, y: center.y - half },
-      sourcePosition,
-      targetPosition,
+      sourcePosition: asNodePos(sourcePosition),
+      targetPosition: asNodePos(targetPosition),
       // 自定义节点的 Handle 读取 data；只设置 Node 顶层方向不会改变其连接点。
-      data: { ...node.data, sourcePosition, targetPosition },
+      data: {
+        ...node.data,
+        sourcePosition: asNodePos(sourcePosition),
+        targetPosition: asNodePos(targetPosition),
+      },
     };
   });
 

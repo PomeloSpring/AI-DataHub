@@ -71,7 +71,7 @@ export default function SectionSwitcher({ current }: SectionSwitcherProps) {
           {t("switcher.label")}
         </DropdownMenuLabel>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={() => navigate('/')} className={`flex items-center gap-2 ${current === 'home' ? 'bg-accent' : ''}`}>
+        <DropdownMenuItem onClick={() => navigate('/home')} className={`flex items-center gap-2 ${current === 'home' ? 'bg-accent' : ''}`}>
           <House className="h-4 w-4" /><span className="flex-1">{t("switcher.home")}</span>{current === 'home' && <Check className="h-4 w-4 text-primary" />}
         </DropdownMenuItem>
         {showWorkspace && <DropdownMenuItem

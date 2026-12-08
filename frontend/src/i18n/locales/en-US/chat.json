@@ -606,6 +606,9 @@
     "selectAllAria": "Select all conversations",
     "selectedCount": "Selected {{selected}} / {{total}}",
     "noConversations": "No conversations yet",
+    "loadMoreConversations": "Load more conversations",
+    "loadingMoreConversations": "Loading…",
+    "convLoadedCount": "Loaded {{loaded}} of {{total}} conversations",
     "selectConvAria": "Select conversation {{title}}",
     "rename": "Rename",
     "deleteSelected_one": "Delete {{count}}",
@@ -687,6 +690,7 @@
     "asBotPermsFailed": "Failed to load the AS-BOT permission list; please retry. The current conversation binding is unchanged",
     "convListBadFormat": "Invalid conversation list format",
     "convListFailed": "Failed to load the conversation list; please retry",
+    "convMoreFailed": "Failed to load more conversations; please retry",
     "sitesFailed": "Failed to load the site list",
     "siteSaveFailed": "Failed to save the site selection; this turn still queries the selected site",
     "contextChanged": "The conversation context changed; the late-arriving new conversation was not adopted",
@@ -765,6 +769,16 @@
     "renderFailed": "Render failed",
     "downloadSvg": "Download SVG",
     "rendering": "Rendering...",
-    "failedTitle": "Mermaid render failed"
+    "failedTitle": "Mermaid render failed",
+    "zoomIn": "Zoom in",
+    "zoomOut": "Zoom out",
+    "resetZoom": "Reset zoom",
+    "expand": "Expand to full screen",
+    "collapse": "Exit full screen",
+    "downloadPng": "Download PNG",
+    "pngGenerating": "Generating image…",
+    "pngExportFailed": "Failed to generate the image",
+    "pngSizeUnknown": "Cannot resolve the diagram size, PNG export is unavailable",
+    "fullscreenTitle": "Flowchart"
   }
 }

@@ -37,6 +37,19 @@ def build(tmp_path, monkeypatch, tools=None, platform_default=""):
         return adapter._build_options(task), task
 
 
+def prompt_text(options):
+    """取回本轮系统提示词正文：它以**文件形态**交给 SDK（``--system-prompt-file``）。
+
+    历史缺陷（2026-12-07）：整份提示词作为单个 argv 参数下发，撞 Linux 单参数上限
+    ``MAX_ARG_STRLEN = 32 × PAGE_SIZE = 131072`` 字节 → ``execve`` E2BIG，CLI 进程根本
+    起不来。所以断言前先把它读回来，同时锁住“确实是文件形态”。
+    """
+    from pathlib import Path
+    assert isinstance(options.system_prompt, dict), options.system_prompt
+    assert options.system_prompt.get("type") == "file"
+    return Path(options.system_prompt["path"]).read_text(encoding="utf-8")
+
+
 def test_empty_tools_disable_native_mcp_agents(tmp_path, monkeypatch):
     options, _ = build(tmp_path, monkeypatch)
     assert options.tools == []
@@ -50,7 +63,7 @@ def test_empty_tools_disable_native_mcp_agents(tmp_path, monkeypatch):
     assert options.env["TEST_PLATFORM_SECRET"] is None
     assert options.cwd == str(tmp_path / "workspace")
     assert options.add_dirs == []
-    assert "当前未授权任何工具" in options.system_prompt
+    assert "当前未授权任何工具" in prompt_text(options)
 
 
 def test_sdk_serializes_empty_base_tools(tmp_path, monkeypatch):
@@ -60,13 +73,16 @@ def test_sdk_serializes_empty_base_tools(tmp_path, monkeypatch):
     command = transport._build_command()
     assert command[command.index("--tools") + 1] == ""
     assert "--dangerously-skip-permissions" not in command
+    # 提示词只以路径进 argv：不得再出现 `--system-prompt <全文>`（那会撞单参数上限）。
+    assert "--system-prompt" not in command
+    assert command[command.index("--system-prompt-file") + 1] == options.system_prompt["path"]
 
 
 def test_selected_custom_tool_is_registered_and_described(tmp_path, monkeypatch):
     options, _ = build(tmp_path, monkeypatch, {"mcp": {"semantic": ["get_metrics"]}})
     assert options.allowed_tools == ["mcp__datahub_semantic__get_metrics"]
     assert set(options.mcp_servers) == {"datahub_semantic"}
-    assert "mcp__datahub_semantic__get_metrics" in options.system_prompt
+    assert "mcp__datahub_semantic__get_metrics" in prompt_text(options)
     assert options.tools == []
 
 
@@ -230,19 +246,21 @@ def test_slash_pinned_skill_body_and_directive_reach_prompt(tmp_path, monkeypatc
         tmp_path, monkeypatch, _TWO_SKILLS,
         {"selected_skills": ["data-analysis"],
          "slash_directive": "用户通过 `/` 显式指定：本轮结束后把该分析需求创建为定时任务。"})
-    assert "### 技能:数据分析" in options.system_prompt
-    assert "数据分析作业细则" in options.system_prompt
-    assert "### 技能:报表交付" not in options.system_prompt
-    assert "## 本轮用户指定操作" in options.system_prompt
-    assert "把该分析需求创建为定时任务" in options.system_prompt
+    text = prompt_text(options)
+    assert "### 技能:数据分析" in text
+    assert "数据分析作业细则" in text
+    assert "### 技能:报表交付" not in text
+    assert "## 本轮用户指定操作" in text
+    assert "把该分析需求创建为定时任务" in text
 
 
 def test_slash_unpinned_question_keeps_narrowing(tmp_path, monkeypatch):
     """未用 `/` 点名时行为不变：正文按触发词收窄，清单行仍带未展开原因。"""
     options = build_with_skills(tmp_path, monkeypatch, _TWO_SKILLS)
-    assert "### 技能:" not in options.system_prompt
-    assert "## 已绑定技能" in options.system_prompt
-    assert "## 本轮用户指定操作" not in options.system_prompt
+    text = prompt_text(options)
+    assert "### 技能:" not in text
+    assert "## 已绑定技能" in text
+    assert "## 本轮用户指定操作" not in text
 
 
 def test_slash_unbound_skill_is_announced_not_dropped(tmp_path, monkeypatch):
@@ -252,5 +270,6 @@ def test_slash_unbound_skill_is_announced_not_dropped(tmp_path, monkeypatch):
     """
     options = build_with_skills(tmp_path, monkeypatch, _TWO_SKILLS,
                                 {"selected_skills": ["ontology-builder"]})
-    assert "## 用户指定技能未生效" in options.system_prompt
-    assert "ontology-builder" in options.system_prompt
+    text = prompt_text(options)
+    assert "## 用户指定技能未生效" in text
+    assert "ontology-builder" in text

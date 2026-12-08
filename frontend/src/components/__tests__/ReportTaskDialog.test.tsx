@@ -17,6 +17,7 @@ import * as taskApi from '@/api/scheduledTask';
 vi.mock('@/api/report', () => ({
   createTaskFromReport: vi.fn(),
   listReportTemplates: vi.fn(),
+  getReportVariables: vi.fn(),
 }));
 vi.mock('@/api/scheduledTask', () => ({ triggerScheduledTask: vi.fn() }));
 vi.mock('@/components/CronInput', () => ({ default: () => null }));
@@ -38,6 +39,11 @@ beforeEach(() => {
   vi.mocked(reportApi.listReportTemplates).mockResolvedValue([
     { id: '30', name: '周报版式', format: 'markdown', theme: 'finance', usable: true },
   ]);
+  // 默认这份报告没有可变量：清单为空 → 不必选 → 提交体不带 variables
+  vi.mocked(reportApi.getReportVariables).mockResolvedValue({
+    report_id: 843, workspace_id: 3, question: '查看最近7天的案例数量',
+    process_fixed: true, variables: [], must_confirm: [],
+  });
 });
 afterEach(() => { cleanup(); vi.resetAllMocks(); });
 

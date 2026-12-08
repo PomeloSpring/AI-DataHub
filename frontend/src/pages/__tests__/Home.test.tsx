@@ -63,8 +63,8 @@ function defaultRoutes(overrides: Record<string, unknown> = {}) {
 
 function renderHome() {
   // 顶栏的公告按钮/模块切换器用 Tooltip, 与 main.tsx 同口径由外层 Provider 提供
-  return render(<TooltipProvider><MemoryRouter initialEntries={['/']}><Path /><Routes>
-    <Route path="/" element={<Home />} />
+  return render(<TooltipProvider><MemoryRouter initialEntries={['/home']}><Path /><Routes>
+    <Route path="/home" element={<Home />} />
     <Route path="/dashboards" element={<div>数据看板</div>} />
     <Route path="/system/dashboards" element={<div>仪表盘配置</div>} />
     <Route path="/read/:slug" element={<div>阅读页</div>} />

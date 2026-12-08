@@ -53,7 +53,7 @@ import ModelDraftReview from './ModelDraftReview';
 import GraphRebuildButton from './GraphRebuildButton';
 import KbSyncButton from './KbSyncButton';
 import Glossary from './Glossary';
-import { ModelActionsTab, ModelGraphTab, ModelRulesTab, ModelScenariosTab, ModelSitesTab, ObjectTagsTab, SyncBadges } from './ModelAssetTabs';
+import { ModelActionsTab, ModelGraphTab, ModelRulesTab, ModelScenariosTab, ModelSitesTab, ModelStateMachinesTab, ObjectTagsTab, SyncBadges } from './ModelAssetTabs';
 import { metricsApi } from '@/api/metrics';
 import { useAsBotStore } from '@/stores/asBotStore';
 import { hasPerm } from '@/stores/permissionStore';
@@ -613,9 +613,14 @@ export default function OntologyModeling() {
         actions: objs.reduce((n: number, o: any) => n + (Array.isArray(o?.actions) ? o.actions.length : 0), 0),
         rules: Array.isArray(d.rules) ? d.rules.length : 0,
         scenarios: Array.isArray(d.scenarios) ? d.scenarios.length : 0,
+        // 状态维度数与 ModelStateMachinesTab 的行数同口径：规范形态 state_machines[] 逐项计，
+        // 存量单数 state_machine 另计一项（后端 _iter_state_machines 两者都读）。
+        stateMachines: objs.reduce((n: number, o: any) => n
+          + (Array.isArray(o?.state_machines) ? o.state_machines.length : 0)
+          + (o?.state_machine && typeof o.state_machine === 'object' && !Array.isArray(o.state_machine) ? 1 : 0), 0),
       };
     } catch {
-      return { actions: 0, rules: 0, scenarios: 0 };
+      return { actions: 0, rules: 0, scenarios: 0, stateMachines: 0 };
     }
   }, [activeJson]);
 
@@ -685,6 +690,7 @@ export default function OntologyModeling() {
           { key: 'm234', label: t('k_c09395949f'), icon: <Zap className="h-3.5 w-3.5" />, count: docCounts.actions },
           { key: 'rules', label: t('k_ed904c685a'), icon: <ScrollText className="h-3.5 w-3.5" />, count: docCounts.rules },
           { key: 'scenarios', label: t('k_625b392c7b'), icon: <Sparkles className="h-3.5 w-3.5" />, count: docCounts.scenarios },
+          { key: 'states', label: t('k_1fb4fcf44e'), icon: <GitCompare className="h-3.5 w-3.5" />, count: docCounts.stateMachines },
         ] : []),
         // 能力流程（运行台账）：只在系统能力本体视图 + 有 capability:run 时出现
         ...(systemReadOnly && canRunFlows ? [
@@ -792,6 +798,7 @@ export default function OntologyModeling() {
           : activeTab === 'm234' ? headTitle(t('k_c09395949f'), docCounts.actions)
             : activeTab === 'rules' ? headTitle(t('k_ed904c685a'), docCounts.rules)
               : activeTab === 'scenarios' ? headTitle(t('k_625b392c7b'), docCounts.scenarios)
+                : activeTab === 'states' ? headTitle(t('k_1fb4fcf44e'), docCounts.stateMachines)
                 : activeTab === 'flows' ? headTitle(t('k_5d1e9a7c50'))
                 : activeTab === 'sites' ? headTitle(t('k_c308156eae'))
                   : activeTab === 'models' ? headTitle(t('k_688facc5f5'), models.length, t('k_bd92232894'))
@@ -903,6 +910,10 @@ export default function OntologyModeling() {
   ) : activeTab === 'scenarios' ? (
     <div className="h-full overflow-hidden p-2">
       <ModelScenariosTab jsonContent={activeJson} onSave={saveDocFromTab} readonly={systemReadOnly} />
+    </div>
+  ) : activeTab === 'states' ? (
+    <div className="h-full overflow-hidden p-2">
+      <ModelStateMachinesTab jsonContent={activeJson} onSave={saveDocFromTab} readonly={systemReadOnly} />
     </div>
   ) : activeTab === 'flows' ? (
     <div className="h-full overflow-hidden">

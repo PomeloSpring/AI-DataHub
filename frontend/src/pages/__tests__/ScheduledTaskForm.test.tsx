@@ -14,6 +14,8 @@ import * as api from '@/api/scheduledTask';
 vi.mock('@/api/scheduledTask', () => ({
   listNotificationChannels: vi.fn(), createScheduledTask: vi.fn(),
   updateScheduledTask: vi.fn(), regenerateWebhookToken: vi.fn(),
+  // 编辑态会拉技能候选（任务不持有 AS-BOT，按当前角色实时解析）
+  listSkillOptions: vi.fn(),
 }));
 vi.mock('@/stores/workspaceStore', () => ({ useWorkspaceStore: () => ({ currentWorkspaceId: 3 }) }));
 vi.mock('@/hooks/useVisLibrary', () => ({ useVisLibrary: () => ({ items: [] }) }));
@@ -24,6 +26,7 @@ vi.mock('@/lib/toast', () => ({
 
 beforeEach(() => {
   vi.mocked(api.listNotificationChannels).mockResolvedValue([]);
+  vi.mocked(api.listSkillOptions).mockResolvedValue({ items: [], bound: [], reason: '' });
   vi.mocked(api.createScheduledTask).mockResolvedValue({ id: 1 });
   Element.prototype.hasPointerCapture = () => false;
   Element.prototype.setPointerCapture = () => {};

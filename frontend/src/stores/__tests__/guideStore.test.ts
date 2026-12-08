@@ -47,8 +47,8 @@ beforeEach(() => {
   // 否则 client.put 的失败桩会泄漏到后面的用例, 测出来的是桩而不是代码
   vi.resetAllMocks();
   seed();
-  // store 里的页面口径读 window.location, 每个用例从首页起算
-  window.history.replaceState(null, '', '/');
+  // store 里的页面口径读 window.location, 每个用例从首页起算（首页地址是 /home）
+  window.history.replaceState(null, '', '/home');
   useAuthStore.setState({ user: { id: 1, username: 'tester', role: 'analyst' } as never });
   usePermissionStore.setState({ loaded: true, unrestricted: true, allowedMenus: null, perms: null });
 });

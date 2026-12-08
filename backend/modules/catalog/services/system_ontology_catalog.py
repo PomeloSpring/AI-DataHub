@@ -9,8 +9,10 @@
 - 每个对象只登记**业务可读属性**，物理列名放 `column`（服务端使用，投影只回 `name`）；
   凭据类列（password/hash/token/secret/host/url/api_key/connection）、
   内容正文（sql/content/question/answer/detail）与基础设施地址一律不登记。
-- 行为（actions）只声明 AI 侧真实存在的能力；数据同步/DAG/UDF 不登记可执行行为，
+- 行为（actions）只声明 AI 侧真实存在的能力，且全部 `nature=dynamic`；数据同步/DAG/UDF 不登记可执行行为，
   并在对象描述里显式写明「运维专属，不对 AI 开放」（data-sync-engineering §2）。
+  业务本体里的 `nature=static` 动作是**业务过程描述**（AI 不可执行，只用于理解口径），
+  两者由 `ontology_service.validate_actions` 按 nature 分档校验与上云渲染，不得混用语义。
 - 关系（links）的 target 必须是本目录内对象 key；规则/场景对行为与对象的引用必须可解析
   （`ontology_service.find_m234_issues` 在保存/激活时会校验）。
 - 每个对象都必须在 `CAPABILITY_PERM_CODES` 或 `CAPABILITY_NO_OWN_CODE` 里声明
@@ -39,6 +41,9 @@ def _a(key: str, label: str, effect: str, *, risk: str = "", approval: bool = Fa
         "key": key,
         "label": label,
         "effect": effect,
+        # 系统本体的动作全部对应平台真实能力（function_tools / ontology_tools / 人工入口），
+        # 故一律 nature=dynamic；标 static 会被 validate_actions 拒（capability_runtime 消费不到）。
+        "nature": "dynamic",
         "risk": risk,
         "requires_approval": approval,
         "read_only": read_only,
@@ -1747,6 +1752,10 @@ def validate_catalog(objects: list[dict] | None = None) -> list[str]:
         okey = str(o.get("key") or "")
         for a in (o.get("actions") or []):
             action_keys.append(str(a.get("key") or ""))
+            # 系统本体只登记平台真实能力：动作必须 nature=dynamic（static 是业务过程描述，
+            # 写在系统本体里会让 capability_runtime 消费不到这份契约）。
+            if str(a.get("nature") or "") != "dynamic":
+                errors.append(f"动作 {a.get('key')} 必须 nature=dynamic（系统本体只登记平台真实能力）")
         for link in (o.get("links") or []):
             tgt = str(link.get("target") or "")
             if tgt and tgt not in key_set:

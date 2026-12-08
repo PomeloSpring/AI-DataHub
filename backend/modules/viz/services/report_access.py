@@ -207,8 +207,12 @@ def can_access_report(report: dict, user: dict = None, token: str = None) -> boo
 
 #: 溯源对外只留可读信息；可复跑配置（AS-BOT / 数据源）属服务端内部标识，不下发（护栏 §7）。
 #: `question_note` 不是新事实而是“这句不是本轮原话”的来源说明：复用问题弹窗要能如实展示它。
+#: `question_edited` / `question_original` / `variables_note` 是**口径变过**的事实：属主确认或改写过
+#: 可变量、任务描述后，界面上必须看得见（no-silent-degradation），否则正文里还写着上一版口径、
+#: 用户无从知道登记口径已经变了。三个都是业务可读文本，不含物理标识。
 _ORIGIN_PUBLIC_KEYS = ("channel", "conversation_id", "conversation_title", "message_uuid",
-                       "question", "question_note")
+                       "question", "question_note", "question_edited",
+                       "question_original", "variables_note")
 
 
 def refreshability(report: dict) -> dict:

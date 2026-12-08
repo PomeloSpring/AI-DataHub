@@ -69,9 +69,20 @@ def test_doc_has_no_secret_or_body_columns():
 
 def test_m234_validation_has_no_errors():
     doc = catalog.build_system_ontology_doc()
-    errors = [it for it in ontology_service.find_m234_issues(doc)
+    # kind 必须随传：系统本体的动作只允许 nature=dynamic（validate_actions 按 kind 分档）
+    errors = [it for it in ontology_service.find_m234_issues(doc, "system")
               if it.get("severity") == "error"]
     assert errors == [], f"行为/规则/场景建模校验未通过: {errors}"
+
+
+def test_system_actions_all_dynamic():
+    """系统本体的动作全部对应平台真实能力，不得出现 static（业务过程描述）。"""
+    doc = catalog.build_system_ontology_doc()
+    natures = {str(a.get("key")): str(a.get("nature") or "")
+               for o in doc["objects"] for a in (o.get("actions") or [])}
+    assert natures, "系统本体应登记动作契约"
+    bad = {k: v for k, v in natures.items() if v != "dynamic"}
+    assert not bad, f"系统本体动作必须 nature=dynamic: {bad}"
 
 
 def test_platform_contract_objects_marked_platform():

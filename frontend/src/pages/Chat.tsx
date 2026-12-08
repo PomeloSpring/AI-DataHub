@@ -217,6 +217,8 @@ export default function Chat() {
     executionLayer, selectedModelRef, loadExecutionLayer, setSelectedModelRef,
     asBots, loadAsBots, asBotsLoaded,
     loadConversations, loadDatasources, loadLLMModels, loadSystemConfig,
+    // 会话历史滚动加载：首屏只取最近 20 条，滚到底再续一页
+    convTotal, convHasMore, loadingMoreConversations, loadMoreConversations,
     loadAuthorizedSites, authorizedSites, selectedSiteCode, setSelectedSiteCode, siteError, sitesLoaded,
     setSelectedDsId, setSelectedModelId,
     startNewConversation, switchConversation, deleteConversation, renameConversation,
@@ -232,6 +234,19 @@ export default function Chat() {
     loadContextUsage, compactContext, consumeDraftRestore, retryLastTurn,
   } = useChatStore();
   const modelPickerRef = useRef<HTMLDivElement>(null);
+  const convListRef = useRef<HTMLDivElement>(null);
+  // 会话历史滚动加载：滚到离底 40px 内就续下一页。
+  // 不用 IntersectionObserver 自动续载：一屏放得下 20 条时哨兵立即可见，会把“默认 20 条”
+  // 悄悄变成“能装多少装多少”。没滚动条时靠列表末尾的「加载更多」按钮兜底。
+  useEffect(() => {
+    const viewport = convListRef.current?.querySelector('[data-radix-scroll-area-viewport]') as HTMLElement | null;
+    if (!viewport || !convHasMore) return;
+    const onScroll = () => {
+      if (viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 40) void loadMoreConversations();
+    };
+    viewport.addEventListener('scroll', onScroll, { passive: true });
+    return () => viewport.removeEventListener('scroll', onScroll);
+  }, [convHasMore, loadMoreConversations, conversations.length]);
   // “切换模型”不新造第二套模型入口：引导到页头已有的选择器（打不开就明说去哪找）
   const openModelPicker = () => {
     const trigger = modelPickerRef.current?.querySelector('button');
@@ -1587,7 +1602,7 @@ export default function Chat() {
             <span className="text-muted-foreground">{t('page.selectedCount', { selected: selectedIds.length, total: conversations.length })}</span>
           </div>
         )}
-        <ScrollArea className="flex-1 min-h-0 p-2">
+        <ScrollArea ref={convListRef} className="flex-1 min-h-0 p-2">
           {conversationError && <p role="alert" className="p-2 text-xs text-destructive">{conversationError}<Button variant="link" size="sm" onClick={() => void loadConversations()}>{t('common:action.retry')}</Button></p>}
           {!conversationError && conversations.length === 0 && (
             <div className="text-center py-12 text-muted-foreground">{t('page.noConversations')}</div>
@@ -1687,6 +1702,23 @@ export default function Chat() {
               )}
             </div>
           ))}
+          {/* 底部加载区：有下一页给按钮（无滚动条时也点得到），加载中转圈，到底了报实数 */}
+          {convHasMore && (
+            <div className="px-1 py-1">
+              <Button variant="ghost" size="sm" className="h-7 w-full text-xs"
+                disabled={loadingMoreConversations}
+                onClick={() => void loadMoreConversations()}>
+                {loadingMoreConversations
+                  ? (<><Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />{t('page.loadingMoreConversations')}</>)
+                  : t('page.loadMoreConversations')}
+              </Button>
+            </div>
+          )}
+          {!convHasMore && conversations.length > 0 && (
+            <div className="px-3 py-2 text-center text-xs text-muted-foreground">
+              {t('page.convLoadedCount', { loaded: conversations.length, total: Math.max(convTotal, conversations.length) })}
+            </div>
+          )}
         </ScrollArea>
         {batchMode && (
           <div className="flex items-center gap-2 p-2 border-t bg-background">

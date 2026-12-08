@@ -436,14 +436,118 @@ def _save_report(args):
     })
 
 
+def _derive_process_from_conversation() -> tuple[dict, str]:
+    """从**会话事实**派生既定执行过程，回 ``(process, 说明)``。
+
+    为什么不收模型传的 process：模型自述的“过程”没有事实依据（可能编步骤、可能把别的
+    会话的过程搬过来），而定时任务会拿它当既定口径反复跑。事实源只有一处：本会话里
+    **真取过数**的那个助手回合（tracker 在原始入参上派生的业务层意图摘要 + 真送达过的技能）。
+
+    取“最近一个真取过数的已落库回合”：任务是在本轮里建的，本轮 tool_calls 还没落库，
+    所以事实源是上一条取数回合。找不到就回空（走 chat 口径的渐进披露，不凭空固化）；
+    读会话失败**不掩藏**：回说明，由调用方如实告知用户“这次没固化过程、为什么”。
+    """
+    from backend.core import analysis_process
+    from backend.core.conversation_store import load_messages
+    from backend.modules.mind.execution.sdk_tools.context import get_execution_context
+    from backend.modules.viz.services import report_service
+
+    ctx = get_execution_context()
+    cid = int((getattr(ctx, "extra", None) or {}).get("conversation_id") or 0)
+    if cid <= 0:
+        return {}, "当前调用没有会话上下文，本次未固化执行过程（任务按通用分析口径执行）"
+    try:
+        messages = load_messages(cid, limit=40)
+    except Exception as exc:  # noqa: BLE001 — 读不到会话不等于可以静默当“没有过程”
+        logger.exception("[function_tools] 读取会话历史失败，无法固化执行过程")
+        return {}, f"读取会话历史失败（{type(exc).__name__}），本次未固化执行过程，请如实告知用户"
+    for turn in reversed([m for m in (messages or []) if isinstance(m, dict)]):
+        if turn.get("role") != "assistant" or not report_service.data_work_evidence(turn):
+            continue
+        return analysis_process.build_process(turn), ""
+    return {}, "本会话还没有已落库的取数回合，本次未固化执行过程（任务按通用分析口径执行）"
+
+
+#: 「报告固化任务」技能名（`config/skills/process-freeze/SKILL.md`）。被可变量闸拦下时
+#: 随拒收结果把它的正文送给模型 —— 不指望模型自觉去调 load_skill_guide（实测一次都没调过）。
+FREEZE_SKILL = "process-freeze"
+
+
+def _freeze_guide_block(note: str) -> str:
+    """把「报告固化任务」作业细则**点名**送给模型；送达失败回空串（由调用方给显式说明）。
+
+    为什么两条路径都要自己送：工具边界那条通道（`skill_tools.guide_block_for_tool`）
+    只返回**第一个** `requires_any` 命中的技能，而 `content-writer` 声明了同一组
+    `requires_any` 且未声明 `attach_scope`、绑定顺序在前 —— 平台功能壳第一次被调用时
+    正文就被它占走，process-freeze 永远等不到那次附带。错误结果更是连工具边界都走不到
+    （`compat.guarded` 对 `isError` 提前 return）。
+    """
+    from backend.modules.mind.execution.sdk_tools.context import get_execution_context
+    from backend.modules.mind.execution.sdk_tools import skill_tools
+
+    try:
+        return skill_tools.named_guide_block(get_execution_context(), FREEZE_SKILL, note=note)
+    except Exception:  # noqa: BLE001 — 细则送达失败不得把结果退化成无口径的成功/失败
+        logger.exception("[function_tools] 固化作业细则送达失败")
+        return ""
+
+
+def _freeze_need_confirm(pending: list[dict]) -> dict:
+    """固化被可变量闸拦下时的可操作拒收：确认清单 + 怎么问 + 作业细则（**自足**）。
+
+    为什么把清单与指引写这么全：这是模型唯一一次"确定会读到"的口径入口（错误结果
+    走不到工具边界附带那条通道），写成一句"请确认时间"它就会自己编一个窗口。
+    """
+    items = [{
+        "id": v.get("id"),
+        "label": v.get("label"),
+        "current": v.get("current"),
+        "current_start": v.get("current_start") or "",
+        "current_end": v.get("current_end") or "",
+        "why": v.get("why"),
+        "options": v.get("options") or [],
+        "recommended": v.get("auto") or "",
+    } for v in (pending or [])]
+    payload = {
+        "error": "还有参数必须由人确认后才能固化成定时任务，本次未创建任何任务",
+        "need_confirm": items,
+        "how": (
+            "1) 用 ask_user 一次问清：把每项的 label 与 current 摆给用户，"
+            "候选按 options 里的 label 显示（recommended 是与原区间等长的相对窗口），"
+            "用户也可以直接给起止日期或要求沿用原区间；"
+            "2) 拿到答复后重新调用本功能，arguments.variables 传 {变量 id: {mode, value}}："
+            "选相对窗口用 mode=relative 且 value 取 options 里的值；指定区间或沿用原区间用 "
+            "mode=absolute 并给 start 与 end（ISO 日期，沿用就回填 current_start/current_end）；"
+            "3) 清单里的 id 就是 variables 的键，原样回传，不要自己编 id；"
+            "4) 未确认前不得声称任务已创建，也不得替用户猜一个窗口。"
+        ),
+    }
+    block = _freeze_guide_block(
+        "本次固化被可变量闸拦下。以上是「报告固化任务」的作业细则（方法文字，"
+        "**不是查询结果**）；请按它先向用户确认，再带 variables 重调。")
+    if block:
+        payload["guide"] = block
+    else:
+        payload["guide_note"] = (
+            "「报告固化任务」作业细则未能随本次结果送达（未绑定当前助手、已送达过或读取失败）；"
+            "请严格按上面 need_confirm 与 how 执行，不要凭印象猜口径。")
+    return payload
+
+
 def _create_scheduled_task(args):
     """创建定时 Agent 分析任务（委托 ScheduledTaskService.create_task）。
 
     Webhook Token / Secret 由服务端生成，**一律不回显**；返回值只留任务标识与状态。
     任务不持有 AS-BOT 与数据源：能力与可查范围每次执行按属主角色重解（服务层会剥除
-    模型传入的内部键）。
+    模型传入的内部键）。既定执行过程由服务端从**会话事实**派生，不收模型传值。
+
+    固化前必须过可变量闸（`analysis_process.require_variables_confirmed_for_questions`）：
+    把写死的绝对区间原样固化，等于让定时任务永远停在那一天（真机：报告
+    1796641152202596 连续两版都写着"截至 11 月 17 日"）。闸拦下时**不创建任务**，
+    把确认清单与作业细则一起回给模型。
     """
     from backend.modules.flow.services.scheduled_task_service import ScheduledTaskService
+    from backend.core import analysis_process
     ident = _identity()
     if not ident:
         return _text({"error": "无法确认调用者身份"}, is_error=True)
@@ -472,6 +576,26 @@ def _create_scheduled_task(args):
                            if k in ("questions", "context", "site_code")}
     if not (data["task_config"].get("questions") or []):
         return _text({"error": "任务至少要有一个分析问题（questions）"}, is_error=True)
+    # 既定执行过程：服务端从会话事实派生（不收模型传的 process —— 没事实依据的自述
+    # 会变成反复执行的既定口径）。空过程不带，由服务层校验。
+    process, process_note = _derive_process_from_conversation()
+    # 可变量闸：过程里的写死区间 + 每个问题原文里的绝对日期都要先与人对齐。
+    questions = data["task_config"].get("questions") or []
+    q_texts = [str((q or {}).get("question") or "") if isinstance(q, dict) else str(q or "")
+               for q in questions]
+    try:
+        process, q_texts, _var_notes = analysis_process.require_variables_confirmed_for_questions(
+            process, q_texts, args.get("variables"))
+    except analysis_process.VariablesUnconfirmed as exc:
+        return _text(_freeze_need_confirm(exc.variables), is_error=True)
+    except ValueError as exc:
+        return _text({"error": f"可变量口径不合法：{exc}"}, is_error=True)
+    # 改写后的问题原文写回任务配置（口径以属主确认为准；变更已留在 variables_note 里）
+    for item, text in zip(questions, q_texts):
+        if isinstance(item, dict):
+            item["question"] = text
+    if process:
+        data["task_config"]["process"] = process
 
     try:
         task_id = ScheduledTaskService().create_task(
@@ -482,12 +606,25 @@ def _create_scheduled_task(args):
         logger.exception("[function_tools] 创建调度任务失败")
         return _text({"error": "创建调度任务失败，详见服务端日志"}, is_error=True)
 
+    note_text = str((process or {}).get("variables_note") or "").strip()
+    # 成功也要送达作业细则：口径变更必须转述、哪些通道不可复跑都在里面；工具边界那份
+    # 会被 content-writer 占走（见 _freeze_guide_block），不能指望它。已送达过则不重复。
+    guide = _freeze_guide_block(
+        "定时任务已创建。以上是「报告固化任务」的作业细则（方法文字，**不是查询结果**）；"
+        "请按它把口径与本次变更如实转述给用户，不得静默改口径。")
     return _text({
         "created": True,
         "task_id": task_id,
         "name": name,
         "cron_expression": cron,
         "task_type": data["task_type"],
+        # 固化事实必须让模型看得见（可诊断）：没固化就如实说没固化、为什么，
+        # 不得宣称“已按刚才的分析过程编排”。
+        "process_fixed": bool(process),
+        **({"process_note": process_note} if process_note else {}),
+        # 属主确认过的口径变更（时间换成相对窗口等）必须转述给用户，不得静默
+        **({"variables_note": note_text} if note_text else {}),
+        **({"guide": guide} if guide else {}),
         "note": "Webhook Token/Secret 由服务端生成并保存，不在 AI 可见范围内",
     })
 
@@ -1661,7 +1798,9 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
         "label": "创建调度任务",
         "description": "创建一个定时 Agent 分析任务（任务只携带分析问题清单与执行周期）。"
                        "不选 AS-BOT、不选数据源：能力与可查范围按任务创建者的角色实时继承。"
-                       "Webhook 密钥由服务端生成，不会返回。",
+                       "Webhook 密钥由服务端生成，不会返回。"
+                       "把一次分析变成可重复执行的任务前，写死的时间区间等可变量必须先与用户对齐："
+                       "首次调用若被拒收（回 need_confirm），先向用户确认再带 variables 重调。",
         "perm_code": "scheduled:manage", "object_key": "scheduled_task", "read_only": False,
         "schema": {"type": "object", "properties": {
             "name": {"type": "string", "description": "任务名称"},
@@ -1670,7 +1809,14 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
             "timezone": {"type": "string", "description": "时区，默认 Asia/Shanghai"},
             "task_config": {"type": "object", "description":
                             "只接受 {questions: [{title, question}], context: 可选补充说明}；"
-                            "不接受 as_bot_key/datasource_id 等内部标识（会被剥除）"}},
+                            "不接受 as_bot_key/datasource_id 等内部标识（会被剥除）"},
+            "variables": {"type": "object", "description":
+                          "属主确认过的可变量口径，形如 {变量 id: {mode, value}}。"
+                          "mode=relative 时 value 取相对窗口（如 30d/3M/1y）；"
+                          "mode=absolute 时给 start 与 end（ISO 日期）；"
+                          "mode=set 时给 value（站点/条数上限/过滤取值）。"
+                          "不带它时，若固化内容里有写死的绝对区间，服务端会拒收并回 need_confirm 清单，"
+                          "清单里的 id 原样回传即可"}},
             "required": ["name", "cron_expression", "task_config"]},
         "handler": _create_scheduled_task,
     },

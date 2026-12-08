@@ -44,7 +44,7 @@ function mountFixture(targets: string[] = ALL_TARGETS) {
 const putCalls = () => vi.mocked(client.put).mock.calls.map(c => c[1] as { keys: string[]; status: string });
 
 function renderEngine() {
-  return render(<MemoryRouter initialEntries={['/']}><TourEngine guideId="home" /></MemoryRouter>);
+  return render(<MemoryRouter initialEntries={['/home']}><TourEngine guideId="home" /></MemoryRouter>);
 }
 
 beforeEach(() => {

@@ -1244,3 +1244,119 @@ def test_stale_running_version_says_the_producer_is_gone():
 
     # 内容型报告没有租约值：不得凭空判成中断（NULL 不是"已过期"）
     assert reports.lease_expired({"generation_status": "ready", "lease_expires_at": None}) is False
+
+
+# ── 6. 既定执行过程：存报告时固化、重跑与建任务都沿用同一份 ─────────────────
+# 口径（用户拍板）：报告是个人的 AI 定时任务固化的**执行过程**，不是数据中台的通用分析
+# 场景；内容取自会话事实（本轮真送达的技能 + 成功的语义取数意图序列，业务名、不含 SQL），
+# 真值源唯一在 backend/core/analysis_process.py。这里锁报表域三个入口的接线与失效口径。
+
+_FIXED_PROCESS = {
+    "version": 1,
+    "skills": ["数据分析"],
+    "steps": [{"tool": "run_semantic_query",
+               "intent": {"object": "企业", "metrics": ["企业数"], "dimensions": ["省份"],
+                          "time_window": "7d"}}],
+    "sql_steps": 0, "incomplete": False, "steps_omitted": 0,
+}
+
+
+def _process_turn():
+    return {"role": "assistant", "message_uuid": "m1", "question": "查企业分布",
+            "content": "### 全国企业分布地图\n\n正文",
+            "skills_attached": ["数据分析"],
+            "tool_calls": [{"tool": "mcp__datahub_semantic__run_semantic_query", "error": None,
+                            "intent_summary": [{"object": "企业", "metrics": ["企业数"],
+                                                "dimensions": ["省份"], "time_window": "7d"}]}],
+            "result": {"columns": [{"name": "省份"}], "rows": [{"省份": "广东"}]}}
+
+
+def test_save_conversation_report_fixes_the_process(monkeypatch):
+    """存报告时把本轮真跑通过的过程固化进 origin（只有业务名，不含 SQL）。"""
+    from backend.core import conversation_store
+    answer = _process_turn()
+    monkeypatch.setattr("backend.common.db.execute_query",
+                        lambda sql, params=(), **kw: {
+                            "id": 42, "workspace_id": 3, "title": "会话", "as_bot_key": "nl2sql_expert",
+                            "datasource_id": 5, "site_code": "cn", "messages": [answer]}
+                        if "adh_conversations" in str(sql) else None,
+                        raising=True)
+    monkeypatch.setattr(conversation_store, "load_messages", lambda cid, **k: [answer])
+    created = {}
+    monkeypatch.setattr(reports, "create_content_report",
+                        lambda **kw: created.update(kw) or {"report_id": 9})
+    reports.save_conversation_report(user=OWNER, conversation_id=42, message_uuid="m1")
+
+    process = created["origin"]["process"]
+    assert process["skills"] == ["数据分析"]
+    assert process["steps"][0]["intent"]["object"] == "企业"
+    assert process["steps"][0]["intent"]["time_window"] == "7d"
+    # 固化内容只有业务名：意图里不得出现白名单外的键（sql_steps 这类计数器键除外）
+    from backend.core.analysis_process import INTENT_FIELDS
+    assert set(process["steps"][0]["intent"]) <= set(INTENT_FIELDS)
+    assert "SELECT" not in json.dumps(process, ensure_ascii=False)
+
+
+def _refresh_row(process):
+    return _chat_report(source_type="conversation", format="markdown",
+                        content_object_key="ai-datahub/7/reports/1",
+                        analysis_source={"origin": {"question": "查企业分布", "site_code": "cn",
+                                                    "process": process}})
+
+
+def test_refresh_carries_the_fixed_process(monkeypatch):
+    """「用最新数据重新生成」只换数据、不换过程：同一份过程随 config 与新 origin 继承。"""
+    row = _refresh_row(_FIXED_PROCESS)
+    monkeypatch.setattr(reports, "_load_owned_report", lambda rid, user: row)
+    _stub_series(monkeypatch, row)
+    _stub_body(monkeypatch, {1: _ORIGINAL_BODY})
+    captured = {}
+    monkeypatch.setattr(reports, "create_report",
+                        lambda **kw: captured.update(kw) or {"id": 99})
+    monkeypatch.setattr(reports, "claim_report", lambda rid: True)
+    monkeypatch.setattr(reports, "resolve_execution_owner", lambda uid, ws: {"user_id": uid})
+
+    plan = reports.prepare_report_refresh(1, OWNER)
+    assert plan["config"]["process"]["skills"] == ["数据分析"]
+    assert plan["config"]["process"]["steps"][0]["intent"]["object"] == "企业"
+    # 新版本自己也要能再次重跑/建任务：过程随 origin 继承
+    assert captured["analysis_source"]["origin"]["process"]["steps"][0]["intent"]["time_window"] == "7d"
+
+
+def test_refresh_refuses_a_polluted_process(monkeypatch):
+    """origin 里的过程带 SQL = 内容被污染：点击时就显式拒，不把它带进提示词（护栏 §7）。"""
+    row = _refresh_row({"skills": ["数据分析"],
+                        "steps": [{"tool": "run_semantic_query",
+                                   "intent": {"object": "企业", "sql": "SELECT 1"}}]})
+    monkeypatch.setattr(reports, "_load_owned_report", lambda rid, user: row)
+    _stub_series(monkeypatch, row)
+    _stub_body(monkeypatch, {1: _ORIGINAL_BODY})
+    created = Mock()
+    monkeypatch.setattr(reports, "create_report", created)
+    monkeypatch.setattr(reports, "claim_report", lambda rid: True)
+    monkeypatch.setattr(reports, "resolve_execution_owner", lambda uid, ws: {"user_id": uid})
+    with pytest.raises(ValueError, match="不得固化"):
+        reports.prepare_report_refresh(1, OWNER)
+    created.assert_not_called()
+
+
+def test_create_task_from_report_inherits_the_process(monkeypatch):
+    """从报表建任务：任务按同一份过程跑，而不是只带一句问题正文去从零猜口径。"""
+    monkeypatch.setattr(reports, "_load_owned_report", lambda rid, user: _chat_report(
+        analysis_source={"origin": {"question": "查个数", "process": _FIXED_PROCESS}}))
+    captured = {}
+    _stub_task_creation(monkeypatch, captured)
+    reports.create_task_from_report(1, OWNER, cron_expression="0 9 * * *")
+    process = captured["data"]["task_config"]["process"]
+    assert process["skills"] == ["数据分析"]
+    assert process["steps"][0]["intent"]["object"] == "企业"
+
+
+def test_report_without_process_is_not_given_an_empty_one(monkeypatch):
+    """历史报告没有过程：不塞空结构，消费侧照旧走 chat 口径的渐进披露。"""
+    monkeypatch.setattr(reports, "_load_owned_report", lambda rid, user: _chat_report(
+        analysis_source={"origin": {"question": "查个数"}}))
+    captured = {}
+    _stub_task_creation(monkeypatch, captured)
+    reports.create_task_from_report(1, OWNER, cron_expression="0 9 * * *")
+    assert "process" not in captured["data"]["task_config"]

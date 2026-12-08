@@ -413,3 +413,114 @@ def test_deleting_session_is_blocked_by_preflight(monkeypatch):
     with pytest.raises(HTTPException) as error:
         sessions.preflight_request(req, {'user_id': 7, 'role': 'admin'})
     assert error.value.status_code == 409 and '删除' in error.value.detail
+
+
+# ── 会话历史滚动加载（分页契约） ──────────────────────────────────────
+
+
+class _PagedCursor(_FakeCursor):
+    """按 SQL 文本分流：COUNT 回总数，其余回本页行。"""
+
+    def __init__(self, log, rows, total):
+        super().__init__(log)
+        self._rows = rows
+        self._total = total
+        self._last_sql = ""
+
+    def execute(self, sql, params=None):
+        super().execute(sql, params)
+        self._last_sql = sql
+
+    def fetchall(self):
+        return [] if "COUNT(" in self._last_sql else [dict(r) for r in self._rows]
+
+    def fetchone(self):
+        return {"cnt": self._total} if "COUNT(" in self._last_sql else None
+
+
+@pytest.fixture
+def paged(monkeypatch):
+    log: list = []
+    state = {"rows": [], "total": 0}
+
+    class _Conn:
+        def cursor(self):
+            return _PagedCursor(log, state["rows"], state["total"])
+
+        def close(self):
+            pass
+
+    from backend.core import conversation_store
+
+    monkeypatch.setattr(metadata_db, "get_metadata_conn", lambda: _Conn())
+    monkeypatch.setattr(chat, "authorize_workspace", lambda *a: 0)
+    # 技能装载聚合走真库，离线用例里只验证分页契约，桩掉即可
+    monkeypatch.setattr(conversation_store, "skill_usage_by_conversation", lambda ids: {})
+    chat.conversation_cache.invalidate_prefix("list:")
+    return log, state
+
+
+def _rows(n, start=1):
+    return [{"id": i, "title": f"会话{i}", "datasource_id": 0, "workspace_id": 3,
+             "as_bot_key": "", "site_code": "", "created_at": "2026-01-01 00:00:00",
+             "updated_at": "2026-01-01 00:00:00"} for i in range(start, start + n)]
+
+
+def test_paged_list_returns_envelope(paged):
+    """传 limit 就走信封：items/total/limit/offset/has_more，前端据此决定是否继续往下滚。"""
+    log, state = paged
+    state["rows"], state["total"] = _rows(2), 5
+
+    result = chat.list_conversations(workspace_id=3, as_bot_key="", limit=2, offset=0,
+                                     user={"user_id": 71})
+    assert [r["id"] for r in result["items"]] == [1, 2]
+    assert result["total"] == 5
+    assert result["limit"] == 2 and result["offset"] == 0
+    assert result["has_more"] is True
+    count_sql, select_sql = log[0][0], log[1][0]
+    assert "COUNT(" in count_sql
+    assert "LIMIT %s OFFSET %s" in select_sql
+    assert log[1][1] == (71, 3, 2, 0)  # 过滤条件在前，分页参数在后
+
+
+def test_paged_last_page_reports_no_more(paged):
+    log, state = paged
+    state["rows"], state["total"] = _rows(1, start=5), 5
+
+    result = chat.list_conversations(workspace_id=3, as_bot_key="", limit=2, offset=4,
+                                     user={"user_id": 72})
+    assert result["has_more"] is False
+
+
+def test_paged_order_pins_id_tiebreaker(paged):
+    """只按 updated_at 排时同秒并列行序由引擎自定，OFFSET 翻页会跨页重行/漏行。"""
+    log, state = paged
+    state["rows"], state["total"] = _rows(2), 9
+
+    chat.list_conversations(workspace_id=3, as_bot_key="", limit=2, offset=2,
+                            user={"user_id": 73})
+    select_sql = log[1][0]
+    assert "ORDER BY updated_at DESC, id DESC" in select_sql
+
+
+def test_legacy_call_without_limit_stays_bare_array(paged):
+    """AS-BOT 面板等旧客户端不传 limit：仍是裸数组 + LIMIT 50，行为零变化。"""
+    log, state = paged
+    state["rows"], state["total"] = _rows(3), 99
+
+    result = chat.list_conversations(workspace_id=3, as_bot_key="", user={"user_id": 74})
+    assert isinstance(result, list)
+    assert len(log) == 1, "旧口径不该多打一次 COUNT"
+    assert "LIMIT 50" in log[0][0]
+
+
+def test_list_cache_key_separates_pages(paged):
+    """缓存键必须带分页口径：否则第一页会被当整份缓存住，翻页永远读不到旧页。"""
+    log, state = paged
+    state["rows"], state["total"] = _rows(2), 6
+
+    chat.list_conversations(workspace_id=3, as_bot_key="", limit=2, offset=0, user={"user_id": 75})
+    first = len(log)
+    chat.list_conversations(workspace_id=3, as_bot_key="", limit=2, offset=2, user={"user_id": 75})
+    assert len(log) > first, "第二页命中了第一页的缓存（缓存键漏了 offset）"
+

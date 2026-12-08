@@ -47,7 +47,7 @@ function Path() { const location = useLocation(); return <output data-testid="pa
 // 详情 = /ws/:ws/dashboards/:id; 旧独立看板域(/dashboards*)只保留重定向。
 function routes(path: string) {
   return render(<TooltipProvider><MemoryRouter initialEntries={[path]}><Path /><Routes>
-    <Route path="/" element={<WorkspaceEntry />} /><Route path="/page/:dashboardId" element={<WorkspaceEntry legacyId />} />
+    <Route path="/" element={<WorkspaceEntry module="workspace" />} /><Route path="/page/:dashboardId" element={<WorkspaceEntry legacyId />} />
     <Route path="/dashboards" element={<WorkspaceEntry module="dashboards" />} />
     <Route path="/dashboards/:groupId" element={<WorkspaceEntry module="dashboards" />} />
     <Route path="/dashboards/:groupId/:dashboardId" element={<WorkspaceEntry module="dashboards" legacyId />} />
@@ -185,8 +185,8 @@ describe('工作空间数据看板 — 组合卡片清单', () => {
     await waitFor(() => expect(screen.getByTestId('path')).toHaveTextContent('/ws/7/dashboards/3'));
   });
   it('进入工作空间默认落智能问数（不再是看板清单）', async () => {
-    render(<TooltipProvider><MemoryRouter initialEntries={['/']}><Path /><Routes>
-      <Route path="/" element={<SectionSwitcher current="home" />} />
+    render(<TooltipProvider><MemoryRouter initialEntries={['/home']}><Path /><Routes>
+      <Route path="/home" element={<SectionSwitcher current="home" />} />
       <Route path="/ws/:workspaceId/dashboards" element={<WorkspaceDashboards />} />
       <Route path="/ws/:workspaceId/chat" element={<div>智能问数主体</div>} />
     </Routes></MemoryRouter></TooltipProvider>);

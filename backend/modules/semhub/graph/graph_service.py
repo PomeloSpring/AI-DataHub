@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 _TYPE_PRIORITY = {
     "Object": 0, "Metric": 1, "Dimension": 2, "Property": 3, "Term": 4,
     "Table": 5, "Column": 6,
+    # 状态流转 / 长尾边界 / 口径说明：业务语义明细，显式排在既有类型之后（含
+    # Action/Rule/Scenario 走的默认 99），预算不足时先舍弃它们、不挤掉业务主干。
+    "StateMachine": 100, "State": 101, "Transition": 102, "EdgeCase": 103, "Note": 104,
 }
 _TYPE_PRIORITY_DEFAULT = 99
 
@@ -551,19 +554,29 @@ class GraphService:
                     # 指向）。字典层孤点（adh:metric:*/adh:term:* 投影，绑定在别的模型对象上）
                     # 不属本体的语义展开，不入本体总览——与「指标/维度/行为」等 Tab 的
                     # 模型作用域口径一致（图里有、Tab 无的口径裂缝历史缺陷）。
+                    # 后半段是新增的归属谓词：状态流转/长尾边界/口径说明（对象级动态语义）
+                    # 与规则 trigger 形态（规则↔对象/动作/场景）——不登记则这些节点
+                    # 因「无归属」整类不入图。
                     FILTER EXISTS {{
                         ?owner ?rel ?iri .
                         FILTER(?rel IN (adh:hasAction, adh:hasProperty, adh:hasMetric,
                                         adh:hasDimension,
                                         adh:governs, adh:controls,
                                         adh:usesObject, adh:usesAction, adh:usesRule,
-                                        adh:flowOf, adh:stepOfFlow))
+                                        adh:flowOf, adh:stepOfFlow,
+                                        adh:hasStateMachine, adh:hasState, adh:hasTransition,
+                                        adh:hasEdgeCase, adh:hasNote,
+                                        adh:hasRule, adh:hasFlowStep,
+                                        adh:triggerOn, adh:triggerAction, adh:triggerScenario,
+                                        adh:ruleObject, adh:governsState, adh:governsAction))
                     }}
         """
         # 属性节点是否入图由调用方声明：本体总览页默认把属性展开（对象直连的语义明细），
         # 统一大图则默认剔除（include_properties=False，图面克制）。
         sem_types = ["Action", "Metric", "Dimension", "Rule", "Scenario",
-                     "TaskFlow", "FlowStep"]
+                     "TaskFlow", "FlowStep",
+                     # 对象级动态语义：状态流转 / 长尾边界 / 口径说明
+                     "StateMachine", "State", "Transition", "EdgeCase", "Note"]
         if include_properties:
             sem_types.append("Property")
         for ntype_local in sem_types:
@@ -605,6 +618,18 @@ class GraphService:
             "flowOf": "任务流", "stepOfFlow": "流程步骤",
             "stepAction": "步骤动作", "nextStep": "下一步",
             "stepGatedBy": "步骤规则门",
+            # 状态流转 / 长尾边界 / 口径说明
+            "hasStateMachine": "状态流转", "hasState": "状态", "hasTransition": "迁移",
+            "nextState": "下一状态", "transitionFrom": "迁移起点", "transitionTo": "迁移终点",
+            "transitionByAction": "推进动作",
+            "hasEdgeCase": "长尾边界", "edgeCaseState": "相关状态", "edgeCaseRule": "相关规则",
+            "hasNote": "口径说明",
+            # 规则 = 触发条件（trigger 形态）：规则↔对象/动作/场景
+            "hasRule": "规则", "hasFlowStep": "任务流步骤",
+            "triggerOn": "触发对象", "triggerAction": "触发动作", "triggerScenario": "触发场景",
+            "ruleObject": "规则对象", "governsState": "约束状态", "governsAction": "约束动作",
+            # 行为 ↔ 对象/规则
+            "actionObject": "涉及对象", "actionRule": "受规则约束",
         }
         # 与节点同理按关系类型分别取；顺序让业务主干（指标/维度/行为）先占边预算，
         # 属性明细放最后 —— 截断时先牺牲物理/明细边。
@@ -613,6 +638,14 @@ class GraphService:
                     "flowOf", "stepOfFlow", "stepAction", "nextStep", "stepGatedBy"]
         if include_properties:
             sem_rels.append("hasProperty")
+        # 新增语义关系一律放最后：边预算被截断时先牺牲它们，不挤掉业务主干。
+        sem_rels += ["hasStateMachine", "hasState", "hasTransition", "nextState",
+                     "transitionFrom", "transitionTo", "transitionByAction",
+                     "hasEdgeCase", "edgeCaseState", "edgeCaseRule", "hasNote",
+                     "hasRule", "hasFlowStep",
+                     "triggerOn", "triggerAction", "triggerScenario",
+                     "ruleObject", "governsState", "governsAction",
+                     "actionObject", "actionRule"]
         for rel_local in sem_rels:
             sem_edges_sparql = f"""
                 {SPARQL_PREFIXES}

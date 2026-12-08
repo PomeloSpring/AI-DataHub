@@ -145,7 +145,7 @@ def test_shipped_skills_declare_intent():
 
     names = ["data-analysis", "pro-analysis", "arms-observability", "screen-builder",
              "report-delivery", "ontology-builder", "metadata-manager",
-             "content-writer", "knowledge-qa"]
+             "content-writer", "knowledge-qa", "process-freeze"]
     loaded = {s["name"]: s for s in load_skills(names)}
     assert len(loaded) == len(names)
     for name, s in loaded.items():
@@ -167,7 +167,7 @@ def test_requires_any_names_exist_in_registry():
 
     names = ["data-analysis", "pro-analysis", "arms-observability", "screen-builder",
              "report-delivery", "ontology-builder", "metadata-manager",
-             "content-writer", "knowledge-qa"]
+             "content-writer", "knowledge-qa", "process-freeze"]
     for s in load_skills(names):
         needs = set(s.get("requires_any") or [])
         assert needs, f"{s['name']} 未声明 requires_any：工具边界附带永远送不到它的细则"

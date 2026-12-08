@@ -314,9 +314,11 @@ export default function App() {
         {/* Other legacy routes */}
         <Route path="/playground" element={<PrivateRoute><Playground /></PrivateRoute>} />
 
-        {/* 默认首页: '/' 恒展示 Home。是模块切换选「首页」的落点与书签地址；
-            登录成功不再落这里，而是默认进工作空间（见 Login.tsx + workspaceLandingPath） */}
-        <Route path="/" element={<PrivateRoute><Home /></PrivateRoute>} />
+        {/* 首页: 独立地址 /home（模块切换选「首页」的落点与书签地址）。
+            根路径 '/' 不再是首页 —— 它是进入「工作空间」的入口（与登录落地同一口径），
+            无可访问工作空间时由 WorkspaceEntry 显式呈现状态并给「返回首页」出口。 */}
+        <Route path="/home" element={<PrivateRoute><Home /></PrivateRoute>} />
+        <Route path="/" element={<PrivateRoute><WorkspaceEntry module="workspace" /></PrivateRoute>} />
         {/* 首页资讯区的落点：面向全体读者（article:read），不进 ContentLayout（那个布局按
             content:* 菜单裁决，只勾读者码的人会直接被布局挡在门外）。 */}
         <Route path="/read/:slug" element={<PrivateRoute><ReadArticle /></PrivateRoute>} />

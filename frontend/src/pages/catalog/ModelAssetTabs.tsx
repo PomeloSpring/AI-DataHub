@@ -703,13 +703,109 @@ export function SyncBadges({ modelId, refreshKey, kind }: {
 /** Network 图标 re-export, 供页签使用 */
 export { Network };
 
-/** M2/M3/M4 建模声明解析（行为/规则/场景各自独立页签共用）。 */
+/** M2/M3/M4 建模声明解析（行为/规则/场景/状态流转各自独立页签共用）。 */
 type M234Doc = {
-  objects?: { key?: string; display_name?: string; actions?: { key?: string; label?: string; effect?: string; read_only?: boolean; risk?: string }[] }[];
+  objects?: {
+    key?: string; display_name?: string;
+    actions?: { key?: string; label?: string; effect?: string; nature?: string; read_only?: boolean;
+      risk?: string; requires_approval?: boolean; affects?: string[] }[];
+    properties?: { name?: string; column?: string; enum?: Record<string, string> | string[] }[];
+    /** 规范形态：同一对象可有多个相互独立的状态维度，用 dimension 区分 */
+    state_machines?: (StateMachine | null)[];
+    /** 存量单维度简写（后端仍接受，视为 dimension 为空的那一项）；与 state_machines 并存会被判 error */
+    state_machine?: StateMachine;
+  }[];
   rules?: { key?: string; type?: string; statement?: string; source?: string; enforcement?: { subject?: string; action?: string; level?: string; applies_to?: string[] } }[];
   scenarios?: { key?: string; title?: string; goal?: string; uses_objects?: string[]; uses_actions?: string[]; uses_rules?: string[]; eval_seed?: string[];
     route?: { sources?: { source_ontology?: string; datasource_name?: string; object_keys?: string[] }[]; join_hint?: string } }[];
 };
+
+/** 一条状态迁移（状态机 transitions[]）。from/to 一律用枚举**业务标签**。 */
+type StateTransition = {
+  key?: string; from?: string; to?: string; trigger?: string; condition?: string;
+  reversible?: boolean; by_action?: string;
+};
+
+/** 显式状态字典项：初始态可能没有入边、终态可能没有出边，只看 transitions 会把它们整条丢掉。 */
+type StateItem = { name?: string; meaning?: string; is_initial?: boolean };
+
+/**
+ * 一个状态维度（与后端 `ontology_service.validate_state_machines` 同契约）：
+ * - `property` 单属性形态：状态名必须落在该属性的枚举业务标签内；
+ * - `properties[]` **组合派生**形态：状态由多个属性共同决定（如「是否已发布」×「状态」→ 待发布/已发布/已停用），
+ *   这类状态不是任何单属性的枚举值，所以必须另带 `derivation` 说明组合规则；
+ * - 二者互斥（并存 → 服务端 error）；组合派生缺 derivation → 服务端 error。
+ */
+type StateMachine = {
+  dimension?: string;
+  property?: string;
+  properties?: string[];
+  derivation?: string;
+  states?: StateItem[];
+  transitions?: StateTransition[];
+};
+
+/**
+ * 归一对象级状态机（与后端 `_iter_state_machines` 同口径）：
+ * `state_machines[]` 为规范形态，存量单数 `state_machine` 视为 dimension 为空的那一项。
+ *
+ * 结构非法的项（数组里混进非对象）**保留为 null 而不是静默丢弃** —— 服务端会判 error，
+ * 前端若悄悄滤掉，保存时就会把它整条抹掉（no-silent-degradation）。
+ */
+function readStateMachines(o: any): { items: (StateMachine | null)[]; hasLegacy: boolean } {
+  const items: (StateMachine | null)[] = [];
+  const raw = o?.state_machines;
+  if (Array.isArray(raw)) {
+    for (const s of raw) {
+      items.push(s && typeof s === 'object' && !Array.isArray(s) ? (s as StateMachine) : null);
+    }
+  }
+  const legacy = o?.state_machine;
+  const hasLegacy = !!legacy && typeof legacy === 'object' && !Array.isArray(legacy);
+  if (hasLegacy) items.push(legacy as StateMachine);
+  return { items, hasLegacy };
+}
+
+/** 状态机流转的属性业务名清单（归一 `property` / `properties`，与后端 `_sm_props` 同口径）。 */
+function smPropNames(sm: StateMachine | null | undefined): string[] {
+  const out: string[] = [];
+  for (const p of (sm?.properties || [])) {
+    const n = String(p || '').trim();
+    if (n && !out.includes(n)) out.push(n);
+  }
+  const single = String(sm?.property || '').trim();
+  if (single && !out.includes(single)) out.push(single);
+  return out;
+}
+
+/** 组合派生态：流转状态由多个属性共同决定（不是任何单属性的枚举值）。 */
+function smIsComposite(sm: StateMachine | null | undefined): boolean {
+  return smPropNames(sm).length > 1;
+}
+
+/**
+ * 会上云渲染的属性业务名（与后端 `ontology_service._renderable_prop_names` 同口径）：
+ * 无业务名、或业务名照搬物理列名的属性不渲染 —— 状态机与 affects 只能引用这些，
+ * 否则服务端校验判悬空（宁阻断勿悬空）。
+ */
+function renderablePropNames(obj: any): string[] {
+  return (obj?.properties || [])
+    .filter((p: any) => {
+      const biz = String(p?.name || '').trim();
+      const col = String(p?.column || '').trim().split('.').pop() || '';
+      return !!biz && biz !== col;
+    })
+    .map((p: any) => String(p.name).trim());
+}
+
+/** 该属性枚举的业务标签（`{code: label}` 取 value，list 取元素；与后端 `_prop_enum_labels` 同口径）。 */
+function propEnumLabels(obj: any, propName: string): string[] {
+  const p = (obj?.properties || []).find((x: any) => String(x?.name || '').trim() === propName);
+  const e = p?.enum;
+  if (Array.isArray(e)) return e.map((v: any) => String(v).trim()).filter(Boolean);
+  if (e && typeof e === 'object') return Object.values(e).map((v: any) => String(v).trim()).filter(Boolean);
+  return [];
+}
 
 function parseM234(jsonContent: string): M234Doc | null {
   try {
@@ -929,7 +1025,8 @@ export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jso
   const doc = parseM234(jsonContent);
   const [editing, setEditing] = useState<null | {
     mode: 'create' | 'edit'; origKey?: string; objectKey: string; key: string;
-    label: string; effect: string; read_only: boolean; risk: string; requires_approval: boolean;
+    label: string; effect: string; nature: 'static' | 'dynamic'; affects: string[];
+    read_only: boolean; risk: string; requires_approval: boolean;
   }>(null);
 
   if (!doc) return <M234Empty hint={t('k_0814573a76')} />;
@@ -938,6 +1035,8 @@ export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jso
     .map((o) => ({ obj: o, acts: o.actions || [] }))
     .filter((x) => x.acts.length > 0);
   const totalActs = actionsByObj.reduce((n, x) => n + x.acts.length, 0);
+  const editingObj = editing ? objects.find((o) => o.key === editing.objectKey) : undefined;
+  const affectOptions = renderablePropNames(editingObj).map((n) => ({ value: n, label: n }));
 
   const submit = () => {
     if (readonly) return;
@@ -946,16 +1045,32 @@ export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jso
       const obj = (d.objects || []).find((o: any) => o.key === editing.objectKey);
       if (!obj) return;
       obj.actions = obj.actions || [];
-      const payload = {
+      const payload: any = {
         key: editing.key.trim(), label: editing.label.trim() || editing.key.trim(),
-        effect: editing.effect.trim(), read_only: editing.read_only,
-        ...(editing.read_only ? { requires_approval: false } : {
-          risk: editing.risk || 'medium', requires_approval: editing.requires_approval,
-        }),
+        effect: editing.effect.trim(), nature: editing.nature,
+        ...(editing.affects.length ? { affects: editing.affects } : { affects: undefined }),
+      };
+      // 执行契约字段只属于 dynamic；static 携带它们 = 「看起来可执行」的假动作（服务端拒），
+      // 所以改回 static 时一并剥掉（否则 doc 永远存不进去）。
+      if (editing.nature === 'dynamic') {
+        payload.read_only = editing.read_only;
+        payload.requires_approval = editing.read_only ? false : editing.requires_approval;
+        if (!editing.read_only) payload.risk = editing.risk || 'medium';
+      }
+      const stripExec = (a: any) => {
+        const next = { ...a, ...payload };
+        if (editing.nature === 'static') {
+          for (const f of ['read_only', 'risk', 'requires_approval', 'perm_code', 'required_perm_codes',
+            'channel', 'executor_ref', 'qualified_name', 'tool_name', 'input_schema', 'output_schema',
+            'params_schema', 'idempotency', 'timeout_ms', 'auto_executable', 'human_entry_ref',
+            'error_codes', 'contract_digest']) delete next[f];
+        }
+        if (next.affects === undefined) delete next.affects;
+        return next;
       };
       if (editing.mode === 'edit' && editing.origKey) {
         const idx = obj.actions.findIndex((a: any) => a.key === editing.origKey);
-        if (idx >= 0) obj.actions[idx] = { ...obj.actions[idx], ...payload };
+        if (idx >= 0) obj.actions[idx] = stripExec(obj.actions[idx]);
         else obj.actions.push(payload);
       } else {
         obj.actions.push(payload);
@@ -980,7 +1095,7 @@ export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jso
           createLabel={t('k_d474378d6e')}
           onCreate={readonly ? undefined : () => setEditing({
             mode: 'create', objectKey: objects[0]?.key || '', key: '', label: '',
-            effect: '', read_only: true, risk: 'medium', requires_approval: true,
+            effect: '', nature: 'static', affects: [], read_only: true, risk: 'medium', requires_approval: true,
           })} />
         {totalActs === 0 && <M234Empty hint={t('k_b5f73c3b86')} />}
         <div className="space-y-3">
@@ -996,15 +1111,24 @@ export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jso
                     className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs"
                     title={a.effect || ''}>
                     {a.label || a.key}
-                    <span className={a.read_only ? 'text-muted-foreground' : 'text-amber-600'}>
-                      {a.read_only ? t('k_981506ab42') : t('k_acfe9ff42a', { p0: a.risk ? `(${a.risk})` : '' })}
-                    </span>
+                    {a.nature === 'dynamic' ? (
+                      <span className={a.read_only ? 'text-muted-foreground' : 'text-amber-600'}>
+                        {a.read_only ? t('k_981506ab42') : t('k_acfe9ff42a', { p0: a.risk ? `(${a.risk})` : '' })}
+                      </span>
+                    ) : a.nature === 'static' ? (
+                      <span className="text-muted-foreground">{t('k_3336180a9f')}</span>
+                    ) : (
+                      // 性质未声明：服务端校验会拒（不声明就无从判断能不能执行），这里必须看得见
+                      <span className="text-amber-600" title={t('k_5f1974b74f')}>{t('k_70274fa695')}</span>
+                    )}
                     {!readonly && <>
                     <button className="text-muted-foreground hover:text-foreground" title={t("k_a7f814c0a4")}
                       onClick={() => setEditing({
                         mode: 'edit', origKey: a.key, objectKey: obj.key || '', key: a.key || '',
-                        label: a.label || '', effect: a.effect || '', read_only: !!a.read_only,
-                        risk: a.risk || 'medium', requires_approval: !a.read_only,
+                        label: a.label || '', effect: a.effect || '',
+                        nature: a.nature === 'dynamic' ? 'dynamic' : 'static',
+                        affects: [...(a.affects || [])],
+                        read_only: !!a.read_only, risk: a.risk || 'medium', requires_approval: !a.read_only,
                       })}>
                       <Pencil className="h-3 w-3" />
                     </button>
@@ -1053,6 +1177,25 @@ export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jso
                 <Input value={editing.effect} placeholder={t("k_3122d42622")}
                   onChange={(e) => setEditing({ ...editing, effect: e.target.value })} />
               </Field>
+              <Field label={t('k_1014d76f3c')}>
+                {/* 业务本体当前只能选静态：动态 = 对应可执行能力，而业务执行通道尚未接入
+                    （服务端 validate_actions 会拒），给一个必被拒的选项就是空承诺。 */}
+                <Select value={editing.nature}
+                  onValueChange={(v) => setEditing({ ...editing, nature: v as 'static' | 'dynamic' })}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="static">{t('k_7943cdc1fb')}</SelectItem>
+                    <SelectItem value="dynamic" disabled>{t('k_4cb8019c8a')}</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-[10px] text-muted-foreground">{t('k_738c1b4711')}</p>
+              </Field>
+              <Field label={t('k_f566acce5c')}>
+                <CheckList options={affectOptions} value={editing.affects}
+                  onChange={(v) => setEditing({ ...editing, affects: v })}
+                  empty={t('k_14f9e0c8cf')} />
+              </Field>
+              {editing.nature === 'dynamic' && <>
               <div className="flex items-center justify-between">
                 <Label className="text-xs">{t("k_1951bd2fb2")}</Label>
                 <Switch checked={editing.read_only}
@@ -1078,11 +1221,477 @@ export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jso
                   </div>
                 </>
               )}
+              </>}
             </div>
           )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setEditing(null)}>{t("k_4d0b4688c7")}</Button>
             <Button onClick={submit} disabled={!editing?.key.trim()}>{t("k_fadf24dbc5")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </ScrollArea>
+  );
+}
+
+/**
+ * 状态流转页签：对象级 `state_machines[]`（多维度 + 组合派生 + 显式状态字典 + 有序迁移），
+ * 落库走 save_draft 级联。
+ *
+ * 状态机是 static 与 dynamic 动作的**公共语义层**：static 时解释「业务上状态怎么变」（AI 只读做分析），
+ * dynamic 时告诉模型「调这个动作会让状态从 A 变到 B」。from/to 一律选枚举**业务标签**（不填码值），
+ * 服务端按属性枚举校验值域，悬空引用（属性/动作）激活时硬阻断。
+ *
+ * 写入一律落规范形态 `state_machines[]`；存量单数 `state_machine` 会被并入数组并删除
+ * —— 二者并存服务端判 error，且单数形态装不下多维度/组合派生。
+ */
+export function ModelStateMachinesTab({ jsonContent, onSave, readonly = false }: { jsonContent: string; onSave: (next: string) => void; readonly?: boolean }) {
+  const { t } = useTranslation('ui');
+  const doc = parseM234(jsonContent);
+  const [editing, setEditing] = useState<null | {
+    mode: 'create' | 'edit'; objectKey: string; index: number;
+    dimension: string; composite: boolean; property: string; properties: string[];
+    derivation: string;
+    states: { name: string; meaning: string; is_initial: boolean }[];
+    transitions: { key?: string; from: string; to: string; trigger: string; condition: string;
+      reversible: boolean; by_action: string }[];
+  }>(null);
+
+  if (!doc) return <M234Empty hint={t('k_0814573a76')} />;
+  const objects = doc.objects || [];
+  /** 展平到「一个对象的一个状态维度」粒度；结构非法项保留为 null（fail-loud，不静默丢） */
+  const rows = objects.flatMap((o) => readStateMachines(o).items.map((sm, index) => ({
+    o, sm, index, hasLegacy: readStateMachines(o).hasLegacy,
+  })));
+  const brokenRows = rows.filter((r) => r.sm === null);
+  const actOptions = objects.flatMap((o) => (o.actions || []).map((a) => ({
+    value: a.key || '', label: `${a.label || a.key}（${o.display_name || o.key}）`,
+  })));
+  const actLabel = (key?: string) => actOptions.find((x) => x.value === key)?.label || key || '';
+  const editingObj = editing ? objects.find((o) => o.key === editing.objectKey) : undefined;
+  const propOptions = renderablePropNames(editingObj);
+  const draftProps = editing ? (editing.composite ? editing.properties : (editing.property ? [editing.property] : [])) : [];
+  /** 与后端 `allowed = declared or labels` 同口径：声明了 states 就以它为准，否则回退属性枚举标签 */
+  const declaredStates = (editing?.states || []).map((s) => s.name.trim()).filter(Boolean);
+  const enumLabels = editing && !editing.composite && editing.property
+    ? propEnumLabels(editingObj, editing.property) : [];
+  const stateOptions = declaredStates.length ? declaredStates : enumLabels;
+
+  // —— 与 validate_state_machines 同口径的本地校验（服务端仍会再校一遍）——
+  const problems: string[] = [];
+  if (editing) {
+    if (!editing.objectKey) problems.push(t('k_0d14cc5e65'));
+    if (!draftProps.length) problems.push(t('k_49896144d4'));
+    if (editing.composite && draftProps.length < 2) problems.push(t('k_12c34d4558'));
+    if (editing.composite && !editing.derivation.trim()) problems.push(t('k_3ab09c91cd'));
+    const others = readStateMachines(editingObj).items
+      .filter((_, i) => editing.mode === 'create' || i !== editing.index)
+      .filter((sm): sm is StateMachine => !!sm);
+    const dim = editing.dimension.trim();
+    if (dim && others.some((sm) => String(sm.dimension || '').trim() === dim)) {
+      problems.push(t('k_1c53b16d73', { p0: dim }));
+    }
+    const taken = others.flatMap((sm) => smPropNames(sm));
+    const clash = draftProps.filter((p) => taken.includes(p));
+    if (clash.length) problems.push(t('k_2b06a327fe', { p0: clash.join('、') }));
+    const seen = new Set<string>();
+    for (const s of declaredStates) {
+      if (seen.has(s)) problems.push(t('k_16e24eaf75', { p0: s }));
+      seen.add(s);
+    }
+    if (!editing.transitions.length) problems.push(t('k_7cfb8fe2fb'));
+    const bad = editing.transitions.filter((x) => !x.from.trim() || !x.to.trim()
+      || (stateOptions.length > 0 && (!stateOptions.includes(x.from.trim()) || !stateOptions.includes(x.to.trim()))));
+    if (bad.length) problems.push(t('k_c09359638b', { p0: bad.length }));
+  }
+  const valid = !!editing && problems.length === 0 && brokenRows.length === 0;
+
+  const submit = () => {
+    if (readonly || !editing || !valid) return;
+    applyEdit(jsonContent, (d) => {
+      const obj = (d.objects || []).find((o: any) => o.key === editing.objectKey);
+      if (!obj) return;
+      const { items } = readStateMachines(obj);
+      if (items.some((x) => x === null)) return;   // 有结构非法项：拒绝保存（按钮已 disable，双保险）
+      const base: any = editing.mode === 'edit' && items[editing.index] ? { ...items[editing.index] } : {};
+      const dim = editing.dimension.trim();
+      if (dim) base.dimension = dim; else delete base.dimension;
+      if (editing.composite) {
+        delete base.property;
+        base.properties = [...editing.properties];
+        base.derivation = editing.derivation.trim();
+      } else {
+        delete base.properties; delete base.derivation;
+        base.property = editing.property;
+      }
+      const sts = editing.states.filter((s) => s.name.trim()).map((s) => ({
+        name: s.name.trim(),
+        ...(s.meaning.trim() ? { meaning: s.meaning.trim() } : {}),
+        ...(s.is_initial ? { is_initial: true } : {}),
+      }));
+      if (sts.length) base.states = sts; else delete base.states;
+      base.transitions = editing.transitions.map((x) => ({
+        ...(x.key ? { key: x.key } : {}),
+        from: x.from.trim(), to: x.to.trim(),
+        ...(x.trigger.trim() ? { trigger: x.trigger.trim() } : {}),
+        ...(x.condition.trim() ? { condition: x.condition.trim() } : {}),
+        ...(x.reversible ? {} : { reversible: false }),
+        ...(x.by_action ? { by_action: x.by_action } : {}),
+      }));
+      const list = items.slice();
+      if (editing.mode === 'edit') list[editing.index] = base; else list.push(base);
+      obj.state_machines = list;
+      // 存量单数简写并入规范形态：二者并存会被服务端判 error（两份口径）
+      delete obj.state_machine;
+    }, onSave);
+    setEditing(null);
+  };
+
+  const remove = (objKey: string, index: number) => {
+    if (readonly) return;
+    if (!window.confirm(t('k_7565f9daa5'))) return;
+    applyEdit(jsonContent, (d) => {
+      const obj = (d.objects || []).find((o: any) => o.key === objKey);
+      if (!obj) return;
+      const { items } = readStateMachines(obj);
+      if (items.some((x) => x === null)) return;
+      const list = items.filter((_, i) => i !== index);
+      if (list.length) obj.state_machines = list; else delete obj.state_machines;
+      delete obj.state_machine;
+    }, onSave);
+  };
+
+  const toDraft = (o: NonNullable<M234Doc['objects']>[number], sm: StateMachine | null, index: number, mode: 'create' | 'edit') => {
+    const props = smPropNames(sm);
+    const composite = props.length > 1;
+    setEditing({
+      mode, objectKey: o.key || '', index,
+      dimension: String(sm?.dimension || ''),
+      composite,
+      property: composite ? '' : (props[0] || ''),
+      properties: composite ? props : [],
+      derivation: String(sm?.derivation || ''),
+      states: (sm?.states || []).map((s) => ({
+        name: String(s?.name || ''), meaning: String(s?.meaning || ''), is_initial: s?.is_initial === true,
+      })),
+      transitions: (sm?.transitions || []).map((x) => ({
+        key: x.key, from: x.from || '', to: x.to || '', trigger: x.trigger || '',
+        condition: x.condition || '', reversible: x.reversible !== false, by_action: x.by_action || '',
+      })),
+    });
+  };
+  const openEdit = (o: NonNullable<M234Doc['objects']>[number], sm: StateMachine | null, index: number) =>
+    toDraft(o, sm, index, 'edit');
+
+  return (
+    <ScrollArea className="h-full">
+      <div className="p-4">
+        <TabToolbar title={t('k_1fb4fcf44e')} count={rows.length} unit={t('k_88aba50521')}
+          createLabel={t('k_d272f8622d')}
+          onCreate={readonly ? undefined : () => {
+            const o = objects[0];
+            toDraft(o || { key: '' }, null, readStateMachines(o).items.length, 'create');
+          }} />
+        {brokenRows.length > 0 && (
+          <div className="mb-3 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">
+            <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            <span>{t('k_21e93b2798', { p0: brokenRows.map((r) => `${r.o.key}#${r.index + 1}`).join('、') })}</span>
+          </div>
+        )}
+        {rows.length === 0 && <M234Empty hint={t('k_33cafcca14')} />}
+        <div className="space-y-3">
+          {rows.map(({ o, sm, index, hasLegacy }) => {
+            if (!sm) return null;   // 已在上方报错条里显式暴露，不静默丢
+            const props = smPropNames(sm);
+            const composite = smIsComposite(sm);
+            return (
+              <div key={`${o.key}#${index}`} className="border rounded-lg p-3">
+                <div className="flex items-center gap-2 mb-1.5 flex-wrap">
+                  <span className="text-sm font-medium">{o.display_name || o.key}</span>
+                  <span className="text-xs text-muted-foreground">{o.key}</span>
+                  {sm.dimension && <Badge className="text-[10px]">{sm.dimension}</Badge>}
+                  <Badge variant="outline" className="text-[10px]">{props.join(' + ') || '—'}</Badge>
+                  {composite && <Badge variant="secondary" className="text-[10px]">{t('k_79367db854')}</Badge>}
+                  {!readonly && (
+                    <ItemOps onEdit={() => openEdit(o, sm, index)} onDelete={() => remove(o.key || '', index)} />
+                  )}
+                </div>
+                {hasLegacy && (
+                  <p className="text-[10px] text-amber-600 mb-1.5">{t('k_69d99e95a4')}</p>
+                )}
+                {composite && sm.derivation && (
+                  <p className="text-[11px] text-muted-foreground mb-1.5">{t('k_20c833d282')}：{sm.derivation}</p>
+                )}
+                {(sm.states || []).length > 0 && (
+                  <div className="mb-1.5 flex flex-wrap gap-1">
+                    {(sm.states || []).map((s, i) => (
+                      <span key={`${s.name || ''}-${i}`} className="rounded bg-muted px-1.5 py-0.5 text-[10px]">
+                        {s.name}
+                        {s.is_initial ? `（${t('k_576c4cd7f7')}）` : ''}
+                        {s.meaning ? `：${s.meaning}` : ''}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <div className="space-y-1">
+                  {(sm.transitions || []).map((tr, i) => (
+                    <div key={tr.key || i} className="text-xs">
+                      <span className="font-medium">{tr.from} → {tr.to}</span>
+                      {tr.reversible === false && (
+                        <span className="text-muted-foreground"> · {t('k_16954c95c6')}：{t('k_8bf5c10ad9')}</span>
+                      )}
+                      {tr.trigger && (
+                        <span className="text-muted-foreground"> · {t('k_f5c9506c34')}：{tr.trigger}</span>
+                      )}
+                      {tr.condition && (
+                        <span className="text-muted-foreground"> · {t('k_cf1747c9f0')}：{tr.condition}</span>
+                      )}
+                      {tr.by_action && (
+                        <span className="text-muted-foreground"> · {t('k_775c282764')}：{actLabel(tr.by_action)}</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <Dialog open={!readonly && !!editing} onOpenChange={(v) => !v && setEditing(null)}>
+        <DialogContent className="max-w-2xl max-h-[88vh] overflow-y-auto overflow-x-hidden">
+          <DialogHeader>
+            <DialogTitle>{editing?.mode === 'edit' ? t('k_256d00ab20') : t('k_d272f8622d')}</DialogTitle>
+          </DialogHeader>
+          {editing && (
+            <div className="space-y-3">
+              <Field label={t('k_36c16b14cf')}>
+                <Select value={editing.objectKey} disabled={editing.mode === 'edit'}
+                  onValueChange={(v) => {
+                    // 换对象 = 换值域：属性/状态/迁移全部重置，避免把上一对象的状态名带过来（服务端会判悬空）
+                    const next = objects.find((o) => o.key === v);
+                    setEditing({
+                      ...editing, objectKey: v, index: readStateMachines(next).items.length,
+                      composite: false, property: '', properties: [], derivation: '',
+                      states: [], transitions: [],
+                    });
+                  }}>
+                  <SelectTrigger><SelectValue placeholder={t('k_0d14cc5e65')} /></SelectTrigger>
+                  <SelectContent>
+                    {objects.map((o) => (
+                      <SelectItem key={o.key} value={o.key || ''}>
+                        {o.display_name || o.key}（{o.key}）
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field label={t('k_e50c55302b')}>
+                <Input value={editing.dimension} placeholder={t('k_287a0d3699')}
+                  onChange={(e) => setEditing({ ...editing, dimension: e.target.value })} />
+              </Field>
+              <div className="flex items-center gap-2">
+                <Switch checked={editing.composite} onCheckedChange={(v) => setEditing({
+                  ...editing, composite: v,
+                  property: v ? '' : (editing.properties[0] || ''),
+                  properties: v ? editing.properties : [],
+                  derivation: v ? editing.derivation : '',
+                })} />
+                <Label className="text-xs">{t('k_cec8d86308')}</Label>
+              </div>
+              <Field label={t('k_e0d5734d15')}>
+                {editing.composite ? (
+                  propOptions.length ? (
+                    <div className="max-h-36 overflow-y-auto overflow-x-hidden border rounded-md p-2 space-y-0.5">
+                      {propOptions.map((n) => (
+                        <label key={n} className="flex items-center gap-2 text-xs cursor-pointer min-w-0 py-0.5">
+                          <input type="checkbox" className="shrink-0" checked={editing.properties.includes(n)}
+                            onChange={(e) => setEditing({
+                              ...editing,
+                              properties: e.target.checked
+                                ? [...editing.properties, n]
+                                : editing.properties.filter((x) => x !== n),
+                            })} />
+                          <span className="flex-1 min-w-0 truncate" title={n}>{n}</span>
+                        </label>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-xs text-muted-foreground">{t('k_14f9e0c8cf')}</div>
+                  )
+                ) : propOptions.length ? (
+                  <Select value={editing.property || undefined}
+                    onValueChange={(v) => setEditing({ ...editing, property: v })}>
+                    <SelectTrigger><SelectValue placeholder={t('k_a951307a8d')} /></SelectTrigger>
+                    <SelectContent>
+                      {propOptions.map((n) => <SelectItem key={n} value={n}>{n}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <div className="text-xs text-muted-foreground">{t('k_14f9e0c8cf')}</div>
+                )}
+                {!editing.composite && editing.property && !stateOptions.length && (
+                  <p className="text-[10px] text-amber-600">{t('k_10d883f632')}</p>
+                )}
+                {editing.composite && !declaredStates.length && (
+                  <p className="text-[10px] text-amber-600">{t('k_d10ed5f2bc')}</p>
+                )}
+              </Field>
+              {editing.composite && (
+                <Field label={t('k_20c833d282')}>
+                  <Textarea rows={2} value={editing.derivation} placeholder={t('k_fef34efd8e')}
+                    onChange={(e) => setEditing({ ...editing, derivation: e.target.value })} />
+                </Field>
+              )}
+              <FormSection title={t('k_025aa44bfb')} hint={t('k_6f166c8163')}>
+                {editing.states.map((s, i) => (
+                  <div key={i} className="flex items-end gap-2">
+                    <div className="flex-1 min-w-0">
+                      <Field label={t('k_6ff86c8d96')}>
+                        <Input value={s.name} onChange={(e) => {
+                          const next = [...editing.states]; next[i] = { ...s, name: e.target.value };
+                          setEditing({ ...editing, states: next });
+                        }} />
+                      </Field>
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <Field label={t('k_104d11e42e')}>
+                        <Input value={s.meaning} onChange={(e) => {
+                          const next = [...editing.states]; next[i] = { ...s, meaning: e.target.value };
+                          setEditing({ ...editing, states: next });
+                        }} />
+                      </Field>
+                    </div>
+                    <div className="flex items-center gap-2 pb-1 shrink-0">
+                      <Label className="text-xs">{t('k_576c4cd7f7')}</Label>
+                      <Switch checked={s.is_initial} onCheckedChange={(v) => {
+                        const next = [...editing.states]; next[i] = { ...s, is_initial: v };
+                        setEditing({ ...editing, states: next });
+                      }} />
+                    </div>
+                    <Button variant="outline" size="sm" className="mb-0.5 shrink-0"
+                      onClick={() => setEditing({
+                        ...editing, states: editing.states.filter((_, j) => j !== i),
+                      })}>{t('k_3755f56f2f')}</Button>
+                  </div>
+                ))}
+                <Button variant="outline" size="sm" onClick={() => setEditing({
+                  ...editing, states: [...editing.states, { name: '', meaning: '', is_initial: false }],
+                })}>{t('k_8221c32ace')}</Button>
+              </FormSection>
+              <FormSection title={t('k_831dfad4be')} hint={t('k_1fb4fcf44e')}>
+                {editing.transitions.map((tr, i) => (
+                  <div key={i} className="border rounded-md p-2 space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <Field label={t('k_e4ff26de01')}>
+                        {stateOptions.length ? (
+                          <Select value={tr.from || undefined}
+                            onValueChange={(v) => {
+                              const next = [...editing.transitions]; next[i] = { ...tr, from: v };
+                              setEditing({ ...editing, transitions: next });
+                            }}>
+                            <SelectTrigger><SelectValue placeholder={t('k_e4ff26de01')} /></SelectTrigger>
+                            <SelectContent>
+                              {stateOptions.map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        ) : (
+                          <Input value={tr.from} onChange={(e) => {
+                            const next = [...editing.transitions]; next[i] = { ...tr, from: e.target.value };
+                            setEditing({ ...editing, transitions: next });
+                          }} />
+                        )}
+                      </Field>
+                      <Field label={t('k_5f1f54f9d4')}>
+                        {stateOptions.length ? (
+                          <Select value={tr.to || undefined}
+                            onValueChange={(v) => {
+                              const next = [...editing.transitions]; next[i] = { ...tr, to: v };
+                              setEditing({ ...editing, transitions: next });
+                            }}>
+                            <SelectTrigger><SelectValue placeholder={t('k_5f1f54f9d4')} /></SelectTrigger>
+                            <SelectContent>
+                              {stateOptions.map((s) => <SelectItem key={s} value={s}>{s}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        ) : (
+                          <Input value={tr.to} onChange={(e) => {
+                            const next = [...editing.transitions]; next[i] = { ...tr, to: e.target.value };
+                            setEditing({ ...editing, transitions: next });
+                          }} />
+                        )}
+                      </Field>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <Field label={t('k_f5c9506c34')}>
+                        <Input value={tr.trigger} onChange={(e) => {
+                          const next = [...editing.transitions]; next[i] = { ...tr, trigger: e.target.value };
+                          setEditing({ ...editing, transitions: next });
+                        }} />
+                      </Field>
+                      <Field label={t('k_cf1747c9f0')}>
+                        <Input value={tr.condition} onChange={(e) => {
+                          const next = [...editing.transitions]; next[i] = { ...tr, condition: e.target.value };
+                          setEditing({ ...editing, transitions: next });
+                        }} />
+                      </Field>
+                    </div>
+                    <div className="flex items-end gap-2">
+                      <div className="flex-1">
+                        <Field label={t('k_775c282764')}>
+                          <Select value={tr.by_action || '__none__'}
+                            onValueChange={(v) => {
+                              const next = [...editing.transitions];
+                              next[i] = { ...tr, by_action: v === '__none__' ? '' : v };
+                              setEditing({ ...editing, transitions: next });
+                            }}>
+                            <SelectTrigger><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="__none__">{t('k_bf7d1db774')}</SelectItem>
+                              {actOptions.map((a) => <SelectItem key={a.value} value={a.value}>{a.label}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                          {!actOptions.length && (
+                            <p className="text-[10px] text-muted-foreground">{t('k_4803098b5a')}</p>
+                          )}
+                        </Field>
+                      </div>
+                      <div className="flex items-center gap-2 pb-1">
+                        <Label className="text-xs">{t('k_16954c95c6')}</Label>
+                        <Switch checked={tr.reversible} onCheckedChange={(v) => {
+                          const next = [...editing.transitions]; next[i] = { ...tr, reversible: v };
+                          setEditing({ ...editing, transitions: next });
+                        }} />
+                      </div>
+                      <Button variant="outline" size="sm" className="mb-0.5"
+                        onClick={() => setEditing({
+                          ...editing, transitions: editing.transitions.filter((_, j) => j !== i),
+                        })}>{t('k_3755f56f2f')}</Button>
+                    </div>
+                  </div>
+                ))}
+                <Button variant="outline" size="sm" onClick={() => setEditing({
+                  ...editing,
+                  transitions: [...editing.transitions,
+                    { from: '', to: '', trigger: '', condition: '', reversible: true, by_action: '' }],
+                })}>{t('k_fc0bd70e03')}</Button>
+              </FormSection>
+              {problems.length > 0 && (
+                <div className="rounded-md border border-destructive/40 bg-destructive/5 p-2">
+                  <div className="flex items-start gap-2 text-xs text-destructive">
+                    <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                    <div className="space-y-0.5 min-w-0">
+                      <div>{t('k_03054d592e')}</div>
+                      {problems.map((p, i) => <div key={i}>· {p}</div>)}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditing(null)}>{t('k_4d0b4688c7')}</Button>
+            <Button onClick={submit} disabled={!valid}>{t('k_fadf24dbc5')}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

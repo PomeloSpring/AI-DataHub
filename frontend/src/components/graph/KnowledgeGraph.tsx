@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { t } from '@/i18n/runtime';
 import {
   ReactFlow,
   Background,
   BaseEdge,
   EdgeProps,
-  MiniMap,
   useNodesState,
   useEdgesState,
   Edge,
@@ -15,6 +14,7 @@ import {
   Handle,
   EdgeLabelRenderer,
   getBezierPath,
+  getViewportForBounds,
   useReactFlow,
   ReactFlowProvider,
 } from '@xyflow/react';
@@ -23,11 +23,19 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Loader2, ZoomIn, ZoomOut, Maximize2, RefreshCw, Tags } from 'lucide-react';
 import { useGraphStore } from '@/stores/graphStore';
-import { applyDagreLayout, applyForceLayout, LayoutOptions } from './utils/layout';
+import type { LayoutOptions } from './utils/layout';
+import { mergePositions, runLayout } from './utils/layoutClient';
+import GraphMiniMap, { type GraphMiniMapHandle } from './GraphMiniMap';
 
 // ── 图数据库风格基准：分类着色圆形节点 + 顶部图例 + 力导向布局 ──────────
 // 参考图数据库可视化惯例：节点为实心圆、按类型着色、标签压在圆内；
 // 图面只放关系主干，明细一律下钻侧栏（ui-resource-display/graph 规范）。
+//
+// 千级节点下的三条性能约定（改动本文件前先读）：
+// 1) 派生层必须**引用稳定**：`visibleNodes/visibleEdges` 只为真正变化的节点生成新对象，
+//    其余复用上一次引用 —— ReactFlow 靠引用相等跳过重渲染，全量重建对象 = 全量重渲染。
+// 2) 节点/边组件一律 `memo`，且 `nodeTypes` 在模块级定稿（不在 render 里造新组件）。
+// 3) 只挂载视口内元素（`onlyRenderVisibleElements`）+ 布局计算放 Web Worker。
 
 const getLayoutOptions = (graphType: string): LayoutOptions => ({
   direction: graphType === 'data-lineage' ? 'LR' : 'TB',
@@ -37,6 +45,12 @@ const getLayoutOptions = (graphType: string): LayoutOptions => ({
   nodesep: 72,
   edgesep: 28,
 });
+
+// 骨架（默认收起）启用门槛：hub 太少 / 叶子太少 / 图太小 / 血缘图都不启用。
+// 血缘图没有 Object hub，且方向语义优先，不能套「点对象展开明细」这套。
+const SKELETON_MIN_HUBS = 3;
+const SKELETON_LEAF_RATIO = 3;
+const SKELETON_MIN_NODES = 150;
 
 // ── 节点类型配置（全平台统一配色，图例同源） ─────────────────────────
 
@@ -103,8 +117,11 @@ export function compactNodeSize(type: string, label: string): number {
 
 // ── 圆形节点（统一渲染，类型只决定颜色） ─────────────────────────────
 
-/** 基准圆节点：图可视化规范 §2 的唯一实现，其他图页面（决策树编辑器等）直接复用，不得另画一套。 */
-export function CircleNode({ data, selected }: { data: any; selected?: boolean }) {
+/**
+ * 基准圆节点：图可视化规范 §2 的唯一实现，其他图页面（决策树编辑器等）直接复用，不得另画一套。
+ * `memo` + 调用方保证 `data` 引用稳定 → 未变化的节点在拖拽/平移时零重渲染。
+ */
+export const CircleNode = memo(function CircleNode({ data, selected }: { data: any; selected?: boolean }) {
   // 大规模图谱（业务全景/知识图谱，数百~上千节点）走紧凑 LOD 渲染：
   // hub 用大圆 + 圆外名称胶囊，叶子用小圆点 + 右侧小字（缩远自动隐藏标签）。
   // 标签压圆内 + 64~150px 大圆在千级图上必然糊成一片色球（历史反馈「太难看」）；
@@ -116,9 +133,11 @@ export function CircleNode({ data, selected }: { data: any; selected?: boolean }
   const chars = Array.from(label).length;
   const size = data.size || circleSize(label);
   const fontSize = chars <= 3 ? 13 : chars <= 5 ? 12 : chars <= 8 ? 11 : 10;
+  // 只读视图下不渲染连接点：每节点省 2 个 DOM（千级图上就是两千个元素）
+  const connectable = data?.connectable !== false;
   return (
     <div
-      className="relative flex items-center justify-center rounded-full text-white shadow-sm select-none transition-shadow"
+      className="relative flex items-center justify-center rounded-full text-white shadow-sm select-none"
       style={{
         width: size,
         height: size,
@@ -128,8 +147,12 @@ export function CircleNode({ data, selected }: { data: any; selected?: boolean }
       }}
       title={data.comment || label}
     >
-      <Handle type="target" position={data.targetPosition ?? Position.Top} className="!w-1.5 !h-1.5 !opacity-0" />
-      <Handle type="source" position={data.sourcePosition ?? Position.Bottom} className="!w-1.5 !h-1.5 !opacity-0" />
+      {connectable && (
+        <>
+          <Handle type="target" position={data.targetPosition ?? Position.Top} className="!w-1.5 !h-1.5 !opacity-0" />
+          <Handle type="source" position={data.sourcePosition ?? Position.Bottom} className="!w-1.5 !h-1.5 !opacity-0" />
+        </>
+      )}
       <span className="font-semibold text-center leading-tight px-1.5 line-clamp-2" style={{ fontSize }}>
         {label}
       </span>
@@ -142,27 +165,31 @@ export function CircleNode({ data, selected }: { data: any; selected?: boolean }
       )}
     </div>
   );
-}
+});
 
 // ── 紧凑节点（大规模图谱 LOD） ─────────────────────
 
 /**
  * 千级节点图的节点渲染：hub（业务对象）大圆 + 圆外名称胶囊；叶子小圆点 + 右侧小标签。
- * - 叶子标签带 `.kg-leaf-label`，缩远（zoom < 0.55）时由容器 `.kg-lod-far` 隐藏，避免文字糊成一片；
- * - 仍然复用 NODE_CONFIG 色板与 Handle 隐藏约定（图可视化规范 §2 同源配色）。
+ * - 叶子标签带 `.kg-leaf-label`，缩远（zoom < 0.9）时由容器 `.kg-lod-far` 隐藏，避免文字糊成一片；
+ * - 仍然复用 NODE_CONFIG 色板与 Handle 隐藏约定（图可视化规范 §2 同源配色）；
+ * - `data.collapsedCount` > 0 时在圆上挂「+N」徽标：骨架态下明示"这里还有 N 项没展开"，
+ *   不让收起变成静默少画（no-silent-degradation）。
  */
-function CompactCircleNode({ data, selected }: { data: any; selected?: boolean }) {
+const CompactCircleNode = memo(function CompactCircleNode({ data, selected }: { data: any; selected?: boolean }) {
   const cfg = NODE_CONFIG[data.nodeType] || { color: '#64748b', label: data.nodeType || '节点' };
   const label = String(data.label || cfg.label);
   const hub = data.role === 'hub';
   const size = data.size || (hub ? hubSizeOf(label) : leafDotSize(data.nodeType));
   const active = Boolean(selected || data.focused);
+  const connectable = data?.connectable !== false;
+  const collapsedCount = Number(data.collapsedCount || 0);
 
   if (hub) {
     return (
       <div className="relative flex flex-col items-center" style={{ width: size }}>
         <div
-          className="flex items-center justify-center rounded-full font-bold text-white select-none"
+          className="relative flex items-center justify-center rounded-full font-bold text-white select-none"
           style={{
             width: size,
             height: size,
@@ -171,13 +198,24 @@ function CompactCircleNode({ data, selected }: { data: any; selected?: boolean }
             boxShadow: active
               ? '0 0 0 4px hsl(var(--primary) / 0.30), 0 4px 14px rgba(15,23,42,0.20)'
               : '0 3px 10px rgba(15,23,42,0.18)',
-            transition: 'box-shadow 140ms ease',
           }}
           title={label}
         >
-          <Handle type="target" position={data.targetPosition ?? Position.Top} className="!w-1.5 !h-1.5 !opacity-0" />
-          <Handle type="source" position={data.sourcePosition ?? Position.Bottom} className="!w-1.5 !h-1.5 !opacity-0" />
+          {connectable && (
+            <>
+              <Handle type="target" position={data.targetPosition ?? Position.Top} className="!w-1.5 !h-1.5 !opacity-0" />
+              <Handle type="source" position={data.sourcePosition ?? Position.Bottom} className="!w-1.5 !h-1.5 !opacity-0" />
+            </>
+          )}
           <span style={{ fontSize: Math.max(14, Math.min(24, size * 0.30)) }}>{Array.from(label)[0]}</span>
+          {collapsedCount > 0 && (
+            <span
+              className="absolute -right-1.5 -top-1.5 rounded-full border border-border/70 bg-card px-1 text-[9px] font-semibold leading-4 text-muted-foreground shadow-sm"
+              title={`还有 ${collapsedCount} 项明细未展开`}
+            >
+              +{collapsedCount}
+            </span>
+          )}
         </div>
         <div
           className="kg-hub-label mt-1 max-w-[160px] truncate rounded-full border border-border/60 bg-card/90 px-2 py-[1px] text-[11px] font-semibold text-foreground shadow-sm"
@@ -199,23 +237,26 @@ function CompactCircleNode({ data, selected }: { data: any; selected?: boolean }
           background: cfg.color,
           border: '1.5px solid hsl(var(--background))',
           boxShadow: active ? '0 0 0 3px hsl(var(--primary) / 0.32)' : 'none',
-          transition: 'box-shadow 140ms ease',
         }}
       >
-        <Handle type="target" position={data.targetPosition ?? Position.Top} className="!w-1 !h-1 !opacity-0" />
-        <Handle type="source" position={data.sourcePosition ?? Position.Bottom} className="!w-1 !h-1 !opacity-0" />
+        {connectable && (
+          <>
+            <Handle type="target" position={data.targetPosition ?? Position.Top} className="!w-1 !h-1 !opacity-0" />
+            <Handle type="source" position={data.sourcePosition ?? Position.Bottom} className="!w-1 !h-1 !opacity-0" />
+          </>
+        )}
       </div>
       <span className="kg-leaf-label pointer-events-none absolute left-full ml-1.5 max-w-[120px] truncate whitespace-nowrap rounded border border-border/50 bg-card/85 px-1 py-[1px] text-[10px] leading-tight text-muted-foreground">
         {label}
       </span>
     </div>
   );
-}
+});
 
 // ── Custom Edge Component（护栏：BaseEdge + 显式 fill:none） ─────────
 
 /** 基准连线：BaseEdge + getBezierPath + 显式 fill:'none'（护栏），跨图页面复用（规范 §5）。 */
-export function KnowledgeEdge({
+export const KnowledgeEdge = memo(function KnowledgeEdge({
   id,
   sourceX,
   sourceY,
@@ -273,13 +314,18 @@ export function KnowledgeEdge({
       )}
     </>
   );
-}
+});
 
 // ── Node Type Map（全部映射到圆节点，类型即配色） ─────────────────────
 
-const circleOf = (type: string) => (props: any) => (
-  <CircleNode {...props} data={{ ...props.data, nodeType: props.data?.nodeType || type }} />
-);
+/**
+ * 每个类型一个**模块级定稿**的 memo 组件：`data.nodeType` 已由建图阶段写好时原样透传
+ * （保住 data 引用，memo 才有效）；只有缺 nodeType 的调用方才补一次（其它图页面不受影响）。
+ */
+const circleOf = (type: string) => memo((props: any) => {
+  const data = props.data?.nodeType ? props.data : { ...props.data, nodeType: type };
+  return <CircleNode {...props} data={data} />;
+});
 
 const nodeTypes: Record<string, React.ComponentType<any>> = {
   Table: circleOf('Table'),
@@ -318,6 +364,8 @@ const edgeColorMap: Record<string, string> = {
   DEPENDS_ON: '#ef4444',
 };
 
+const EMPTY_SET: Set<string> = new Set();
+
 // ── Props ──────────────────────────────────────────────────────────────
 
 interface KnowledgeGraphViewProps {
@@ -326,6 +374,11 @@ interface KnowledgeGraphViewProps {
   isLoading: boolean;
   onNodeSelect?: (node: any) => void;
   onRefresh?: () => void;
+  /**
+   * 覆盖骨架默认收起策略：true = 默认只画对象骨架（点对象展开明细）；
+   * false = 始终全展开；缺省 = 按图规模自动判定（见 SKELETON_* 门槛）。
+   */
+  defaultCollapsed?: boolean;
 }
 
 // ── Inner Component ────────────────────────────────────────────────────
@@ -335,6 +388,7 @@ function KnowledgeGraphInner({
   viewMode,
   isLoading,
   onNodeSelect,
+  defaultCollapsed,
 }: KnowledgeGraphViewProps) {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -347,73 +401,269 @@ function KnowledgeGraphInner({
   const [lodFar, setLodFar] = useState(false);
   // hub 名称反向缩放用的容器（直接改 CSS 变量，不走 React state，拖动缩放不卡）。
   const containerRef = useRef<HTMLDivElement>(null);
+  const minimapRef = useRef<GraphMiniMapHandle>(null);
   // 图例即筛选器: 被隐藏的类型(业务对象/维度/指标/属性…)从画布中节点与相关边剔除。
   const [hiddenTypes, setHiddenTypes] = useState<Set<string>>(new Set());
+  // 骨架态：默认只画对象骨架，expanded 记录已展开明细的对象
+  const [skeleton, setSkeleton] = useState(false);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [layouting, setLayouting] = useState(false);
+  const [layoutError, setLayoutError] = useState<string | null>(null);
 
   const { graphData } = useGraphStore();
   const focusedId = hoveredNodeId ?? selectedNodeId;
+
+  // ── 邻接表：悬停/聚焦从 O(E) 降到 O(度) ─────────────────────────────
+  const adjacency = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    const add = (from: string, to: string) => {
+      const set = map.get(from);
+      if (set) set.add(to);
+      else map.set(from, new Set([to]));
+    };
+    edges.forEach((edge) => {
+      add(edge.source, edge.target);
+      add(edge.target, edge.source);
+    });
+    return map;
+  }, [edges]);
+
   const relatedIds = useMemo(() => {
     const ids = new Set<string>();
-    if (focusedId) {
-      ids.add(focusedId);
-      edges.forEach((edge) => {
-        if (edge.source === focusedId || edge.target === focusedId) {
-          ids.add(edge.source);
-          ids.add(edge.target);
-        }
-      });
-    }
+    if (!focusedId) return ids;
+    ids.add(focusedId);
+    adjacency.get(focusedId)?.forEach((id) => ids.add(id));
     return ids;
-  }, [focusedId, edges]);
-  const visibleNodes = useMemo(() => nodes
-    .filter((node) => !hiddenTypes.has(String((node.data as any)?.nodeType || node.type || '')))
-    .map((node) => ({
-      ...node,
-      data: { ...node.data, focused: node.id === focusedId },
-      style: { ...node.style, opacity: focusedId && !relatedIds.has(node.id) ? 0.3 : 1, transition: 'opacity 150ms' },
-    })), [nodes, focusedId, relatedIds, hiddenTypes]);
-  const visibleNodeIds = useMemo(() => new Set(visibleNodes.map((node) => node.id)), [visibleNodes]);
-  const visibleEdges = useMemo(() => edges
-    .filter((edge) => visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target))
-    .map((edge) => {
-      const emphasized = edge.id === hoveredEdgeId || edge.selected ||
+  }, [focusedId, adjacency]);
+
+  // ── 簇归属：叶子 → 第一个相邻的对象 hub（与 layout.ts 的归属口径一致） ──
+  const clusters = useMemo(() => {
+    const hubIds: string[] = [];
+    const hubSet = new Set<string>();
+    for (const node of nodes) {
+      if (node.type === 'Object') {
+        hubIds.push(node.id);
+        hubSet.add(node.id);
+      }
+    }
+    const clusterOf = new Map<string, string>();
+    const counts = new Map<string, number>();
+    if (!hubSet.size) return { hubIds, clusterOf, counts };
+    for (const node of nodes) {
+      if (hubSet.has(node.id)) continue;
+      let hit: string | undefined;
+      for (const other of adjacency.get(node.id) ?? EMPTY_SET) {
+        if (hubSet.has(other)) { hit = other; break; }
+      }
+      // 无归属（孤立术语/桥接表）不收进任何簇：始终可见，否则它们连入口都没有
+      if (!hit) continue;
+      clusterOf.set(node.id, hit);
+      counts.set(hit, (counts.get(hit) ?? 0) + 1);
+    }
+    return { hubIds, clusterOf, counts };
+  }, [nodes, adjacency]);
+
+  const collapsedIds = useMemo(() => {
+    if (!skeleton) return EMPTY_SET;
+    const hidden = new Set<string>();
+    clusters.clusterOf.forEach((hub, leaf) => {
+      if (!expanded.has(hub)) hidden.add(leaf);
+    });
+    return hidden;
+  }, [skeleton, clusters, expanded]);
+
+  // ── 派生节点/边：引用稳定化（只有真变化的节点才生成新对象） ────────────
+  const nodeCacheRef = useRef(new Map<string, { base: Node; out: Node; sig: string }>());
+  const visibleNodes = useMemo(() => {
+    const cache = nodeCacheRef.current;
+    const next = new Map<string, { base: Node; out: Node; sig: string }>();
+    const out: Node[] = [];
+    const connectable = viewMode === 'edit';
+    for (const node of nodes) {
+      const nodeType = String((node.data as any)?.nodeType || node.type || '');
+      if (hiddenTypes.has(nodeType)) continue;
+      if (collapsedIds.has(node.id)) continue;
+      const focused = node.id === focusedId;
+      const dimmed = Boolean(focusedId) && !relatedIds.has(node.id);
+      const collapsedCount = skeleton && nodeType === 'Object' && !expanded.has(node.id)
+        ? (clusters.counts.get(node.id) ?? 0)
+        : 0;
+      const sig = `${focused}|${dimmed}|${connectable}|${collapsedCount}`;
+      const prev = cache.get(node.id);
+      if (prev && prev.base === node && prev.sig === sig) {
+        out.push(prev.out);
+        next.set(node.id, prev);
+        continue;
+      }
+      const fresh: Node = {
+        ...node,
+        data: { ...node.data, focused, connectable, collapsedCount },
+        // 注意：这里**不**写内联 transition —— 上千个元素同时起 CSS 过渡会打爆合成层。
+        style: { ...node.style, opacity: dimmed ? 0.3 : 1 },
+      };
+      out.push(fresh);
+      next.set(node.id, { base: node, out: fresh, sig });
+    }
+    nodeCacheRef.current = next;
+    return out;
+  }, [nodes, hiddenTypes, collapsedIds, focusedId, relatedIds, viewMode, skeleton, expanded, clusters]);
+
+  const visibleNodesRef = useRef<Node[]>(visibleNodes);
+  visibleNodesRef.current = visibleNodes;
+
+  const edgeCacheRef = useRef(new Map<string, { base: Edge; out: Edge; sig: string }>());
+  const visibleEdges = useMemo(() => {
+    const visibleIds = new Set(visibleNodes.map((node) => node.id));
+    const cache = edgeCacheRef.current;
+    const next = new Map<string, { base: Edge; out: Edge; sig: string }>();
+    const out: Edge[] = [];
+    for (const edge of edges) {
+      if (!visibleIds.has(edge.source) || !visibleIds.has(edge.target)) continue;
+      const emphasized = edge.id === hoveredEdgeId || Boolean(edge.selected) ||
         Boolean(focusedId && (edge.source === focusedId || edge.target === focusedId));
-      return {
+      const muted = Boolean(focusedId) && !emphasized;
+      const sig = `${emphasized}|${muted}|${showLabels}`;
+      const prev = cache.get(edge.id);
+      if (prev && prev.base === edge && prev.sig === sig) {
+        out.push(prev.out);
+        next.set(edge.id, prev);
+        continue;
+      }
+      const fresh: Edge = {
         ...edge,
         zIndex: emphasized ? 1 : 0,
-        data: { ...edge.data, emphasized, muted: Boolean(focusedId && !emphasized), showLabel: showLabels },
+        data: { ...edge.data, emphasized, muted, showLabel: showLabels },
       };
-    }), [edges, focusedId, hoveredEdgeId, showLabels, visibleNodeIds]);
+      out.push(fresh);
+      next.set(edge.id, { base: edge, out: fresh, sig });
+    }
+    edgeCacheRef.current = next;
+    return out;
+  }, [edges, visibleNodes, focusedId, hoveredEdgeId, showLabels]);
 
-  // 图例（参考图顶栏样式）：按节点类型取色，与 NODE_CONFIG 同源
+  // 图例（参考图顶栏样式）：按节点类型取色，与 NODE_CONFIG 同源。
+  // 依赖 graphData 而非 nodes：拖节点时 nodes 每帧换引用，图例不该跟着重算。
   const legendItems = useMemo(() => {
     const seen = new Map<string, string>();
-    (nodes as any[]).forEach((node) => {
-      const t = node.data?.nodeType || node.type || '';
-      if (t && !seen.has(t)) seen.set(t, NODE_CONFIG[t]?.label || t);
+    const raw = Array.isArray(graphData?.nodes) ? graphData.nodes : [];
+    raw.forEach((node: any) => {
+      const type = node.label || node.type || '';
+      if (type && !seen.has(type)) seen.set(type, NODE_CONFIG[type]?.label || type);
     });
     return [...seen.entries()].map(([type, label]) => ({
       type, label, color: NODE_CONFIG[type]?.color || '#64748b',
     }));
-  }, [nodes]);
+  }, [graphData]);
+
+  // 图例项的「当前是否在画布上」真值：用户显式隐藏 ∪ 骨架收起，两种都必须如实置灰
+  //（不显示却看着是开的 = 静默少画，违反 no-silent-degradation）。
+  const renderedTypes = useMemo(() => {
+    const set = new Set<string>();
+    for (const node of nodes) {
+      const type = String((node.data as any)?.nodeType || node.type || '');
+      if (hiddenTypes.has(type) || collapsedIds.has(node.id)) continue;
+      set.add(type);
+    }
+    return set;
+  }, [nodes, hiddenTypes, collapsedIds]);
+
+  // 骨架态下「展示某类型」= 展开所有含该类型明细的对象簇
+  const hubsByLeafType = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    if (!skeleton) return map;
+    const typeOf = new Map(nodes.map((node) => [node.id, String((node.data as any)?.nodeType || node.type || '')]));
+    clusters.clusterOf.forEach((hub, leaf) => {
+      const type = typeOf.get(leaf);
+      if (!type) return;
+      const set = map.get(type);
+      if (set) set.add(hub);
+      else map.set(type, new Set([hub]));
+    });
+    return map;
+  }, [skeleton, nodes, clusters]);
+
+  const toggleLegendType = useCallback((type: string) => {
+    startTransition(() => {
+      const hubs = hubsByLeafType.get(type);
+      if (hiddenTypes.has(type)) {
+        // 用户手动隐藏过 → 取消隐藏；骨架态下顺手展开含该类型的簇，否则取消后仍然看不到
+        setHiddenTypes((prev) => {
+          const next = new Set(prev);
+          next.delete(type);
+          return next;
+        });
+        if (hubs?.size) setExpanded((prev) => new Set([...prev, ...hubs]));
+        return;
+      }
+      if (skeleton && !renderedTypes.has(type)) {
+        // 骨架收起导致当前不在画布上 → 点击即展示该类型的明细
+        if (hubs?.size) setExpanded((prev) => new Set([...prev, ...hubs]));
+        return;
+      }
+      // 已在画布上 → 隐藏该类型（与原有图例筛选口径一致）
+      setHiddenTypes((prev) => new Set(prev).add(type));
+    });
+  }, [hiddenTypes, skeleton, renderedTypes, hubsByLeafType]);
+
+  // ── 视口自适应：按布局坐标算包围盒（不依赖 measured） ─────────────────
+  // 为什么不用 reactFlow.fitView：开启 onlyRenderVisibleElements 后，屏外节点不挂载 →
+  // 没有 measured → 自带 fitView 只框得住已挂载的那几个（getFitViewNodes 要求 measured）。
+  // 我们的节点在布局阶段就有显式 width/height，直接算包围盒既准又不依赖挂载。
+  // 用 ref 持有实例：useReactFlow() 的返回值不保证跨渲染引用稳定（测试 mock 每次新对象），
+  // 直接拿它当 useCallback 依赖会让 fitToNodes 每渲染都变 → 建图 effect 反复重跑（死循环）。
+  const rfRef = useRef(reactFlow);
+  rfRef.current = reactFlow;
+
+  const fitToNodes = useCallback((list: Node[], padding = 0.12, minZoom = 0.35, maxZoom = 1) => {
+    const el = containerRef.current;
+    if (!el || !list.length) return;
+    const { width, height } = el.getBoundingClientRect();
+    if (!width || !height) return;
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (const node of list) {
+      const w = node.width ?? 72;
+      const h = node.height ?? 72;
+      x0 = Math.min(x0, node.position.x);
+      y0 = Math.min(y0, node.position.y);
+      x1 = Math.max(x1, node.position.x + w);
+      y1 = Math.max(y1, node.position.y + h);
+    }
+    if (!Number.isFinite(x0)) return;
+    const viewport = getViewportForBounds(
+      { x: x0, y: y0, width: Math.max(x1 - x0, 1), height: Math.max(y1 - y0, 1) },
+      width,
+      height,
+      minZoom,
+      maxZoom,
+      padding,
+    );
+    rfRef.current.setViewport?.(viewport);
+  }, []);
 
   // ── Transform data to React Flow format ─────────────────────────────
 
   useEffect(() => {
+    let cancelled = false;
     setSelectedNodeId(null);
     setHoveredNodeId(null);
     setHoveredEdgeId(null);
     setHiddenTypes(new Set());
+    setExpanded(new Set());
+    setLayoutError(null);
     if (!graphData) {
       setNodes([]);
       setEdges([]);
+      setSkeleton(false);
       return;
     }
 
-    const nodes = Array.isArray(graphData.nodes) ? graphData.nodes : [];
-    const edges = Array.isArray(graphData.edges) ? graphData.edges : [];
+    const rawNodes = Array.isArray(graphData.nodes) ? graphData.nodes : [];
+    const rawEdges = Array.isArray(graphData.edges) ? graphData.edges : [];
 
-    const flowNodes: Node[] = nodes.map((node) => {
+    const flowNodes: Node[] = rawNodes.map((node) => {
       // label 键位修复: 后端 properties.label 为主展示名(此前误读 name 导致显示裸 IRI)
       const label = node.properties.label || node.properties.name || node.properties.name_cn || node.id;
       // 紧凑尺寸：业务对象=hub 大圆，其余=小圆点（见 CompactCircleNode，千级图不再用 150px 大圆）
@@ -428,7 +678,7 @@ function KnowledgeGraphInner({
         type: node.label,
         width: size,
         height: size,
-        position: { x: 0, y: 0 }, // Will be set by layout
+        position: { x: 0, y: 0 }, // 布局阶段回填（Worker 或主线程同步）
         data: {
           ...node.properties,
           label,
@@ -442,7 +692,7 @@ function KnowledgeGraphInner({
       };
     });
 
-    const flowEdges: Edge[] = edges.map((edge) => ({
+    const flowEdges: Edge[] = rawEdges.map((edge) => ({
       id: edge.id,
       source: edge.source,
       target: edge.target,
@@ -463,33 +713,80 @@ function KnowledgeGraphInner({
       },
     }));
 
-    // 布局: 血缘保留 LR 分层(方向语义); 其余图谱走力导向(图数据库观感)
-    const { nodes: layoutedNodes, edges: layoutedEdges } = layoutGraph(flowNodes, flowEdges);
+    const hubCount = flowNodes.filter((n) => n.type === 'Object').length;
+    const leafCount = flowNodes.length - hubCount;
+    const autoSkeleton = graphType !== 'data-lineage'
+      && hubCount >= SKELETON_MIN_HUBS
+      && leafCount >= hubCount * SKELETON_LEAF_RATIO
+      && flowNodes.length >= SKELETON_MIN_NODES;
+    // 骨架只在“真有叶子可收”时成立：搜索结果图（edges 为空）没有任何簇归属，
+    // 此时全量渲染才是诚实口径（否则会出现「已展开 0/N 个对象」却什么都没收的假状态）。
+    const hubIdSet = new Set(flowNodes.filter((n) => n.type === 'Object').map((n) => n.id));
+    const hasClusterableLeaf = flowEdges.some((edge) => {
+      const fromHub = hubIdSet.has(edge.source);
+      const toHub = hubIdSet.has(edge.target);
+      return fromHub !== toHub; // 一端是对象、另一端是叶子 = 可收进簇
+    });
+    const useSkeleton = (defaultCollapsed ?? autoSkeleton) && hasClusterableLeaf;
+    setSkeleton(useSkeleton);
 
-    setNodes(layoutedNodes);
-    setEdges(layoutedEdges);
+    // 布局: 血缘保留 LR 分层(方向语义); 其余图谱走力导向(图数据库观感)。
+    // 节点数超阈值时在 Web Worker 里算，主线程不阻塞（见 layoutClient）。
+    const kind = graphType === 'data-lineage' ? 'dagre' : 'force';
+    setLayouting(true);
+    runLayout({
+      kind,
+      nodes: flowNodes,
+      edges: flowEdges,
+      options: kind === 'dagre' ? getLayoutOptions(graphType) : undefined,
+    })
+      .then((laid) => {
+        if (cancelled) return;
+        const layoutedNodes = mergePositions(flowNodes, laid);
+        setNodes(layoutedNodes);
+        setEdges(flowEdges);
+        setLayouting(false);
+        // 骨架态初始视口只框对象骨架（叶子要展开才出现），全展开态框全图
+        const targets = useSkeleton
+          ? layoutedNodes.filter((n) => n.type === 'Object')
+          : layoutedNodes;
+        requestAnimationFrame(() => {
+          if (!cancelled) fitToNodes(targets.length ? targets : layoutedNodes);
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setLayouting(false);
+        // 布局失败必须显式暴露，不静默留一张空图（no-silent-degradation）
+        setLayoutError(err instanceof Error ? err.message : String(err));
+      });
 
-    // Fit view after layout
-    const timer = setTimeout(() => {
-      // 千级节点整图 fitView 会把缩放压到 0.05（亚像素点阵，啥也读不清）。
-      // 初始视图改为「可读缩放下限 0.35」：先看局部结构，要看全貌点工具栏的适布。
-      reactFlow.fitView({ padding: 0.12, minZoom: 0.35, maxZoom: 1 });
-    }, 100);
-    return () => clearTimeout(timer);
-  }, [graphData, graphType]);
+    return () => { cancelled = true; };
+  }, [graphData, graphType, defaultCollapsed, fitToNodes, setNodes, setEdges]);
 
   // ── Handle node click ───────────────────────────────────────────────
 
   const onNodeClick = useCallback(
     (_: React.MouseEvent, node: Node) => {
       setSelectedNodeId(node.id);
+      // 骨架态：点对象 = 展开/收起它的明细（看哪个选哪个）
+      if (skeleton && node.type === 'Object') {
+        startTransition(() => {
+          setExpanded((prev) => {
+            const next = new Set(prev);
+            if (next.has(node.id)) next.delete(node.id);
+            else next.add(node.id);
+            return next;
+          });
+        });
+      }
       onNodeSelect?.({
         id: node.id,
-        label: node.data.nodeType || node.type,
+        label: (node.data as any)?.nodeType || node.type,
         properties: node.data,
       });
     },
-    [onNodeSelect]
+    [onNodeSelect, skeleton]
   );
 
   // ── Handle pane click ───────────────────────────────────────────────
@@ -503,19 +800,18 @@ function KnowledgeGraphInner({
 
   // ── Toolbar actions ─────────────────────────────────────────────────
 
-  const layoutGraph = (inNodes: Node[], inEdges: Edge[]) =>
-    graphType === 'data-lineage'
-      ? applyDagreLayout(inNodes, inEdges, getLayoutOptions(graphType))
-      : applyForceLayout(inNodes, inEdges);
-
   const handleZoomIn = () => reactFlow.zoomIn();
   const handleZoomOut = () => reactFlow.zoomOut();
-  const handleFitView = () => reactFlow.fitView({ padding: 0.2 });
+  const handleFitView = () => {
+    const list = visibleNodesRef.current.length ? visibleNodesRef.current : nodes;
+    // 工具栏「适布」允许压到全景缩放（minZoom 0.05），与初始可读缩放区分
+    fitToNodes(list, 0.2, 0.05, 1);
+  };
 
   // 缩放分级：阈值只在跨 0.9 时重渲染（避免每次拖动都 setState）。
   // 0.9 而不是更小：叶子标签是 11px 流坐标文字、会随缩放一起缩，缩到 0.6 时标签比圆点还大，
   // 整图糊成一片字（历史反馈「太难看」）——点够大之后再出名字。
-  const handleViewportMove = useCallback((_: unknown, viewport: { zoom: number }) => {
+  const handleViewportMove = useCallback((_: unknown, viewport: { x: number; y: number; zoom: number }) => {
     const far = viewport.zoom < 0.9;
     setLodFar((prev) => (prev === far ? prev : far));
     // hub（业务对象）名称按 1/zoom 反向缩放 → 缩到全景时仍是 11px 屏幕字号，
@@ -524,75 +820,137 @@ function KnowledgeGraphInner({
       '--kg-inv-zoom',
       String(Math.min(8, 1 / Math.max(0.05, viewport.zoom))),
     );
+    // 缩略图视口框：直接改 DOM，不走 state（平移时零 React 重渲染）
+    const el = containerRef.current;
+    if (el && viewport.zoom > 0) {
+      const { width, height } = el.getBoundingClientRect();
+      minimapRef.current?.setViewportRect({
+        x: -viewport.x / viewport.zoom,
+        y: -viewport.y / viewport.zoom,
+        width: width / viewport.zoom,
+        height: height / viewport.zoom,
+      });
+    }
   }, []);
 
   const handleReLayout = () => {
-    const { nodes: layoutedNodes, edges: layoutedEdges } = layoutGraph(nodes, edges);
-    setNodes(layoutedNodes);
-    setEdges(layoutedEdges);
-    setTimeout(() => reactFlow.fitView({ padding: 0.2 }), 100);
+    const kind = graphType === 'data-lineage' ? 'dagre' : 'force';
+    setLayouting(true);
+    setLayoutError(null);
+    runLayout({
+      kind,
+      nodes,
+      edges,
+      options: kind === 'dagre' ? getLayoutOptions(graphType) : undefined,
+    })
+      .then((laid) => {
+        const layoutedNodes = mergePositions(nodes, laid);
+        setNodes(layoutedNodes);
+        setLayouting(false);
+        requestAnimationFrame(() => {
+          const list = visibleNodesRef.current.length ? visibleNodesRef.current : layoutedNodes;
+          fitToNodes(list, 0.2, 0.05, 1);
+        });
+      })
+      .catch((err) => {
+        setLayouting(false);
+        setLayoutError(err instanceof Error ? err.message : String(err));
+      });
   };
+
+  const colorOfNode = useCallback(
+    (node: Node) => NODE_CONFIG[String((node.data as any)?.nodeType || node.type || '')]?.color || '#a5b4fc',
+    [],
+  );
+
+  const handleMinimapNavigate = useCallback((flowX: number, flowY: number) => {
+    const rf = rfRef.current;
+    rf.setCenter?.(flowX, flowY, { zoom: rf.getZoom?.() ?? 1, duration: 0 });
+  }, []);
+
+  const expandAll = () => startTransition(() => setExpanded(new Set(clusters.hubIds)));
+  const collapseAll = () => startTransition(() => setExpanded(new Set()));
 
   // ── Render ──────────────────────────────────────────────────────────
 
   return (
     <div ref={containerRef} className={`w-full h-full relative bg-muted/10 ${lodFar ? 'kg-lod-far' : ''}`}>
       {/* Loading Overlay */}
-      {isLoading && (
+      {(isLoading || layouting) && (
         <div className="absolute inset-0 bg-background/50 flex items-center justify-center z-50">
           <div className="flex items-center gap-2 bg-card px-4 py-2 rounded-lg shadow-lg">
             <Loader2 className="h-4 w-4 animate-spin" />
-            <span className="text-sm">加载中...</span>
+            <span className="text-sm">{layouting ? '布局计算中...' : '加载中...'}</span>
           </div>
         </div>
       )}
 
-      {/* 图例（分类着色，参考图顶栏） */}
-      {legendItems.length > 0 && (
-        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-3 py-1.5 rounded-full border bg-card/95 shadow-sm max-w-[80%] flex-wrap justify-center">
-          {legendItems.map((item) => {
-            const hidden = hiddenTypes.has(item.type);
-            return (
-              <button key={item.type} type="button"
-                title={hidden ? '点击显示该类型' : '点击隐藏该类型'}
-                aria-pressed={!hidden}
-                onClick={() => setHiddenTypes((prev) => {
-                  const next = new Set(prev);
-                  if (next.has(item.type)) next.delete(item.type); else next.add(item.type);
-                  return next;
-                })}
-                className={`flex items-center gap-1.5 text-[11px] whitespace-nowrap rounded-full px-1.5 py-0.5 transition-colors hover:bg-muted/60 ${hidden ? 'text-muted-foreground/50 line-through' : 'text-muted-foreground'}`}>
-                <span className="w-2.5 h-2.5 rounded-sm" style={{ background: item.color, opacity: hidden ? 0.3 : 1 }} />
-                {item.label}
-              </button>
-            );
-          })}
+      {/* 布局失败：显式报错，不静默留空图 */}
+      {layoutError && (
+        <div className="absolute top-20 left-1/2 -translate-x-1/2 z-50 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-1.5 text-xs text-destructive">
+          布局失败：{layoutError}
         </div>
       )}
 
-      {/* Toolbar */}
-      <div className="absolute top-3 right-3 z-40 flex items-center gap-1 p-1 rounded-xl border bg-card/95 shadow-sm">
-        <Button variant={showLabels ? 'secondary' : 'ghost'} size="sm" className="h-8 text-xs"
-          aria-label={t("k_460913e272")} aria-pressed={showLabels} onClick={() => setShowLabels((value) => !value)}>
-          <Tags className="h-3.5 w-3.5 mr-1" />关系名称
-        </Button>
-        <span className="h-4 border-l mx-1" />
-        <Button variant="ghost" size="sm" onClick={handleZoomIn} aria-label={t("k_04c68eeac4")} className="h-8 w-8 p-0">
-          <ZoomIn className="h-4 w-4" />
-        </Button>
-        <Button variant="ghost" size="sm" onClick={handleZoomOut} aria-label={t("k_83b526abcc")} className="h-8 w-8 p-0">
-          <ZoomOut className="h-4 w-4" />
-        </Button>
-        <Button variant="ghost" size="sm" onClick={handleFitView} aria-label={t("k_3bc70c8d9d")} className="h-8 w-8 p-0">
-          <Maximize2 className="h-4 w-4" />
-        </Button>
-        <Button variant="ghost" size="sm" onClick={handleReLayout} aria-label={t("k_f4c7698c45")} className="h-8 w-8 p-0">
-          <RefreshCw className="h-4 w-4" />
-        </Button>
+      {/* 顶栏：图例（左，可换行）+ 工具栏（右）同处一个 flex 行 —— 不再各占 absolute 互相遮挡。
+          容器本身 pointer-events-none：它横跨整个顶部宽度，不能挡住画布的拖拽与悬停。 */}
+      <div className="pointer-events-none absolute inset-x-3 top-3 z-40 flex items-start gap-2">
+        {legendItems.length > 0 && (
+          <div className="pointer-events-auto flex min-w-0 flex-1 items-center gap-2 px-3 py-1.5 rounded-full border bg-card/95 shadow-sm flex-wrap justify-center">
+            {legendItems.map((item) => {
+              const userHidden = hiddenTypes.has(item.type);
+              // 骨架收起导致该类型当前不在画布上：同样置灰，但不加删除线
+              //（删除线是「用户手动隐藏」的记号，两种关闭态要能分辨）
+              const collapsed = !userHidden && !renderedTypes.has(item.type);
+              const off = userHidden || collapsed;
+              return (
+                <button key={item.type} type="button"
+                  title={userHidden ? '已隐藏，点击显示该类型'
+                    : collapsed ? '当前已收起，点击展示该类型的明细'
+                    : '点击隐藏该类型'}
+                  aria-pressed={!off}
+                  data-off={userHidden ? 'hidden' : collapsed ? 'collapsed' : undefined}
+                  onClick={() => toggleLegendType(item.type)}
+                  className={`flex items-center gap-1.5 text-[11px] whitespace-nowrap rounded-full px-1.5 py-0.5 transition-colors hover:bg-muted/60 ${userHidden ? 'text-muted-foreground/50 line-through' : collapsed ? 'text-muted-foreground/50' : 'text-muted-foreground'}`}>
+                  <span className="w-2.5 h-2.5 rounded-sm" style={{ background: item.color, opacity: off ? 0.3 : 1 }} />
+                  {item.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Toolbar */}
+        <div className="pointer-events-auto ml-auto flex shrink-0 items-center gap-1 p-1 rounded-xl border bg-card/95 shadow-sm">
+          {skeleton && (
+            <>
+              <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={expandAll}>全部展开</Button>
+              <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={collapseAll}>全部收起</Button>
+              <span className="h-4 border-l mx-1" />
+            </>
+          )}
+          <Button variant={showLabels ? 'secondary' : 'ghost'} size="sm" className="h-8 text-xs"
+            aria-label={t("k_460913e272")} aria-pressed={showLabels} onClick={() => setShowLabels((value) => !value)}>
+            <Tags className="h-3.5 w-3.5 mr-1" />关系名称
+          </Button>
+          <span className="h-4 border-l mx-1" />
+          <Button variant="ghost" size="sm" onClick={handleZoomIn} aria-label={t("k_04c68eeac4")} className="h-8 w-8 p-0">
+            <ZoomIn className="h-4 w-4" />
+          </Button>
+          <Button variant="ghost" size="sm" onClick={handleZoomOut} aria-label={t("k_83b526abcc")} className="h-8 w-8 p-0">
+            <ZoomOut className="h-4 w-4" />
+          </Button>
+          <Button variant="ghost" size="sm" onClick={handleFitView} aria-label={t("k_3bc70c8d9d")} className="h-8 w-8 p-0">
+            <Maximize2 className="h-4 w-4" />
+          </Button>
+          <Button variant="ghost" size="sm" onClick={handleReLayout} aria-label={t("k_f4c7698c45")} className="h-8 w-8 p-0">
+            <RefreshCw className="h-4 w-4" />
+          </Button>
+        </div>
       </div>
 
       {/* Empty State */}
-      {!isLoading && nodes.length === 0 && (
+      {!isLoading && !layouting && nodes.length === 0 && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
           <div className="text-center text-muted-foreground">
             <div className="w-16 h-16 mx-auto mb-4 rounded-full bg-muted flex items-center justify-center">
@@ -606,7 +964,7 @@ function KnowledgeGraphInner({
                   strokeLinecap="round"
                   strokeLinejoin="round"
                   strokeWidth={2}
-                  d="M4 5a1 1 0 011-1h14a1 1 0 011 1v2a1 1 0 01-1 1H5a1 1 0 01-1-1V5zM4 13a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H5a1 1 0 01-1-1v-6zM16 13a1 1 0 011-1h2a1 1 0 011 1v6a1 1 0 01-1 1h-2a1 1 0 01-1-1v-6z"
+                  d="M4 5a1 1 0 011-1h14a1 1 0 011 1v2a1 1 0 01-1 1H5a1 1 0 01-1-1V5zM4 13a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H5a1 1 0 01-1-1v-6zM16 13a1 1 0 011-1h2a1 1 0 011 1v6a1 1 0 01-1 1h-1a1 1 0 01-1-1v-6z"
                 />
               </svg>
             </div>
@@ -624,16 +982,17 @@ function KnowledgeGraphInner({
         onEdgesChange={onEdgesChange}
         onNodeClick={onNodeClick}
         onPaneClick={onPaneClick}
-        onNodeMouseEnter={(_, node) => setHoveredNodeId(node.id)}
-        onNodeMouseLeave={() => setHoveredNodeId(null)}
-        onEdgeMouseEnter={(_, edge) => setHoveredEdgeId(edge.id)}
-        onEdgeMouseLeave={() => setHoveredEdgeId(null)}
+        onNodeMouseEnter={(_, node) => startTransition(() => setHoveredNodeId(node.id))}
+        onNodeMouseLeave={() => startTransition(() => setHoveredNodeId(null))}
+        onEdgeMouseEnter={(_, edge) => startTransition(() => setHoveredEdgeId(edge.id))}
+        onEdgeMouseLeave={() => startTransition(() => setHoveredEdgeId(null))}
         onMove={handleViewportMove}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
-        fitView
         minZoom={0.05}
-        fitViewOptions={{ padding: 0.12, minZoom: 0.35, maxZoom: 1 }}
+        // 只挂载视口内的节点/边：DOM 量从上千降到几百，是拖画布不卡的关键。
+        // 代价是屏外节点没有 measured，所以视口自适应改用 fitToNodes（按布局坐标算）。
+        onlyRenderVisibleElements
         defaultEdgeOptions={{
           type: 'knowledge',
           markerEnd: { type: MarkerType.ArrowClosed, width: 12, height: 12, color: '#94a3b8' },
@@ -644,20 +1003,28 @@ function KnowledgeGraphInner({
         elementsSelectable={true}
       >
         <Background gap={24} size={0.6} color="hsl(var(--muted-foreground) / 0.2)" />
-        <MiniMap
-          nodeColor={(node: any) => NODE_CONFIG[node.data?.nodeType]?.color || '#a5b4fc'}
-          nodeBorderRadius={32}
-          maskColor="hsl(var(--background) / 0.7)"
-          className="!bg-card/80 !border !border-border/60 !rounded-lg !shadow-none"
-          style={{ width: 140, height: 90 }}
-        />
       </ReactFlow>
+
+      {/* 缩略图：canvas 版（节点一次绘制，视口框 imperative 更新），不随平移重渲染 */}
+      <GraphMiniMap
+        ref={minimapRef}
+        nodes={visibleNodes}
+        colorOf={colorOfNode}
+        onNavigate={handleMinimapNavigate}
+        className="absolute bottom-3 right-3 z-40 rounded-lg border border-border/60 bg-card/80 cursor-crosshair"
+      />
 
       {/* Stats Badge */}
       <div className="absolute bottom-4 left-4 z-40">
         <Badge variant="outline" className="bg-card/80 backdrop-blur-sm">
-          {nodes.length} 节点 · {edges.length} 关系
-          <span className="ml-2 font-normal text-muted-foreground">{focusedId ? '已聚焦关联 · 点击空白恢复' : '悬停或点击节点查看关系'}</span>
+          {skeleton
+            ? `渲染 ${visibleNodes.length}/${nodes.length} 节点 · ${visibleEdges.length}/${edges.length} 关系 · 已展开 ${expanded.size}/${clusters.hubIds.length} 个对象`
+            : `${nodes.length} 节点 · ${edges.length} 关系`}
+          <span className="ml-2 font-normal text-muted-foreground">
+            {focusedId
+              ? '已聚焦关联 · 点击空白恢复'
+              : skeleton ? '点击对象展开/收起它的明细' : '悬停或点击节点查看关系'}
+          </span>
         </Badge>
       </div>
     </div>

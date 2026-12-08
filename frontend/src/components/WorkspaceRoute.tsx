@@ -30,8 +30,9 @@ export function WorkspaceStatus() {
     <p>{store.loading || !store.loaded ? t('route.loading') : store.error || t('route.noAccess')}</p>
     {!!store.workspaces.length && store.error && <select aria-label={t('route.selectAria')} className="rounded border bg-background p-2" value="" onChange={e => { store.setWorkspace(Number(e.target.value)); window.location.assign(`/ws/${e.target.value}/dashboards`); }}><option value="" disabled>{t('route.selectPlaceholder')}</option>{store.workspaces.map(ws => <option key={ws.id} value={ws.id}>{ws.name}</option>)}</select>}
     {store.loaded && <Button variant="outline" disabled={store.loading} onClick={() => void store.loadWorkspaces()}>{t('route.reload')}</Button>}
-    {/* 无可访问空间时本组件是登录后的落地面，必须给出可去的另一处入口，不能把人关在状态页里 */}
-    {!store.loading && !store.workspaces.length && <a className="text-sm text-primary underline" href="/">{t('route.backHome')}</a>}
+    {/* 无可访问空间时本组件是登录后的落地面，必须给出可去的另一处入口，不能把人关在状态页里。
+        指向 /home 而不是 '/'：根路径现在是「进工作空间」的入口，指回 '/' 会把人转回本状态页 */}
+    {!store.loading && !store.workspaces.length && <a className="text-sm text-primary underline" href="/home">{t('route.backHome')}</a>}
   </div>;
 }
 

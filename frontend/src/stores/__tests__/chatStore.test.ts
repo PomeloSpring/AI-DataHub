@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { useChatStore, deriveTitle, saveMessages, hasModelStats, type ChatMessage } from '../chatStore'
+import { useChatStore, deriveTitle, saveMessages, hasModelStats, CONV_PAGE_SIZE, type ChatMessage } from '../chatStore'
 import { ensureUploadName, filesFromClipboard, validateLocalAttachment } from '../chatStore'
 import { useAsBotStore } from '../asBotStore'
 // spy 句柄取自被 mock 的 'sonner'：业务代码走 @/lib/toast 包装器，它会调到这里的 spy
@@ -66,6 +66,10 @@ describe('chatStore', () => {
     useChatStore.setState({
       conversations: [],
       conversationError: null,
+      convTotal: 0,
+      convHasMore: false,
+      convNextOffset: 0,
+      loadingMoreConversations: false,
       selectedWorkspaceId: 0,
       currentConvId: null,
       messages: [],
@@ -90,16 +94,41 @@ describe('chatStore', () => {
         { id: 1, title: 'Conv 1', datasource_id: 1, created_at: '2024-01-01', updated_at: '2024-01-01' },
         { id: 2, title: 'Conv 2', datasource_id: 1, created_at: '2024-01-02', updated_at: '2024-01-02' },
       ]
-      mockClient.get.mockResolvedValue({ data: convs })
+      mockClient.get.mockResolvedValue({ data: { items: convs, total: 2, limit: 20, offset: 0, has_more: false } })
 
       await useChatStore.getState().loadConversations()
       expect(useChatStore.getState().conversations).toEqual(convs)
-      expect(mockClient.get).toHaveBeenCalledWith('/chat/conversations?workspace_id=7')
+      // 首屏只取一页（默认 20 条），不是一次拉全量
+      expect(mockClient.get).toHaveBeenCalledWith('/chat/conversations', {
+        params: { workspace_id: 7, limit: CONV_PAGE_SIZE, offset: 0 },
+      })
+    })
+
+    it('首屏记下服务端总数与是否还有下一页', async () => {
+      useChatStore.getState().setSelectedWorkspaceId(7)
+      const items = Array.from({ length: CONV_PAGE_SIZE }, (_, i) => ({ id: i + 1, title: `C${i + 1}` }))
+      mockClient.get.mockResolvedValue({ data: { items, total: 128, limit: CONV_PAGE_SIZE, offset: 0, has_more: true } })
+
+      await useChatStore.getState().loadConversations()
+      const s = useChatStore.getState()
+      expect(s.conversations).toHaveLength(CONV_PAGE_SIZE)
+      expect(s.convTotal).toBe(128)
+      expect(s.convHasMore).toBe(true)
+      expect(s.convNextOffset).toBe(CONV_PAGE_SIZE)
     })
 
     it('handles API error gracefully', async () => {
       useChatStore.getState().setSelectedWorkspaceId(7)
       mockClient.get.mockRejectedValue(new Error('Network error'))
+
+      await useChatStore.getState().loadConversations()
+      expect(useChatStore.getState().conversations).toEqual([])
+      expect(useChatStore.getState().conversationError).toBe('会话列表加载失败，请重试')
+    })
+
+    it('响应既不是数组也没有 items 时报错，不当成“没有会话”', async () => {
+      useChatStore.getState().setSelectedWorkspaceId(7)
+      mockClient.get.mockResolvedValue({ data: { total: 0 } })
 
       await useChatStore.getState().loadConversations()
       expect(useChatStore.getState().conversations).toEqual([])
@@ -124,6 +153,103 @@ describe('chatStore', () => {
       await old
       expect(useChatStore.getState().conversations).toEqual([{ id: 8, title: '新空间会话' }])
       expect(useChatStore.getState().messages).toEqual([])
+    })
+  })
+
+  describe('loadMoreConversations', () => {
+    const page = (ids: number[], offset: number, total: number) => ({
+      data: {
+        items: ids.map(id => ({ id, title: `C${id}` })),
+        total, limit: CONV_PAGE_SIZE, offset, has_more: offset + ids.length < total,
+      },
+    })
+
+    it('把下一页接到列表尾部，游标按服务端返回推进', async () => {
+      useChatStore.getState().setSelectedWorkspaceId(7)
+      mockClient.get.mockResolvedValueOnce(page([1, 2], 0, 4))
+      await useChatStore.getState().loadConversations()
+      mockClient.get.mockResolvedValueOnce(page([3, 4], 2, 4))
+
+      await useChatStore.getState().loadMoreConversations()
+      const s = useChatStore.getState()
+      expect(s.conversations.map(c => c.id)).toEqual([1, 2, 3, 4])
+      expect(s.convNextOffset).toBe(4)
+      expect(s.convHasMore).toBe(false)
+      expect(mockClient.get).toHaveBeenLastCalledWith('/chat/conversations', {
+        params: { workspace_id: 7, limit: CONV_PAGE_SIZE, offset: 2 },
+      })
+    })
+
+    it('按 id 去重：翻页期间新会话插到最前不会重行', async () => {
+      useChatStore.getState().setSelectedWorkspaceId(7)
+      mockClient.get.mockResolvedValueOnce(page([1, 2], 0, 4))
+      await useChatStore.getState().loadConversations()
+      // 本地新建了一条（服务端集合整体后移一位），下一页首条与已加载尾条重叠
+      useChatStore.setState(s => ({
+        conversations: [{ id: 99, title: '新', datasource_id: 0, created_at: '', updated_at: '' }, ...s.conversations],
+      }))
+      mockClient.get.mockResolvedValueOnce(page([2, 3], 2, 5))
+
+      await useChatStore.getState().loadMoreConversations()
+      expect(useChatStore.getState().conversations.map(c => c.id)).toEqual([99, 1, 2, 3])
+    })
+
+    it('没有下一页时不发请求', async () => {
+      useChatStore.getState().setSelectedWorkspaceId(7)
+      mockClient.get.mockResolvedValueOnce(page([1, 2], 0, 2))
+      await useChatStore.getState().loadConversations()
+      mockClient.get.mockClear()
+
+      await useChatStore.getState().loadMoreConversations()
+      expect(mockClient.get).not.toHaveBeenCalled()
+    })
+
+    it('加载中不重复发请求（滚到底多次只发一次）', async () => {
+      useChatStore.getState().setSelectedWorkspaceId(7)
+      mockClient.get.mockResolvedValueOnce(page([1, 2], 0, 4))
+      await useChatStore.getState().loadConversations()
+      let finish!: (value: any) => void
+      mockClient.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+
+      const first = useChatStore.getState().loadMoreConversations()
+      await useChatStore.getState().loadMoreConversations()
+      expect(mockClient.get).toHaveBeenCalledTimes(2)  // 首屏 1 + 续载 1
+      finish(page([3, 4], 2, 4))
+      await first
+      expect(useChatStore.getState().loadingMoreConversations).toBe(false)
+    })
+
+    it('续载失败显式报错，且不留“加载中”死状态', async () => {
+      useChatStore.getState().setSelectedWorkspaceId(7)
+      mockClient.get.mockResolvedValueOnce(page([1, 2], 0, 4))
+      await useChatStore.getState().loadConversations()
+      mockClient.get.mockRejectedValueOnce(new Error('Network error'))
+
+      await useChatStore.getState().loadMoreConversations()
+      const s = useChatStore.getState()
+      expect(s.loadingMoreConversations).toBe(false)
+      expect(s.conversationError).toBe('更多会话加载失败，请重试')
+      // 已加载的那页不许被清掉
+      expect(s.conversations.map(c => c.id)).toEqual([1, 2])
+      expect(s.convHasMore).toBe(true)
+    })
+
+    it('重拉首屏会作废在途的续载（两路响应不互相覆盖）', async () => {
+      useChatStore.getState().setSelectedWorkspaceId(7)
+      mockClient.get.mockResolvedValueOnce(page([1, 2], 0, 6))
+      await useChatStore.getState().loadConversations()
+      let finish!: (value: any) => void
+      mockClient.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      const stale = useChatStore.getState().loadMoreConversations()
+      mockClient.get.mockResolvedValueOnce(page([1, 2, 3], 0, 3))
+      await useChatStore.getState().loadConversations()
+      finish(page([3, 4], 2, 6))
+      await stale
+
+      const s = useChatStore.getState()
+      expect(s.conversations.map(c => c.id)).toEqual([1, 2, 3])
+      expect(s.convHasMore).toBe(false)
+      expect(s.loadingMoreConversations).toBe(false)
     })
   })
 

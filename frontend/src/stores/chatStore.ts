@@ -396,6 +396,11 @@ interface ChatState {
   reset: () => void;
   conversationError: string | null;
   conversations: Conversation[];
+  /** 会话历史分页（滚动加载）：服务端总数 / 还有没有下一页 / 下一页起点 / 续载中。 */
+  convTotal: number;
+  convHasMore: boolean;
+  convNextOffset: number;
+  loadingMoreConversations: boolean;
   currentConvId: number | null;
   messages: ChatMessage[];
   /**
@@ -471,6 +476,8 @@ interface ChatState {
   draftRestore: DraftRestore | null;
 
   loadConversations: () => Promise<void>;
+  /** 往下滚到底时续一页更早的会话（append，已加载的不重复）。 */
+  loadMoreConversations: () => Promise<void>;
   loadDatasources: () => Promise<void>;
   loadAuthorizedSites: (workspaceId: number) => Promise<void>;
   setSelectedSiteCode: (code: string) => void;
@@ -658,6 +665,44 @@ function clipForPersist(value: unknown, max: number): { value: unknown; clipped:
 export const MSG_PAGE_SIZE = 60;
 
 /**
+ * 会话历史列表每页条数：首屏只取最近 20 条，往下滚到底再续一页。
+ *
+ * 为什么不让服务端一次给全量：会话越积越多，一次拉几百行既慢又会把侧栏撑成一条长纸；
+ * 旧口径服务端还写死 `LIMIT 50`——第 51 条往后的历史永远看不到（用户以为被删了）。
+ */
+export const CONV_PAGE_SIZE = 20;
+
+/** 服务端分页信封（`GET /chat/conversations?limit=…`）；不传 limit 时服务端回裸数组。 */
+interface ConvPage {
+  items: Conversation[];
+  total: number;
+  nextOffset: number;
+  hasMore: boolean;
+}
+
+/**
+ * 解析会话列表响应：信封（分页）与裸数组（旧口径）都认。
+ *
+ * 格式不对直接抛：拿不到 items 就把空数组当“没有会话”会让用户以为历史丢了。
+ * `has_more` 只认服务端给的布尔，缺失才按 offset 推——不替服务端猜还有没有下一页。
+ */
+function parseConvPage(data: any, offset: number): ConvPage {
+  if (Array.isArray(data)) {
+    return { items: data, total: data.length, nextOffset: offset + data.length, hasMore: false };
+  }
+  const items = Array.isArray(data?.items) ? data.items : null;
+  if (!items) throw new Error(i18n.t('chat:store.convListBadFormat'));
+  const nextOffset = offset + items.length;
+  const total = Number.isFinite(Number(data.total)) ? Number(data.total) : items.length;
+  return {
+    items,
+    total,
+    nextOffset,
+    hasMore: typeof data.has_more === 'boolean' ? data.has_more : nextOffset < total,
+  };
+}
+
+/**
  * 会话回放：把已落的决策建议挂到对应助手消息上（按 message_uuid 对齐）。
  *
  * 为何要单独拉一次：建议不回存会话 JSON（否则同一份结论会在会话正文与
@@ -816,6 +861,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   reset: () => { ++chatContextVersion; ++conversationListVersion; get().abortController?.abort(); set(useChatStore.getInitialState()); },
   conversationError: null,
   conversations: [],
+  convTotal: 0,
+  convHasMore: false,
+  convNextOffset: 0,
+  loadingMoreConversations: false,
   currentConvId: null,
   messages: [],
   messageBaseSeq: 0,
@@ -887,6 +936,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     ++chatContextVersion; ++conversationListVersion;
     get().abortController?.abort();
     set({ selectedWorkspaceId: id, currentConvId: null, messages: [], conversations: [], conversationError: null, executorSessionId: null,
+      convTotal: 0, convHasMore: false, convNextOffset: 0, loadingMoreConversations: false,
       workspaceConfig: {}, executionLayer: null, asBots: [], selectedAsBotKey: null, selectedModelRef: null,
       capabilities: null, loading: false, abortController: null,
       contextUsage: null, contextCompacting: false, capacity: IDLE_CAPACITY });
@@ -965,14 +1015,51 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (!workspaceId) return;
     const version = ++conversationListVersion;
     const context = chatContextVersion;
-    set({ conversationError: null });
+    // 首屏只取最近 CONV_PAGE_SIZE 条；更早的靠 loadMoreConversations 往下滚。
+    // 重新拉首屏时把在途的续载作废（version 不匹配）并复位分页游标，否则两路响应会互相覆盖。
+    set({ conversationError: null, convHasMore: false, convNextOffset: 0, loadingMoreConversations: false });
     try {
-      const { data } = await client.get(`/chat/conversations?workspace_id=${workspaceId}`);
+      const { data } = await client.get('/chat/conversations', {
+        params: { workspace_id: workspaceId, limit: CONV_PAGE_SIZE, offset: 0 },
+      });
       if (version !== conversationListVersion || context !== chatContextVersion) return;
-      if (!Array.isArray(data)) throw new Error(i18n.t('chat:store.convListBadFormat'));
-      set({ conversations: data });
+      const page = parseConvPage(data, 0);
+      set({ conversations: page.items, convTotal: page.total, convHasMore: page.hasMore,
+        convNextOffset: page.nextOffset });
     } catch {
       if (version === conversationListVersion && context === chatContextVersion) set({ conversationError: i18n.t('chat:store.convListFailed') });
+    }
+  },
+
+  loadMoreConversations: async () => {
+    const { selectedWorkspaceId: workspaceId, convHasMore, convNextOffset, loadingMoreConversations } = get();
+    if (!workspaceId || !convHasMore || loadingMoreConversations) return;
+    const version = conversationListVersion;
+    const context = chatContextVersion;
+    set({ loadingMoreConversations: true });
+    try {
+      const { data } = await client.get('/chat/conversations', {
+        params: { workspace_id: workspaceId, limit: CONV_PAGE_SIZE, offset: convNextOffset },
+      });
+      if (version !== conversationListVersion || context !== chatContextVersion) return;
+      const page = parseConvPage(data, convNextOffset);
+      set(state => {
+        // 翻页期间若有新会话插到最前（或本地删过行），服务端偏移与本地数组会差一两位：
+        // 按 id 去重保证不重行；游标只跟服务端给的下一页走，不拿本地长度猜（会漏行）。
+        const seen = new Set(state.conversations.map(c => c.id));
+        const appended = page.items.filter(c => !seen.has(c.id));
+        return {
+          conversations: [...state.conversations, ...appended],
+          convTotal: page.total,
+          convHasMore: page.hasMore,
+          convNextOffset: page.nextOffset,
+          loadingMoreConversations: false,
+        };
+      });
+    } catch {
+      if (version === conversationListVersion && context === chatContextVersion) {
+        set({ loadingMoreConversations: false, conversationError: i18n.t('chat:store.convMoreFailed') });
+      }
     }
   },
 
@@ -1088,7 +1175,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       created_at: data.created_at,
       updated_at: data.created_at,
     };
-    set(state => ({ conversations: [conv, ...state.conversations], currentConvId: conv.id, messages: [], executorSessionId: null, capabilities: null }));
+    set(state => ({
+      conversations: [conv, ...state.conversations],
+      // 新会话插到最前：服务端集合整体后移一位，续载游标不动（下一页可能重一条，靠 id 去重）；
+      // 总数跟着 +1，否则“已加载 / 共 N 条”会少报。
+      convTotal: state.convTotal + 1,
+      currentConvId: conv.id, messages: [], executorSessionId: null, capabilities: null,
+    }));
     return data.id;
   },
 
@@ -1189,6 +1282,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const isCurrent = state.currentConvId === convId;
         return {
           conversations,
+          convTotal: Math.max(conversations.length, state.convTotal - 1),
           currentConvId: isCurrent ? null : state.currentConvId,
           messages: isCurrent ? [] : state.messages,
           executorSessionId: isCurrent ? null : state.executorSessionId,
@@ -1211,8 +1305,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
         set(state => {
           // 当前会话在删除名单里：回到“未保存的新会话”，与单条删除同一语义
           const currentGone = state.currentConvId != null && deleted.includes(state.currentConvId)
+          const remaining = state.conversations.filter(c => !deleted.includes(c.id))
           return {
-            conversations: state.conversations.filter(c => !deleted.includes(c.id)),
+            conversations: remaining,
+            convTotal: Math.max(remaining.length, state.convTotal - deleted.length),
             ...(currentGone
               ? { currentConvId: null, messages: [], executorSessionId: null, capabilities: null }
               : {}),
@@ -1285,6 +1381,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
       set(st => ({
         conversations: st.conversations.filter(c => c.id !== convId),
+        convTotal: Math.max(0, st.convTotal - 1),
         currentConvId: st.currentConvId === convId ? null : st.currentConvId,
       }));
     };
