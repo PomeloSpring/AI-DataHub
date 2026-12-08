@@ -51,7 +51,7 @@ import { getReportDetail, updateReportQuestion } from '@/api/report';
 
 const openEditor = async () => {
   fireEvent.click(await screen.findByTestId('report-question-edit'));
-  return screen.findByTestId('report-question-input') as HTMLTextAreaElement;
+  return (await screen.findByTestId('report-question-input')) as HTMLTextAreaElement;
 };
 
 beforeEach(() => {
