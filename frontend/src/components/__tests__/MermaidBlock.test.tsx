@@ -20,10 +20,21 @@ const REAL_SVG = vi.hoisted(() =>
   '<svg id="m1" width="100%" xmlns="http://www.w3.org/2000/svg" class="flowchart" '
   + 'style="max-width: 136px;" viewBox="-8 -8 136 40" role="graphics-document document"></svg>');
 
+// mermaid 默认产出的形态：标签是 <foreignObject> 里的 HTML——直接画到画布会污染画布
+const foSvg = (label: string) =>
+  '<svg id="m2" width="100%" xmlns="http://www.w3.org/2000/svg" style="max-width: 136px;" viewBox="-8 -8 136 40">'
+  + '<g class="label"><foreignObject width="640px" height="640px">'
+  + `<div xmlns="http://www.w3.org/1999/xhtml"><span class="nodeLabel">${label}</span></div>`
+  + '</foreignObject></g></svg>';
+const FO_SVG = foSvg('开始');
+const FORMULA_SVG = foSvg('<math><mi>x</mi></math>');
+
+const mermaidSvg = vi.hoisted(() => ({ current: '' }));
+
 vi.mock('mermaid', () => ({
   default: {
     initialize: () => {},
-    render: async () => ({ svg: REAL_SVG }),
+    render: async () => ({ svg: mermaidSvg.current }),
   },
 }));
 
@@ -37,7 +48,7 @@ vi.mock('@/lib/toast', () => ({
   },
 }));
 
-import MermaidBlock, { resolveSvgSize, withIntrinsicSize } from '../MermaidBlock';
+import MermaidBlock, { resolveExportBackground, resolveSvgSize, withIntrinsicSize } from '../MermaidBlock';
 
 const CODE = 'graph TD; A-->B';
 
@@ -68,19 +79,22 @@ class FakeImage {
   }
 }
 
-const ctx = { scale: vi.fn(), drawImage: vi.fn() };
+const ctx = { scale: vi.fn(), drawImage: vi.fn(), fillRect: vi.fn(), fillStyle: '' };
 const createdCanvases: HTMLCanvasElement[] = [];
 let toBlob: ReturnType<typeof vi.spyOn>;
 let anchorClick: ReturnType<typeof vi.spyOn>;
 let getContext: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
+  mermaidSvg.current = REAL_SVG;
   imageMode = 'load';
   releaseImage = null;
   createdCanvases.length = 0;
   toastCalls.length = 0;
   ctx.scale.mockClear();
   ctx.drawImage.mockClear();
+  ctx.fillRect.mockClear();
+  ctx.fillStyle = '';
 
   vi.stubGlobal('Image', FakeImage);
   getContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx as any);
@@ -102,6 +116,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  delete (SVGElement.prototype as any).getScreenCTM;
 });
 
 describe('MermaidBlock 流程图控件', () => {
@@ -252,5 +267,102 @@ describe('下载：有反馈、有结局', () => {
     expect(anchorClick).toHaveBeenCalledTimes(1);
     expect((anchorClick.mock.instances[0] as HTMLAnchorElement).download).toBe('diagram.svg');
     expect(getContext).not.toHaveBeenCalled();
+  });
+});
+
+describe('PNG 必须是实底：透明图贴到深色背景上白字与半透明标签框会看不见', () => {
+  it('取图所在容器的实际不透明背景色，先铺底再画图', async () => {
+    const { container } = await renderBlock();
+    const card = container.firstElementChild as HTMLElement;
+    card.style.backgroundColor = 'rgb(15, 23, 42)';
+
+    await act(async () => { fireEvent.click(within(container).getByLabelText('下载 PNG')); });
+
+    expect(ctx.fillStyle).toBe('rgb(15, 23, 42)');
+    expect(ctx.fillRect).toHaveBeenCalledWith(0, 0, 136, 40);
+    expect(ctx.drawImage).toHaveBeenCalled();
+  });
+
+  it('祖先链全透明 / 半透明时铺白，不得产出透底图', async () => {
+    const { container } = await renderBlock();
+    const card = container.firstElementChild as HTMLElement;
+    card.style.backgroundColor = 'rgba(15, 23, 42, 0.5)'; // 半透明不算实底
+
+    await act(async () => { fireEvent.click(within(container).getByLabelText('下载 PNG')); });
+
+    expect(ctx.fillStyle).toBe('#ffffff');
+    expect(ctx.fillRect).toHaveBeenCalled();
+  });
+
+  it('resolveExportBackground：就近取不透明色，忽略 transparent 与 rgba(…,0)', () => {
+    const outer = document.createElement('div');
+    const inner = document.createElement('div');
+    outer.appendChild(inner);
+    document.body.appendChild(outer);
+    try {
+      expect(resolveExportBackground(inner)).toBe('#ffffff');
+
+      outer.style.backgroundColor = 'rgb(1, 2, 3)';
+      inner.style.backgroundColor = 'rgba(0, 0, 0, 0)';
+      expect(resolveExportBackground(inner)).toBe('rgb(1, 2, 3)');
+
+      inner.style.backgroundColor = 'rgb(9, 9, 9)';
+      expect(resolveExportBackground(inner)).toBe('rgb(9, 9, 9)');
+    } finally {
+      outer.remove();
+    }
+  });
+});
+
+/** jsdom 没有布局：给净化链路最小的几何替身（单行、零尺寸即可）。 */
+const installRasterStubs = () => {
+  (SVGElement.prototype as any).getScreenCTM = () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 });
+  vi.spyOn(document, 'createRange').mockReturnValue({
+    selectNodeContents() {},
+    setStart() {},
+    setEnd() {},
+    getClientRects: () => [],
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+  } as any);
+};
+
+describe('含 foreignObject 的图：导出前必须净化', () => {
+  it('HTML 标签先换成 SVG 文本再光栅化，导出成功（否则画布被污染）', async () => {
+    mermaidSvg.current = FO_SVG;
+    installRasterStubs();
+    const { container } = await renderBlock();
+    await act(async () => { fireEvent.click(within(container).getByLabelText('下载 PNG')); });
+
+    expect(toastCalls.filter((c) => c.kind === 'error')).toHaveLength(0);
+    expect(toBlob).toHaveBeenCalled();
+    expect(anchorClick).toHaveBeenCalledTimes(1);
+  });
+
+  it('公式标签换不动：显式报错并指向 SVG 下载，不得出缺标签的图', async () => {
+    mermaidSvg.current = FORMULA_SVG;
+    installRasterStubs();
+    const { container } = await renderBlock();
+    await act(async () => { fireEvent.click(within(container).getByLabelText('下载 PNG')); });
+
+    const errors = toastCalls.filter((c) => c.kind === 'error');
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0].options?.description)).toContain('下载 SVG');
+    expect(toBlob).not.toHaveBeenCalled();
+    expect(anchorClick).not.toHaveBeenCalled();
+  });
+
+  it('浏览器判画布被污染（SecurityError）时给出可操作提示，而不是甩原始报错', async () => {
+    toBlob.mockImplementation((() => {
+      const error = new Error("Failed to execute 'toBlob' on 'HTMLCanvasElement': Tainted canvases may not be exported.");
+      error.name = 'SecurityError';
+      throw error;
+    }) as any);
+    const { container } = await renderBlock();
+    await act(async () => { fireEvent.click(within(container).getByLabelText('下载 PNG')); });
+
+    const errors = toastCalls.filter((c) => c.kind === 'error');
+    expect(errors).toHaveLength(1);
+    expect(String(errors[0].options?.description)).toContain('下载 SVG');
+    expect(anchorClick).not.toHaveBeenCalled();
   });
 });

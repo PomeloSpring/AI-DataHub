@@ -779,6 +779,11 @@
     "pngGenerating": "Generating image…",
     "pngExportFailed": "Failed to generate the image",
     "pngSizeUnknown": "Cannot resolve the diagram size, PNG export is unavailable",
+    "pngTainted": "The diagram contains cross-origin content, so the browser blocks bitmap export. Please use \"Download SVG\" instead",
+    "pngUnsupportedFormula": "The diagram contains formulas that cannot be rasterized. Please use \"Download SVG\" instead",
+    "pngUnsupportedImage": "The diagram contains embedded images that cannot be rasterized. Please use \"Download SVG\" instead",
+    "pngUnmeasurable": "Cannot measure the diagram label geometry, PNG export is unavailable. Please use \"Download SVG\" instead",
+    "pngForeignObjectLeft": "The diagram still has HTML labels that cannot be converted, PNG export is unavailable. Please use \"Download SVG\" instead",
     "fullscreenTitle": "Flowchart"
   }
 }

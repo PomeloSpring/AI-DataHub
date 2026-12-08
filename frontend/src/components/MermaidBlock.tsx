@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import mermaid from 'mermaid';
 import { Download, FileCode, Image as ImageIcon, Loader2, Maximize2, Minimize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import i18n from '@/i18n';
 import { toast } from '@/lib/toast';
+import { hasForeignObject, SvgRasterUnsupportedError, toStandaloneSvg } from '@/lib/svgRaster';
 
 // 初始化 mermaid 配置
 mermaid.initialize({
@@ -69,6 +70,38 @@ export function withIntrinsicSize(markup: string, width: number, height: number)
   });
 }
 
+const TRANSPARENT_BG = /^(transparent|rgba\(0,\s*0,\s*0,\s*0\))$/i;
+
+/** 只认能判定为不透明的颜色：`rgb()` 无 alpha 视为不透明；其余形态（hex/命名色/color()）无法判定 → 继续往上找。 */
+const alphaOf = (color: string): number | null => {
+  const hit = /^rgba?\(([^)]*)\)$/i.exec(color.trim());
+  if (!hit) return null;
+  const parts = hit[1].split(/[\s,/]+/).filter(Boolean);
+  if (parts.length < 4) return 1;
+  const alpha = Number(parts[3]);
+  return Number.isFinite(alpha) ? alpha : 1;
+};
+
+/**
+ * 导出 PNG 必须有**实底**：画布只 `drawImage` 不铺底时产出的是透明 PNG，
+ * 白字与半透明标签底框贴到深色背景（PPT/飞书/深色文档）上直接看不见。
+ *
+ * 口径 = 所见即所导：从图自身往祖先链取**第一个不透明**背景色（半透明不算，
+ * 否则导出的仍是透底图）；一路找不到就铺白，绝不产出透明图。
+ */
+export function resolveExportBackground(el: Element | null): string {
+  let node: Element | null = el;
+  while (node) {
+    const bg = (getComputedStyle(node).backgroundColor || '').trim();
+    if (bg && !TRANSPARENT_BG.test(bg)) {
+      const alpha = alphaOf(bg);
+      if (alpha !== null && alpha >= 1) return bg;
+    }
+    node = node.parentElement;
+  }
+  return '#ffffff';
+}
+
 const loadImage = (url: string): Promise<HTMLImageElement> =>
   new Promise((resolve, reject) => {
     const img = new Image();
@@ -115,6 +148,7 @@ export default function MermaidBlock({ code, title }: Props) {
   const [loading, setLoading] = useState(true);
   const [expanded, setExpanded] = useState(false);
   const [downloading, setDownloading] = useState<'png' | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -164,8 +198,13 @@ export default function MermaidBlock({ code, title }: Props) {
     const size = resolveSvgSize(svg);
     if (!size) throw new Error(t('mermaid.pngSizeUnknown'));
 
-    const sized = withIntrinsicSize(svg, size.width, size.height);
-    const url = URL.createObjectURL(new Blob([sized], { type: 'image/svg+xml;charset=utf-8' }));
+    // mermaid 默认产出的 SVG 带 <foreignObject>（HTML 标签），直接画到画布会把画布弄脏，
+    // toBlob 必抛 SecurityError（Tainted canvases may not be exported）。先换成等价 SVG 文本；
+    // 换不动（公式/嵌入图片/量不到尺寸）由 svgRaster 显式抛错，不出缺标签的图。
+    const { markup } = toStandaloneSvg(withIntrinsicSize(svg, size.width, size.height));
+    if (hasForeignObject(markup)) throw new Error(t('mermaid.pngForeignObjectLeft'));
+
+    const url = URL.createObjectURL(new Blob([markup], { type: 'image/svg+xml;charset=utf-8' }));
     try {
       const img = await loadImage(url);
       const canvas = document.createElement('canvas');
@@ -174,6 +213,9 @@ export default function MermaidBlock({ code, title }: Props) {
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('当前环境不支持 2D 画布，无法导出图片');
       ctx.scale(PNG_PIXEL_RATIO, PNG_PIXEL_RATIO);
+      // 先铺实底再画图：透明 PNG 贴到深色背景上会看不清（见 resolveExportBackground）
+      ctx.fillStyle = resolveExportBackground(rootRef.current?.querySelector('svg') ?? rootRef.current);
+      ctx.fillRect(0, 0, size.width, size.height);
       ctx.drawImage(img, 0, 0, size.width, size.height);
 
       const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
@@ -182,6 +224,17 @@ export default function MermaidBlock({ code, title }: Props) {
     } finally {
       URL.revokeObjectURL(url);
     }
+  };
+
+  /** 失败原因要能落到具体成因上：浏览器 SecurityError 与「换不动标签」是两种问题。 */
+  const describeExportError = (e: any): string => {
+    if (e instanceof SvgRasterUnsupportedError) {
+      if (e.reason === 'formula') return t('mermaid.pngUnsupportedFormula');
+      if (e.reason === 'embedded-image') return t('mermaid.pngUnsupportedImage');
+      return t('mermaid.pngUnmeasurable');
+    }
+    if (e?.name === 'SecurityError') return t('mermaid.pngTainted');
+    return String(e?.message || e);
   };
 
   /** 下载必须**有反馈有结局**：生成中转圈、失败弹原因，不允许静默无反应。 */
@@ -196,14 +249,14 @@ export default function MermaidBlock({ code, title }: Props) {
       await exportPng();
     } catch (e: any) {
       console.error('[MermaidBlock] PNG 导出失败', e);
-      toast.error(t('mermaid.pngExportFailed'), { description: String(e?.message || e) });
+      toast.error(t('mermaid.pngExportFailed'), { description: describeExportError(e) });
     } finally {
       setDownloading(null);
     }
   };
 
   return (
-    <div className="my-3 rounded-lg border bg-card overflow-hidden relative">
+    <div ref={rootRef} className="my-3 rounded-lg border bg-card overflow-hidden relative">
       {title && (
         <div className="px-3 py-2 border-b bg-muted/50 pr-44">
           <span className="text-sm font-semibold">{title}</span>

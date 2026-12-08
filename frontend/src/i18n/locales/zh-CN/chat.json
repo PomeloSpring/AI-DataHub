@@ -767,6 +767,11 @@
     "pngGenerating": "正在生成图片…",
     "pngExportFailed": "图片生成失败",
     "pngSizeUnknown": "流程图尺寸解析失败，无法导出图片",
+    "pngTainted": "图表含跨域内容，浏览器禁止导出位图，请改用「下载 SVG」",
+    "pngUnsupportedFormula": "图表含公式，无法转成位图，请改用「下载 SVG」",
+    "pngUnsupportedImage": "图表含嵌入图片，无法转成位图，请改用「下载 SVG」",
+    "pngUnmeasurable": "无法测量图表标签尺寸，无法导出 PNG，请改用「下载 SVG」",
+    "pngForeignObjectLeft": "图表仍有无法转换的 HTML 标签，无法导出 PNG，请改用「下载 SVG」",
     "fullscreenTitle": "流程图"
   }
 }
