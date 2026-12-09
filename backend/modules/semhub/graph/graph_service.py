@@ -33,6 +33,13 @@ _TYPE_PRIORITY = {
 }
 _TYPE_PRIORITY_DEFAULT = 99
 
+# 任务流链路的节点类型白名单（按模型聚焦时用，见 _filter_graph_to_model）：
+# 锚点类型 = 链路边至少有一端是它们（flowOf/stepOfFlow/hasFlowStep/stepAction/
+# nextStep/stepGatedBy 全部满足）；可扩类型 = 允许顺着链路边补进图里的类型。
+# 只列链路自身（任务流/步骤 + 步骤指向的动作/规则门），不放开成任意多跳。
+_FLOW_ANCHOR_TYPES = {"TaskFlow", "FlowStep"}
+_FLOW_EXPAND_TYPES = {"TaskFlow", "FlowStep", "Action", "Rule"}
+
 
 class GraphService:
     """知识图谱服务 — Oxigraph SPARQL backend."""
@@ -169,15 +176,27 @@ class GraphService:
             # 节点/边独立截断后, 剪掉端点已被丢弃的悬空边(各视图通用不变式)。
             final_nodes = nodes[:limit]
             kept_ids = {n.id for n in final_nodes}
+            budgeted_edges = edges[:limit * 2]
             final_edges = [
-                e for e in edges[:limit * 2]
+                e for e in budgeted_edges
                 if e.source in kept_ids and e.target in kept_ids
             ]
+
+            # 截断事实必须回给调用方（no-silent-degradation）：静默砍掉会让「预算装不下」
+            # 看起来像「本模型就只有这些」。实测：联耀业务本体按模型聚焦全图 1468 节点，
+            # 1200 预算下任务流 22/51、流程步骤 0/122 —— 用户看到的是「没有流程步骤」。
+            dropped_nodes = nodes[limit:]
+            dropped_by_type: Dict[str, int] = {}
+            for n in dropped_nodes:
+                dropped_by_type[n.label] = dropped_by_type.get(n.label, 0) + 1
 
             return GraphData(
                 nodes=final_nodes,
                 edges=final_edges,
-                stats=stats
+                stats=stats,
+                truncated_nodes=len(dropped_nodes),
+                truncated_edges=len(edges) - len(budgeted_edges),
+                dropped_by_type=dropped_by_type,
             )
 
         except Exception as e:
@@ -187,17 +206,25 @@ class GraphService:
     def _filter_graph_to_model(
         self, nodes: List[GraphNode], edges: List[GraphEdge], model_id: int
     ) -> tuple[List[GraphNode], List[GraphEdge]]:
-        """把已组装的图收窄到指定本体模型：保留该模型对象类 + 其一跳邻居。
+        """把已组装的图收窄到指定本体模型：保留该模型对象类 + 其一跳邻居 + 本模型任务流链路。
 
         背景：业务本体共享一张聚合图 ds:0（多模型共存），建模工作区选中某模型时应只看
         该模型的对象及其直连的指标/维度/属性/绑定表，不被其他业务模型串味（用户反馈：
         选 ARMS 却画出联耀对象）。一跳邻居 = 与本模型对象直接相连的节点（hasMetric/
         hasDimension/hasProperty/血缘）；本模型对象间、对象↔邻居的边保留，邻居之间的边不扩。
-        本模型对象一个都不在图里（未重建）→ 返回空，让前端如实显示“需重建”，不掺别模型。
+        本模型对象一个都不在图里（未重建）→ 返回空，让前端如实显示“需重建” ，不掺别模型。
+
+        任务流链路（场景→TaskFlow→FlowStep→动作/规则门）在对象种子之外隔 2~3 跳，一跳口径
+        必然整类砍掉（用户反馈「任务流/流程步骤不显示」）。补齐只沿链路边走、只补链路自身
+        节点类型；场景种子取本模型 canonical 的 scenarios[].key（场景没引用本模型对象时，
+        它的任务流也该看得见）。不放开成任意多跳，避免顺着 usesObject 串进别的模型。
         """
         try:
             from backend.modules.catalog.services.ontology_service import get_model
-            from backend.common.rdf.ontology_to_rdf import ontology_class_keys
+            from backend.common.rdf.ontology_to_rdf import (
+                ontology_class_keys,
+                ontology_scenario_keys,
+            )
             model = get_model(model_id)
             if not model:
                 return nodes, edges
@@ -213,11 +240,46 @@ class GraphService:
                     kept.add(e.target)
                 elif e.target in present:
                     kept.add(e.source)
+
+            # ── 任务流链路补齐（场景→TaskFlow→FlowStep→动作/规则门）──────────────
+            # 这条链在对象种子之外隔 2~3 跳，一跳口径必然整类砍掉（用户反馈「任务流/
+            # 流程步骤不显示」）。只沿**链路边**（至少一端是 TaskFlow/FlowStep）走，
+            # 且只允许补进链路自身的节点类型 —— 不放开成任意多跳，否则会顺着
+            # usesObject 把别的模型对象串进来。
+            type_of = {n.id: n.label for n in nodes}
+
+            def _is_flow_edge(e: GraphEdge) -> bool:
+                return (type_of.get(e.source) in _FLOW_ANCHOR_TYPES
+                        or type_of.get(e.target) in _FLOW_ANCHOR_TYPES)
+
+            flow_touched = {e.source for e in edges if _is_flow_edge(e)}
+            flow_touched |= {e.target for e in edges if _is_flow_edge(e)}
+            # 本模型自己的场景也入图（任务流的挂点）：只入节点、不按一跳扩邻居。
+            # 仅补「确实带任务流」的场景 —— 既不引用本模型对象、又没有 flow 的场景单独
+            # 入图只会变成孤点（看着像 bug），不如留在图外由 SPARQL 面板如实列出。
+            scenario_seeds = {f"adh:scenario:{k}" for k in ontology_scenario_keys(model)}
+            kept |= scenario_seeds & node_ids & flow_touched
+
+            # 沿链路补齐到不动点（深度不固定：场景→任务流→步骤→动作/规则门/下一步）
+            changed = True
+            while changed:
+                changed = False
+                for e in edges:
+                    if not _is_flow_edge(e):
+                        continue
+                    s, t = e.source, e.target
+                    if s in kept and t not in kept and type_of.get(t) in _FLOW_EXPAND_TYPES:
+                        kept.add(t)
+                        changed = True
+                    elif t in kept and s not in kept and type_of.get(s) in _FLOW_EXPAND_TYPES:
+                        kept.add(s)
+                        changed = True
+
             kept_nodes = [n for n in nodes if n.id in kept]
             kept_edges = [
                 e for e in edges
                 if e.source in kept and e.target in kept
-                and (e.source in present or e.target in present)
+                and (e.source in present or e.target in present or _is_flow_edge(e))
             ]
             return kept_nodes, kept_edges
         except Exception as e:  # noqa: BLE001 — 过滤失败退回全图，不因聚焦需求把整页弄挂

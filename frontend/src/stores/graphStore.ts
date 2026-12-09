@@ -28,6 +28,11 @@ interface GraphData {
   nodes: GraphNode[];
   edges: GraphEdge[];
   stats: GraphStats;
+  // 后端预算截断事实（no-silent-degradation）：nodes[:limit] / edges[:limit*2] 丢了多少、
+  // 丢的是哪些类型。不读它就会把「预算装不下」误当成「本模型就只有这些」。
+  truncated_nodes?: number;
+  truncated_edges?: number;
+  dropped_by_type?: Record<string, number>;
 }
 
 interface SyncResult {

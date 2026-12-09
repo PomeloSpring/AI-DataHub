@@ -21,10 +21,11 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
-import { Network, Tag as TagIcon, Maximize2, Minimize2, X, Plus, Pencil, Trash2, AlertTriangle } from 'lucide-react';
+import { Network, Tag as TagIcon, Maximize2, Minimize2, X, Plus, Pencil, Trash2, AlertTriangle, ArrowUp, ArrowDown, Loader2, Search } from 'lucide-react';
 import { findObjectIndex, normalizeDocObjects, writeObjectField } from '@/lib/ontologyObjects';
 import { useTranslation } from 'react-i18next';
 import { t } from '@/i18n/runtime';
+import { hasPerm } from '@/stores/permissionStore';
 
 // 视图已收敛为后端 GraphType.UNIFIED 单图(分域组装 总览+业务知识+物理层/血缘),
 // 不再拆四视图切换; singleView 传入时仍锁定旧单视图(系统助手/图谱页兼容)。
@@ -318,6 +319,46 @@ export function ModelSitesTab({ modelId, readonly }: { modelId: number; readonly
 
 
 
+// ── SPARQL 查线路：命中节点 → 图上高亮 ────────────────────────────────
+
+/** 本体命名空间：与后端 `common/rdf/namespaces.ADH_NS` 同值。
+ *  只用于「绝对 IRI ↔ 节点 id」互转与命名图拼装，**不声明 PREFIX**（服务端会注入）。 */
+const ADH_NS = 'http://ai-datahub.org/ontology/';
+
+/**
+ * 把结果里的 IRI 映射成图节点 id —— 与后端 `GraphService._iri_to_node_id` **同口径**
+ * （`iri.replace(ADH_NS, "adh:")`）。不在前端另造映射：前缀一改两边就错位，
+ * 命中的节点会全部落进「不在画布上」，看起来像“查不到”。
+ */
+function iriToNodeId(value: string): string | null {
+  if (!/^https?:\/\//i.test(value)) return null;
+  return value.replace(ADH_NS, 'adh:');
+}
+
+/** 反向：节点 id → 绝对 IRI（补查 rdfs:label 时用）。 */
+function nodeIdToIri(id: string): string {
+  return id.startsWith('adh:') ? ADH_NS + id.slice('adh:'.length) : id;
+}
+
+/** 只放行查询类语句：UPDATE/INSERT 不在界面开口子（重建命名图走工具栏）。 */
+function isReadOnlySparql(q: string): boolean {
+  const body = q
+    .split('\n')
+    .filter((l) => !/^\s*(#|PREFIX\b|BASE\b)/i.test(l))
+    .join('\n')
+    .trim();
+  return /^(SELECT|ASK|CONSTRUCT|DESCRIBE)\b/i.test(body);
+}
+
+/**
+ * 取查询里最后一条 LIMIT（用于「撞满上限」提示）。没写 LIMIT 返回 0 = 不提示。
+ * 截断必须显式说：静默少画一段线路，用户会以为“链路就长这样”。
+ */
+function sparqlLimitOf(q: string): number {
+  const all = [...q.matchAll(/\bLIMIT\s+(\d+)/gi)];
+  return all.length ? Number(all[all.length - 1][1]) : 0;
+}
+
 export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId, fill = false }: {
   datasourceId: number;
   /** 本体类型：source/business/system。图谱归属与标题按 kind，**不按 datasource_id**——
@@ -352,23 +393,144 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
   const [selected, setSelected] = useState<any | null>(null);
   const { graphData, fetchGraphData } = useGraphStore();
 
+  // ── SPARQL 查线路：命中节点 + 它们之间的边在图上高亮 ──────────────────
+  const [sparqlOpen, setSparqlOpen] = useState(false);
+  const [sparqlQ, setSparqlQ] = useState('');
+  const [sparqlRunning, setSparqlRunning] = useState(false);
+  const [sparqlErr, setSparqlErr] = useState('');
+  /** 命中且在当前画布上的节点 id（传给 KnowledgeGraphView 高亮成线路） */
+  const [highlightIds, setHighlightIds] = useState<Set<string>>(() => new Set());
+  /** 命中但不在当前画布上的节点（未加载 / 不在本模型范围）：显式列出，不静默丢 */
+  const [offGraph, setOffGraph] = useState<string[]>([]);
+  /** 图外命中的业务名（补查 rdfs:label）；查不到就不编造，列表里标「未载入画布」 */
+  const [offGraphLabels, setOffGraphLabels] = useState<Record<string, string>>({});
+  /** 是否已执行过查询：区分「还没查」与「查了 0 命中」 */
+  const [sparqlRan, setSparqlRan] = useState(false);
+  /** 结果行数撞上了查询里的 LIMIT：必须显式提示，不得静默少画一段线路 */
+  const [sparqlTruncated, setSparqlTruncated] = useState(0);
+
+  /** 画布数据来自哪个命名图，SPARQL 必须打同一个图 —— 否则命中会全落「不在画布上」。
+   *  口径与 load() 一致：系统域 ds:-1，业务域聚合图 ds:0，其余按数据源。 */
+  const graphDs = systemScope ? -1 : graphDatasourceId;
+  const graphIri = `<${ADH_NS}ds:${graphDs}>`;
+
+  /**
+   * 链路类示例：SPARQL 就是用来查链路的，所以示例一律按「一段可遍历的链路」给，
+   * 而不是 `?s ?p ?o` 那种三元组转储。前缀由服务端注入，这里不声明 PREFIX。
+   * LIMIT 1000：实测 ds:0 上「场景编排链」真实 960 行、「状态机链路」334 行，
+   * 200 会静默截掉一大半（撞满时面板会显式提示）。
+   */
+  const sparqlExamples = useMemo(() => ([
+    { label: t('k_6c86378e6f'), query: `SELECT ?scenario ?flow ?step ?action WHERE {\n  GRAPH ${graphIri} {\n    ?flow a adh:TaskFlow ; adh:flowOf ?scenario ; adh:hasFlowStep ?step .\n    ?step adh:stepAction ?action .\n  }\n} LIMIT 1000` },
+    { label: t('k_54ab999725'), query: `SELECT ?prev ?next WHERE {\n  GRAPH ${graphIri} { ?prev adh:nextStep ?next }\n} LIMIT 1000` },
+    { label: t('k_8f1c3d4a23'), query: `SELECT ?rule ?obj ?act WHERE {\n  GRAPH ${graphIri} {\n    ?rule a adh:Rule .\n    OPTIONAL { ?rule adh:triggerOn ?obj }\n    OPTIONAL { ?rule adh:controls ?act }\n  }\n} LIMIT 1000` },
+    { label: t('k_3baf4467bc'), query: `SELECT ?obj ?sm ?state ?trans WHERE {\n  GRAPH ${graphIri} {\n    ?obj adh:hasStateMachine ?sm .\n    ?sm adh:hasState ?state .\n    OPTIONAL { ?sm adh:hasTransition ?trans }\n  }\n} LIMIT 1000` },
+    { label: t('k_2d54aea4fe'), query: `SELECT ?from ?link ?to WHERE {\n  GRAPH ${graphIri} { ?link a adh:Link ; adh:linkFrom ?from ; adh:linkTo ?to }\n} LIMIT 1000` },
+    { label: t('k_aa14b1af3e'), query: `SELECT ?scn ?obj ?act ?rule WHERE {\n  GRAPH ${graphIri} {\n    ?scn a adh:Scenario .\n    OPTIONAL { ?scn adh:usesObject ?obj }\n    OPTIONAL { ?scn adh:usesAction ?act }\n    OPTIONAL { ?scn adh:usesRule ?rule }\n  }\n} LIMIT 1000` },
+  ]), [graphIri, t]);
+
+  const clearHighlight = () => {
+    setHighlightIds(new Set());
+    setOffGraph([]);
+    setOffGraphLabels({});
+    setSparqlRan(false);
+    setSparqlTruncated(0);
+    setSparqlErr('');
+  };
+
+  const runSparql = async () => {
+    const q = sparqlQ.trim();
+    if (!q) return;
+    if (!isReadOnlySparql(q)) {
+      // 写语句直接拒（并清掉上一轮高亮）：留着旧结果会让人以为“这次查出来的”
+      clearHighlight();
+      setSparqlErr(t('k_2dc0366ff3'));
+      return;
+    }
+    setSparqlRunning(true);
+    setSparqlErr('');
+    try {
+      const { data } = await client.post('/graph/query', { query: q });
+      const hits = new Set<string>();
+      const collect = (v: unknown) => {
+        const id = iriToNodeId(String(v ?? ''));
+        if (id) hits.add(id);
+      };
+      // SELECT/ASK → records（行对象）；CONSTRUCT/DESCRIBE → triples（s/p/o）
+      const rows = Array.isArray(data?.records) ? data.records : [];
+      const triples = Array.isArray(data?.triples) ? data.triples : [];
+      rows.forEach((row: any) => { Object.values(row ?? {}).forEach(collect); });
+      triples.forEach((tr: any) => { collect(tr?.s); collect(tr?.p); collect(tr?.o); });
+      // 撞满 LIMIT 必须显式说（静默截断 = 线路少画一截却看着像“就这么多”）
+      const limit = sparqlLimitOf(q);
+      setSparqlTruncated(limit > 0 && rows.length + triples.length >= limit ? limit : 0);
+      const onCanvas = new Set((graphData?.nodes ?? []).map((n: any) => String(n.id)));
+      const on = [...hits].filter((id) => onCanvas.has(id));
+      const off = [...hits].filter((id) => !onCanvas.has(id)).sort();
+      setHighlightIds(new Set(on));
+      setOffGraph(off);
+      setSparqlRan(true);
+      // 图外命中补查业务名：列表给人看的必须是 name，裸 id 只能进 title（ui-resource-display）
+      setOffGraphLabels({});
+      if (off.length) {
+        try {
+          const iris = off.slice(0, 200).map((id) => `<${nodeIdToIri(id)}>`).join(' ');
+          const { data: ld } = await client.post('/graph/query', {
+            query: `SELECT ?n ?label WHERE {\n  GRAPH ${graphIri} {\n    VALUES ?n { ${iris} }\n    ?n rdfs:label ?label .\n  }\n}`,
+          });
+          const map: Record<string, string> = {};
+          (Array.isArray(ld?.records) ? ld.records : []).forEach((row: any) => {
+            const id = iriToNodeId(String(row?.n ?? ''));
+            const label = String(row?.label ?? '');
+            if (id && label && !map[id]) map[id] = label;
+          });
+          setOffGraphLabels(map);
+        } catch {
+          // 名字查不到不静默编造：列表里标「未载入画布」，id 放 title 供排查
+          setOffGraphLabels({});
+        }
+      }
+    } catch (e: any) {
+      // 查询失败必须显式回错（含服务端原因）并清掉旧高亮：不留上一轮结果假装“查到了”
+      clearHighlight();
+      setSparqlErr(String(e?.response?.data?.detail || e?.message || t('k_9b2b07bcae')));
+    } finally {
+      setSparqlRunning(false);
+    }
+  };
+
+  /** 线路边数：两端都命中的边（与 KnowledgeGraph 的高亮口径同源，只按图上真实存在的边连） */
+  const routeEdgeCount = useMemo(() => {
+    if (!highlightIds.size) return 0;
+    return (graphData?.edges ?? []).filter(
+      (e: any) => highlightIds.has(String(e.source)) && highlightIds.has(String(e.target))).length;
+  }, [highlightIds, graphData]);
+  const hitTotal = highlightIds.size + offGraph.length;
+
   const load = useCallback(async () => {
     setLoading(true);
     setSelected(null);
+    // 画布内容要换：上一轮高亮是按旧节点集算的，留着会指着已经不在这张图上的东西
+    setHighlightIds(new Set());
+    setOffGraph([]);
+    setOffGraphLabels({});
+    setSparqlRan(false);
+    setSparqlTruncated(0);
     try {
       // 系统域走 ds:-1(system_scope), 否则按当前模型数据源取图; 统一大图取跨源聚合图
       // 业务域默认按选中模型聚焦（model_id）；「看全业务图」或非业务域不传 model_id=全图。
       const scopedModelId = isBusiness && !showAllBusiness && modelId ? modelId : undefined;
-      // 统一大图与本体总览都支持平铺属性（对象直连的语义明细）：
-      // 默认 400 只放主语义（对象+指标+维度），打开开关才抬到 1200 让属性全量入图。
+      // 统一大图与本体总览都支持平铺属性（对象直连的语义明细）。
       const propsCapable = unified || view === 'ontology-overview';
       await fetchGraphData({
         graphType: view,
         datasourceId: graphDatasourceId,
         systemScope,
-        // 打开「显示属性」时提高预算：属性是对象直连的语义展开（本模型可达数百条），
-        // 沿用 400 会被对象+指标+维度吃满、属性几乎看不到（历史反馈「属性怎么没有展示」）。
-        limit: propsCapable ? (showProps ? 1200 : 400) : 200,
+        // 模型聚焦视图按本模型全图给预算：实测联耀业务本体开属性 1468 节点 / 关属性 1034，
+        // 沿用 1200/400 会把任务流/流程步骤整类静默砍掉（用户反馈「TaskFlow/FlowStep 补上」）。
+        // 「看全业务合并图」不抬预算：多模型合并后体量不可控，抬了会拖垮渲染。
+        // 抬到 2000 仍有富余；模型再长大时由下方截断提示如实告知，不静默少画。
+        limit: propsCapable ? (scopedModelId ? 2000 : (showProps ? 1200 : 400)) : 200,
         includeProperties: propsCapable ? showProps : undefined,
         modelId: scopedModelId,
       });
@@ -380,6 +542,18 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
   useEffect(() => { load(); }, [load]);
 
   const stale = graphData && (graphData.nodes.length === 0) && !loading;
+
+  // 预算截断事实（后端带回）：丢了多少节点、丢的是哪些类型。静默少画会让用户以为
+  // 「本模型没有任务流/流程步骤」，所以必须显式提示（no-silent-degradation）。
+  const truncatedNodes = Number(graphData?.truncated_nodes ?? 0);
+  const truncatedEdges = Number(graphData?.truncated_edges ?? 0);
+  const droppedSummary = useMemo(() => {
+    const byType = graphData?.dropped_by_type ?? {};
+    return Object.entries(byType)
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .map(([type, n]) => `${NODE_CONFIG[type]?.label || type} ${n}`)
+      .join('、');
+  }, [graphData]);
 
   // 节点详情：把选中节点的一跳邻居按类型分组（对象 → 属性/指标/维度/关联对象）。
   // 旧实现把 node.data 原样 Object.entries 平铺，用户看到的是 iri/object_key/binding 之类内部键，
@@ -444,12 +618,102 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
             : kind === 'source' ? t('k_2f51081dde', { p0: datasourceId })
             : singleView ? t('k_ecf61faaf7') : t('k_345f1060a8', { p0: datasourceId })} · {loading ? t('k_300ee3dee4') : t('k_faf141c63b', { p0: graphData?.nodes.length ?? 0, p1: graphData?.edges.length ?? 0 })}
         </span>
+        {hasPerm('graph:manage') && (
+          <Button size="sm" variant={sparqlOpen ? 'secondary' : 'ghost'} className="h-7 text-xs"
+            aria-pressed={sparqlOpen} onClick={() => setSparqlOpen((v) => !v)}>
+            <Search className="mr-1 h-3.5 w-3.5" />{t('k_17b766b91d')}
+          </Button>
+        )}
         <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={load}>{t("k_38108eaa1d")}</Button>
         <Button size="sm" variant="ghost" className="h-7 w-7 p-0" title={fullscreen ? t('k_49041f2450') : t('k_93c44f6b1b')}
           onClick={() => setFullscreen((f) => !f)}>
           {fullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
         </Button>
       </div>
+      {/* 预算截断必须显式说：后端 nodes[:limit] 砍掉的量由响应带回，不提示的话
+          「预算装不下」与「本模型就只有这些」在图上长得一模一样。 */}
+      {(truncatedNodes > 0 || truncatedEdges > 0) && (
+        <div
+          data-testid="graph-truncated-notice"
+          className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-700 dark:text-amber-400"
+        >
+          {truncatedNodes > 0 && (
+            <span>{t('k_45d81de5b8', { p0: truncatedNodes, p1: droppedSummary })}</span>
+          )}
+          {truncatedEdges > 0 && (
+            <span>{t('k_bdbbc545e8', { p0: truncatedEdges })}</span>
+          )}
+        </div>
+      )}
+      {sparqlOpen && (
+        <div className="shrink-0 space-y-1.5 border-b bg-muted/20 px-2 py-2">
+          <div className="text-[11px] text-muted-foreground">
+            {t('k_5d09bbbdce')}
+            <span className="ml-1 font-mono">{t('k_6f05040d28', { p0: `ds:${graphDs}` })}</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1">
+            {sparqlExamples.map((ex) => (
+              <button key={ex.label} type="button" onClick={() => setSparqlQ(ex.query)}
+                className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground">
+                {ex.label}
+              </button>
+            ))}
+          </div>
+          <Textarea
+            className="h-24 font-mono text-[11.5px] leading-[18px]"
+            placeholder={t('k_5b833f3d46')}
+            value={sparqlQ}
+            onChange={(e) => setSparqlQ(e.target.value)}
+          />
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" className="h-7 px-2 text-xs" onClick={runSparql}
+              disabled={sparqlRunning || !sparqlQ.trim()}>
+              {sparqlRunning
+                ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                : <Search className="mr-1 h-3.5 w-3.5" />}
+              {t('k_43f19d8295')}
+            </Button>
+            <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={clearHighlight}
+              disabled={!highlightIds.size && !offGraph.length && !sparqlErr}>
+              {t('k_f75bf97411')}
+            </Button>
+            {sparqlErr && <span className="text-[11px] text-destructive">{sparqlErr}</span>}
+          </div>
+          {sparqlRan && !sparqlErr && (
+            <div className="space-y-1">
+              <div className="text-[11px] text-muted-foreground">
+                {t('k_9fb69dc836', {
+                  p0: hitTotal, p1: highlightIds.size, p2: routeEdgeCount, p3: offGraph.length,
+                })}
+              </div>
+              {!hitTotal && (
+                <div className="text-[11px] text-amber-600">{t('k_49eb10c77a')}</div>
+              )}
+              {!!sparqlTruncated && (
+                <div className="text-[11px] text-amber-600">
+                  {t('k_dc7b5c6aa5', { p0: sparqlTruncated })}
+                </div>
+              )}
+              {!!offGraph.length && (
+                <div className="rounded border border-amber-500/40 bg-amber-500/5 px-2 py-1">
+                  <div className="text-[11px] text-amber-600">{t('k_a5e3ee032b')}</div>
+                  <div className="mt-1 flex max-h-20 flex-wrap gap-1 overflow-auto">
+                    {offGraph.slice(0, 60).map((id) => (
+                      <span key={id} title={id}
+                        className="rounded bg-muted px-1.5 py-0.5 text-[10.5px] leading-tight">
+                        {offGraphLabels[id] || t('k_3d44fb84a6')}
+                      </span>
+                    ))}
+                    {offGraph.length > 60 && (
+                      <span className="text-[10.5px] text-muted-foreground">… +{offGraph.length - 60}</span>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
       <div className="flex-1 relative min-h-0">
         {stale && (
           <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
@@ -465,6 +729,8 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
           viewMode="edit"
           isLoading={loading}
           onNodeSelect={(n) => setSelected(n)}
+          highlightIds={highlightIds}
+          onClearHighlight={clearHighlight}
         />
         {/* 节点详情面板 */}
         {selected && (
@@ -718,6 +984,9 @@ type M234Doc = {
   }[];
   rules?: { key?: string; type?: string; statement?: string; source?: string; enforcement?: { subject?: string; action?: string; level?: string; applies_to?: string[] } }[];
   scenarios?: { key?: string; title?: string; goal?: string; uses_objects?: string[]; uses_actions?: string[]; uses_rules?: string[]; eval_seed?: string[];
+    /** 任务流（有序步骤）。类型给 any：结构非法（非数组 / 步骤非对象）时服务端判 error，
+     *  这里必须能原样读到并显式暴露，不能因为类型收窄而在读取时静默丢。 */
+    flow?: any;
     route?: { sources?: { source_ontology?: string; datasource_name?: string; object_keys?: string[] }[]; join_hint?: string } }[];
 };
 
@@ -1857,7 +2126,92 @@ export function ModelRulesTab({ jsonContent, onSave, readonly = false }: { jsonC
   );
 }
 
-/** M4 场景页签：使用场景（支持新建/编辑/删除）。 */
+/** 任务流步骤（`scenarios[].flow[]`）：编辑器只写这六个键，其余键原样回写（不静默抹）。 */
+const FLOW_KNOWN_KEYS = ['order', 'action', 'purpose', 'produces', 'consumes', 'gated_by'] as const;
+
+/**
+ * 编辑态的一行步骤。
+ * - `broken`：原值不是对象（服务端判 error）——只允许删除，原值不静默丢；
+ * - `gatedByRaw`：原 `gated_by` 不是数组（服务端会按字符迭代判一堆悬空），保留原值用于显式报错，
+ *   用户一旦勾选/取消规则即转成数组；
+ * - `extra`：编辑器不管理的键（`perm_code` / `channel` / `action_label` / `gated_by_principles`…），
+ *   原样保留并在界面上显式告知（ontology-modeling §10.1：这三项由系统本体派生，业务本体不该手写）。
+ */
+type FlowRow = {
+  rid: string;
+  broken: boolean;
+  raw?: any;
+  action: string;
+  purpose: string;
+  produces: string;
+  consumes: string;
+  gated_by: string[];
+  gatedByRaw?: any;
+  extra: Record<string, any>;
+};
+
+let flowRidSeq = 0;
+const nextFlowRid = () => `flow-${++flowRidSeq}`;
+
+/** 读场景的 flow 为编辑行；结构非法项保留为 broken 行（fail-loud，不静默丢）。 */
+function readFlowRows(s: any): { rows: FlowRow[]; invalidShape: boolean } {
+  const raw = s?.flow;
+  if (raw === undefined || raw === null) return { rows: [], invalidShape: false };
+  if (!Array.isArray(raw)) return { rows: [], invalidShape: true };
+  const rows: FlowRow[] = raw.map((st: any) => {
+    if (!st || typeof st !== 'object' || Array.isArray(st)) {
+      return {
+        rid: nextFlowRid(), broken: true, raw: st, action: '', purpose: '',
+        produces: '', consumes: '', gated_by: [], extra: {},
+      };
+    }
+    const extra: Record<string, any> = {};
+    for (const [k, v] of Object.entries(st)) {
+      if (!(FLOW_KNOWN_KEYS as readonly string[]).includes(k)) extra[k] = v;
+    }
+    const gb = st.gated_by;
+    const gbIsArray = Array.isArray(gb);
+    return {
+      rid: nextFlowRid(),
+      broken: false,
+      action: String(st.action ?? ''),
+      purpose: String(st.purpose ?? ''),
+      produces: String(st.produces ?? ''),
+      consumes: String(st.consumes ?? ''),
+      gated_by: gbIsArray ? gb.map((x: any) => String(x ?? '')) : [],
+      ...(gb === undefined || gb === null || gbIsArray ? {} : { gatedByRaw: gb }),
+      extra,
+    };
+  });
+  return { rows, invalidShape: false };
+}
+
+/**
+ * 编辑行 → 落库形态：步序一律按当前顺序重排 1..N（服务端要求连续不重复）；
+ * 空数组服务端判 error，所以「没有步骤」= 不写 flow 键（问答型场景本来就不该写 flow）。
+ */
+function writeFlowRows(rows: FlowRow[]): any[] | undefined {
+  if (!rows.length) return undefined;
+  return rows.map((r, i) => ({
+    order: i + 1,
+    action: r.action.trim(),
+    purpose: r.purpose.trim(),
+    ...(r.produces.trim() ? { produces: r.produces.trim() } : {}),
+    ...(r.consumes.trim() ? { consumes: r.consumes.trim() } : {}),
+    ...(r.gated_by.length ? { gated_by: r.gated_by.map((x) => x.trim()).filter(Boolean) } : {}),
+    ...r.extra,
+  }));
+}
+
+/** 卡片只读展示用：拿到原始步骤数组（结构非法时 invalid=true，由调用方显式报错）。 */
+function flowStepsOf(s: any): { steps: any[]; invalid: boolean } {
+  const raw = s?.flow;
+  if (raw === undefined || raw === null) return { steps: [], invalid: false };
+  if (!Array.isArray(raw)) return { steps: [], invalid: true };
+  return { steps: raw, invalid: false };
+}
+
+/** M4 场景页签：使用场景（支持新建/编辑/删除）+ 任务流 `flow[]` 编辑器。 */
 export function ModelScenariosTab({ jsonContent, onSave, readonly = false }: { jsonContent: string; onSave: (next: string) => void; readonly?: boolean }) {
   const { t } = useTranslation('ui');
   const doc = parseM234(jsonContent);
@@ -1865,6 +2219,10 @@ export function ModelScenariosTab({ jsonContent, onSave, readonly = false }: { j
     mode: 'create' | 'edit'; origKey?: string; key: string; title: string; goal: string;
     uses_objects: string[]; uses_actions: string[]; uses_rules: string[]; eval_seed: string;
     route_sources: string[]; join_hint: string;
+    /** 任务流编辑行（结构非法项保留为 broken 行，不静默丢） */
+    flowRows: FlowRow[];
+    /** 原 flow 不是数组（服务端判 error）：显式报错，清空步骤保存即删除该键 */
+    flowInvalidShape: boolean;
   }>(null);
 
   if (!doc) return <M234Empty hint={t('k_0814573a76')} />;
@@ -1874,9 +2232,75 @@ export function ModelScenariosTab({ jsonContent, onSave, readonly = false }: { j
   const actOptions = (doc.objects || []).flatMap((o) => (o.actions || [])
     .map((a) => ({ value: a.key || '', label: `${a.label || a.key}（${o.key}）` })));
   const ruleOptions = (doc.rules || []).map((r) => ({ value: r.key || '', label: r.statement || r.key || '' }));
+  const actLabel = (key?: string) => actOptions.find((x) => x.value === key)?.label || key || '';
+
+  // —— 任务流编辑行操作 ——
+  const patchRow = (i: number, patch: Partial<FlowRow>) => {
+    if (!editing) return;
+    const next = editing.flowRows.slice();
+    next[i] = { ...next[i], ...patch };
+    setEditing({ ...editing, flowRows: next });
+  };
+  const moveRow = (i: number, dir: -1 | 1) => {
+    if (!editing) return;
+    const j = i + dir;
+    if (j < 0 || j >= editing.flowRows.length) return;
+    const next = editing.flowRows.slice();
+    [next[i], next[j]] = [next[j], next[i]];
+    setEditing({ ...editing, flowRows: next });
+  };
+  const dropRow = (i: number) => {
+    if (!editing) return;
+    setEditing({ ...editing, flowRows: editing.flowRows.filter((_, j) => j !== i) });
+  };
+  const addRow = () => {
+    if (!editing) return;
+    setEditing({
+      ...editing,
+      flowRows: [...editing.flowRows, {
+        rid: nextFlowRid(), broken: false, action: '', purpose: '',
+        produces: '', consumes: '', gated_by: [], extra: {},
+      }],
+    });
+  };
+
+  // —— 与后端 `ontology_service._flow_issues` 同口径的本地校验（发布时服务端仍会再校一遍）——
+  // 宁阻断勿悬空：存下发布会被阻断的草案却只报「保存成功」= 降级掩盖（no-silent-degradation）。
+  const flowProblems: string[] = [];
+  const flowWarnings: string[] = [];
+  if (editing) {
+    const actionKeys = new Set(actOptions.map((o) => o.value.trim().toLowerCase()).filter(Boolean));
+    const usesActions = new Set(editing.uses_actions.map((x) => String(x || '').trim().toLowerCase()));
+    const ruleKeys = new Set(ruleOptions.map((o) => o.value.trim().toLowerCase()).filter(Boolean));
+    const usesRules = new Set(editing.uses_rules.map((x) => String(x || '').trim().toLowerCase()));
+    const produced = new Set<string>();
+    editing.flowRows.forEach((row, i) => {
+      const n = i + 1;
+      if (row.broken) { flowProblems.push(t('k_d42ae65391', { p0: n })); return; }
+      const act = row.action.trim();
+      if (!act) flowProblems.push(t('k_2ac1c397da', { p0: n }));
+      else if (!actionKeys.has(act.toLowerCase())) flowProblems.push(t('k_05d0f96b46', { p0: n, p1: act }));
+      else if (!usesActions.has(act.toLowerCase())) flowProblems.push(t('k_882c533dc2', { p0: n, p1: act }));
+      if (!row.purpose.trim()) flowProblems.push(t('k_6c7af05a6e', { p0: n }));
+      if (row.gatedByRaw !== undefined) flowProblems.push(t('k_56e8f1a83f', { p0: n }));
+      for (const raw of row.gated_by) {
+        const rk = raw.trim();
+        if (!rk) continue;
+        if (!ruleKeys.has(rk.toLowerCase())) flowProblems.push(t('k_8e299f7336', { p0: n, p1: rk }));
+        else if (!usesRules.has(rk.toLowerCase())) flowProblems.push(t('k_6e601ff78f', { p0: n, p1: rk }));
+      }
+      // 串联：只能消费「更早步骤」的产出（与后端同一迭代内先查 consumes 再记 produces）
+      const need = row.consumes.trim();
+      if (need && !produced.has(need)) flowProblems.push(t('k_ffaef35570', { p0: n, p1: need }));
+      const got = row.produces.trim();
+      if (got) produced.add(got);
+      const unknown = Object.keys(row.extra);
+      if (unknown.length) flowWarnings.push(t('k_6f4a3b6556', { p0: n, p1: unknown.join('、') }));
+    });
+  }
 
   const submit = () => {
-    if (!editing || !editing.key.trim()) return;
+    if (!editing || !editing.key.trim() || flowProblems.length) return;
     applyEdit(jsonContent, (d) => {
       d.scenarios = d.scenarios || [];
       const payload: any = {
@@ -1906,6 +2330,8 @@ export function ModelScenariosTab({ jsonContent, onSave, readonly = false }: { j
       } else {
         payload.route = undefined;
       }
+      // 任务流：空 = 不写 flow 键（空数组服务端判 error）；已有未知键由 writeFlowRows 原样带回
+      payload.flow = writeFlowRows(editing.flowRows);
       if (editing.mode === 'edit' && editing.origKey) {
         const idx = d.scenarios.findIndex((s: any) => s.key === editing.origKey);
         if (idx >= 0) d.scenarios[idx] = { ...d.scenarios[idx], ...payload };
@@ -1933,7 +2359,7 @@ export function ModelScenariosTab({ jsonContent, onSave, readonly = false }: { j
           onCreate={readonly ? undefined : () => setEditing({
             mode: 'create', key: '', title: '', goal: '',
             uses_objects: [], uses_actions: [], uses_rules: [], eval_seed: '',
-            route_sources: [], join_hint: '',
+            route_sources: [], join_hint: '', flowRows: [], flowInvalidShape: false,
           })} />
         {scenarios.length === 0 && <M234Empty hint={t('k_792634f3c2')} />}
         <div className="space-y-2">
@@ -1946,14 +2372,18 @@ export function ModelScenariosTab({ jsonContent, onSave, readonly = false }: { j
                 </div>
                 {!readonly && (
                   <ItemOps
-                    onEdit={() => setEditing({
-                      mode: 'edit', origKey: s.key, key: s.key || '', title: s.title || '',
-                      goal: s.goal || '', uses_objects: s.uses_objects || [],
-                      uses_actions: s.uses_actions || [], uses_rules: s.uses_rules || [],
-                      eval_seed: (s.eval_seed || []).join('\n'),
-                      route_sources: (s.route?.sources || []).map((e) => e.source_ontology || '').filter(Boolean),
-                      join_hint: s.route?.join_hint || '',
-                    })}
+                    onEdit={() => {
+                      const fl = readFlowRows(s);
+                      setEditing({
+                        mode: 'edit', origKey: s.key, key: s.key || '', title: s.title || '',
+                        goal: s.goal || '', uses_objects: s.uses_objects || [],
+                        uses_actions: s.uses_actions || [], uses_rules: s.uses_rules || [],
+                        eval_seed: (s.eval_seed || []).join('\n'),
+                        route_sources: (s.route?.sources || []).map((e) => e.source_ontology || '').filter(Boolean),
+                        join_hint: s.route?.join_hint || '',
+                        flowRows: fl.rows, flowInvalidShape: fl.invalidShape,
+                      });
+                    }}
                     onDelete={() => remove(s.key || '')} />
                 )}
               </div>
@@ -1980,6 +2410,35 @@ export function ModelScenariosTab({ jsonContent, onSave, readonly = false }: { j
                   {t('k_685ecdeb53', { p0: s.eval_seed!.join(' / ') })}
                 </div>
               )}
+              {(() => {
+                // 任务流只读展示：结构非法（flow 非数组 / 步骤非对象）必须显式报错，不静默不渲染
+                const { steps, invalid } = flowStepsOf(s);
+                if (!steps.length && !invalid) return null;
+                return (
+                  <div className="mt-2 space-y-1">
+                    <Badge variant="outline" className="text-[10px]">{t('k_b5b345e0ee', { p0: steps.length })}</Badge>
+                    {invalid && <p className="text-xs text-destructive">{t('k_83b276b8e3')}</p>}
+                    {steps.map((st: any, i: number) => {
+                      if (!st || typeof st !== 'object' || Array.isArray(st)) {
+                        return <p key={i} className="text-xs text-destructive">{t('k_d42ae65391', { p0: i + 1 })}</p>;
+                      }
+                      const act = String(st.action || '');
+                      return (
+                        <div key={i} className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <span className="text-muted-foreground">{t('k_5eaf2d5db8', { p0: i + 1 })}</span>
+                          <span className="font-medium">{actLabel(act) || act || '—'}</span>
+                          {st.purpose ? <span className="text-muted-foreground">· {String(st.purpose)}</span> : null}
+                          {st.produces ? <Badge variant="secondary" className="text-[10px]">{t('k_6931bb1da1')}：{String(st.produces)}</Badge> : null}
+                          {st.consumes ? <Badge variant="secondary" className="text-[10px]">{t('k_6860b943a9')}：{String(st.consumes)}</Badge> : null}
+                          {(Array.isArray(st.gated_by) ? st.gated_by : []).map((rk: any, j: number) => (
+                            <Badge key={`g${j}`} variant="outline" className="text-[10px]">{t('k_918e3896ae')}：{String(rk)}</Badge>
+                          ))}
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
           ))}
         </div>
@@ -2036,11 +2495,99 @@ export function ModelScenariosTab({ jsonContent, onSave, readonly = false }: { j
                     onChange={(e) => setEditing({ ...editing, join_hint: e.target.value })} />
                 </Field>
               </FormSection>
+              <FormSection title={t('k_07e2be8ca2')} hint={t('k_f6c5a9f4c1')}>
+                {editing.flowInvalidShape && (
+                  <p className="text-[11px] text-destructive">{t('k_83b276b8e3')}</p>
+                )}
+                {editing.flowRows.length === 0 && (
+                  <p className="text-[11px] text-muted-foreground">{t('k_d40177ee0e')}</p>
+                )}
+                {editing.flowRows.map((row, i) => (
+                  <div key={row.rid} className="border rounded-md p-2 space-y-2">
+                    <div className="flex items-center gap-1">
+                      <Badge variant="outline" className="text-[10px]">{t('k_5eaf2d5db8', { p0: i + 1 })}</Badge>
+                      <div className="ml-auto flex items-center gap-1">
+                        <Button variant="ghost" size="icon" className="h-7 w-7" title={t('k_8a0c839791')}
+                          disabled={i === 0} onClick={() => moveRow(i, -1)}>
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button variant="ghost" size="icon" className="h-7 w-7" title={t('k_05c46fa3b7')}
+                          disabled={i === editing.flowRows.length - 1} onClick={() => moveRow(i, 1)}>
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive"
+                          title={t('k_3a4b3d32b1')} onClick={() => dropRow(i)}>
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+                    {row.broken ? (
+                      <p className="text-xs text-destructive">{t('k_d42ae65391', { p0: i + 1 })}</p>
+                    ) : (
+                      <>
+                        <Field label={t('k_d9d9827827')}>
+                          <Select value={row.action || undefined}
+                            onValueChange={(v) => patchRow(i, { action: v })}>
+                            <SelectTrigger><SelectValue placeholder={t('k_d9d9827827')} /></SelectTrigger>
+                            <SelectContent>
+                              {/* 悬空动作：选项里没有它，补一个只读项让原值看得见（不静默清空） */}
+                              {row.action && !actOptions.some((o) => o.value === row.action) && (
+                                <SelectItem value={row.action} disabled>{row.action}</SelectItem>
+                              )}
+                              {actOptions.map((a) => <SelectItem key={a.value} value={a.value}>{a.label}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        </Field>
+                        <Field label={t('k_eb31b20c32')}>
+                          <Input value={row.purpose}
+                            onChange={(e) => patchRow(i, { purpose: e.target.value })} />
+                        </Field>
+                        <div className="grid grid-cols-2 gap-2">
+                          <Field label={t('k_89256a7dd6')}>
+                            <Input value={row.produces}
+                              onChange={(e) => patchRow(i, { produces: e.target.value })} />
+                          </Field>
+                          <Field label={t('k_5ab62f6979')}>
+                            <Input value={row.consumes}
+                              onChange={(e) => patchRow(i, { consumes: e.target.value })} />
+                          </Field>
+                        </div>
+                        <Field label={t('k_abac20fb58')}>
+                          <CheckList options={ruleOptions} value={row.gated_by} empty={t('k_164947fc67')}
+                            onChange={(v) => patchRow(i, { gated_by: v, gatedByRaw: undefined })} />
+                        </Field>
+                      </>
+                    )}
+                  </div>
+                ))}
+                <Button variant="outline" size="sm" onClick={addRow}>{t('k_926319d436')}</Button>
+              </FormSection>
+              {flowProblems.length > 0 && (
+                <div className="rounded-md border border-destructive/40 bg-destructive/5 p-2">
+                  <div className="flex items-start gap-2 text-xs text-destructive">
+                    <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                    <div className="space-y-0.5 min-w-0">
+                      <div>{t('k_16ec7cdcb3', { p0: flowProblems.length })}</div>
+                      {flowProblems.map((p, i) => <div key={i}>· {p}</div>)}
+                    </div>
+                  </div>
+                </div>
+              )}
+              {flowWarnings.length > 0 && (
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-2">
+                  <div className="flex items-start gap-2 text-xs text-amber-600">
+                    <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                    <div className="space-y-0.5 min-w-0">
+                      {flowWarnings.map((p, i) => <div key={i}>· {p}</div>)}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setEditing(null)}>{t("k_4d0b4688c7")}</Button>
-            <Button onClick={submit} disabled={!editing?.key.trim()}>{t("k_fadf24dbc5")}</Button>
+            <Button onClick={submit} disabled={!editing?.key.trim() || flowProblems.length > 0}>{t("k_fadf24dbc5")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

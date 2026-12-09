@@ -17,6 +17,8 @@
 #   FRONTEND_DIST_SOURCE=auto   有与当前源码指纹一致的 dist-bundles/dist-<fp>.tar.gz 就安装，否则本地编译
 #   FRONTEND_DIST_SOURCE=bundle 服务器推荐：必须命中包，否则启动失败（永不在服务器编译，不会 OOM）
 #   FRONTEND_DIST_SOURCE=build  永远本地编译
+# 产物准备一律发生在 web/celery 启动之前（先编译后运行）：运行态内存占住后再编译没有余量，
+# 编译会被 OOM 杀掉，而服务已经在跑，恢复只能整机重启。
 # 服务器上切勿用 dev 形态对外：dev server 有服务端执行面（GHSA-p4f5-76q4-ffq7）。
 # ═══════════════════════════════════════════════════════════════
 
@@ -346,6 +348,18 @@ print_log_tail() {
 # 历史上所有 Vite 高危漏洞（如 GHSA-p4f5-76q4-ffq7 的 __vite-browser-external
 # 模块 id 未转义 → import.meta.glob 服务端 eval → RCE）都只打 dev server。
 # static 只吐 dist/ 静态文件，服务端不存在执行面。
+
+# 前端是否已在运行（pid 文件存活）。
+# 用途：重跑启动脚本时前端若已在跑，就不重复预编译（与改造前同语义：
+# 已有前端不因“先编译后运行”重排而白白多编一次）。
+# 过期登记的兜底由 start_frontend 自己负责：它会识别 pid 实际监听口与配置不符并重启，
+# 重启路径仍会经 start_frontend_static → ensure_frontend_dist 重新确保产物。
+frontend_pid_alive() {
+    local pid_file="$PID_DIR/frontend.pid" pid
+    [ -f "$pid_file" ] || return 1
+    pid=$(cat "$pid_file" 2>/dev/null) || return 1
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
 
 # 构建产物：失败一律 fail-loud（带日志尾巴），不拿空的/旧的 dist 顶上。
 build_frontend() {
@@ -1206,6 +1220,21 @@ run_foreground() {
 
     # dataengine 已退役：执行载体由 semantics.execution 内嵌
 
+    # ── 先编译、后运行（与后台模式同一口径）──────────────────────
+    # 反例：先起 web/celery 再编译 → 编译峰值叠加在运行态内存之上，小机器没有余量可编。
+    # 产物准备失败立即中止：不带着“无产物/旧产物”继续起服务（no-silent-degradation）。
+    # 幂等：start_frontend_fg 的 static 分支会再调一次，命中指纹直接复用，不重编。
+    if [ "$FRONTEND_MODE" = "static" ] && ! frontend_pid_alive; then
+        log_info "预编译前端产物（早于 web/celery，避免运行态内存叠加）..."
+        if ! ensure_frontend_dist; then
+            log_error "前端产物准备失败，已中止启动（web/celery 未启动，不留半态）"
+            # 前台模式挂着 EXIT trap（fg_cleanup 恒 exit 0），不摘掉会把失败退出码吞成 0
+            trap - SIGINT SIGTERM EXIT
+            exit 1
+        fi
+        log_info "前端产物就绪: ${FRONTEND_DIST_LABEL}"
+    fi
+
     # 启动 web 入口（单进程 :8000，代替原 8 个微服务进程）
     # 返回码必须紧跟 if 判断：中间插 `((ci++))` 会把 $? 覆盖掉——ci 从 0 起时后置自增的
     # 表达式值为 0，bash 让 (( )) 返回 1，于是启动成功的 web 永远被记成「1 个失败」。
@@ -1363,6 +1392,20 @@ case "${1:-all}" in
         fail=0
 
         # dataengine 已退役：执行载体由 semantics.execution 内嵌
+
+        # ── 先编译、后运行 ────────────────────────────────────────
+        # 顺序不能反：web/celery 起来后再编译，tsc+vite 的峰值（本仓实测需 2G+ 堆）
+        # 叠加在运行态内存之上，小机器上会因没有余量把编译 OOM 掉，而服务已在跑，
+        # 恢复只能整机重启。产物不在就不启动：宁可整体失败，也不带病上线。
+        # 幂等：进入 static 分支时 ensure_frontend_dist 会再调一次，命中指纹直接复用，不重编。
+        if [ "$FRONTEND_MODE" = "static" ] && ! frontend_pid_alive; then
+            log_info "预编译前端产物（早于 web/celery，避免运行态内存叠加）..."
+            if ! ensure_frontend_dist; then
+                log_error "前端产物准备失败，已中止启动（web/celery 未启动，不留半态）"
+                exit 1
+            fi
+            log_info "前端产物就绪: ${FRONTEND_DIST_LABEL}"
+        fi
 
         # 启动 web 入口（单进程绑定注册表监听口，替代原 8 个微服务进程）
         if start_web; then

@@ -371,12 +371,27 @@ class TestDraftEndpointGuard:
         calls: list = []
         out, seen = self._publish(monkeypatch, calls)
         # 响应契约：级联里“不致命但用户必须知道”的两件事（草案校验提醒、语义资产收编）
-        # 必须一起透出 —— 只回 success 等于发完就丢，属于假完成信号
-        assert out == {"success": True, "object_count": 3, "semantic_assets": {}, "warnings": []}
+        # 必须一起透出 —— 只回 success 等于发完就丢，属于假完成信号；
+        # snapshot：本次发布前已留底（回滚入口在版本管理里），不含正文。
+        assert out == {"success": True, "object_count": 3, "semantic_assets": {},
+                       "snapshot": {}, "warnings": []}
         # arity 锁：必须是 (user_id, workspace_id, perm_code, label) 四参，不得再顶旧缺陷
         assert calls == [(1791022918038, 0, "ontology:publish", "发布本体草案")]
         # 身份只从服务端解析（护栏 §2）：published_by 取 username，不来自请求体
         assert seen == {"mid": MID, "by": "admin"}
+
+    def test_publish_passes_through_snapshot_info(self, monkeypatch):
+        """留底信息必须到用户脸上（“本次发布可回滚到哪一份”），不得在端点层被剔掉。"""
+        from backend.core import perm_link
+        from backend.modules.catalog.api import ontology as api
+
+        monkeypatch.setattr(perm_link, "require_write_perm", lambda *a, **k: None)
+        monkeypatch.setattr(api.ontology_service, "publish_draft", lambda mid, published_by="": {
+            "object_count": 2,
+            "snapshot": {"snapshot_id": 9, "deduped": False, "base_fingerprint": "abc",
+                         "object_count": 2, "kept": 1}})
+        out = api.publish_model_draft(MID, user=USER)
+        assert out["snapshot"]["snapshot_id"] == 9, out
 
     def test_publish_passes_through_warnings_and_semantic_assets(self, monkeypatch):
         """服务层给了提醒就必须到用户脸上，不得在端点层被剔掉（no-silent-degradation）。"""

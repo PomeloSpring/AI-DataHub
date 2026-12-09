@@ -647,6 +647,40 @@ def ontology_class_keys(model: dict | str) -> set[str]:
     return keys
 
 
+def ontology_scenario_keys(model: dict | str) -> set[str]:
+    """返回一个本体模型所有场景的 local key 集（已 _safe_uri 归一）。
+
+    与 ontology_class_keys 同口径（接受 model dict 或 json_content 字符串）。场景是任务流
+    链路的挂点（``adh:flow:{key} --adh:flowOf--> adh:scenario:{key}``，见 _emit_flows）：
+    按模型聚焦图谱时要拿它当种子，否则「场景没引用本模型对象」的模型整条任务流都不入图
+    （TaskFlow 隔 2 跳、FlowStep 隔 3 跳，一跳邻居口径必然砍掉）。
+    """
+    if isinstance(model, str):
+        try:
+            model = json.loads(model)
+        except (ValueError, TypeError):
+            return set()
+    if not isinstance(model, dict):
+        return set()
+    scenarios = model.get("scenarios")
+    if scenarios is None:
+        jc = model.get("json_content")
+        if isinstance(jc, str):
+            try:
+                scenarios = (json.loads(jc) or {}).get("scenarios")
+            except (ValueError, TypeError):
+                scenarios = None
+        elif isinstance(jc, dict):
+            scenarios = jc.get("scenarios")
+    keys: set[str] = set()
+    for scn in (scenarios or []):
+        if isinstance(scn, dict):
+            skey = str(scn.get("key") or "").strip()
+            if skey:
+                keys.add(_safe_uri(skey))
+    return keys
+
+
 def _emit_class(lines: list[str], obj: dict, model_name: str, state_index: dict | None = None):
     """Emit an ontology object as an owl:Class plus its traversable links.
 

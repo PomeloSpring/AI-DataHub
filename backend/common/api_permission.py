@@ -112,6 +112,35 @@ _INTERNAL_ROUTES = {
 _QUERY_TOKEN_ROUTES = re.compile(r"^/api/chat/session-file$")
 
 
+def role_has_perm_code(role_name: str, perm_code: str) -> bool:
+    """角色是否持有指定权限码 —— 与本中间件**同源**（adh_roles ⋈ adh_role_perms）。
+
+    供路由层做纵深防御：某条路由被一个宽 pattern 的码覆盖、但它按规则应归**另一个码**时，
+    中间件只能按"任一持码 pattern 命中即放行"裁决，无法表达"这条必须是 kb:manage"。
+    路由层用本函数补第二道闸（不是第二套判断：取数表与口径与 _load_role_apis 完全一致）。
+
+    admin 旁路与 check_api_permission 保持一致（admin 恒放行）。
+    """
+    if role_name == "admin":
+        return True
+    if not role_name or not perm_code:
+        return False
+    try:
+        from backend.common.db import execute_query
+
+        rows = execute_query(
+            "SELECT 1 FROM adh_roles r JOIN adh_role_perms rp ON rp.role_id = r.id "
+            "WHERE r.name = %s AND rp.perm_code = %s LIMIT 1",
+            (role_name, perm_code),
+        )
+        return bool(rows)
+    except Exception as e:  # noqa: BLE001
+        # 查不到就拒（fail-closed）：宁可 403 也不放行
+        logger.warning("[ApiPerm] role_has_perm_code failed role=%s code=%s: %s",
+                       role_name, perm_code, e)
+        return False
+
+
 def _load_role_apis(role_name: str) -> list[dict]:
     """从 DB 加载角色的 API 规则(带 TTL 缓存)."""
     now = time.time()

@@ -160,7 +160,9 @@ export const CircleNode = memo(function CircleNode({ data, selected }: { data: a
         width: size,
         height: size,
         background: cfg.color,
-        outline: selected || data.focused ? '2px solid hsl(var(--primary))' : 'none',
+        outline: data.highlighted
+          ? '3px solid rgb(245 158 11)'
+          : selected || data.focused ? '2px solid hsl(var(--primary))' : 'none',
         outlineOffset: 2,
       }}
       title={data.comment || label}
@@ -213,9 +215,11 @@ const CompactCircleNode = memo(function CompactCircleNode({ data, selected }: { 
             height: size,
             background: cfg.color,
             border: '2px solid hsl(var(--background))',
-            boxShadow: active
-              ? '0 0 0 4px hsl(var(--primary) / 0.30), 0 4px 14px rgba(15,23,42,0.20)'
-              : '0 3px 10px rgba(15,23,42,0.18)',
+            boxShadow: data.highlighted
+              ? '0 0 0 5px rgb(245 158 11 / 0.55), 0 4px 14px rgba(15,23,42,0.20)'
+              : active
+                ? '0 0 0 4px hsl(var(--primary) / 0.30), 0 4px 14px rgba(15,23,42,0.20)'
+                : '0 3px 10px rgba(15,23,42,0.18)',
           }}
           title={label}
         >
@@ -254,7 +258,9 @@ const CompactCircleNode = memo(function CompactCircleNode({ data, selected }: { 
           height: size,
           background: cfg.color,
           border: '1.5px solid hsl(var(--background))',
-          boxShadow: active ? '0 0 0 3px hsl(var(--primary) / 0.32)' : 'none',
+          boxShadow: data.highlighted
+            ? '0 0 0 4px rgb(245 158 11 / 0.60)'
+            : active ? '0 0 0 3px hsl(var(--primary) / 0.32)' : 'none',
         }}
       >
         {connectable && (
@@ -298,7 +304,9 @@ export const KnowledgeEdge = memo(function KnowledgeEdge({
   });
 
   const emphasized = Boolean(data?.emphasized || selected);
-  const edgeColor = emphasized ? 'hsl(var(--primary))' : String(data?.color || '#94a3b8');
+  // SPARQL 命中线路优先于聚焦态着色：否则「查到了」会被聚焦压暗成看不见
+  const highlighted = Boolean(data?.highlighted);
+  const edgeColor = highlighted ? 'rgb(245 158 11)' : emphasized ? 'hsl(var(--primary))' : String(data?.color || '#94a3b8');
 
   return (
     <>
@@ -312,18 +320,18 @@ export const KnowledgeEdge = memo(function KnowledgeEdge({
           // SVG 开放曲线也会默认填充；必须显式禁用，避免出现黑色楔形块。
           fill: 'none',
           stroke: edgeColor,
-          strokeWidth: emphasized ? 1.8 : 1.2,
+          strokeWidth: highlighted ? 3 : emphasized ? 1.8 : 1.2,
           strokeLinecap: 'round',
-          opacity: data?.muted ? 0.12 : emphasized ? 1 : 0.65,
+          opacity: highlighted ? 1 : data?.muted ? 0.12 : emphasized ? 1 : 0.65,
         }}
       />
-      {Boolean(data?.label) && (data?.showLabel || emphasized) && (
+      {Boolean(data?.label) && (data?.showLabel || emphasized || highlighted) && (
         <EdgeLabelRenderer>
           <div
             className="absolute bg-card/95 border border-border/70 rounded-md px-2 py-1 shadow-sm pointer-events-none text-[11px] text-foreground whitespace-nowrap"
             style={{
               transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
-              zIndex: emphasized ? 20 : 1,
+              zIndex: highlighted ? 25 : emphasized ? 20 : 1,
             }}
           >
             {String(data?.label)}
@@ -406,6 +414,17 @@ interface KnowledgeGraphViewProps {
    * false = 始终全展开；缺省 = 按图规模自动判定（见 SKELETON_* 门槛）。
    */
   defaultCollapsed?: boolean;
+  /**
+   * SPARQL 命中的节点 id 集合（`adh:` 前缀形态，与 node.id 同源）。
+   * 命中节点**强制可见**（不被骨架收起/图例隐藏）—— 查到了就必须画出来；
+   * 两端都命中的边加粗高亮成线路；不在图数据里的命中由调用方显式提示（不在此处静默丢）。
+   */
+  highlightIds?: Set<string>;
+  /**
+   * 「全部收起」时回调：命中节点也一并收起，页面需同步清掉高亮口径
+   *（否则面板写「命中 N 个在画布上」而图上已经没有 —— 两处口径打架）。
+   */
+  onClearHighlight?: () => void;
 }
 
 // ── Inner Component ────────────────────────────────────────────────────
@@ -416,6 +435,8 @@ function KnowledgeGraphInner({
   isLoading,
   onNodeSelect,
   defaultCollapsed,
+  highlightIds,
+  onClearHighlight,
 }: KnowledgeGraphViewProps) {
   const [nodes, setNodes, onNodesChange] = useNodesState<Node>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -434,6 +455,11 @@ function KnowledgeGraphInner({
   // 骨架态：默认只画对象骨架，expanded 记录已展开明细的对象
   const [skeleton, setSkeleton] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  // 「只看这一类」：点被骨架收起的图例标签时，只画该类型 + 连到对象必需的中间节点。
+  // 不再整颗簇展开 —— 实测点「属性」会展开 29/29 个 hub、露出 1611 个节点（等于全图炸开）。
+  const [soloType, setSoloType] = useState<string | null>(null);
+  // 「全部收起」压过 SPARQL 高亮的强制可见：记下被收起的命中 id，避免面板与画布口径打架
+  const [suppressedHits, setSuppressedHits] = useState<Set<string>>(EMPTY_SET);
   const [layouting, setLayouting] = useState(false);
   const [layoutError, setLayoutError] = useState<string | null>(null);
 
@@ -472,17 +498,64 @@ function KnowledgeGraphInner({
       if (node.type === 'Object') hubIds.push(node.id);
     }
     const built = buildAnchorClusters(nodes.map((node) => node.id), edges, hubIds);
-    return { hubIds, clusterOf: built.clusterOf, counts: built.counts };
+    return { hubIds, clusterOf: built.clusterOf, counts: built.counts, parentOf: built.parentOf };
   }, [nodes, edges]);
+
+  // 节点类型单一取值口径（可见性 / 图例 / 只看一类共用，避免三处各写一遍 nodeType 取法）
+  const typeOf = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const node of nodes) {
+      map.set(node.id, String((node.data as any)?.nodeType || node.type || ''));
+    }
+    return map;
+  }, [nodes]);
+
+  // 「只看这一类」时补出连到 hub 必需的中间节点：沿 BFS 父指针回溯（TaskFlow→场景→对象）。
+  // 不补的话隔跳节点会变成没有边的孤立点（用户反馈过「命中 135 个在画布上连成 0 条边」）。
+  const soloConnectors = useMemo(() => {
+    const set = new Set<string>();
+    if (!skeleton || !soloType) return set;
+    typeOf.forEach((type, id) => {
+      if (type !== soloType) return;
+      let cur = clusters.parentOf.get(id);
+      while (cur && !set.has(cur)) {
+        set.add(cur);
+        cur = clusters.parentOf.get(cur);
+      }
+    });
+    return set;
+  }, [skeleton, soloType, typeOf, clusters]);
 
   const collapsedIds = useMemo(() => {
     if (!skeleton) return EMPTY_SET;
     const hidden = new Set<string>();
     clusters.clusterOf.forEach((hub, leaf) => {
+      if (soloType) {
+        // 只看这一类：只画该类型 + 连到 hub 必需的中间节点，簇里其余类型一律收起
+        //（含用户手动展开过的 hub —— 否则「点一个标签」又会把整颗簇炸开）
+        if (typeOf.get(leaf) === soloType || soloConnectors.has(leaf)) return;
+        hidden.add(leaf);
+        return;
+      }
       if (!expanded.has(hub)) hidden.add(leaf);
     });
     return hidden;
-  }, [skeleton, clusters, expanded]);
+  }, [skeleton, clusters, expanded, soloType, soloConnectors, typeOf]);
+
+  // hub 上的「+N」= 这个簇里当前还有多少叶子没画出来（骨架收起 / 只看一类都算；
+  // 图例手动隐藏的类型不计入 —— 它已被用户显式关掉，不算「还有没展开的」）
+  const hiddenCountByHub = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!skeleton) return map;
+    collapsedIds.forEach((leaf) => {
+      const hub = clusters.clusterOf.get(leaf);
+      if (hub) map.set(hub, (map.get(hub) ?? 0) + 1);
+    });
+    return map;
+  }, [skeleton, collapsedIds, clusters]);
+
+  // 新一轮 SPARQL 命中到达 → 解除「全部收起」对上一轮命中的压制（查到了就必须画出来）
+  useEffect(() => { setSuppressedHits(EMPTY_SET); }, [highlightIds]);
 
   // ── 派生节点/边：引用稳定化（只有真变化的节点才生成新对象） ────────────
   const nodeCacheRef = useRef(new Map<string, { base: Node; out: Node; sig: string }>());
@@ -492,15 +565,21 @@ function KnowledgeGraphInner({
     const out: Node[] = [];
     const connectable = viewMode === 'edit';
     for (const node of nodes) {
-      const nodeType = String((node.data as any)?.nodeType || node.type || '');
-      if (hiddenTypes.has(nodeType)) continue;
-      if (collapsedIds.has(node.id)) continue;
+      const nodeType = typeOf.get(node.id) ?? '';
+      // 命中节点默认强制可见（查到了就必须画出来）；「全部收起」后按用户显式意图压过这条
+      const highlighted = Boolean(highlightIds?.has(node.id)) && !suppressedHits.has(node.id);
+      // 命中节点强制可见：不因骨架收起/图例隐藏而静默不画（那会让“查到了”变成“没反应”）
+      if (!highlighted) {
+        if (hiddenTypes.has(nodeType)) continue;
+        if (collapsedIds.has(node.id)) continue;
+      }
       const focused = node.id === focusedId;
       const dimmed = Boolean(focusedId) && !relatedIds.has(node.id);
-      const collapsedCount = skeleton && nodeType === 'Object' && !expanded.has(node.id)
-        ? (clusters.counts.get(node.id) ?? 0)
+      const collapsedCount = skeleton && nodeType === 'Object'
+        ? (hiddenCountByHub.get(node.id) ?? 0)
         : 0;
-      const sig = `${focused}|${dimmed}|${connectable}|${collapsedCount}`;
+      // highlighted 必须进 sig：漏了会命中节点缓存、复用旧对象，高亮不生效
+      const sig = `${focused}|${dimmed}|${connectable}|${collapsedCount}|${highlighted}`;
       const prev = cache.get(node.id);
       if (prev && prev.base === node && prev.sig === sig) {
         out.push(prev.out);
@@ -509,7 +588,7 @@ function KnowledgeGraphInner({
       }
       const fresh: Node = {
         ...node,
-        data: { ...node.data, focused, connectable, collapsedCount },
+        data: { ...node.data, focused, connectable, collapsedCount, highlighted },
         // 注意：这里**不**写内联 transition —— 上千个元素同时起 CSS 过渡会打爆合成层。
         style: { ...node.style, opacity: dimmed ? 0.3 : 1 },
       };
@@ -518,7 +597,7 @@ function KnowledgeGraphInner({
     }
     nodeCacheRef.current = next;
     return out;
-  }, [nodes, hiddenTypes, collapsedIds, focusedId, relatedIds, viewMode, skeleton, expanded, clusters]);
+  }, [nodes, hiddenTypes, collapsedIds, focusedId, relatedIds, viewMode, skeleton, hiddenCountByHub, typeOf, highlightIds, suppressedHits]);
 
   const visibleNodesRef = useRef<Node[]>(visibleNodes);
   visibleNodesRef.current = visibleNodes;
@@ -534,7 +613,10 @@ function KnowledgeGraphInner({
       const emphasized = edge.id === hoveredEdgeId || Boolean(edge.selected) ||
         Boolean(focusedId && (edge.source === focusedId || edge.target === focusedId));
       const muted = Boolean(focusedId) && !emphasized;
-      const sig = `${emphasized}|${muted}|${showLabels}`;
+      // 线路 = 两端都命中的边（只按图上真实存在的边连，不凭空造边）
+      const highlighted = !suppressedHits.has(edge.source) && !suppressedHits.has(edge.target)
+        && Boolean(highlightIds?.has(edge.source) && highlightIds?.has(edge.target));
+      const sig = `${emphasized}|${muted}|${showLabels}|${highlighted}`;
       const prev = cache.get(edge.id);
       if (prev && prev.base === edge && prev.sig === sig) {
         out.push(prev.out);
@@ -543,15 +625,19 @@ function KnowledgeGraphInner({
       }
       const fresh: Edge = {
         ...edge,
-        zIndex: emphasized ? 1 : 0,
-        data: { ...edge.data, emphasized, muted, showLabel: showLabels },
+        zIndex: emphasized || highlighted ? 1 : 0,
+        // 箭头跟着线走同一色：线变琥珀而箭头还是灰的，线路看起来像「断头」
+        markerEnd: highlighted
+          ? { ...(edge.markerEnd as any), color: 'rgb(245 158 11)' }
+          : edge.markerEnd,
+        data: { ...edge.data, emphasized, muted, showLabel: showLabels, highlighted },
       };
       out.push(fresh);
       next.set(edge.id, { base: edge, out: fresh, sig });
     }
     edgeCacheRef.current = next;
     return out;
-  }, [edges, visibleNodes, focusedId, hoveredEdgeId, showLabels]);
+  }, [edges, visibleNodes, focusedId, hoveredEdgeId, showLabels, highlightIds, suppressedHits]);
 
   // 图例（参考图顶栏样式）：按节点类型取色，与 NODE_CONFIG 同源。
   // 依赖 graphData 而非 nodes：拖节点时 nodes 每帧换引用，图例不该跟着重算。
@@ -572,50 +658,43 @@ function KnowledgeGraphInner({
   const renderedTypes = useMemo(() => {
     const set = new Set<string>();
     for (const node of nodes) {
-      const type = String((node.data as any)?.nodeType || node.type || '');
+      const type = typeOf.get(node.id) ?? '';
+      // 命中节点强制可见（见 visibleNodes）→ 图例不能仍把它标成「已隐藏/已收起」，
+      // 否则用户看到图上有、图例说没有，两处口径打架
+      if (highlightIds?.has(node.id) && !suppressedHits.has(node.id)) { set.add(type); continue; }
       if (hiddenTypes.has(type) || collapsedIds.has(node.id)) continue;
       set.add(type);
     }
     return set;
-  }, [nodes, hiddenTypes, collapsedIds]);
-
-  // 骨架态下「展示某类型」= 展开所有含该类型明细的对象簇
-  const hubsByLeafType = useMemo(() => {
-    const map = new Map<string, Set<string>>();
-    if (!skeleton) return map;
-    const typeOf = new Map(nodes.map((node) => [node.id, String((node.data as any)?.nodeType || node.type || '')]));
-    clusters.clusterOf.forEach((hub, leaf) => {
-      const type = typeOf.get(leaf);
-      if (!type) return;
-      const set = map.get(type);
-      if (set) set.add(hub);
-      else map.set(type, new Set([hub]));
-    });
-    return map;
-  }, [skeleton, nodes, clusters]);
+  }, [nodes, typeOf, hiddenTypes, collapsedIds, highlightIds, suppressedHits]);
 
   const toggleLegendType = useCallback((type: string) => {
     startTransition(() => {
-      const hubs = hubsByLeafType.get(type);
+      // 「只看这一类」再点一次 = 退出，恢复骨架收起
+      if (skeleton && soloType === type) {
+        setSoloType(null);
+        return;
+      }
       if (hiddenTypes.has(type)) {
-        // 用户手动隐藏过 → 取消隐藏；骨架态下顺手展开含该类型的簇，否则取消后仍然看不到
+        // 用户手动隐藏过 → 取消隐藏；骨架态下顺手进入「只看这一类」，否则取消后仍然看不到
         setHiddenTypes((prev) => {
           const next = new Set(prev);
           next.delete(type);
           return next;
         });
-        if (hubs?.size) setExpanded((prev) => new Set([...prev, ...hubs]));
+        if (skeleton) setSoloType(type);
         return;
       }
       if (skeleton && !renderedTypes.has(type)) {
-        // 骨架收起导致当前不在画布上 → 点击即展示该类型的明细
-        if (hubs?.size) setExpanded((prev) => new Set([...prev, ...hubs]));
+        // 骨架收起导致当前不在画布上 → 只看这一类。
+        // 不能整颗簇展开：实测联耀业务本体点「属性」会展开 29/29 个 hub、露出 1611 个节点（等于全图炸开）。
+        setSoloType(type);
         return;
       }
       // 已在画布上 → 隐藏该类型（与原有图例筛选口径一致）
       setHiddenTypes((prev) => new Set(prev).add(type));
     });
-  }, [hiddenTypes, skeleton, renderedTypes, hubsByLeafType]);
+  }, [hiddenTypes, skeleton, soloType, renderedTypes]);
 
   // ── 视口自适应：按布局坐标算包围盒（不依赖 measured） ─────────────────
   // 为什么不用 reactFlow.fitView：开启 onlyRenderVisibleElements 后，屏外节点不挂载 →
@@ -655,6 +734,16 @@ function KnowledgeGraphInner({
     rfRef.current.setViewport?.(viewport);
   }, []);
 
+  // ── 命中线路自动框选：查到了却落在视口外 = 看起来「没反应」 ──────────────
+  // 布局未完成时跳过：那时坐标还是 0,0，框选会缩到原点（等 layouting 变 false 再跑）。
+  useEffect(() => {
+    if (!highlightIds?.size || layouting) return;
+    const list = visibleNodesRef.current.filter((node) => highlightIds.has(node.id));
+    if (!list.length) return;
+    const raf = requestAnimationFrame(() => fitToNodes(list, 0.25, 0.15, 1.2));
+    return () => cancelAnimationFrame(raf);
+  }, [highlightIds, layouting, fitToNodes]);
+
   // ── Transform data to React Flow format ─────────────────────────────
 
   useEffect(() => {
@@ -664,6 +753,8 @@ function KnowledgeGraphInner({
     setHoveredEdgeId(null);
     setHiddenTypes(new Set());
     setExpanded(new Set());
+    setSoloType(null);
+    setSuppressedHits(EMPTY_SET);
     setLayoutError(null);
     if (!graphData) {
       setNodes([]);
@@ -785,6 +876,8 @@ function KnowledgeGraphInner({
       // 骨架态：点对象 = 展开/收起它的明细（看哪个选哪个）
       if (skeleton && node.type === 'Object') {
         startTransition(() => {
+          // 「只看这一类」下点对象 = 退出聚焦，回到「点哪个展开哪个」
+          setSoloType(null);
           setExpanded((prev) => {
             const next = new Set(prev);
             if (next.has(node.id)) next.delete(node.id);
@@ -881,8 +974,22 @@ function KnowledgeGraphInner({
     rf.setCenter?.(flowX, flowY, { zoom: rf.getZoom?.() ?? 1, duration: 0 });
   }, []);
 
-  const expandAll = () => startTransition(() => setExpanded(new Set(clusters.hubIds)));
-  const collapseAll = () => startTransition(() => setExpanded(new Set()));
+  // 「全部展开 / 全部收起」是权威动作：压过图例手动隐藏与 SPARQL 高亮的强制可见，
+  // 否则点了按钮却收不起 / 展不开后加入的类型（实测任务流/流程步骤会逃逸）。
+  const expandAll = () => startTransition(() => {
+    setSoloType(null);
+    setSuppressedHits(EMPTY_SET);
+    setHiddenTypes(new Set());
+    setExpanded(new Set(clusters.hubIds));
+  });
+  const collapseAll = () => startTransition(() => {
+    setSoloType(null);
+    setExpanded(new Set());
+    // 命中节点不再强制可见；并让页面同步清掉高亮口径
+    //（否则面板写「命中 N 个在画布上」而图上已经没有了 —— 两处口径打架）
+    setSuppressedHits(new Set(highlightIds ?? []));
+    onClearHighlight?.();
+  });
 
   // ── Render ──────────────────────────────────────────────────────────
 
@@ -916,15 +1023,18 @@ function KnowledgeGraphInner({
               //（删除线是「用户手动隐藏」的记号，两种关闭态要能分辨）
               const collapsed = !userHidden && !renderedTypes.has(item.type);
               const off = userHidden || collapsed;
+              const solo = skeleton && soloType === item.type;
               return (
                 <button key={item.type} type="button"
-                  title={userHidden ? '已隐藏，点击显示该类型'
-                    : collapsed ? '当前已收起，点击展示该类型的明细'
+                  title={solo ? '再点一次恢复收起'
+                    : userHidden ? '已隐藏，点击只看该类型'
+                    : collapsed ? '当前已收起，点击只看该类型'
                     : '点击隐藏该类型'}
                   aria-pressed={!off}
                   data-off={userHidden ? 'hidden' : collapsed ? 'collapsed' : undefined}
+                  data-solo={solo ? 'true' : undefined}
                   onClick={() => toggleLegendType(item.type)}
-                  className={`flex items-center gap-1.5 text-[11px] whitespace-nowrap rounded-full px-1.5 py-0.5 transition-colors hover:bg-muted/60 ${userHidden ? 'text-muted-foreground/50 line-through' : collapsed ? 'text-muted-foreground/50' : 'text-muted-foreground'}`}>
+                  className={`flex items-center gap-1.5 text-[11px] whitespace-nowrap rounded-full px-1.5 py-0.5 transition-colors hover:bg-muted/60 ${solo ? 'bg-primary/10 text-foreground ring-1 ring-primary/40' : userHidden ? 'text-muted-foreground/50 line-through' : collapsed ? 'text-muted-foreground/50' : 'text-muted-foreground'}`}>
                   <span className="w-2.5 h-2.5 rounded-sm" style={{ background: item.color, opacity: off ? 0.3 : 1 }} />
                   {item.label}
                 </button>

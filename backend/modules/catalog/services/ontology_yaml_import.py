@@ -94,18 +94,369 @@ def _enum_list(values) -> dict:
     return {str(k): str(v) for k, v in values.items()}
 
 
+# ── 导入输入护栏（fail-loud：超限即拒，不静默截断/不静默跳过）─────────────────
+_MAX_FILE_BYTES = 5 * 1024 * 1024        # 单份 YAML 5MB
+_MAX_TOTAL_BYTES = 20 * 1024 * 1024      # 一次导入总量 20MB
+_MAX_ALIAS_REFS = 50                     # YAML anchor 引用次数上限（防别名放大）
+_MAX_NODES = 50_000                      # 解析后唯一节点数上限
+_MAX_JSON_BYTES = 20 * 1024 * 1024       # 序列化后体积上限（anchor 放大后的真实大小）
+
+
+class OntologyImportError(ValueError):
+    """导入失败，**带结构化 report**（供 preview 端点回显，不换通用文案）。"""
+
+    def __init__(self, message: str, report: dict | None = None):
+        super().__init__(message)
+        self.report = report or {}
+
+
+class _GuardedLoader(yaml.SafeLoader):
+    """SafeLoader + anchor 引用计数（防 billion-laughs 式别名放大）。"""
+
+    alias_refs = 0
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            type(self).alias_refs += 1
+        return super().compose_node(parent, index)
+
+
+def _yaml_err(e: Exception) -> str:
+    """把 YAML 异常压成「错因 + 行号」（可诊断，不吐整段栈）。"""
+    mark = getattr(e, "problem_mark", None)
+    where = f"（第 {mark.line + 1} 行）" if mark is not None else ""
+    first = (str(e).splitlines() or [""])[0].strip()
+    return f"{type(e).__name__}: {first}{where}"
+
+
+def _count_nodes(obj, limit: int) -> int:
+    """唯一节点计数（按 id 去重：anchor 共享引用只算一次，不会指数遍历）。"""
+    seen: set = set()
+    stack = [obj]
+    n = 0
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        n += 1
+        if n > limit:
+            return n
+        if isinstance(cur, dict):
+            stack.extend(cur.keys())
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple, set)):
+            stack.extend(cur)
+    return n
+
+
+def _leak_check(text: str) -> tuple[list[str], list[str]]:
+    """上传内容过一遍凭据/内部标识扫描。
+
+    复用 KB 写入口**同一份清单与分类**（`kb_docs_service._leak_scan`，它内部调
+    出站守卫的 `find_sensitive_hits`），不另列正则——两套清单必然漂移。
+    扫描器不可用 = 硬拒（不能当成已检查通过）；延迟 import 不影响启动，
+    catalog→platform 也不构成模块级新依赖边。
+    """
+    try:
+        from backend.modules.platform.services.kb_docs_service import _leak_scan
+    except Exception as e:  # noqa: BLE001
+        raise OntologyImportError(
+            f"内部标识扫描不可用，拒绝导入（不能当成已检查通过）: {e}") from e
+    return _leak_scan(text or "")
+
+
+def _new_report() -> dict:
+    """六类丢弃项 + 冲突 + 解析错误的收集器（preview/import 共用）。"""
+    return {
+        "parse_errors": [],
+        "dropped_objects": [],
+        "merged_objects": [],
+        "unresolved_targets": [],
+        "dropped_links": [],
+        "dropped_metrics": [],
+        "deduped_links": [],
+        "conflicts": [],
+        "leak_warnings": [],
+    }
+
+
+def _resolve_ontology_dir(dir_path) -> Path:
+    """dir 白名单：解析后必须落在仓库 `ontology/` 之下（含根本身）。
+
+    不按「是否绝对路径」一刀切：默认根与存量测试传的都是绝对路径，按**解析结果**
+    裁决既挡住宿主机任意目录（`/etc`、`../../`），又不打断存量调用。
+    """
+    root = _DEFAULT_ONTOLOGY_DIR.resolve()
+    raw = str(dir_path or "").strip()
+    if not raw:
+        return root
+    try:
+        resolved = Path(raw).resolve()
+    except OSError as e:
+        raise OntologyImportError(f"dir 无法解析: {raw}（{e}）") from e
+    if resolved != root and root not in resolved.parents:
+        raise OntologyImportError(
+            f"dir 只允许仓库 ontology/ 下的子目录（收到: {raw}）；"
+            "其它路径请改用「上传文件」或「粘贴内容」")
+    if not resolved.is_dir():
+        raise OntologyImportError(f"目录不存在: {resolved}")
+    return resolved
+
+
 def _iter_yaml_docs(dir_path: Path) -> list[dict]:
-    docs = []
-    for fp in sorted(dir_path.glob("*.yaml")):
+    """目录下 *.yaml / *.yml → 已解析 docs。
+
+    解析失败**不再静默跳过**（no-silent-degradation）：任一文件解不开就整体报错，
+    否则「少了一个域」会以「导入成功」的面貌溜过去。
+    """
+    docs: list[dict] = []
+    errors: list[str] = []
+    for fp in sorted(list(dir_path.glob("*.yaml")) + list(dir_path.glob("*.yml"))):
         try:
-            data = yaml.safe_load(fp.read_text(encoding="utf-8"))
-        except Exception as e:
-            logger.warning("Skip unparsable ontology file %s: %s", fp.name, e)
+            text = fp.read_text(encoding="utf-8")
+            if len(text.encode("utf-8")) > _MAX_FILE_BYTES:
+                errors.append(f"{fp.name}: 超过单文件 {_MAX_FILE_BYTES // 1024 // 1024}MB 上限")
+                continue
+            _GuardedLoader.alias_refs = 0
+            data = yaml.load(text, Loader=_GuardedLoader)
+            if _GuardedLoader.alias_refs > _MAX_ALIAS_REFS:
+                errors.append(f"{fp.name}: anchor 引用 {_GuardedLoader.alias_refs} 次，"
+                              f"超过上限 {_MAX_ALIAS_REFS}（疑似别名放大）")
+                continue
+            if _count_nodes(data, _MAX_NODES) > _MAX_NODES:
+                errors.append(f"{fp.name}: 节点数超过上限 {_MAX_NODES}")
+                continue
+        except Exception as e:  # noqa: BLE001 — 汇总后整体拒，不逐个静默丢
+            errors.append(f"{fp.name}: {_yaml_err(e)}")
             continue
         if isinstance(data, dict):
             data["_file"] = fp.name
             docs.append(data)
+        elif data is not None:
+            errors.append(f"{fp.name}: 顶层必须是对象（实际 {type(data).__name__}）")
+    if errors:
+        raise OntologyImportError(
+            "以下 YAML 文件无法解析，已中止导入（不静默跳过）: " + "；".join(errors))
     return docs
+
+
+def parse_palantir_content(*, files: list[dict] | None = None,
+                           content: str | None = None,
+                           datasource_id: int = 0,
+                           report: dict | None = None,
+                           on_conflict: str = "raise") -> dict:
+    """文本入口：`files=[{name, content}]` 或单文本多文档 → canonical doc。
+
+    与 parse_palantir_dir 同源，区别只是输入来自内存（上传/粘贴），**不落服务器磁盘**。
+    任一文档解析失败 → 整体报错（附全部 parse_errors），不静默少一个域。
+    """
+    rep = report if report is not None else _new_report()
+    raw: list[tuple[str, str]] = []
+    for i, f in enumerate(files or []):
+        if not isinstance(f, dict):
+            raise OntologyImportError("files 的每一项必须是 {name, content}", rep)
+        raw.append((str(f.get("name") or f"file-{i + 1}.yaml"), str(f.get("content") or "")))
+    if content and str(content).strip():
+        raw.append(("粘贴内容", str(content)))
+    if not raw:
+        raise OntologyImportError("没有可导入的内容（files 与 content 都为空）", rep)
+
+    total = sum(len(t.encode("utf-8")) for _, t in raw)
+    if total > _MAX_TOTAL_BYTES:
+        raise OntologyImportError(
+            f"导入内容总量 {total} 字节，超过上限 {_MAX_TOTAL_BYTES}", rep)
+
+    hard, warn = _leak_check("\n".join(t for _, t in raw))
+    if hard:
+        raise OntologyImportError(
+            "导入内容含禁止入库的凭据/内部标识，已拒绝: " + "；".join(hard), rep)
+    if warn:
+        rep["leak_warnings"] = list(warn)
+
+    docs: list[dict] = []
+    errors: list[str] = []
+    _GuardedLoader.alias_refs = 0
+    for name, text in raw:
+        if len(text.encode("utf-8")) > _MAX_FILE_BYTES:
+            errors.append(f"{name}: 超过单文件 {_MAX_FILE_BYTES // 1024 // 1024}MB 上限")
+            continue
+        try:
+            loaded = list(yaml.load_all(text, Loader=_GuardedLoader))
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{name}: {_yaml_err(e)}")
+            continue
+        for idx, data in enumerate(loaded):
+            if data is None:
+                continue
+            if not isinstance(data, dict):
+                errors.append(f"{name}#{idx + 1}: 顶层必须是对象（实际 {type(data).__name__}）")
+                continue
+            data["_file"] = name if len(loaded) == 1 else f"{name}#{idx + 1}"
+            docs.append(data)
+    if _GuardedLoader.alias_refs > _MAX_ALIAS_REFS:
+        errors.append(f"anchor 引用累计 {_GuardedLoader.alias_refs} 次，"
+                      f"超过上限 {_MAX_ALIAS_REFS}（疑似别名放大）")
+    if _count_nodes(docs, _MAX_NODES) > _MAX_NODES:
+        errors.append(f"节点数超过上限 {_MAX_NODES}")
+    if errors:
+        rep["parse_errors"] = errors
+        raise OntologyImportError(
+            "以下 YAML 无法解析，已中止导入（不静默跳过）: " + "；".join(errors), rep)
+    if not docs:
+        raise OntologyImportError("未解析出任何 YAML 文档", rep)
+
+    table_info = _load_table_info_map(datasource_id) if datasource_id else {}
+    return palantir_to_canonical(docs, datasource_id, table_info, report=rep,
+                                 on_conflict=on_conflict)
+
+
+def _diff_objects(base_doc: dict, new_doc: dict) -> dict:
+    """目标模型 vs 导入 doc 的对象级差异（按 identity 对齐，输出用原始 key）。"""
+    def _by_id(d: dict) -> dict:
+        return {ontology_service.object_identity_key(o.get("key") or ""): o
+                for o in (d.get("objects") or [])}
+
+    cur, new = _by_id(base_doc), _by_id(new_doc)
+    added = [new[k].get("key") for k in sorted(set(new) - set(cur))]
+    removed = [cur[k].get("key") for k in sorted(set(cur) - set(new))]
+    changed = []
+    for k in sorted(set(cur) & set(new)):
+        o, n = cur[k], new[k]
+        fields = []
+        if str(o.get("primary_table") or "") != str(n.get("primary_table") or ""):
+            fields.append("primary_table")
+        if str(o.get("display_name") or "") != str(n.get("display_name") or ""):
+            fields.append("display_name")
+        if len(o.get("properties") or []) != len(n.get("properties") or []):
+            fields.append("properties")
+        if len(o.get("links") or []) != len(n.get("links") or []):
+            fields.append("links")
+        if fields:
+            changed.append({"key": n.get("key"), "fields": fields})
+    return {"added": added, "removed": removed, "changed": changed}
+
+
+def _required_declarations(base_doc: dict, new_doc: dict) -> dict:
+    """要覆盖目标模型时，必须显式声明的删除清单（与 _overwrite_risk 同口径）。
+
+    口径：整对象消失 → `_declared_object_removals`；属性名消失 → `_declared_removals`；
+    关系收缩 → `_declared_link_removals`。不声明就在发布时被硬阻断（宁阻断勿损毁）。
+    """
+    def _by_id(d: dict) -> dict:
+        return {ontology_service.object_identity_key(o.get("key") or ""): o
+                for o in (d.get("objects") or [])}
+
+    def _prop_names(o: dict) -> set:
+        return {str(p.get("name") or "").strip().lower()
+                for p in (o.get("properties") or []) if p.get("name")}
+
+    def _metric_names(o: dict) -> set:
+        out = set()
+        for m in (o.get("metrics") or []):
+            n = m if isinstance(m, str) else (m or {}).get("name")
+            if n:
+                out.add(str(n).strip().lower())
+        return out
+
+    def _link_ids(o: dict) -> set:
+        return {(str(l.get("target") or ""), str(l.get("type") or ""),
+                 str(l.get("join") or "")) for l in (o.get("links") or [])}
+
+    cur, new = _by_id(base_doc), _by_id(new_doc)
+    obj_removals: list[str] = []
+    prop_removals: dict[str, list[str]] = {}
+    link_removals: dict[str, list[str]] = {}
+    for k, old in cur.items():
+        label = str(old.get("key") or k)
+        n = new.get(k)
+        if n is None:
+            if old.get("properties") or old.get("links"):
+                obj_removals.append(label)
+            continue
+        vanished = _prop_names(old) - _prop_names(n) - _metric_names(n)
+        if vanished:
+            prop_removals[label] = sorted(vanished)
+        gone_links = _link_ids(old) - _link_ids(n)
+        if gone_links:
+            link_removals[label] = sorted(f"{t} / {ty}" for t, ty, _ in gone_links)
+    return {
+        "object_removals": obj_removals,
+        "property_removals": prop_removals,
+        "link_removals": link_removals,
+    }
+
+
+def preview_palantir_import(*, files: list[dict] | None = None,
+                            content: str | None = None,
+                            dir_path: str | Path | None = None,
+                            datasource_id: int = 0,
+                            model_id: int = 0) -> dict:
+    """只读预览：**不写任何库、不动草案、不激活**。
+
+    解析失败/护栏超限仍整体拒（fail-loud）；但「同名不同主表」冲突不中止 ——
+    预览的职责就是把冲突清单摆给人看，一个 400 会把其它信息一起吞掉。
+    """
+    rep = _new_report()
+    if dir_path is not None and (files or content):
+        raise OntologyImportError("dir 与 files/content 互斥：只能选一种输入", rep)
+    if dir_path is not None:
+        doc = parse_palantir_dir(dir_path, datasource_id, report=rep,
+                                 on_conflict="collect")
+    else:
+        doc = parse_palantir_content(files=files, content=content,
+                                     datasource_id=datasource_id, report=rep,
+                                     on_conflict="collect")
+    out: dict = {
+        "datasource_id": datasource_id,
+        "domain": doc.get("domain") or "",
+        "object_count": len(doc["objects"]),
+        "link_count": sum(len(o["links"]) for o in doc["objects"]),
+        "objects": [{
+            "key": o.get("key") or "",
+            "display_name": o.get("display_name") or "",
+            "primary_table": o.get("primary_table") or "",
+            "property_count": len(o.get("properties") or []),
+            "link_count": len(o.get("links") or []),
+            "metric_count": len(o.get("metrics") or []),
+            "bind_kind": ((o.get("execution_binding") or {}).get("bind_kind") or ""),
+        } for o in doc["objects"]],
+        "report": rep,
+        "diff": None,
+        "required_declarations": None,
+        "overwrite_risk": None,
+    }
+    if not model_id:
+        return out
+
+    model = ontology_service.get_model(model_id)
+    if not model:
+        raise OntologyImportError(f"模型不存在: {model_id}", rep)
+    try:
+        base_doc = json.loads(model.get("json_content") or "{}")
+    except ValueError as e:
+        raise OntologyImportError(f"目标模型正文不是合法 JSON: {e}", rep) from e
+    if not isinstance(base_doc, dict):
+        raise OntologyImportError("目标模型正文不是对象", rep)
+
+    out["diff"] = _diff_objects(base_doc, doc)
+    out["required_declarations"] = _required_declarations(base_doc, doc)
+    blocking, advisory = ontology_service._overwrite_risk(
+        {"json_content": model.get("json_content") or ""},
+        json.dumps(doc, ensure_ascii=False))
+    out["overwrite_risk"] = {"blocking": blocking, "advisory": advisory}
+    return out
+
+
+def _check_serialized_size(doc: dict, rep: dict) -> None:
+    """anchor 放大只会在序列化时真正展开：落库前再卡一道真实体积。"""
+    try:
+        size = len(json.dumps(doc, ensure_ascii=False).encode("utf-8"))
+    except (TypeError, ValueError) as e:
+        raise OntologyImportError(f"解析结果无法序列化为 JSON: {e}", rep) from e
+    if size > _MAX_JSON_BYTES:
+        raise OntologyImportError(
+            f"归一化后体积 {size} 字节，超过上限 {_MAX_JSON_BYTES}（疑似 anchor 放大）", rep)
 
 
 def _source_table(obj: dict) -> str:
@@ -317,11 +668,18 @@ def _build_link(name: str, target: str, *, join: str, cardinality: str,
 
 
 def palantir_to_canonical(docs: list[dict], datasource_id: int,
-                          table_info: dict[str, dict] | None = None) -> dict:
+                          table_info: dict[str, dict] | None = None,
+                          *, report: dict | None = None,
+                          on_conflict: str = "raise") -> dict:
     """把已解析的 Palantir YAML 文档集归一化为 canonical 本体 doc。
 
     table_info 为导入前一次性拉取的物理表元数据字典（_load_table_info_map）；
     为空时仍产出 unbound 绑定，不阻断预览/测试。
+
+    report（可选）：六类丢弃项/冲突的收集器。**默认不传时行为与历史完全一致**（只进
+    日志），传了就逐条落结构化明细，供预览与导入回执回显（不静默丢弃）。
+    on_conflict：同名不同主表时 `raise`（默认，导入必须中止）或 `collect`（预览要把
+    冲突清单给用户看，不能一个 400 把其它信息都吞掉）。
     """
     table_info = table_info or {}
     # name 为数据源全局唯一标识：随 binding 一起持久化，解析时用它映射到当前有效 id
@@ -353,6 +711,12 @@ def palantir_to_canonical(docs: list[dict], datasource_id: int,
             name = o.get("name") or ""
             key = ontology_service.normalize_object_key(o.get("api_name") or name) or name.lower()
             if not key:
+                if report is not None:
+                    report["dropped_objects"].append({
+                        "file": doc.get("_file") or "", "name": name,
+                        "api_name": o.get("api_name") or "",
+                        "reason": "对象既无 api_name 也无 name，归一化不出 key",
+                    })
                 continue
             # 按身份键判重(忽略大小写与分隔符)：同身份重复是录入噪音，主表一致才可合并；
             # 主表不同是真冲突，宁可中止导入也不静默二选一（no-silent-degradation）。
@@ -362,6 +726,14 @@ def palantir_to_canonical(docs: list[dict], datasource_id: int,
             if target_key is not None:
                 prev = objects.get(target_key) or {}
                 if str(prev.get("primary_table") or "") != str(new_table or ""):
+                    if on_conflict == "collect" and report is not None:
+                        report["conflicts"].append({
+                            "key": target_key, "other_key": key,
+                            "primary_table": prev.get("primary_table") or "",
+                            "other_primary_table": new_table or "",
+                            "reason": "同名不同主表",
+                        })
+                        continue
                     raise ValueError(
                         "导入的本体出现同名不同主表的对象冲突, 已中止(需人工裁决): "
                         f"key={target_key}/{key} "
@@ -412,6 +784,11 @@ def palantir_to_canonical(docs: list[dict], datasource_id: int,
                     objects[target_key], entry)
                 logger.warning("[YamlImport] 对象 %s 重复录入, 已合并(丢弃 %s): %s",
                                target_key, key, _detail)
+                if report is not None:
+                    report["merged_objects"].append({
+                        "key": target_key, "dropped_key": key,
+                        "file": doc.get("_file") or "", "detail": str(_detail),
+                    })
             else:
                 objects[target_key] = entry
             # 域内 link_types
@@ -431,6 +808,12 @@ def palantir_to_canonical(docs: list[dict], datasource_id: int,
             src_key = name_to_key.get(src_raw, src_raw.lower())
             obj = objects.get(src_key)
             if not obj:
+                if report is not None:
+                    report["dropped_links"].append({
+                        "file": doc.get("_file") or "", "name": cl.get("name") or "",
+                        "from": src_raw, "to": tgt_raw,
+                        "reason": f"from 对象 {src_raw} 不在本次导入的对象里",
+                    })
                 continue
             obj["links"].append(_build_link(
                 cl.get("name") or "", name_to_key.get(tgt_raw, tgt_raw.lower()),
@@ -442,6 +825,12 @@ def palantir_to_canonical(docs: list[dict], datasource_id: int,
             ot_raw = m.get("object_type") or ""
             obj = objects.get(name_to_key.get(ot_raw, ot_raw.lower()))
             if not obj:
+                if report is not None:
+                    report["dropped_metrics"].append({
+                        "file": doc.get("_file") or "", "name": m.get("name") or "",
+                        "object_type": ot_raw,
+                        "reason": f"object_type {ot_raw} 不在本次导入的对象里",
+                    })
                 continue
             formula = (m.get("expression") or "").strip()
             filters = m.get("filters") or []
@@ -460,33 +849,59 @@ def palantir_to_canonical(docs: list[dict], datasource_id: int,
         for lk in obj["links"]:
             sig = (lk["target"], lk["type"], lk["join"])
             if sig in seen:
+                if report is not None:
+                    report["deduped_links"].append({
+                        "object": obj.get("key") or "", "target": lk["target"],
+                        "type": lk["type"], "join": lk["join"],
+                    })
                 continue
             seen.add(sig)
             deduped.append(lk)
         obj["links"] = deduped
 
-    return {
+    # ── 未解析 target 核验（全部对象建完后统一判，避免 Pass2 期间误报）──
+    if report is not None:
+        known = set(objects.keys())
+        for obj in objects.values():
+            for lk in obj["links"]:
+                if lk["target"] not in known:
+                    report["unresolved_targets"].append({
+                        "object": obj.get("key") or "", "target": lk["target"],
+                        "type": lk["type"],
+                        "reason": "target 既不是本次导入的对象 key，也未解析出 key（原文名小写兜底）",
+                    })
+
+    result = {
         "datasource_id": datasource_id,
         "datasource_name": ds_name,
-        # 合并模型横跨多个分域，用 platform 标题(或默认中文全量标签)作为域名，不沿用单域名
-        "domain": platform or "联耀医疗口扫云平台-全量本体",
+        # 域名优先级：_index.yaml 的 platform 标题（整份本体的名字）> YAML 自带的 domain
+        # （单域文件，或多域但没有 _index）> 默认中文全量标签。
+        # 历史缺陷：这里只认 platform，任何非联耀 YAML 都被贴上「联耀医疗口扫云平台-全量本体」，
+        # Pass 1 收集的 domain 变量成了死变量。
+        "domain": platform or domain or "联耀医疗口扫云平台-全量本体",
         "description": (description or "").strip(),
         "objects": list(objects.values()),
     }
+    _check_serialized_size(result, report or {})
+    return result
 
 
-def parse_palantir_dir(dir_path: str | Path = None, datasource_id: int = 0) -> dict:
+def parse_palantir_dir(dir_path: str | Path = None, datasource_id: int = 0,
+                       *, report: dict | None = None,
+                       on_conflict: str = "raise") -> dict:
     """解析目录并返回 canonical doc（不落库，供预览/测试）。
 
     传入 datasource_id 时会预拉一次 table_info 以给每个对象写 execution_binding；
     datasource_id=0 时保持旧行为（canonical 中 binding 为 unbound）。
+    dir 受白名单约束（只允许仓库 ontology/ 下的子目录）。
     """
-    d = Path(dir_path) if dir_path else _DEFAULT_ONTOLOGY_DIR
+    d = _resolve_ontology_dir(dir_path)
     docs = _iter_yaml_docs(d)
     if not docs:
-        raise ValueError(f"目录 {d} 下未找到可解析的 ontology YAML 文件")
+        raise OntologyImportError(f"目录 {d} 下未找到可解析的 ontology YAML 文件")
     table_info = _load_table_info_map(datasource_id) if datasource_id else {}
-    return palantir_to_canonical(docs, datasource_id, table_info)
+    return palantir_to_canonical(docs, datasource_id, table_info, report=report,
+                                 on_conflict=on_conflict)
 
 
 def _upsert_active_model(doc: dict, created_by: str) -> int:
@@ -518,53 +933,152 @@ def _upsert_active_model(doc: dict, created_by: str) -> int:
     return model_id
 
 
+# mode=new 绕过了 save_draft 的全套校验，回执必须显式列出（no-silent-degradation §1：
+# 不能让用户以为“导入成功 = 已过校验”）。
+_SKIPPED_VALIDATIONS_NEW = [
+    "validate_doc_formats（文档格式）",
+    "find_business_route_issues（业务路由）",
+    "find_orphan_dict_bindings（字典孤儿引用）",
+    "find_m234_issues（行为/规则/场景/路径/状态机/边界 的引用悬空）",
+    "重复对象 key / 未登记裸表 / 无单跳 join 关系",
+    "_reject_destructive_overwrite（破坏性覆盖）",
+]
+
+
+def _name_taken(datasource_id: int, name: str) -> bool:
+    """同 datasource+name 已有模型（含历史版本）？版本家族按该二元组归组。"""
+    with get_metadata_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id FROM adh_ontology_models "
+                "WHERE COALESCE(datasource_id, 0) = COALESCE(%s, 0) AND name = %s LIMIT 1",
+                (datasource_id, name),
+            )
+            return bool(cur.fetchone())
+
+
+def import_palantir_content(*, files: list[dict] | None = None,
+                            content: str | None = None,
+                            dir_path: str | Path | None = None,
+                            datasource_id: int = 0,
+                            mode: str = "draft",
+                            model_id: int = 0,
+                            created_by: str = "",
+                            rebuild_graph: bool = False,
+                            report: dict | None = None) -> dict:
+    """导入统一入口（HTTP / AS-BOT 共用）。
+
+    mode:
+      - ``draft``（默认）：**只落草案，不激活、不级联**。带 model_id → 覆盖该模型草案；
+        不带 → 新建一个 status='draft' 模型（不碰生效内容）。
+      - ``replace``：同 draft，但 model_id 必填（整份覆盖已有草案）。
+      - ``new``：现状链路（新建 + activate + 绑定 + 图谱），回执显式列出未执行的校验。
+
+    datasource_id 允许 0（系统本体域，AS-BOT 写通道就是这一域）；历史入口
+    import_palantir_yaml 仍要求非 0（它面向命名图作用域）。
+    无论哪种 mode，六类丢弃项都随回执带回（不静默丢弃）；解析失败/冲突/护栏超限
+    一律 raise OntologyImportError（带 report），不静默少一个域。
+    """
+    rep = report if report is not None else _new_report()
+    if mode not in ("draft", "replace", "new"):
+        raise OntologyImportError(
+            f"未知 mode: {mode}（只支持 draft / replace / new）", rep)
+    if dir_path is not None and (files or content):
+        raise OntologyImportError("dir 与 files/content 互斥：只能选一种输入", rep)
+
+    if dir_path is not None:
+        doc = parse_palantir_dir(dir_path, datasource_id, report=rep)
+    else:
+        doc = parse_palantir_content(files=files, content=content,
+                                     datasource_id=datasource_id, report=rep)
+    if not doc["objects"]:
+        raise OntologyImportError("未从 YAML 解析出任何 object_types", rep)
+
+    # 口径归并（单一登记 = adh_metrics）：旧格式 dict 指标条目降为名字引用，必须在
+    # 落库/写闸之前完成。草案模式 persist=False —— 草案未生效，不该提前落派生数据，
+    # 发布时 save_draft 会再跑一遍收编。
+    doc = ontology_service.absorb_object_metric_specs(
+        doc, datasource_id, persist=(mode == "new"))
+
+    out: dict = {
+        "mode": mode,
+        "datasource_id": datasource_id,
+        "object_count": len(doc["objects"]),
+        "link_count": sum(len(o["links"]) for o in doc["objects"]),
+        "report": rep,
+        "activated": False,
+        "draft_pending": False,
+        "warnings": [],
+        "destructive": False,
+        "skipped_validations": [],
+    }
+
+    if mode == "new":
+        new_id = _upsert_active_model(doc, created_by)
+        ontology_service.activate(new_id)  # 归档旧 active + 展开对象写 adh_ontology_objects
+        out["model_id"] = new_id
+        out["activated"] = True
+        out["bindings"] = _persist_bindings(doc, new_id)
+        out["skipped_validations"] = list(_SKIPPED_VALIDATIONS_NEW)
+        out["graph"] = (_rebuild_graph(datasource_id, "business")
+                       if rebuild_graph else {"skipped": True})
+        logger.info("[ontology-import] mode=new → model %s (ds=%s): %d objects, %d links",
+                    new_id, datasource_id, out["object_count"], out["link_count"])
+        return out
+
+    # ── draft / replace：只落草案，不激活、不级联 ──
+    if model_id:
+        saved = ontology_service.save_draft_only(
+            model_id, json.dumps(doc, ensure_ascii=False), created_by=created_by)
+        out["model_id"] = model_id
+        out["draft_pending"] = True
+        out["warnings"] = list(saved.get("validation_warnings") or [])
+        out["destructive"] = bool(saved.get("destructive"))
+        out["draft_validation"] = (
+            "本通道只算覆盖风险（_overwrite_risk）；M2/M3/M4 等引用悬空请用 "
+            "POST /models/{id}/validate 核验，发布时 save_draft 会跑全套校验")
+        return out
+
+    if mode == "replace":
+        raise OntologyImportError(
+            "mode=replace 必须带 model_id（要覆盖哪个模型的草案）", rep)
+    name = f"{doc.get('datasource_name') or doc.get('domain') or '本体模型'}-全量本体"
+    if _name_taken(datasource_id, name):
+        raise OntologyImportError(
+            f"已存在同名模型（含历史版本）: {name}。要覆盖它的草案请带 model_id；"
+            "要另开一份请先在建模页改名或归档旧模型", rep)
+    new_id = _upsert_active_model(doc, created_by)
+    out["model_id"] = new_id
+    out["draft_pending"] = True
+    out["note"] = ("已新建草案模型，未激活、未级联（对象表/绑定/图谱/知识库均未变更）；"
+                   "请在建模页审阅后发布或激活")
+    logger.info("[ontology-import] mode=draft → 新建草案 model %s (ds=%s): %d objects",
+                new_id, datasource_id, out["object_count"])
+    return out
+
+
 def import_palantir_yaml(dir_path: str | Path = None, datasource_id: int = 0,
                          created_by: str = "", rebuild_graph: bool = True) -> dict:
     """导入 Palantir YAML 为 active 本体模型并（可选）重建图谱。
 
-    Args:
-        dir_path: ontology YAML 目录，默认为 repo 根 /ontology。
-        datasource_id: 绑定的数据源 ID（命名图作用域）。
-        created_by: 创建人。
-        rebuild_graph: 是否触发 GraphBuilder 重建（把本体编入 Oxigraph）。
-
-    Returns:
-        {model_id, datasource_id, object_count, link_count, graph} 摘要。
+    **保留的历史入口**（等价于 `import_palantir_content(mode="new", dir_path=...)`）：
+    一步生效、绕过 save_draft 全套校验，故回执里必须带 `skipped_validations`。
+    新调用方请走 import_palantir_content 并显式选 mode。
     """
     if not datasource_id:
         raise ValueError("datasource_id 必填：本体需绑定到某个数据源的命名图")
-
-    doc = parse_palantir_dir(dir_path, datasource_id)
-    if not doc["objects"]:
-        raise ValueError("未从 YAML 解析出任何 object_types")
-
-    # 口径归并（单一登记）：解析产物里旧格式 dict 指标条目（name/formula/description）
-    # 归并进指标字典并降为名字引用，必须在落库/激活写闸之前完成
-    doc = ontology_service.absorb_object_metric_specs(doc, datasource_id)
-
-    model_id = _upsert_active_model(doc, created_by)
-    ontology_service.activate(model_id)  # 复用：归档旧 active、展开对象写 adh_ontology_objects
-
-    binding_stats = _persist_bindings(doc, model_id)
-
-    link_count = sum(len(o["links"]) for o in doc["objects"])
-
-    graph_summary = {"skipped": True}
-    if rebuild_graph:
-        graph_summary = _rebuild_graph(datasource_id, "business")
-
-    logger.info(
-        "[ontology-import] Palantir YAML → model %s (ds=%s): %d objects, %d links, %d bindings (%d drifted)",
-        model_id, datasource_id, len(doc["objects"]), link_count,
-        binding_stats.get("written", 0), binding_stats.get("drifted", 0),
-    )
+    out = import_palantir_content(
+        dir_path=dir_path, datasource_id=datasource_id, mode="new",
+        created_by=created_by, rebuild_graph=rebuild_graph)
     return {
-        "model_id": model_id,
-        "datasource_id": datasource_id,
-        "object_count": len(doc["objects"]),
-        "link_count": link_count,
-        "bindings": binding_stats,
-        "graph": graph_summary,
+        "model_id": out["model_id"],
+        "datasource_id": out["datasource_id"],
+        "object_count": out["object_count"],
+        "link_count": out["link_count"],
+        "bindings": out.get("bindings") or {},
+        "graph": out.get("graph") or {"skipped": True},
+        "report": out["report"],
+        "skipped_validations": out["skipped_validations"],
     }
 
 

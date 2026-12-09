@@ -187,6 +187,10 @@ frontend_dist_build_and_mark() {
         printf 'source=build\nfingerprint=%s\nbuilt_at=%s\n' "$fp" "$(date -Iseconds)" \
             > "$FRONTEND_DIR/.dist-provenance" 2>/dev/null || true
         FRONTEND_DIST_LABEL="build(${fp:0:12})"
+        # 记住已就绪的指纹：启动链会先预编译、再进 static 分支调用一次，
+        # 没有这份登记就会编译两遍（既是耗时，也是内存峰值叠加的第二个来源）
+        FRONTEND_DIST_READY_FP="$fp"
+        FRONTEND_DIST_READY_LABEL="$FRONTEND_DIST_LABEL"
         return 0
     fi
     FRONTEND_DIST_LABEL=""
@@ -194,12 +198,22 @@ frontend_dist_build_and_mark() {
 }
 
 # static 模式前置：确保 dist 与当前源码一致（预构建包优先，按配置决定是否允许回落编译）
+#
+# 幂等：同一源码指纹若已在本进程内确保过产物（且 dist/index.html 仍在），直接复用。
+# 启动链的顺序是「先编译、后启动服务」，进入 static 分支时还会再调一次本函数——
+# 重复编译会让 tsc/vite 的内存峰值叠加两次，且小机器上第二次很可能没余量可用。
 ensure_frontend_dist() {
     local fp
-    FRONTEND_DIST_LABEL=""
     if ! fp=$(frontend_source_fingerprint "$FRONTEND_DIR"); then
+        FRONTEND_DIST_LABEL=""
         return 1
     fi
+    if [ -n "${FRONTEND_DIST_READY_FP:-}" ] && [ "$FRONTEND_DIST_READY_FP" = "$fp" ] \
+        && [ -s "$FRONTEND_DIST/index.html" ]; then
+        FRONTEND_DIST_LABEL="${FRONTEND_DIST_READY_LABEL:-build(${fp:0:12})}"
+        return 0
+    fi
+    FRONTEND_DIST_LABEL=""
 
     if [ "$FRONTEND_DIST_SOURCE" = "build" ]; then
         log_info "FRONTEND_DIST_SOURCE=build：跳过预构建包，本地编译（源码指纹 ${fp:0:12}）"
@@ -224,6 +238,8 @@ ensure_frontend_dist() {
         frontend_dist_bundle_verify "$bundle" "$fp" || return 1
         frontend_dist_install_bundle "$bundle" "$fp" || return 1
         FRONTEND_DIST_LABEL="bundle(${fp:0:12})"
+        FRONTEND_DIST_READY_FP="$fp"
+        FRONTEND_DIST_READY_LABEL="$FRONTEND_DIST_LABEL"
         log_info "已安装预构建产物 → $FRONTEND_DIST（来源 ${FRONTEND_DIST_LABEL}）"
         return 0
     fi

@@ -655,9 +655,24 @@ async def publish_ontology_model(args):
         result = await asyncio.to_thread(_run)
     except ValueError as e:
         return _text({"error": str(e)}, is_error=True)
+    except Exception as e:  # noqa: BLE001
+        # 发布前快照留底失败（SnapshotError）等非校验类失败：不得当成功，也不得把栈泄给模型；
+        # 细节进服务端日志，只回可操作文案。
+        from backend.modules.catalog.services.ontology_snapshots import SnapshotError
+        if not isinstance(e, SnapshotError):
+            raise
+        logger.error("[ontology_tools] publish model=%s 快照留底失败: %s", model_id, e)
+        return _text({
+            "error": f"发布已阻断：{e}",
+            "model_id": model_id,
+            "note": "发布前留底失败，本次**未发布**（生效版未改动）；请先修复后重试",
+        }, is_error=True)
+    snap = result.get("snapshot") or {}
     return _text({"success": True, "model_id": result.get("id"),
                   "object_count": result.get("object_count"),
-                  "note": "已发布生效，并完成级联（对象表/图谱/知识库）"})
+                  "snapshot_id": snap.get("snapshot_id"),
+                  "note": "已发布生效，并完成级联（对象表/图谱/知识库）；"
+                          "发布前已自动留快照，可在版本管理里回滚（回滚只落草案）"})
 
 
 async def activate_ontology_model(args):
@@ -685,29 +700,51 @@ async def activate_ontology_model(args):
 
 
 async def import_ontology_yaml(args):
-    """导入 Palantir YAML — 菜单与功能权限码把关后直执行。
+    """导入 Palantir YAML — **只落草案**（不激活、不级联），权限码把关后直执行。
 
-    与 generate/save_ontology_draft 同源：目标由服务端按会话绑定注入，**不接受 LLM 传数据源标识**；
-    业务源需「生成本体模型」任务会话绑定（权限码 ontology:import 把关，无码即拒）。
+    与 generate/save_ontology_draft 同源：目标由服务端按会话绑定注入，**不接受 LLM 传
+    数据源标识**；系统本体域固定 datasource_id=0。
+    **不接受 dir**：AI 不得读服务器目录（service 层白名单只挡越权，AI 根本不该有这个
+    能力）；要导入就把 YAML 文本放进 content。
     """
     from backend.modules.mind.execution.sdk_tools.context import get_execution_context
 
     ctx = get_execution_context()
     _reject_datasource_arg(args)
-    _require_write_perm("ontology:import", "导入本体 YAML")
-    datasource_id = 0  # 系统本体域固定值，服务端注入
+    try:
+        _require_write_perm("ontology:import", "导入本体 YAML")
+    except PermissionError as e:
+        return _text({"error": str(e)}, is_error=True)
+    if args.get("dir"):
+        return _text({"error": "该工具不接受 dir（不能读服务器目录）；"
+                              "请把 YAML 文本放进 content"}, is_error=True)
+    content = str(args.get("content") or "")
+    if not content.strip():
+        return _text({"error": "content 必填：Palantir Ontology YAML 文本"}, is_error=True)
 
     def _run():
         from backend.modules.catalog.services import ontology_yaml_import
-        return ontology_yaml_import.import_palantir_yaml(
-            dir_path=args.get("dir"),
-            datasource_id=datasource_id,
-            created_by=ctx.username if ctx else "",
-            rebuild_graph=True,
-        )
+        return ontology_yaml_import.import_palantir_content(
+            content=content, datasource_id=0, mode="draft",
+            model_id=int(args.get("model_id") or 0),
+            created_by=ctx.username if ctx else "")
 
-    result = await asyncio.to_thread(_run)
-    return _text({"success": True, "model_id": result.get("model_id")})
+    try:
+        result = await asyncio.to_thread(_run)
+    except ValueError as e:  # 含 OntologyImportError（解析失败/护栏超限/冲突）
+        return _text({"error": str(e), "report": getattr(e, "report", {})},
+                     is_error=True)
+    return _text({
+        "success": True,
+        "model_id": result.get("model_id"),
+        "draft_pending": result.get("draft_pending"),
+        "object_count": result.get("object_count"),
+        "link_count": result.get("link_count"),
+        "report": result.get("report"),
+        "warnings": result.get("warnings"),
+        "destructive": result.get("destructive"),
+        "note": "已存为草案，未生效；需在建模页审阅后发布（publish）才级联到对象表/图谱/知识库",
+    })
 
 
 def _reject_datasource_arg(args):
@@ -1108,10 +1145,13 @@ TOOL_SPECS = [
         "perm_code": "ontology:import",
         "object_key": "ontology_model",
         "description": (
-            "Import Palantir Ontology YAML files as an active ontology model."
+            "Import Palantir Ontology YAML text as a **draft** ontology model "
+            "(not activated; publishing is a separate step)."
         ),
         "schema": {
-            "dir": Annotated[Optional[str], "Directory path (default: ontology/)"],
+            "content": Annotated[str, "Palantir Ontology YAML text (multi-doc via ---)"],
+            "model_id": Annotated[Optional[int],
+                                  "Overwrite the draft of this model; omit to create a new draft model"],
         },
         "handler": import_ontology_yaml,
         "readonly": False,

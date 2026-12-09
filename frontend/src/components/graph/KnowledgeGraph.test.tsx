@@ -249,6 +249,29 @@ describe('多跳语义节点也归簇（任务流/流程步骤）', () => {
     fireEvent.click(flowLegend);
     await waitFor(() => expect(screen.getByTestId('node-flow:ops')).toBeInTheDocument());
   });
+
+  it('点图例只看这一类：只画该类型 + 连到对象必需的中间节点，不整颗簇炸开', async () => {
+    const g = buildFlowGraph();
+    graphData.nodes = g.nodes as any;
+    graphData.edges = g.edges as any;
+    renderGraph({ defaultCollapsed: true });
+    await screen.findByTestId('node-订单');
+
+    fireEvent.click(screen.getByRole('button', { name: /任务流/ }));
+    await waitFor(() => expect(screen.getByTestId('node-flow:ops')).toBeInTheDocument());
+    // 中间节点必须补出来：否则任务流会变成没有边的孤立点（历史缺陷：命中 135 个节点却连成 0 条边）
+    expect(screen.getByTestId('node-scenario:ops')).toBeInTheDocument();
+    expect(screen.getByTestId('edge-e-flow-of')).toBeInTheDocument();
+    // 流程步骤既不是这一类、也不是连到对象必需的中间节点 → 不跟着炸出来
+    expect(screen.queryByTestId('node-step:1')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('node-step:2')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /任务流/ })).toHaveAttribute('data-solo', 'true');
+
+    // 再点一次 = 退出「只看这一类」，恢复骨架收起
+    fireEvent.click(screen.getByRole('button', { name: /任务流/ }));
+    await waitFor(() => expect(screen.queryByTestId('node-flow:ops')).not.toBeInTheDocument());
+    expect(screen.queryByTestId('node-scenario:ops')).not.toBeInTheDocument();
+  });
 });
 
 describe('骨架默认收起（看哪个选哪个）', () => {
@@ -307,7 +330,7 @@ describe('骨架默认收起（看哪个选哪个）', () => {
     expect(screen.getByText(/164 节点 · 0 关系/)).toBeInTheDocument();
   });
 
-  it('图例如实置灰未显示的类型：骨架收起 → 点击展示该类型明细 → 再点为隐藏', async () => {
+  it('图例如实置灰未显示的类型：骨架收起 → 点击只看该类型 → 再点恢复收起', async () => {
     const big = buildSkeletonGraph();
     graphData.nodes = big.nodes as any;
     graphData.edges = big.edges as any;
@@ -322,19 +345,52 @@ describe('骨架默认收起（看哪个选哪个）', () => {
     expect(metricLegend).toHaveAttribute('data-off', 'collapsed');
     expect(screen.queryByTestId('node-metric:0')).not.toBeInTheDocument();
 
-    // 点击 → 展示该类型明细（展开所有含它的簇）
+    // 点击 → 只看这一类（不整颗簇展开：实测业务本体点「属性」等于全图炸开）
     fireEvent.click(metricLegend);
     await waitFor(() => expect(screen.getAllByTestId(/^node-metric:/)).toHaveLength(160));
     expect(metricLegend).toHaveAttribute('aria-pressed', 'true');
     expect(metricLegend).not.toHaveAttribute('data-off');
+    expect(metricLegend).toHaveAttribute('data-solo', 'true');
 
-    // 再点 → 隐藏（用户手动隐藏态，带删除线记号，与骨架收起可分辨）
+    // 再点 → 退出「只看这一类」回到骨架收起（不是带删除线的「手动隐藏」）
+    fireEvent.click(metricLegend);
+    await waitFor(() => expect(screen.queryAllByTestId(/^node-metric:/)).toHaveLength(0));
+    expect(metricLegend).toHaveAttribute('data-off', 'collapsed');
+    expect(metricLegend).not.toHaveAttribute('data-solo');
+  });
+
+  it('全部展开压过图例手动隐藏：被隐藏的类型必须一起回来', async () => {
+    const big = buildSkeletonGraph();
+    graphData.nodes = big.nodes as any;
+    graphData.edges = big.edges as any;
+    renderGraph();
+    await screen.findByTestId('node-订单');
+
+    fireEvent.click(screen.getByRole('button', { name: '全部展开' }));
+    await waitFor(() => expect(screen.getAllByTestId(/^node-metric:/)).toHaveLength(160));
+    const metricLegend = screen.getByRole('button', { name: /指标/ });
     fireEvent.click(metricLegend);
     await waitFor(() => expect(screen.queryAllByTestId(/^node-metric:/)).toHaveLength(0));
     expect(metricLegend).toHaveAttribute('data-off', 'hidden');
 
-    // 再点 → 取消隐藏并重新展示
-    fireEvent.click(metricLegend);
+    // 全部展开是权威动作：手动隐藏的类型也必须回来，否则点了按钮却展不开
+    fireEvent.click(screen.getByRole('button', { name: '全部展开' }));
     await waitFor(() => expect(screen.getAllByTestId(/^node-metric:/)).toHaveLength(160));
+    expect(screen.getByRole('button', { name: /指标/ })).not.toHaveAttribute('data-off');
+  });
+
+  it('全部收起压过 SPARQL 命中强制可见，并通知页面清掉高亮口径', async () => {
+    const big = buildSkeletonGraph();
+    graphData.nodes = big.nodes as any;
+    graphData.edges = big.edges as any;
+    const onClearHighlight = vi.fn();
+    renderGraph({ highlightIds: new Set(['metric:0', 'metric:1']), onClearHighlight });
+    await screen.findByTestId('node-订单');
+    // 命中节点默认强制可见（查到了就必须画出来）
+    expect(screen.getByTestId('node-metric:0')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '全部收起' }));
+    await waitFor(() => expect(screen.queryByTestId('node-metric:0')).not.toBeInTheDocument());
+    expect(onClearHighlight).toHaveBeenCalled();
   });
 });

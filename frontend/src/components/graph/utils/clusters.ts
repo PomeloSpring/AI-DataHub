@@ -20,6 +20,12 @@ export interface AnchorClusters {
   counts: Map<string, number>;
   /** 不属于任何簇的节点 id（保持 nodeIds 原顺序） */
   strayIds: string[];
+  /**
+   * BFS 树父指针（叶子 → 上一跳，锚点不入表）。
+   * 「只看某一类型」时靠它补出连到锚点必需的中间节点：TaskFlow→场景→对象 里
+   * 只画任务流会变成没有边的孤立点（历史缺陷：命中 135 个节点却连成 0 条边）。
+   */
+  parentOf: Map<string, string>;
 }
 
 export function buildAnchorClusters(
@@ -30,6 +36,7 @@ export function buildAnchorClusters(
   const clusterOf = new Map<string, string>();
   const counts = new Map<string, number>();
   const strayIds: string[] = [];
+  const parentOf = new Map<string, string>();
 
   const known = new Set(nodeIds);
   const anchors: string[] = [];
@@ -42,7 +49,7 @@ export function buildAnchorClusters(
   // 无锚点（血缘图等没有 Object 的图）：全部留 stray，调用方自己决定怎么处理
   if (!anchors.length) {
     for (const id of nodeIds) strayIds.push(id);
-    return { clusterOf, counts, strayIds };
+    return { clusterOf, counts, strayIds, parentOf };
   }
 
   // 邻接按边的出现顺序入表 → BFS 同跳的先后确定，重复调用结果一致（布局要求可复现）
@@ -72,6 +79,7 @@ export function buildAnchorClusters(
     for (const next of adjacency.get(current) ?? []) {
       if (anchorOf.has(next)) continue;
       anchorOf.set(next, anchor);
+      parentOf.set(next, current);
       queue.push(next);
     }
   }
@@ -86,5 +94,5 @@ export function buildAnchorClusters(
     clusterOf.set(id, anchor);
     counts.set(anchor, (counts.get(anchor) ?? 0) + 1);
   }
-  return { clusterOf, counts, strayIds };
+  return { clusterOf, counts, strayIds, parentOf };
 }

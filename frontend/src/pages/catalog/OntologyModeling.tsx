@@ -14,7 +14,6 @@ import {
   type DraftObjectDiff,
 } from '@/api/ontology';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import {
   Dialog,
@@ -43,6 +42,9 @@ import {
   Tags, Trash2, Undo2, Upload, Workflow, Zap,
 } from 'lucide-react';
 import CapabilityFlowsTab from './CapabilityFlowsTab';
+import OntologyImportDialog from './OntologyImportDialog';
+import ChangePointDialog from './ChangePointDialog';
+import ModelSnapshotsPanel from './ModelSnapshotsPanel';
 import OntologyWorkbench, { type WbRailSection, type WbTray } from './OntologyWorkbench';
 import CanonicalDocPanel from './CanonicalDocPanel';
 import ObjectHubTab, { type HubObject, type InspTab } from './ObjectHubTab';
@@ -112,35 +114,14 @@ export default function OntologyModeling() {
   const [activateOpen, setActivateOpen] = useState(false);
   const [activating, setActivating] = useState(false);
 
-  // ── 导入 YAML ──
+  // ── 导入 YAML（三入口 + 预览两段式，默认只落草案） ──
   const [yamlOpen, setYamlOpen] = useState(false);
-  const [yamlDir, setYamlDir] = useState('ontology');
-  const [importing, setImporting] = useState(false);
+
+  // ── 变更点（对象级/文档级局部合并，只落草案；带对象级乐观锁）──
+  const [changePointOpen, setChangePointOpen] = useState(false);
 
   // ── 归档可见（手动同步知识库就在本页工具栏，与图谱/知识库状态徽章同屏）──
   const [showArchived, setShowArchived] = useState(false);
-
-  const handleImportYaml = async () => {
-    if (model?.kind === 'system') return;
-    if (!datasourceId) {
-      toast.warning(t('k_acac930033'));
-      return;
-    }
-    setImporting(true);
-    try {
-      const { data } = await client.post('/catalog/ontology/import-yaml', {
-        datasource_id: datasourceId, dir: yamlDir, rebuild_graph: true,
-      });
-      toast.success(t('k_ef1c89aa30', { p0: data.object_count ?? '?', p1: data.links ?? '?' }));
-      setYamlOpen(false);
-      await loadModels();
-      if (data.model_id) loadModel(data.model_id);
-    } catch (e: any) {
-      toast.error(e?.response?.data?.detail || t('k_fddcd7c6e4'));
-    } finally {
-      setImporting(false);
-    }
-  };
 
   // 写动作直执行：审批通道已退役，保存即生效（后端 ontology:save 权限码 fail-closed 把关），
   // 无直接写权限时保存会 403 并给出可解释原因，不再走「提交变更(AS-BOT)」审批单。
@@ -394,7 +375,7 @@ export default function OntologyModeling() {
     }
     setSaving(true);
     try {
-      await ontologyApi.saveDraft(model.id, nextJson);
+      const { data } = await ontologyApi.saveDraft(model.id, nextJson);
       setDraftJson(nextJson);
       setJsonDraft((prev) => prev);   // 生效版不变（saveDraft 不碰线上内容）
       await loadDraftStatus(model.id);
@@ -403,7 +384,15 @@ export default function OntologyModeling() {
       if (viewMode !== 'draft') setViewMode('draft');
       // 就地新建（opts.stay）不跳走：建完继续在对象画布上补属性/路由；编辑仍去「变更对比」核对
       if (!opts?.stay) setTab('changes');
-      toast.success(t('k_58272cf7ae'));
+      // 服务端回执里的告警必须上屏：草案是沙箱（可写坏、可丢弃），但“发布会被阻断 / 哪些定义会丢”
+      // 不能只留在服务端日志里——只报「保存成功」会把缺陷拖到发布那一步才暴露
+      // （no-silent-degradation §1；历史缺陷：工具回 success、发布才被护栏打回）。
+      const warns = Array.isArray(data?.validation_warnings) ? data.validation_warnings : [];
+      if (warns.length) {
+        toast.warning(t('k_d76ac57510', { p0: warns.length, p1: String(warns[0]).slice(0, 180) }));
+      } else {
+        toast.success(t('k_58272cf7ae'));
+      }
     } catch (e: any) {
       toast.error(e.response?.data?.detail || t('k_2281d5a551'));
     } finally {
@@ -1022,6 +1011,13 @@ export default function OntologyModeling() {
                 <Upload className="h-3.5 w-3.5 mr-1" />{t('k_2916bd30b8')}
               </Button>
             )}
+            {/* 变更点：服务端按业务名局部合并 + 对象级乐观锁，因此**不受 liveLocked 限制**——
+                整份提交（对象编辑面板）在生效版视图下会顶掉已有草案，局部合并不会。 */}
+            {model && editable && hasPerm('ontology:save') && (
+              <Button size="sm" variant="outline" className="h-8" onClick={() => setChangePointOpen(true)}>
+                <Pencil className="h-3.5 w-3.5 mr-1" />{t('k_faad079aa1')}
+              </Button>
+            )}
             <Button size="sm" variant="outline" className="h-8" onClick={() => loadModels()}>
               <RefreshCw className="h-3.5 w-3.5" />
             </Button>
@@ -1124,30 +1120,33 @@ export default function OntologyModeling() {
         </DialogContent>
       </Dialog>
 
-      {/* 导入 YAML 弹窗 */}
-      <Dialog open={yamlOpen} onOpenChange={setYamlOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("k_30c443af4b")}</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3 text-sm">
-            <div>
-              <label className="text-sm font-medium block mb-1">{t("k_d3ba8eca71")}</label>
-              <Input value={yamlDir} onChange={(e) => setYamlDir(e.target.value)}
-                placeholder={t('k_7eedd66ca4')} />
-              <p className="text-xs text-muted-foreground mt-1">
-                {t('k_8a178518df', { p0: datasources.find((d) => d.id === datasourceId)?.name || '-' })}</p>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setYamlOpen(false)}>{t("k_4d0b4688c7")}</Button>
-            <Button onClick={handleImportYaml} disabled={importing}>
-              {importing ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Upload className="h-4 w-4 mr-1" />}
-              {importing ? t('k_9b1a865cd8') : t('k_7d2ff42cf9')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* 导入 YAML 弹窗：三入口（上传/粘贴/服务器目录）+ 预览两段式 */}
+      <OntologyImportDialog
+        open={yamlOpen}
+        onOpenChange={setYamlOpen}
+        datasourceId={datasourceId}
+        models={models}
+        onImported={async (modelId) => {
+          await loadModels();
+          loadModel(modelId);
+        }}
+      />
+
+      {/* 变更点提交：对象级 / 文档级局部合并，只落草案；提交后必须重拉草案状态（服务端事实） */}
+      {model && (
+        <ChangePointDialog
+          open={changePointOpen}
+          onOpenChange={setChangePointOpen}
+          modelId={model.id}
+          modelKind={model.kind}
+          canEdit={editable && hasPerm('ontology:save')}
+          objects={hubObjects}
+          onSubmitted={async () => {
+            await loadDraftStatus(model.id);
+            loadModels();
+          }}
+        />
+      )}
 
       {/* 激活确认弹窗 */}
       <Dialog open={activateOpen} onOpenChange={setActivateOpen}>
@@ -1233,6 +1232,20 @@ export default function OntologyModeling() {
               </div>
             )}
           </ScrollArea>
+          {/* 发布前快照：每次发布前自动留底；回滚只写入草案（需再发布），有损动作二次确认 */}
+          {model && (
+            <ModelSnapshotsPanel
+              modelId={model.id}
+              canEdit={editable && hasPerm('ontology:save')}
+              onRolledBack={async () => {
+                setVersionsOpen(false);
+                await loadDraftStatus(model.id);
+                loadModels();
+                setTab('changes');
+                if (viewMode !== 'draft') void switchView('draft');
+              }}
+            />
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setVersionsOpen(false)}>{t("k_6c14bd7f6f")}</Button>
           </DialogFooter>

@@ -2156,6 +2156,125 @@ def _doc_fingerprint(json_content: str) -> str:
     return hashlib.md5(str(json_content or "").encode("utf-8")).hexdigest()
 
 
+class ObjectConflictError(ValueError):
+    """对象级乐观锁冲突：只拒**该对象**，不牵连整份模型。
+
+    携带 ``latest``（服务端最新片段）与 ``current_fingerprint``，让调用方能直接拿最新内容
+    重试，而不是只得到一句“冲突了”。
+    """
+
+    def __init__(self, message: str, *, object_key: str, current_fingerprint: str,
+                 latest: dict | None = None):
+        super().__init__(message)
+        self.object_key = object_key
+        self.current_fingerprint = current_fingerprint
+        self.latest = latest or {}
+
+
+def _find_object(doc: dict, object_key: str) -> dict | None:
+    """按 key 找对象（大小写不敏感，与 patch_object 的匹配口径一致）。"""
+    key = str(object_key or "").strip()
+    if not key or not isinstance(doc, dict):
+        return None
+    for o in doc.get("objects") or []:
+        if isinstance(o, dict) and str(o.get("key") or "").strip().lower() == key.lower():
+            return o
+    return None
+
+
+def _object_fingerprint(doc: dict, object_key: str) -> str:
+    """单个对象的规范化指纹（对象级乐观锁）。
+
+    与 ``_doc_fingerprint``（整份正文 md5）同族，但**只钉一个对象**：变更点提交时用它判断
+    “我看到的这个对象是否已被别人改过”。对象不存在回空串（调用方据此区分“不存在”与“冲突”）。
+    """
+    import hashlib
+
+    obj = _find_object(doc, object_key)
+    if obj is None:
+        return ""
+    canon = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.md5(canon.encode("utf-8")).hexdigest()
+
+
+def get_object_fragment(model_id: int, object_key: str, as_: str = "json") -> dict:
+    """对象级读：canonical 片段 + 指纹 + 计数（变更点提交的读侧，人可见全量）。
+
+    读的是**当前可见的那一份**：有草案优先草案（与 ``patch_object`` 的 base 同源），否则生效版；
+    ``source`` 字段如实标明。片段含 join / 物理列（人可见全量；AI 侧摘要口径不动）。
+
+    指纹必须由本口给出：提交时原样回传 ``base_object_fingerprint``，服务端据此判冲突。
+
+    ``as_``（json|yaml|md）只影响 ``text`` 投影，``object`` 永远是原文 dict（变更点提交的 base）：
+    - json / yaml = **对象定义原文**（未 hydrate），与指纹同源；
+    - md = 先 hydrate 再走 ``to_md`` 的单对象段（口径/枚举/指标说明与整份 MD 一致），``hydrated=true``。
+    两者口径不同，必须靠 ``hydrated`` 如实区分（不拿未 hydrate 的正文冒充带口径的视图）。
+    """
+    fmt = str(as_ or "json").strip().lower()
+    if fmt not in ("json", "yaml", "md"):
+        raise ValueError("as 仅支持 json|yaml|md")
+    model = get_model(model_id)
+    if not model:
+        raise ValueError("模型不存在")
+    draft = get_draft(model_id).get("draft")
+    raw = draft or model.get("json_content") or "{}"
+    try:
+        doc = json.loads(raw)
+    except ValueError as e:
+        raise ValueError(f"模型正文不是合法 JSON：{e}")
+    if not isinstance(doc, dict):
+        raise ValueError("模型正文必须是对象")
+    obj = _find_object(doc, object_key)
+    if obj is None:
+        raise ValueError(f"对象不存在: {object_key}")
+    obj_key = str(obj.get("key") or object_key)
+
+    if fmt == "yaml":
+        text, hydrated = to_yaml(obj), False
+    elif fmt == "md":
+        # 与整份 MD 逐字同源：先 hydrate 整份（字典是口径唯一权威），再只取这一个对象渲染。
+        # 不自己拼 MD——那会形成第二套渲染口径，改 to_md 就两边不一致。
+        hyd = hydrate_doc(doc, int(model.get("datasource_id") or 0))
+        hobj = _find_object(hyd, obj_key) or obj
+        text = to_md({
+            "domain": hyd.get("domain"),
+            "description": hyd.get("description"),
+            "objects": [hobj],
+        })
+        hydrated = True
+    else:
+        text, hydrated = json.dumps(obj, ensure_ascii=False, indent=2), False
+
+    # 图谱里的对象 IRI 由写入侧 _class_iri 唯一派生（adh:obj:{_safe_uri(key)}）。
+    # 这里取同一函数、不在服务端另拼一份：前端拿它生成对象级 SPARQL，拼错就查空。
+    # class_iri_full = 前缀展开后的绝对 IRI，供前端直接包 <> 用；
+    # 不让前端自己声明 PREFIX 拼前缀（既有示例里硬编码的 adh: 串是第二份真值源，前缀一改就查空）。
+    from backend.common.rdf.ontology_to_rdf import _class_iri
+    from backend.common.rdf.namespaces import ADH_NS
+
+    iri_local = _class_iri(obj_key)
+    iri_full = ADH_NS + iri_local[len("adh:"):] if iri_local.startswith("adh:") else iri_local
+
+    return {
+        "model_id": int(model_id),
+        "object_key": obj_key,
+        "source": "draft" if draft else "active",
+        "has_draft": bool(draft),
+        "object": obj,
+        "fingerprint": _object_fingerprint(doc, object_key),
+        "counts": {
+            "properties": len(obj.get("properties") or []),
+            "links": len(obj.get("links") or []),
+            "metrics": len(obj.get("metrics") or []),
+        },
+        "as": fmt,
+        "text": text,
+        "hydrated": hydrated,
+        "class_iri": iri_local,
+        "class_iri_full": iri_full,
+    }
+
+
 def _trigger_kb_sync(model_id: int) -> None:
     """生效版落库/激活后触发知识库同步（延迟导入，避 免与 ontology_kb_sync 循环）。
 
@@ -2684,7 +2803,8 @@ def validate_new_object(obj: dict) -> list[str]:
 
 def patch_object(model_id: int, object_key: str, patch: dict, *,
                  remove_properties=None, remove_links=None,
-                 created_by: str = "") -> dict:
+                 created_by: str = "",
+                 base_object_fingerprint: str = "") -> dict:
     """按 key **局部合并**单个对象（属性按业务名、关系按 type+target），落草案。
 
     为什么必须由服务端合并（2026-11-25 用户报“chat 建了草案但发布不了”）：读接口只回对象
@@ -2699,8 +2819,12 @@ def patch_object(model_id: int, object_key: str, patch: dict, *,
       `_declared_removals` / `_declared_link_removals` 供发布护栏区分“点名删除”与“意外抹掉”；
     * 系统能力本体的文档由声明目录维护，本通道拒（与 merge_object_scalars 同口径）。
 
-    返回变更明细 + 草案风险告警（`warnings`/`destructive`）：写入口即告知“发布会不会被阻断”，
+    返回变更明细 + 草案风险告警（`warnings`/`destructive`）：写入口即告知“ 发布会不会被阻断”，
     不再等发布才报。
+    
+    `base_object_fingerprint`（对象级乐观锁，可选）：调用方从 ``get_object_fragment`` 拿到
+    指纹后原样回传；不一致时抛 ``ObjectConflictError``，**只拒该对象**（不牵连整份模型）
+    并回显服务端最新片段，便于直接基于最新内容重试。
     """
     key = str(object_key or "").strip()
     if not key:
@@ -2724,6 +2848,17 @@ def patch_object(model_id: int, object_key: str, patch: dict, *,
         raise ValueError(f"模型正文不是合法 JSON：{e}")
     if not isinstance(doc, dict):
         raise ValueError("模型正文必须是对象")
+    want_fp = str(base_object_fingerprint or "").strip()
+    if want_fp:
+        cur_fp = _object_fingerprint(doc, key)
+        if cur_fp != want_fp:
+            raise ObjectConflictError(
+                f"对象「{key}」在提交期间已被他人改动，本次提交已阻断（只拒该对象，"
+                "其它对象不受影响）；请基于回显的最新内容重新提交",
+                object_key=key,
+                current_fingerprint=cur_fp,
+                latest=_find_object(doc, key) or {},
+            )
     objects = doc.get("objects")
     if not isinstance(objects, list):
         objects = []
@@ -2980,6 +3115,82 @@ def patch_object(model_id: int, object_key: str, patch: dict, *,
         "destructive": bool(saved.get("destructive")),
         "note": ("对象已局部合并进草案（未生效）：未提交的字段/属性/关系由服务端保留；"
                  "需 publish_ontology_model 发布后才级联生效"),
+    }
+
+
+MODEL_PATCH_SCALARS = ("domain", "description", "sources")
+
+
+def patch_model_scalars(model_id: int, patch: dict, *, created_by: str = "") -> dict:
+    """doc **顶层**标量白名单（``domain`` / ``description`` / ``sources``）落草案。
+
+    与 ``patch_object``（对象级）分工：这里只改文档级元信息，不碰任何对象。
+
+    为什么**不支持** ``name``：``save_draft_only`` 改名是裸 ``UPDATE ... name=%s``，**没有**
+    ``save_draft`` 的「同名模型（含历史版本）fail-loud 拒绝」，而版本家族按
+    ``datasource_id + name`` 归组（``list_versions``）→ 走草案改名会绕过撞名检查造成家族错乱。
+    要支持须先在草案通道补同源撞名检查；在此之前**显式拒**（不静默忽略）。
+    """
+    model = get_model(model_id)
+    if not model:
+        raise ValueError("模型不存在")
+    if str(model.get("kind") or "") == "system":
+        raise ValueError("系统能力本体由声明目录维护（system_ontology_catalog.py + "
+                         "refresh_system_ontology.py），改动会被下次刷新覆盖；"
+                         "请改声明目录后重跑刷新脚本")
+    if str(model.get("status") or "") == "archived":
+        raise ValueError("已归档模型不可编辑；如需修改请先在版本管理中回滚激活")
+    if not isinstance(patch, dict):
+        raise ValueError("patch 必须是对象")
+    if "name" in patch:
+        raise ValueError(
+            "顶层 name 不走草案通道：草案改名会绕过 save_draft 的「同名模型（含历史版本）」"
+            "撞名检查，造成版本家族错乱。请到版本管理里新建版本，或先补同源撞名检查")
+    unknown = sorted(k for k in patch if k not in MODEL_PATCH_SCALARS)
+    if unknown:
+        raise ValueError(
+            f"不支持的顶层字段: {', '.join(unknown)}"
+            f"（本通道白名单: {', '.join(MODEL_PATCH_SCALARS)}）")
+
+    base = get_draft(model_id).get("draft") or model.get("json_content") or "{}"
+    try:
+        doc = json.loads(base)
+    except ValueError as e:
+        raise ValueError(f"模型正文不是合法 JSON：{e}")
+    if not isinstance(doc, dict):
+        raise ValueError("模型正文必须是对象")
+
+    changed: list[str] = []
+    for f in ("domain", "description"):
+        if f not in patch or patch.get(f) is None:
+            continue
+        val = str(patch.get(f) or "").strip()
+        if val != str(doc.get(f) or ""):
+            doc[f] = val
+            changed.append(f)
+    if patch.get("sources") is not None:
+        src = patch.get("sources")
+        if not isinstance(src, list):
+            raise ValueError("sources 必须是数组")
+        if src != (doc.get("sources") or []):
+            doc["sources"] = src
+            changed.append("sources")
+
+    if not changed:
+        return {"mode": "unchanged", "model_id": int(model_id), "changed_fields": [],
+                "draft_pending": bool(get_draft(model_id).get("has_draft")),
+                "note": "提交的值与当前草案/生效版一致，未写草案"}
+
+    saved = save_draft_only(model_id, json.dumps(doc, ensure_ascii=False),
+                            created_by=created_by, strict=True)
+    logger.info("[ontology] patch_model_scalars model=%s fields=%s by=%s",
+                model_id, changed, created_by)
+    return {
+        "mode": "updated", "model_id": int(model_id), "changed_fields": changed,
+        "draft_pending": True,
+        "warnings": list(saved.get("validation_warnings") or []),
+        "destructive": bool(saved.get("destructive")),
+        "note": ("顶层字段已写入草案（未生效）；需 publish_ontology_model 发布后才级联生效"),
     }
 
 
@@ -3307,6 +3518,13 @@ def publish_draft(model_id: int, published_by: str = "", *,
         raise ValueError(
             "生效版在草案写入后已被改动，本次发布已阻断（不覆盖他人工作）。"
             "请基于最新生效版重新做草案后再发布")
+    # ── 发布前留底（安全网）：快照 = 当前生效版正文 ──
+    # 放在所有前置校验之后、save_draft 之前：前置校验失败的发布不该产生快照，
+    # 而 save_draft 一旦跑完生效版就已被改写，再留底就留成了“发布后”的内容。
+    # 留底失败**不得吞**：没有留底的发布等于把安全网拆了还报成功（no-silent-degradation）。
+    from backend.modules.catalog.services.ontology_snapshots import create_snapshot
+    snapshot = create_snapshot(model_id, model.get("json_content") or "",
+                               created_by=published_by)
     # 落地 + 级联（重展开 objects / 重建图谱 / 同步知识库）
     result = save_draft(model_id, draft, allow_full_regenerate=allow_full_regenerate)
     with get_metadata_conn() as conn:
@@ -3317,6 +3535,8 @@ def publish_draft(model_id: int, published_by: str = "", *,
         conn.commit()
     result["published"] = True
     result["published_by"] = published_by or ""
+    # 快照信息随回执透出：调用方能直接告诉人“本次发布已留底，可回滚到哪一份”
+    result["snapshot"] = snapshot
     return result
 
 
