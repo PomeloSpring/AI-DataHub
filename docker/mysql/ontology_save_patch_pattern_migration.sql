@@ -36,10 +36,20 @@
 -- PUT 条目命中（`*` 跨 `/`，fnmatch 无法表达「恰好一段」）→ 靠 `set_model_kb` 的
 -- `role_has_perm_code(role, "kb:manage")` 第二道闸（与中间件同源读 adh_role_perms）。
 --
--- 幂等：带条件（已是目标值则 0 行），重复执行不产生变更。
+-- 幂等：带条件（已含 PATCH 条目则 0 行），重复执行不产生变更。
+--
+-- 为什么用 **CONCAT 追加** 而不是整体覆盖 SET（2026-12-09 实测缺陷后改）：
+-- 整体覆盖会把 `ontology_model_snapshots_migration.sql` 用 CONCAT 追加的
+-- `POST /models/*/snapshots/*/rollback` 条目**抹掉** —— 按「narrow → patch → snapshots」
+-- 跑完后单独重跑本迁移，rollback 条目先被抹（回滚端点 403）再由 snapshots 补回，
+-- 两个迁移互相覆盖、谁单独重跑都不安全。追加式与 snapshots 正交，任意顺序重跑都收敛到同一状态。
+--
+-- 前置：WHERE 要求已含 `PUT /api/catalog/ontology/models/*`（即 narrow 已收窄）。未收窄时
+-- 本迁移 0 行不命中 —— 不会把 PATCH 挂到宽 pattern `models*` 上触发笛卡尔积地雷。
 -- 存量角色：analyst/admin 持 ontology:save，8 条能力一条不少。
 
 UPDATE adh_perm_registry
-SET api_pattern = 'PUT /api/catalog/ontology/models/*,DELETE /api/catalog/ontology/models/*,PATCH /api/catalog/ontology/models/*'
+SET api_pattern = CONCAT(api_pattern, ',PATCH /api/catalog/ontology/models/*')
 WHERE perm_code = 'ontology:save'
-  AND api_pattern <> 'PUT /api/catalog/ontology/models/*,DELETE /api/catalog/ontology/models/*,PATCH /api/catalog/ontology/models/*';
+  AND api_pattern LIKE '%PUT /api/catalog/ontology/models/*%'
+  AND api_pattern NOT LIKE '%PATCH /api/catalog/ontology/models/*%';
