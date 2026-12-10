@@ -212,16 +212,54 @@ def test_cloud_doc_leaks_no_physical_identifiers():
         "UNION SELECT name_en FROM adh_metrics WHERE bound_object_key = %s AND name_en <> ''",
         (OBJECT_KEY, OBJECT_KEY)) or [] if r.get("name_en")}
 
-    def _drop_aka_handles(m):
-        seg = m.group(0)
-        for h in aka_handles:
-            seg = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(h) + r"(?![A-Za-z0-9_])", "·", seg)
-        return seg
+    def _aka_segments(t: str) -> list[tuple[int, int]]:
+        """按**平衡括号**切出「（又称: …）」段。
 
-    scanned = re.sub(r"（又称: [^）]*）", _drop_aka_handles, text)
+        不能用 `（又称: [^）]*）`：别名里常带内层括号（如「宿主客户端版本号（形如 1.0.42.5）」、
+        「埋点行为形态（取值清单见枚举）」），`[^）]*` 会在内层 `）` 处提前截断，段内后半部分的
+        name_en 句柄落到豁免面之外，被误判成物理标识泄露（2026-12-10 实测：action / appCode /
+        appVersion / pcId / userCode 全部如此）。豁免范围不变（仍是「又称段内 + 与 name_en 同形」），
+        只修正段的边界。
+        """
+        out: list[tuple[int, int]] = []
+        i, n = 0, len(t)
+        while True:
+            i = t.find("（又称: ", i)
+            if i < 0:
+                return out
+            depth, j = 0, i
+            while j < n:
+                if t[j] == "（":
+                    depth += 1
+                elif t[j] == "）":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            out.append((i, j + 1))
+            i = j + 1
+
+    def _scrub_aka_handles(t: str) -> str:
+        parts, last = [], 0
+        for a, b in _aka_segments(t):
+            parts.append(t[last:a])
+            seg = t[a:b]
+            for h in aka_handles:
+                seg = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(h) + r"(?![A-Za-z0-9_])", "·", seg)
+            parts.append(seg)
+            last = b
+        parts.append(t[last:])
+        return "".join(parts)
+
+    scanned = _scrub_aka_handles(text)
     hits = [t for t in banned
             if re.search(r"(?<![A-Za-z0-9_])" + re.escape(t) + r"(?![A-Za-z0-9_])", scanned, re.I)]
     assert not hits, f"上云文档出现物理标识 {hits}：请改用业务名描述口径"
+
+    # 豁免面不得外溢：段外（口径描述/别名/正文）出现物理列名照旧要红
+    leaked = _scrub_aka_handles(text + "\n- 伪造行：口径按 userCode 去重")
+    assert re.search(r"(?<![A-Za-z0-9_])userCode(?![A-Za-z0-9_])", leaked), \
+        "豁免面外溢：段外的物理标识必须仍被拦住"
 
 
 def test_skill_declares_the_domain_split():

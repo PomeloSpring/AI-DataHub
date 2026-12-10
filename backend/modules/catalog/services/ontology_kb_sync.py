@@ -230,6 +230,71 @@ def sync_targets() -> list[dict]:
     return out
 
 
+def _model_kind(model: dict | None) -> str:
+    """归一模型 kind —— 域裁决的单一真值源，别处不得另写第二套判断。
+
+    存量无 kind 的模型行按旧口径回退：ds<=0 视为系统域，ds>0 视为业务本体
+    （源本体已退役，kind='source' 已合并为 'business'）。
+    """
+    m = model or {}
+    kind = str(m.get("kind") or "").strip()
+    if not kind:
+        return "system" if int(m.get("datasource_id") or 0) <= 0 else "business"
+    return kind
+
+
+def _model_source_ids(model: dict | None) -> list[int]:
+    """模型触达的数据源 id 集（主源 ∪ deploy_sites 声明源），升序去重。
+
+    复用 ``site_service.model_source_scope_ids`` —— 与本体可见性收口同一口径
+    （waker-datasource-domain §1），不另造第二套域判定。deploy_sites 声明的是
+    数据源业务名，按名解析为 id；解析不到的源名（已删/改名）不计入并显式告警，
+    fail-closed：宁少注入，不可把别源资产灌进来。
+
+    解析失败（元库不可用等）时退化为只认主源并显式告警 —— **不静默退回全表口径**，
+    因为全表正是跨源串味的根因。
+    """
+    m = model or {}
+    ds = int(m.get("datasource_id") or 0)
+    model_id = int(m.get("id") or 0)
+    ids: set[int] = {ds} if ds > 0 else set()
+    if model_id <= 0:
+        return sorted(ids)
+    try:
+        from backend.core.site_service import datasource_name_id_map, model_source_scope_ids
+
+        mmap = datasource_name_id_map()
+        ids = {int(x) for x in (model_source_scope_ids(model_id, ds, mmap) or set())
+               if int(x) > 0}
+        raw = m.get("deploy_sites")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw or "[]")
+            except (ValueError, TypeError):
+                raw = []
+        for entry in raw if isinstance(raw, list) else []:
+            name = str((entry or {}).get("datasource") or "").strip() if isinstance(entry, dict) else ""
+            if name and name not in mmap:
+                logger.warning("[OntoSync] model=%s deploy_sites 声明的数据源「%s」解析不到 id，"
+                               "该源的术语/字典不注入（fail-closed）", model_id, name)
+    except Exception as e:  # noqa: BLE001 — 同步属旁路，不得影响发布主链路
+        logger.warning("[OntoSync] model=%s 触达源解析失败，仅按主源 ds=%s 注入: %s",
+                       model_id, ds, e)
+    return sorted(ids)
+
+
+def _ds_scope(source_ids) -> tuple[str, tuple]:
+    """按触达源集合拼 SQL scope：``datasource_id IN (触达源…, 0)``（0 = 全局桶）。
+
+    **绝不返回空 scope** —— 空 scope 等于全表加载，正是跨源串味的根因
+    （2026-12-10 系统能力本体缺陷即由此而来）。源集合为空（既无主源又未声明
+    deploy_sites 的抽象业务本体）时只取全局桶，由调用方显式告警。
+    """
+    ids = sorted({int(x) for x in (source_ids or []) if int(x) > 0})
+    marks = ", ".join(["%s"] * (len(ids) + 1))
+    return f" AND datasource_id IN ({marks})", tuple(ids) + (0,)
+
+
 def sync_targets_for_model(model: dict | None) -> list[dict]:
     """按模型 kind 解析同步目标知识库（RAG 归属裁决）。"""
     if not model:
@@ -238,11 +303,7 @@ def sync_targets_for_model(model: dict | None) -> list[dict]:
     #   business / system → 全局 sync_ontology 库（共用知识库，RAG 检索是两者共同用途）
     #   源本体已退役（kind='source' 合并为 'business'）：原源本体（如 ARMS 观测/数仓模型）
     #   迁移后即业务本体，与业务本体一同进 RAG 知识库（合并语义下跨源业务知识统一检索）。
-    kind = str(model.get("kind") or "").strip()
-    if not kind:
-        # 兼容无 kind 的存量模型行：旧口径 ds<=0 视为系统域，ds>0 视为业务本体（源本体退役）
-        kind = "system" if int(model.get("datasource_id") or 0) <= 0 else "business"
-    if kind in ("business", "system"):
+    if _model_kind(model) in ("business", "system"):
         return sync_targets()
     return []
 
@@ -510,7 +571,7 @@ def _version_header(model: dict) -> str:
     )
 
 
-def _load_dict_dimensions(datasource_id: int = 0) -> dict:
+def _load_dict_dimensions(source_ids=None) -> dict:
     """把字典维度（adh_dimensions）按 bound_object_key 分组，供 to_cloud_md 渲染。
 
     为什么必须传：此前只同步了指标，维度在云端知识库完全没有投影——用户问
@@ -518,12 +579,12 @@ def _load_dict_dimensions(datasource_id: int = 0) -> dict:
     最高频的 group-by 面，缺失比指标缺失更容易引起“平台没建”的误判。
 
     只取「名称/英文名/别名/层级/时间标记/枚举业务名」四类：不出 target_column（物理列）。
+    作用域按模型触达源集合收口（见 ``_ds_scope``），绝不空 scope 全表加载。
     取数失败返回空 dict（不阻断同步主链路），但日志可见，不静默。
     """
     try:
         from backend.common.db import execute_query
-        scope = " AND datasource_id IN (%s, 0)" if datasource_id else ""
-        params = (datasource_id,) if datasource_id else ()
+        scope, params = _ds_scope(source_ids)
         rows = execute_query(
             "SELECT name, name_en, aliases, description, category, hierarchy, level, "
             "value_labels, certified, bound_object_key "
@@ -559,11 +620,38 @@ def _render_cloud_doc(model: dict) -> str:
     """从 canonical json_content 渲染白名单脱敏文档 + 版本戳头。
 
     解析失败则回落空串(调用方据此跳过, 宁可不上传也不能泄露物理细节)。
+
+    业务字典/术语注入按模型域分治（kind 单一真值源见 ``_model_kind``）：
+
+    * 业务本体：注入 adh_metrics / adh_dimensions / adh_business_terms —— 知识库是
+      口语词与口径的第一检索面（见各 loader 的 docstring）。作用域 = 模型触达源
+      （主源 ∪ deploy_sites 声明源，见 ``_model_source_ids``）∪ 全局桶 ds=0。
+    * 系统能力本体（kind='system'）：**一律不注入**。系统域文档讲的是平台自身能力与
+      边界，注入业务资产就是域串味，且有两条真实通路：① 三个 loader 在
+      ``datasource_id=0`` 时 scope 为空 = 全表加载，而系统本体正是 ds=0，会把全库
+      业务术语灌进「业务术语（口语与别名）」段；② 字典行按 ``bound_object_key``
+      挂载到对象段，与系统对象 key（user/role/datasource）撞名时会把业务指标/维度
+      渲染进系统对象段。系统域只渲染 canonical doc 自身（对象/动作/规则/场景/flow）。
+
+    这是有意的域隔离而非降级：系统能力本体的对象属性由 system_ontology_catalog.py
+    声明式维护，不依赖字典层，缺这三份不丢任何系统域语义。
     """
     from backend.modules.catalog.services.ontology_service import to_cloud_md
-    dict_metrics = _load_dict_metrics(int(model.get("datasource_id") or 0))
-    dict_dimensions = _load_dict_dimensions(int(model.get("datasource_id") or 0))
-    business_terms = _load_business_terms(int(model.get("datasource_id") or 0))
+
+    if _model_kind(model) == "system":
+        dict_metrics: dict = {}
+        dict_dimensions: dict = {}
+        business_terms: list = []
+        logger.info("[OntoSync] model=%s kind=system：系统域不注入业务字典/术语（域隔离）",
+                    model.get("id"))
+    else:
+        source_ids = _model_source_ids(model)
+        if not source_ids:
+            logger.warning("[OntoSync] model=%s 业务本体无触达源（主源 ds=0 且未声明 deploy_sites）："
+                           "只注入全局(ds=0)术语/字典，不跨源全表拉取", model.get("id"))
+        dict_metrics = _load_dict_metrics(source_ids)
+        dict_dimensions = _load_dict_dimensions(source_ids)
+        business_terms = _load_business_terms(source_ids)
 
     raw = model.get("json_content") or ""
     if not raw.strip():
@@ -861,7 +949,7 @@ def _parse_alias(value) -> list:
     return []
 
 
-def _load_business_terms(datasource_id: int = 0) -> list:
+def _load_business_terms(source_ids=None) -> list:
     """取业务黑话术语（adh_business_terms）供 to_cloud_md 渲染「业务术语」段。
 
     为什么必须传：知识库是用户口语词的第一检索面，而术语表正是**尚未收编成
@@ -871,12 +959,12 @@ def _load_business_terms(datasource_id: int = 0) -> list:
     只取 term_cn / term_en / term_aliases / description：
     calculation 可能是含物理列的表达式（如 `COUNT(DISTINCT serial_number)`）、
     target_table/target_column 是物理定位，三者一律不上云（护栏 §7）。
+    作用域按模型触达源集合收口（见 ``_ds_scope``），绝不空 scope 全表加载。
     取数失败返回空 list（不阻断同步主链路），但日志可见，不静默。
     """
     try:
         from backend.common.db import execute_query
-        scope = " AND datasource_id IN (%s, 0)" if datasource_id else ""
-        params = (datasource_id,) if datasource_id else ()
+        scope, params = _ds_scope(source_ids)
         rows = execute_query(
             "SELECT term_cn, term_en, term_aliases, description "
             f"FROM adh_business_terms WHERE is_active = 1{scope} "
@@ -891,7 +979,7 @@ def _load_business_terms(datasource_id: int = 0) -> list:
              "description": r.get("description") or ""} for r in rows]
 
 
-def _load_dict_metrics(datasource_id: int = 0) -> dict:
+def _load_dict_metrics(source_ids=None) -> dict:
     """把字典口径指标（adh_metrics）按 bound_object_key 分组，供 to_cloud_md 渲染。
 
     为什么必须传：口径的认证状态（certified/owner）只存在于字典层；
@@ -899,7 +987,8 @@ def _load_dict_metrics(datasource_id: int = 0) -> dict:
     不传的话 to_cloud_md 只能渲染派生字段，认证就没有出口。
 
     只取「名称/英文名/别名/单位/聚合/分类/描述/认证/责任人」：不出 target_table、
-    target_column、formula（口径计算式可能含物理列）。取数失败返回空 dict
+    target_column、formula（口径计算式可能含物理列）。作用域按模型触达源集合收口
+    （见 ``_ds_scope``），绝不空 scope 全表加载。取数失败返回空 dict
     （不阻断同步主链路），但日志可见，不静默。
 
     为什么别名必须上云（2026-11-25）：改用知识库替代向量检索后，用户口语词
@@ -907,8 +996,7 @@ def _load_dict_metrics(datasource_id: int = 0) -> dict:
     """
     try:
         from backend.common.db import execute_query
-        scope = " AND datasource_id IN (%s, 0)" if datasource_id else ""
-        params = (datasource_id,) if datasource_id else ()
+        scope, params = _ds_scope(source_ids)
         rows = execute_query(
             "SELECT name, name_en, aliases, unit, agg_type, category, description, "
             "certified, owner, bound_object_key "
