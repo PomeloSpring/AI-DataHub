@@ -615,7 +615,8 @@ def _routing_lines(skills: list, capabilities: dict | None) -> list[str]:
             "动手前先判断这轮的主任务属于下表哪一类；判不准就按最近的一类理解，"
             "不要为了分诊反问用户。"]
     if _progressive_disclosure(capabilities):
-        tail = ["- 认到哪一类，动手前**先调** `load_skill_guide(\"<该类的技能名>\")` 取回作业细则，"
+        tail = ["- 认到哪一类，动手前**先调** `load_skill_guide(\"<该类的技能名>\")` 取回作业细则"
+                "（技能名 = 上表反引号里的那个，如 `data-analysis`；不要另起一个中文简称），"
                 "再按细则决定参数与顺序；只凭「已绑定技能」里那行概述动手算违规，"
                 "取回之前也不得声称“已按该技能作业”。",
                 "- 一个问题跨多类时只按**主任务**取一份，其余在回答里说明；"
@@ -645,7 +646,10 @@ def _skill_lines(skills: list, loaded: list, reasons: dict) -> list[str]:
             continue
         key = s.get("name") or ""
         desc = (s.get("description") or "").strip()
-        line = f"- {name}" + (f"：{desc}" if desc else "")
+        # 技术名一并给出：分诊表给的是 key、清单给的是 display_name，两套名字体系并存时
+        # 模型会写出工具不认的名字（实测：传「数据分析」被拒，而 display_name 是「数据分析（语义层）」）。
+        label = f"{name}〔{key}〕" if key and key != name else name
+        line = f"- {label}" + (f"：{desc}" if desc else "")
         if key not in loaded_names:
             line += (f"（本轮未展开作业细则，**不得只凭上面这一行动手产出**；"
                      f"原因：{reasons.get(key, '本轮未命中')}）")

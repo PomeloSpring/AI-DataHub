@@ -16,7 +16,9 @@ metadata（name+description，常驻）→ instructions（正文，模型判断�
 - **只读方法细则，不返回数据行**：正文是"怎么做"的文字，不是查询结果；不经取数执行口，
   也不落任何数据（护栏 §1 约束的是返回数据行的路径）。
 - **只回当前助手绑定的技能**：未绑定的剧本属于别的角色/助手，不对外可读；命中不到回
-  **可加载清单**（业务名），不猜名字（与报告模板同一口径）。
+  **可加载清单**（技术名 + 显示名对照，模型照抄任一侧都能命中），不猜名字（与报告模板同一口径）。
+  名字只做“同一名字的不同写法”归一（大小写/空白/尾部括号补充说明），**不做包含式模糊**；
+  一个名字对应多份时显式报错列候选（宁缺勿错）。
 - **正文已在上下文里就不重复下发**：pinned 指定、单职责角色仍走常驻展开，那些回合调本工具
   只会拿到"已在上下文"的说明，省掉整份正文的 token。
 - **记账**：每次加载写 `skill_guide` span（加载了哪个、是否已在上下文、正文字数），并把
@@ -40,6 +42,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Annotated
 
@@ -132,24 +135,88 @@ def _scope_hits(skill: dict, question: str) -> list[str]:
             if w and w.lower() in q]
 
 
-def _match_bound(name: str, bound: list[str]) -> str:
-    """在绑定清单里按业务名精确命中（大小写不敏感、允许 display_name）。不猜、不做包含式模糊。"""
-    want = str(name or "").strip().lower()
-    if not want:
-        return ""
-    for candidate in bound:
-        if str(candidate).strip().lower() == want:
-            return str(candidate).strip()
+#: 名字归一用：尾部括号补充说明（「数据分析（语义层）」→「数据分析」）。
+_TRAILING_NOTE_RE = re.compile(r"\s*[\(（\[【][^)）\]】]*[\)）\]】]\s*$")
+
+
+def _normalize_skill_name(text: str) -> str:
+    """把「同一个名字的不同写法」归一：大小写、空白、尾部括号补充说明。
+
+    只归一写法，**不做包含式模糊**（宁缺勿错）：「数据分析」能命中「数据分析（语义层）」，
+    但「数据」不会命中任何技能 —— 那等于把模型随手写的半截词绑到某份剧本上。
+    """
+    s = _TRAILING_NOTE_RE.sub("", str(text or "").strip().lower())
+    return re.sub(r"\s+", "", s)
+
+
+def _skill_aliases(candidate: str) -> list[str]:
+    """一个绑定技能可被接受的名字写法：技术名 / display_name / intent 标签。
+
+    读文件事实源（``skill_loader.load_skill``），与 ``as_bots.load_skills`` 同源；``intent``
+    只在 frontmatter 里，故从 ``skill_config`` 取。读不到就只剩技术名（错误文案里仍给对照清单）。
+    """
     try:
         from backend.modules.mind.config.skill_loader import load_skill
-    except Exception:  # noqa: BLE001 — 读不到加载器就按未命中处理，错误文案里已给清单
-        return ""
-    for candidate in bound:
         hit = load_skill(candidate) or {}
-        for key in (hit.get("display_name"), hit.get("name")):
-            if str(key or "").strip().lower() == want:
-                return candidate
-    return ""
+    except Exception:  # noqa: BLE001 — 读不到加载器不等于可以猜名字
+        hit = {}
+    meta = hit.get("skill_config") if isinstance(hit.get("skill_config"), dict) else {}
+    raw = [candidate, hit.get("display_name"), hit.get("name"),
+           hit.get("intent") or meta.get("intent")]
+    return [str(x).strip() for x in raw if str(x or "").strip()]
+
+
+def _skill_label(candidate: str) -> str:
+    """清单里的可读写法 ``技术名（display_name）``—— 模型照抄任一侧都能命中。"""
+    try:
+        from backend.modules.mind.config.skill_loader import load_skill
+        hit = load_skill(candidate) or {}
+    except Exception:  # noqa: BLE001
+        hit = {}
+    name = str(candidate).strip()
+    display = str(hit.get("display_name") or "").strip()
+    return f"{name}（{display}）" if display and display != name else name
+
+
+def _resolve_bound(name: str, bound: list[str]) -> tuple[str, list[str], str]:
+    """在绑定清单里定位技能名，回 ``(命中技术名, 候选, 档位)``。
+
+    档位：``exact``（技术名 / display_name / intent 逐字相等）→ ``normalized``（仅写法不同：
+    大小写、空白、尾部括号补充说明）→ ``ambiguous``（某一档命中多份，不猜）→ ``not_bound``。
+
+    为什么要有归一档：提示词给模型的是 display_name（「数据分析（语义层）」），模型照着写很容易
+    去掉括号写成「数据分析」；旧实现只做逐字相等，于是把**写法差异**报成「未绑定到当前助手」，
+    把排查方向引到 AS-BOT 绑定配置（实测缺陷，见 tests 里 ``test_handler_accepts_*``）。
+    归一只覆盖"同一个名字"，多命中一律回候选由调用方显式报错，不做包含式模糊（宁缺勿错）。
+    """
+    want = str(name or "").strip()
+    if not want:
+        return "", [], "not_bound"
+    want_low = want.lower()
+    want_norm = _normalize_skill_name(want)
+    exact: list[str] = []
+    normalized: list[str] = []
+    for candidate in bound:
+        c = str(candidate).strip()
+        if not c:
+            continue
+        aliases = _skill_aliases(c)
+        if any(a.lower() == want_low for a in aliases):
+            exact.append(c)
+        elif any(_normalize_skill_name(a) == want_norm for a in aliases):
+            normalized.append(c)
+    for hits, reason in ((exact, "exact"), (normalized, "normalized")):
+        if len(hits) == 1:
+            return hits[0], hits, reason
+        if len(hits) > 1:
+            return "", hits, "ambiguous"
+    return "", [], "not_bound"
+
+
+def _match_bound(name: str, bound: list[str]) -> str:
+    """按名字取绑定技能的技术名；未命中或某一档命中多份一律回空串（不猜）。"""
+    hit, _candidates, _reason = _resolve_bound(name, bound)
+    return hit
 
 
 def _record_guide(ctx, *, skill: str, status: str, started_at: float, **payload) -> None:
@@ -182,17 +249,29 @@ async def load_skill_guide(args):
     if not want:
         _record_guide(ctx, skill="(空)", status="rejected", started_at=started,
                       reason="empty_name")
-        return _text({"error": "需要指明技能业务名；本会话可加载：" + "、".join(bound)},
+        return _text({"error": "需要指明技能名；本会话可加载："
+                              + "、".join(_skill_label(c) for c in bound)},
                      is_error=True)
 
-    hit = _match_bound(want, bound)
+    hit, candidates, reason = _resolve_bound(want, bound)
     if not hit:
-        # 未绑定 = 属于别的助手/角色的剧本，不下发；给可加载清单而不是模糊猜一个
+        if reason == "ambiguous":
+            # 名字在绑定清单里对应多份：不猜，显式列候选（否则等于随机挑一份剧本）
+            _record_guide(ctx, skill=want, status="rejected", started_at=started,
+                          reason="ambiguous", candidates=candidates)
+            return _text({
+                "error": f"技能名「{want}」在本助手绑定的技能里对应多份"
+                         f"（{'、'.join(_skill_label(c) for c in candidates)}），不猜。"
+                         "请用「意图识别与技能分诊」表里反引号中的技能名，"
+                         "或「已绑定技能」清单里方括号中的技能名重试。",
+            }, is_error=True)
+        # 真未绑定 = 属于别的助手/角色的剧本，不下发；给可加载清单而不是模糊猜一个。
+        # 清单写成「技术名（显示名）」对照：模型照抄任一侧都能命中，不必再猜中文简称。
         _record_guide(ctx, skill=want, status="rejected", started_at=started,
                       reason="not_bound", bound=bound)
         return _text({
-            "error": f"技能「{want}」未绑定到当前助手，不会加载未绑定的作业细则。"
-                     f"可加载：{'、'.join(bound)}",
+            "error": f"当前助手没有名为「{want}」的技能（未绑定到当前助手，不加载未绑定的作业细则）。"
+                     f"可加载：{'、'.join(_skill_label(c) for c in bound)}",
         }, is_error=True)
 
     if hit in _delivered_skill_names(ctx):
@@ -357,7 +436,7 @@ def named_guide_block(ctx, name: str, *, note: str = "") -> str:
     那一刻必须拿到口径"这条只能由 handler 自己放进结果里。
 
     未绑定当前助手 → 回空串（与 ``load_skill_guide`` 同一口径：别的角色的剧本不外借）；
-    本回合已送达过 → 也回空串（不重复付费）。调用方给的业务契约必须**自足**，
+    名字对应多份时同样回空串（不猜）；本回合已送达过 → 也回空串（不重复付费）。调用方给的业务契约必须**自足**，
     不得依赖本函数一定送达。
     """
     hit = _match_bound(name, _bound_skill_names(ctx))
@@ -422,11 +501,13 @@ TOOL_SPECS = [
      "description": (
          "按需加载**技能作业细则**。系统提示词的「已绑定技能」清单每项只给一句话契约（正文不常驻）；"
          "本回合首次调用某域的工具时，该域细则会**自动附在工具结果里**，通常你不需要调本工具。"
-         "只有在动手之前就想读完整口径（规划剧本、校验清单）时才调，参数 name 用清单里的业务名（不是 id）。"
+         "只有在动手之前就想读完整口径（规划剧本、校验清单）时才调；"
+         "参数 name 用「意图识别与技能分诊」表里反引号中的技能名，或「已绑定技能」清单里方括号中的技能名"
+         "（如 `data-analysis`），**不要自己另起一个中文简称**（如把「数据分析（语义层）」写成「数据分析」）。"
          "边界：返回的是方法细则文本，**不是数据**，不得当作查询结果引用；"
          "只回当前助手已绑定的技能，未绑定会被拒并回可加载清单（不猜名字）；"
          "本轮已送达过（常驻、随工具结果附带、或此前取回）的技能不必再调（重复下发只是占位）。"),
-     "schema": {"name": Annotated[str, "技能业务名（「已绑定技能」清单里的那个名字，不是 id）"]},
+     "schema": {"name": Annotated[str, "技能名（分诊表反引号里或技能清单方括号里的那个名字，如 `data-analysis`；不是 id）"]},
      "handler": load_skill_guide},
 ]
 
