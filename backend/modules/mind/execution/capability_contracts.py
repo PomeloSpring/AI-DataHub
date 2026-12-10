@@ -128,6 +128,47 @@ HUMAN_ACTION_SPECS: dict[str, dict[str, Any]] = {
         },
         "human_entry_ref": "http:POST /api/as-bot/alias-suggestions/{candidate_id}/reject",
     },
+    # 2026-12-09 本体发布链路新增两项能力，均无 AI 工具（AI 的 import_ontology_yaml 已直接落草案，
+    # 预览与回滚是给人看的决策面），故标 human：标成 ai 会让模型照计划去调不存在的工具。
+    "ontology.preview_yaml_import": {
+        "tool_name": "",
+        "label": "预览 YAML 导入",
+        "description": ("导入 Palantir YAML 前先预览：对象清单、六类丢弃项、与目标模型草案的差异、"
+                        "必须显式声明的删除清单与覆盖风险。只读——不写库、不动草案、不激活、不级联；"
+                        "解析失败或护栏超限仍整体报错并附 report。"),
+        "perm_code": "ontology:import",
+        "object_key": "ontology_model",
+        "read_only": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "datasource_id": {"type": "integer", "description": "目标数据源 ID（系统本体域固定 0）"},
+                "content": {"type": "string", "description": "Palantir Ontology YAML 文本（多文档用 --- 分隔）"},
+                "model_id": {"type": "integer", "description": "与该模型草案比对差异；省略则只列解析结果"},
+            },
+            "required": ["datasource_id", "content"],
+        },
+        "human_entry_ref": "http:POST /api/catalog/ontology/import-yaml/preview",
+    },
+    "ontology.rollback_snapshot": {
+        "tool_name": "",
+        "label": "回滚到发布前快照",
+        "description": ("在建模页版本管理里选一份发布前快照回滚：**以快照内容落新草案**，不改生效内容、"
+                        "不级联；需再独立发布（ontology:publish）才生效。回滚相对当前生效版必然丢东西，"
+                        "回执随带 warnings/destructive，由审阅面板让人看见会丢什么再决定是否发布。"),
+        "perm_code": "ontology:save",
+        "object_key": "ontology_model",
+        "read_only": False,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "model_id": {"type": "integer", "description": "目标本体模型 ID"},
+                "snapshot_id": {"type": "integer", "description": "发布前快照 ID（版本管理列表里的快照）"},
+            },
+            "required": ["model_id", "snapshot_id"],
+        },
+        "human_entry_ref": "http:POST /api/catalog/ontology/models/{model_id}/snapshots/{snapshot_id}/rollback",
+    },
 }
 
 

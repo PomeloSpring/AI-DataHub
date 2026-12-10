@@ -1145,8 +1145,10 @@ TOOL_SPECS = [
         "perm_code": "ontology:import",
         "object_key": "ontology_model",
         "description": (
-            "Import Palantir Ontology YAML text as a **draft** ontology model "
-            "(not activated; publishing is a separate step)."
+            "把 Palantir Ontology YAML **文本**导入为**草案**（不激活、不级联），发布是独立一步。"
+            "传 content（多文档用 --- 分隔）；带 model_id 则覆盖该模型的草案，不带则新建一个草案模型。"
+            "**不接受 dir**（AI 不得读服务器目录）。需要 ontology:import 权限。"
+            "想先看会改成什么再导入，用建模页的导入预览（只读，AI 无此工具）。"
         ),
         "schema": {
             "content": Annotated[str, "Palantir Ontology YAML text (multi-doc via ---)"],
@@ -1219,6 +1221,9 @@ TOOL_SPECS = [
             "**发布前必须先用 ask_user 向用户确认**：不带 confirmed=true 调用只会返回"
             "确认提示，拿到用户同意后再带 confirmed=true 重新调用。"
             "需要 ontology:publish 权限。生效版在草案写入后被他人改动时会拒发布（不覆盖他人工作）。"
+            "发布前自动留一份快照（回执带 snapshot_id）；留底失败会**阻断本次发布**——"
+            "生效版未被改动，修复后重试即可，不要把这种失败说成已发布。"
+            "回滚到某份快照需在建模页版本管理里由人完成（AI 无回滚工具）。"
         ),
         "schema": {
             "model_id": Annotated[int, "目标本体模型 ID"],

@@ -83,7 +83,9 @@ OBJECTS: list[dict] = [
     _obj(
         "ontology_model", "本体模型", ["本体", "Ontology"],
         "平台本体建模的唯一事实源（canonical JSON）。按 kind 分 system/business；"
-        "改动先落草案，发布（独立权限码）后才级联重展开对象、重建图谱并同步知识库。",
+        "改动先落草案，发布（独立权限码）后才级联重展开对象、重建图谱并同步知识库。"
+        "发布前自动留一份快照（可回滚，回滚同样只落草案、需再发布）；"
+        "界面可提交顶层/对象级**变更点**（只落草案），导入 YAML 可先预览再落草案。",
         "adh_ontology_models",
         [
             _p("id", "模型ID", "bigint", True),
@@ -122,11 +124,19 @@ OBJECTS: list[dict] = [
             _a("ontology.update_object", "修改本体对象",
                "按业务名局部合并已有对象并保留未提交定义", risk="medium"),
             _a("ontology.publish", "发布本体草案",
-               "确认后发布草案并级联对象表、图谱与知识库", risk="high"),
+               "确认后发布草案并级联对象表、图谱与知识库；发布前自动留快照，"
+               "留底失败即阻断本次发布（不降级成无留底发布）", risk="high"),
             _a("ontology.activate", "激活本体模型",
                "旧 active 归档、本模型生效（含动作/规则/场景投影）", risk="high"),
             _a("ontology.import_yaml", "导入 Palantir YAML",
-               "从 YAML 目录导入本体定义", risk="high"),
+               "把 YAML **文本**导入为草案：不激活、不级联，需独立发布才生效；"
+               "不接受服务器目录路径（AI 不得读服务器目录）", risk="high"),
+            _a("ontology.preview_yaml_import", "预览 YAML 导入",
+               "导入前只看：对象清单、丢弃项、与目标草案的差异与覆盖风险；"
+               "只读，不写库、不动草案", read_only=True),
+            _a("ontology.rollback_snapshot", "回滚到发布前快照",
+               "以快照内容落新草案（不改生效内容、不级联），需再独立发布才生效；"
+               "会丢什么随回执带出，由人看过再决定", risk="high"),
         ],
     ),
     _obj(
@@ -1527,6 +1537,7 @@ PERMISSION_PRINCIPLES: list[dict] = [
     {"key": "perm_viewer_write_deny", "type": "permission", "statement": "只读角色不发起任何系统治理动作", "source": "最小权限原则", "applies_to": "role:viewer", "level": "deny"},
     {"key": "perm_capability_own_code", "type": "permission", "statement": "平台每项能力只由它自己的权限码把关：UI 显隐（hasPerm）、HTTP 中间件（api_pattern）、AI 侧（require_write_perm）三处必须同码；子路径用字面量后缀锚定，禁用 /models* 这类宽模式（一行方法集跨 pattern 求笛卡尔积，会连带放行同前缀其它动作）。", "source": "ontology-modeling §9.3", "applies_to": "role:*", "level": "allow", "perm_code": "*"},
     {"key": "perm_ontology_write_codes", "type": "permission", "statement": "本体写动作分码把关：保存草案 ontology:save、发布 ontology:publish、激活/归档/恢复 ontology:activate、生成 ontology:generate、导入 ontology:import；发布是独立动作与独立码，不得被激活码带过。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "ontology:save"},
+    {"key": "perm_ontology_snapshot_preview_codes", "type": "permission", "statement": "本体发布链路的四个附带面各有码：发布前快照清单读归 ontology:read；回滚到快照归 ontology:save（只落草案，需再 ontology:publish 才生效）；YAML 导入预览归 ontology:import（只读，不写库、不动草案）；顶层与对象级变更点（PATCH）归 ontology:save（只落草案）。预览与回滚均无 AI 工具，只能由人在界面完成，模型不得声称已代做；导入本体 YAML 本身（ontology:import）只落草案，不激活不级联。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "ontology:save"},
     {"key": "perm_graph_write_graph_manage", "type": "permission", "statement": "重建/同步命名图与原生 SPARQL（/api/graph/query 可按语句 form 执行 update）归 graph:manage；读图 GET 归 graph:read；裸三元组写入 POST /api/graph/{nodes,relations} 当前无本体域码（仅管理员）。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "graph:manage"},
     {"key": "perm_kb_sync_kb_manage", "type": "permission", "statement": "模型→知识库同步（kb-sync）与挂接知识库归 kb:manage；kb:read 只读，知识库动作不得挂在 ontology:activate 上。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "kb:manage"},
     {"key": "perm_union_no_isolation", "type": "permission", "statement": "角色持多码按并集放行，宽模式会让收码不等于收能力：历史缺陷是 catalog:manage 的 /api/catalog* 覆盖整个本体前缀；2026-11-28 已收窄（迁移 perm_wide_pattern_narrow_migration.sql），catalog:manage 只管 /api/catalog/data-products* 与 /api/admin/metadata*，本体端点全部归 ontology:*/kb:manage 专属码——收回本体码即收回能力。新增宽前缀 pattern 前必须先证明不会连带放行同前缀其它专属动作。", "source": "ontology-modeling §9.4", "applies_to": "role:*", "level": "allow", "perm_code": "catalog:read"},
