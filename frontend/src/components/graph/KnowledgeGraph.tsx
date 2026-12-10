@@ -455,9 +455,10 @@ function KnowledgeGraphInner({
   // 骨架态：默认只画对象骨架，expanded 记录已展开明细的对象
   const [skeleton, setSkeleton] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  // 「只看这一类」：点被骨架收起的图例标签时，只画该类型 + 连到对象必需的中间节点。
-  // 不再整颗簇展开 —— 实测点「属性」会展开 29/29 个 hub、露出 1611 个节点（等于全图炸开）。
-  const [soloType, setSoloType] = useState<string | null>(null);
+  // 图例点开的类型：不受骨架收起影响，**每个类型一个独立开关** —— 点一个只把这一个显示出来，
+  // 其余类型保持原状（早期「只看这一类」会把其他类型全部收起，用户反馈「点开一个其他的全隐藏」）。
+  // 也不整颗簇展开 —— 实测点「属性」整簇展开会露出 29/29 个 hub、1611 个节点（等于全图炸开）。
+  const [shownTypes, setShownTypes] = useState<Set<string>>(new Set());
   // 「全部收起」压过 SPARQL 高亮的强制可见：记下被收起的命中 id，避免面板与画布口径打架
   const [suppressedHits, setSuppressedHits] = useState<Set<string>>(EMPTY_SET);
   const [layouting, setLayouting] = useState(false);
@@ -510,13 +511,13 @@ function KnowledgeGraphInner({
     return map;
   }, [nodes]);
 
-  // 「只看这一类」时补出连到 hub 必需的中间节点：沿 BFS 父指针回溯（TaskFlow→场景→对象）。
+  // 图例点开的类型要连到 hub 必需的中间节点：沿 BFS 父指针回溯（TaskFlow→场景→对象）。
   // 不补的话隔跳节点会变成没有边的孤立点（用户反馈过「命中 135 个在画布上连成 0 条边」）。
-  const soloConnectors = useMemo(() => {
+  const shownConnectors = useMemo(() => {
     const set = new Set<string>();
-    if (!skeleton || !soloType) return set;
+    if (!skeleton || shownTypes.size === 0) return set;
     typeOf.forEach((type, id) => {
-      if (type !== soloType) return;
+      if (!shownTypes.has(type)) return;
       let cur = clusters.parentOf.get(id);
       while (cur && !set.has(cur)) {
         set.add(cur);
@@ -524,26 +525,22 @@ function KnowledgeGraphInner({
       }
     });
     return set;
-  }, [skeleton, soloType, typeOf, clusters]);
+  }, [skeleton, shownTypes, typeOf, clusters]);
 
   const collapsedIds = useMemo(() => {
     if (!skeleton) return EMPTY_SET;
     const hidden = new Set<string>();
     clusters.clusterOf.forEach((hub, leaf) => {
-      if (soloType) {
-        // 只看这一类：只画该类型 + 连到 hub 必需的中间节点，簇里其余类型一律收起
-        //（含用户手动展开过的 hub —— 否则「点一个标签」又会把整颗簇炸开）
-        if (typeOf.get(leaf) === soloType || soloConnectors.has(leaf)) return;
-        hidden.add(leaf);
-        return;
-      }
+      // 图例点开的类型 + 连到 hub 必需的中间节点：不受骨架收起影响；
+      // 其余类型一律保持原状（未展开的簇照旧收起 —— 点开一个既不展开别的类型、也不隐藏别的类型）
+      if (shownTypes.has(typeOf.get(leaf) ?? '') || shownConnectors.has(leaf)) return;
       if (!expanded.has(hub)) hidden.add(leaf);
     });
     return hidden;
-  }, [skeleton, clusters, expanded, soloType, soloConnectors, typeOf]);
+  }, [skeleton, clusters, expanded, shownTypes, shownConnectors, typeOf]);
 
-  // hub 上的「+N」= 这个簇里当前还有多少叶子没画出来（骨架收起 / 只看一类都算；
-  // 图例手动隐藏的类型不计入 —— 它已被用户显式关掉，不算「还有没展开的」）
+  // hub 上的「+N」= 这个簇里当前还有多少叶子没画出来（骨架收起算；图例点开的类型已显示、不计入；
+  // 图例手动隐藏的类型也不计入 —— 它已被用户显式关掉，不算「还有没展开的」）
   const hiddenCountByHub = useMemo(() => {
     const map = new Map<string, number>();
     if (!skeleton) return map;
@@ -668,33 +665,27 @@ function KnowledgeGraphInner({
     return set;
   }, [nodes, typeOf, hiddenTypes, collapsedIds, highlightIds, suppressedHits]);
 
+  // 图例 = 每个类型一个独立开关：在画布上 → 只隐藏这一类；不在画布上（手动隐藏过 / 被骨架收起）
+  // → 只显示这一类。**绝不**顺带改动其他类型（早期「只看这一类」会把其他类型全部收起）。
   const toggleLegendType = useCallback((type: string) => {
     startTransition(() => {
-      // 「只看这一类」再点一次 = 退出，恢复骨架收起
-      if (skeleton && soloType === type) {
-        setSoloType(null);
-        return;
-      }
-      if (hiddenTypes.has(type)) {
-        // 用户手动隐藏过 → 取消隐藏；骨架态下顺手进入「只看这一类」，否则取消后仍然看不到
-        setHiddenTypes((prev) => {
+      if (renderedTypes.has(type)) {
+        setShownTypes((prev) => {
           const next = new Set(prev);
           next.delete(type);
           return next;
         });
-        if (skeleton) setSoloType(type);
+        setHiddenTypes((prev) => new Set(prev).add(type));
         return;
       }
-      if (skeleton && !renderedTypes.has(type)) {
-        // 骨架收起导致当前不在画布上 → 只看这一类。
-        // 不能整颗簇展开：实测联耀业务本体点「属性」会展开 29/29 个 hub、露出 1611 个节点（等于全图炸开）。
-        setSoloType(type);
-        return;
-      }
-      // 已在画布上 → 隐藏该类型（与原有图例筛选口径一致）
-      setHiddenTypes((prev) => new Set(prev).add(type));
+      setHiddenTypes((prev) => {
+        const next = new Set(prev);
+        next.delete(type);
+        return next;
+      });
+      setShownTypes((prev) => new Set(prev).add(type));
     });
-  }, [hiddenTypes, skeleton, soloType, renderedTypes]);
+  }, [renderedTypes]);
 
   // ── 视口自适应：按布局坐标算包围盒（不依赖 measured） ─────────────────
   // 为什么不用 reactFlow.fitView：开启 onlyRenderVisibleElements 后，屏外节点不挂载 →
@@ -753,7 +744,7 @@ function KnowledgeGraphInner({
     setHoveredEdgeId(null);
     setHiddenTypes(new Set());
     setExpanded(new Set());
-    setSoloType(null);
+    setShownTypes(new Set());
     setSuppressedHits(EMPTY_SET);
     setLayoutError(null);
     if (!graphData) {
@@ -876,8 +867,6 @@ function KnowledgeGraphInner({
       // 骨架态：点对象 = 展开/收起它的明细（看哪个选哪个）
       if (skeleton && node.type === 'Object') {
         startTransition(() => {
-          // 「只看这一类」下点对象 = 退出聚焦，回到「点哪个展开哪个」
-          setSoloType(null);
           setExpanded((prev) => {
             const next = new Set(prev);
             if (next.has(node.id)) next.delete(node.id);
@@ -977,13 +966,14 @@ function KnowledgeGraphInner({
   // 「全部展开 / 全部收起」是权威动作：压过图例手动隐藏与 SPARQL 高亮的强制可见，
   // 否则点了按钮却收不起 / 展不开后加入的类型（实测任务流/流程步骤会逃逸）。
   const expandAll = () => startTransition(() => {
-    setSoloType(null);
+    setShownTypes(new Set());
     setSuppressedHits(EMPTY_SET);
     setHiddenTypes(new Set());
     setExpanded(new Set(clusters.hubIds));
   });
   const collapseAll = () => startTransition(() => {
-    setSoloType(null);
+    // 图例点开的类型一并收回：否则点了「全部收起」这些类型仍留在画布上
+    setShownTypes(new Set());
     setExpanded(new Set());
     // 命中节点不再强制可见；并让页面同步清掉高亮口径
     //（否则面板写「命中 N 个在画布上」而图上已经没有了 —— 两处口径打架）
@@ -1023,18 +1013,18 @@ function KnowledgeGraphInner({
               //（删除线是「用户手动隐藏」的记号，两种关闭态要能分辨）
               const collapsed = !userHidden && !renderedTypes.has(item.type);
               const off = userHidden || collapsed;
-              const solo = skeleton && soloType === item.type;
+              // 图例点开的类型加环提示「这一类是你点开的」，再点一次隐藏它
+              const shown = !off && shownTypes.has(item.type);
               return (
                 <button key={item.type} type="button"
-                  title={solo ? '再点一次恢复收起'
-                    : userHidden ? '已隐藏，点击只看该类型'
-                    : collapsed ? '当前已收起，点击只看该类型'
+                  title={userHidden ? '已隐藏，点击显示该类型'
+                    : collapsed ? '当前已收起，点击显示该类型'
                     : '点击隐藏该类型'}
                   aria-pressed={!off}
                   data-off={userHidden ? 'hidden' : collapsed ? 'collapsed' : undefined}
-                  data-solo={solo ? 'true' : undefined}
+                  data-shown={shown ? 'true' : undefined}
                   onClick={() => toggleLegendType(item.type)}
-                  className={`flex items-center gap-1.5 text-[11px] whitespace-nowrap rounded-full px-1.5 py-0.5 transition-colors hover:bg-muted/60 ${solo ? 'bg-primary/10 text-foreground ring-1 ring-primary/40' : userHidden ? 'text-muted-foreground/50 line-through' : collapsed ? 'text-muted-foreground/50' : 'text-muted-foreground'}`}>
+                  className={`flex items-center gap-1.5 text-[11px] whitespace-nowrap rounded-full px-1.5 py-0.5 transition-colors hover:bg-muted/60 ${shown ? 'bg-primary/10 text-foreground ring-1 ring-primary/40' : userHidden ? 'text-muted-foreground/50 line-through' : collapsed ? 'text-muted-foreground/50' : 'text-muted-foreground'}`}>
                   <span className="w-2.5 h-2.5 rounded-sm" style={{ background: item.color, opacity: off ? 0.3 : 1 }} />
                   {item.label}
                 </button>
@@ -1141,7 +1131,7 @@ function KnowledgeGraphInner({
       <div className="absolute bottom-4 left-4 z-40">
         <Badge variant="outline" className="bg-card/80 backdrop-blur-sm">
           {skeleton
-            ? `渲染 ${visibleNodes.length}/${nodes.length} 节点 · ${visibleEdges.length}/${edges.length} 关系 · 已展开 ${expanded.size}/${clusters.hubIds.length} 个对象`
+            ? `渲染 ${visibleNodes.length}/${nodes.length} 节点 · ${visibleEdges.length}/${edges.length} 关系 · 已展开 ${expanded.size}/${clusters.hubIds.length} 个对象${shownTypes.size ? ` · 图例点开 ${shownTypes.size} 类` : ''}`
             : `${nodes.length} 节点 · ${edges.length} 关系`}
           <span className="ml-2 font-normal text-muted-foreground">
             {focusedId

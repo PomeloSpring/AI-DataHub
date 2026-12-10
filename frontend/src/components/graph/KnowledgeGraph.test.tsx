@@ -165,6 +165,25 @@ describe('千级节点渲染性能', () => {
   });
 });
 
+/** 两种叶子类型的骨架图：4 个对象 + 160 指标 + 40 维度（验证图例开关互不影响）。 */
+function buildTwoTypeSkeletonGraph() {
+  const nodes: any[] = [];
+  const edges: any[] = [];
+  const hubs = ['订单', '客户', '商品', '设备'];
+  hubs.forEach((name) => nodes.push({ id: name, label: 'Object', properties: { label: name } }));
+  for (let i = 0; i < 160; i++) {
+    const id = `metric:${i}`;
+    nodes.push({ id, label: 'Metric', properties: { label: `指标${i}` } });
+    edges.push({ id: `e-${id}`, source: hubs[i % hubs.length], target: id, type: '定义', properties: {} });
+  }
+  for (let i = 0; i < 40; i++) {
+    const id = `dimension:${i}`;
+    nodes.push({ id, label: 'Dimension', properties: { label: `维度${i}` } });
+    edges.push({ id: `e-${id}`, source: hubs[i % hubs.length], target: id, type: '定义', properties: {} });
+  }
+  return { nodes, edges };
+}
+
 /** 多跳语义链：对象 ← 场景 ← 任务流 ← 流程步骤（TaskFlow/FlowStep 隔 2~3 跳），外加一个孤立术语。 */
 function buildFlowGraph() {
   const nodes: any[] = [
@@ -250,7 +269,7 @@ describe('多跳语义节点也归簇（任务流/流程步骤）', () => {
     await waitFor(() => expect(screen.getByTestId('node-flow:ops')).toBeInTheDocument());
   });
 
-  it('点图例只看这一类：只画该类型 + 连到对象必需的中间节点，不整颗簇炸开', async () => {
+  it('点图例显示这一类：只画该类型 + 连到对象必需的中间节点，不整颗簇炸开，也不隐藏其他类型', async () => {
     const g = buildFlowGraph();
     graphData.nodes = g.nodes as any;
     graphData.edges = g.edges as any;
@@ -265,12 +284,18 @@ describe('多跳语义节点也归簇（任务流/流程步骤）', () => {
     // 流程步骤既不是这一类、也不是连到对象必需的中间节点 → 不跟着炸出来
     expect(screen.queryByTestId('node-step:1')).not.toBeInTheDocument();
     expect(screen.queryByTestId('node-step:2')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /任务流/ })).toHaveAttribute('data-solo', 'true');
+    expect(screen.getByRole('button', { name: /任务流/ })).toHaveAttribute('data-shown', 'true');
+    // 其他类型保持原状：对象骨架与无归属节点都还在（不是点开一个其他的全隐藏）
+    expect(screen.getByTestId('node-订单')).toBeInTheDocument();
+    expect(screen.getByTestId('node-客户')).toBeInTheDocument();
+    expect(screen.getByTestId('node-term:孤立')).toBeInTheDocument();
 
-    // 再点一次 = 退出「只看这一类」，恢复骨架收起
+    // 再点一次 = 隐藏这一类（手动隐藏），其余类型仍不受影响
     fireEvent.click(screen.getByRole('button', { name: /任务流/ }));
     await waitFor(() => expect(screen.queryByTestId('node-flow:ops')).not.toBeInTheDocument());
     expect(screen.queryByTestId('node-scenario:ops')).not.toBeInTheDocument();
+    expect(screen.getByTestId('node-订单')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /任务流/ })).toHaveAttribute('data-off', 'hidden');
   });
 });
 
@@ -330,7 +355,7 @@ describe('骨架默认收起（看哪个选哪个）', () => {
     expect(screen.getByText(/164 节点 · 0 关系/)).toBeInTheDocument();
   });
 
-  it('图例如实置灰未显示的类型：骨架收起 → 点击只看该类型 → 再点恢复收起', async () => {
+  it('图例如实置灰未显示的类型：骨架收起 → 点击显示该类型 → 再点隐藏该类型', async () => {
     const big = buildSkeletonGraph();
     graphData.nodes = big.nodes as any;
     graphData.edges = big.edges as any;
@@ -345,18 +370,49 @@ describe('骨架默认收起（看哪个选哪个）', () => {
     expect(metricLegend).toHaveAttribute('data-off', 'collapsed');
     expect(screen.queryByTestId('node-metric:0')).not.toBeInTheDocument();
 
-    // 点击 → 只看这一类（不整颗簇展开：实测业务本体点「属性」等于全图炸开）
+    // 点击 → 显示该类型（不整颗簇展开：实测业务本体点「属性」等于全图炸开）
     fireEvent.click(metricLegend);
     await waitFor(() => expect(screen.getAllByTestId(/^node-metric:/)).toHaveLength(160));
     expect(metricLegend).toHaveAttribute('aria-pressed', 'true');
     expect(metricLegend).not.toHaveAttribute('data-off');
-    expect(metricLegend).toHaveAttribute('data-solo', 'true');
+    expect(metricLegend).toHaveAttribute('data-shown', 'true');
+    // 业务对象不受影响（点开一个不隐藏其他类型）
+    expect(objectLegend).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByTestId('node-订单')).toBeInTheDocument();
 
-    // 再点 → 退出「只看这一类」回到骨架收起（不是带删除线的「手动隐藏」）
+    // 再点 → 隐藏这一类（手动隐藏，带删除线）
     fireEvent.click(metricLegend);
     await waitFor(() => expect(screen.queryAllByTestId(/^node-metric:/)).toHaveLength(0));
-    expect(metricLegend).toHaveAttribute('data-off', 'collapsed');
-    expect(metricLegend).not.toHaveAttribute('data-solo');
+    expect(metricLegend).toHaveAttribute('data-off', 'hidden');
+    expect(metricLegend).not.toHaveAttribute('data-shown');
+    expect(objectLegend).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('图例每个类型独立开关：点开一个只显示这一个，其余类型保持原状（不因点开一个而全隐藏）', async () => {
+    const g = buildTwoTypeSkeletonGraph();
+    graphData.nodes = g.nodes as any;
+    graphData.edges = g.edges as any;
+    renderGraph();
+    await screen.findByTestId('node-订单');
+    expect(screen.queryByTestId('node-metric:0')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('node-dimension:0')).not.toBeInTheDocument();
+
+    // 点「指标」→ 只把指标显示出来；维度仍收起（不展开别的类型），对象骨架不受影响
+    fireEvent.click(screen.getByRole('button', { name: /指标/ }));
+    await waitFor(() => expect(screen.getAllByTestId(/^node-metric:/)).toHaveLength(160));
+    expect(screen.queryByTestId('node-dimension:0')).not.toBeInTheDocument();
+    expect(screen.getByTestId('node-订单')).toBeInTheDocument();
+
+    // 再点「维度」→ 维度出现，且指标**仍在**（历史缺陷：点开一个其他的全隐藏）
+    fireEvent.click(screen.getByRole('button', { name: /维度/ }));
+    await waitFor(() => expect(screen.getAllByTestId(/^node-dimension:/)).toHaveLength(40));
+    expect(screen.getAllByTestId(/^node-metric:/)).toHaveLength(160);
+    expect(screen.getByText(/图例点开 2 类/)).toBeInTheDocument();
+
+    // 再点「指标」→ 只隐藏指标，维度保持显示
+    fireEvent.click(screen.getByRole('button', { name: /指标/ }));
+    await waitFor(() => expect(screen.queryAllByTestId(/^node-metric:/)).toHaveLength(0));
+    expect(screen.getAllByTestId(/^node-dimension:/)).toHaveLength(40);
   });
 
   it('全部展开压过图例手动隐藏：被隐藏的类型必须一起回来', async () => {
