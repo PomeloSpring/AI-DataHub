@@ -751,16 +751,22 @@
   "graphCard": {
     "title": "关系图谱",
     "shape": "{{nodes}} 节点 · {{edges}} 边",
-    "empty": "暂无图数据"
+    "empty": "暂无图数据",
+    "expand": "展开全屏查看",
+    "collapse": "收起"
   },
   "mermaid": {
     "renderFailed": "渲染失败",
+    "renderFailedLoad": "流程图组件资源加载失败，请刷新页面重试",
+    "renderFailedSyntax": "图表语法有误，无法渲染",
+    "consoleHint": "详细错误信息已输出到浏览器控制台",
     "downloadSvg": "下载 SVG",
     "rendering": "渲染中...",
     "failedTitle": "Mermaid 渲染失败",
     "zoomIn": "放大",
     "zoomOut": "缩小",
     "resetZoom": "适应全貌",
+    "wheelHint": "按住 Ctrl / ⌘ 滚动滚轮可缩放（全屏可直接滚轮）",
     "expand": "展开全屏查看",
     "collapse": "收起",
     "downloadPng": "下载 PNG",

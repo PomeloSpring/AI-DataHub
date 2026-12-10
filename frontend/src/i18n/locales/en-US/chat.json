@@ -763,16 +763,22 @@
   "graphCard": {
     "title": "Knowledge graph",
     "shape": "{{nodes}} nodes · {{edges}} edges",
-    "empty": "No graph data"
+    "empty": "No graph data",
+    "expand": "Expand to full screen",
+    "collapse": "Exit full screen"
   },
   "mermaid": {
     "renderFailed": "Render failed",
+    "renderFailedLoad": "Failed to load the diagram module, please refresh the page",
+    "renderFailedSyntax": "The diagram syntax is invalid and cannot be rendered",
+    "consoleHint": "Details have been logged to the browser console",
     "downloadSvg": "Download SVG",
     "rendering": "Rendering...",
     "failedTitle": "Mermaid render failed",
     "zoomIn": "Zoom in",
     "zoomOut": "Zoom out",
     "resetZoom": "Fit to screen",
+    "wheelHint": "Hold Ctrl / ⌘ and scroll to zoom (scroll directly in full screen)",
     "expand": "Expand to full screen",
     "collapse": "Exit full screen",
     "downloadPng": "Download PNG",

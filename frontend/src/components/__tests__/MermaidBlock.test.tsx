@@ -10,7 +10,10 @@
  * 4. 无标题时内容区顶部让位，工具条不压住流程图右上角；
  * 5. **下载必须有反馈有结局**：PNG 画布尺寸取 `viewBox`（mermaid 的 `width="100%"` 没有固有尺寸，
  *    旧实现拿 `img.width` 当画布 → 0×0 → `toBlob` 回 null → 点了完全没反应）；
- *    生成中按钮禁用并转圈，失败必须显式报错，不允许静默无反应。
+ *    生成中按钮禁用并转圈，失败必须显式报错，不允许静默无反应；
+ * 6. **渲染失败的异常日志不许上页面**：mermaid 默认会把「Syntax error in text」错误 SVG 挂到
+ *    document.body 且失败路径不清理（页面左下角堆叠英文报错），必须 suppressErrorRendering + 兜底清临时容器；
+ *    页面只给中文原因，英文原文与内部资源 URL 进控制台。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, fireEvent, act, within } from '@testing-library/react';
@@ -31,10 +34,31 @@ const FORMULA_SVG = foSvg('<math><mi>x</mi></math>');
 
 const mermaidSvg = vi.hoisted(() => ({ current: '' }));
 
+/**
+ * 渲染结局按调用顺序消费（缺省/null = 成功，Error = 抛错），用来复刻
+ * 「模块加载失败重试一次」与「语法错误不重试」两条链路。
+ */
+const mermaidState = vi.hoisted(() => ({
+  outcomes: [] as (Error | null)[],
+  initializeCalls: [] as any[],
+  renderIds: [] as string[],
+}));
+
 vi.mock('mermaid', () => ({
   default: {
-    initialize: () => {},
-    render: async () => ({ svg: mermaidSvg.current }),
+    initialize: (config: any) => { mermaidState.initializeCalls.push(config); },
+    render: async (id: string) => {
+      mermaidState.renderIds.push(id);
+      // 复刻真实 mermaid：先在 body 建临时容器，成功自己清掉，**失败原样留下**
+      //（线上左下角堆叠的英文报错就是这些残留）
+      const temp = document.createElement('div');
+      temp.id = `d${id}`;
+      document.body.appendChild(temp);
+      const outcome = mermaidState.outcomes.shift();
+      if (outcome) throw outcome;
+      temp.remove();
+      return { svg: mermaidSvg.current };
+    },
   },
 }));
 
@@ -87,6 +111,8 @@ let getContext: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   mermaidSvg.current = REAL_SVG;
+  mermaidState.outcomes.length = 0;
+  mermaidState.renderIds.length = 0;
   imageMode = 'load';
   releaseImage = null;
   createdCanvases.length = 0;
@@ -186,6 +212,50 @@ describe('MermaidBlock 流程图控件', () => {
     expect(within(container).getByText('订单状态机')).toBeInTheDocument();
     expect(scroller(container).className).toContain('pt-3');
     expect(scroller(container).className).not.toContain('pt-11');
+  });
+});
+
+describe('鼠标滚轮缩放', () => {
+  it('卡片内普通滚轮不缩放（不劫持 Chat 长会话滚动），按住 Ctrl / ⌘ 才缩放', async () => {
+    const { container } = await renderBlock();
+    expect(host(container).style.width).toBe('100%');
+
+    fireEvent.wheel(scroller(container), { deltaY: -100 });
+    expect(host(container).style.width).toBe('100%');
+
+    fireEvent.wheel(scroller(container), { deltaY: -100, ctrlKey: true });
+    expect(host(container).style.width).toBe('110%');
+
+    fireEvent.wheel(scroller(container), { deltaY: 100, ctrlKey: true });
+    expect(host(container).style.width).toBe('100%');
+
+    fireEvent.wheel(scroller(container), { deltaY: -100, metaKey: true });
+    expect(host(container).style.width).toBe('110%');
+  });
+
+  it('全屏层直接滚轮缩放（不必按 Ctrl），上下限与按钮一致', async () => {
+    const { container } = await renderBlock();
+    fireEvent.click(within(container).getByLabelText('展开全屏查看'));
+
+    const layer = document.body.querySelector('.fixed.inset-0') as HTMLElement;
+    const fullHost = layer.querySelector('div[style*="width"]') as HTMLElement;
+    const fullScroller = fullHost.parentElement as HTMLElement;
+    expect(fullHost.style.width).toBe('100%');
+
+    fireEvent.wheel(fullScroller, { deltaY: -100 });
+    expect(fullHost.style.width).toBe('110%');
+
+    for (let i = 0; i < 40; i += 1) fireEvent.wheel(fullScroller, { deltaY: -100 });
+    expect(fullHost.style.width).toBe('300%');
+  });
+
+  it('滚轮缩放后「适应全貌」仍能回到自适应值', async () => {
+    const { container } = await renderBlock();
+    fireEvent.wheel(scroller(container), { deltaY: -100, ctrlKey: true });
+    expect(host(container).style.width).toBe('110%');
+
+    fireEvent.click(within(container).getByLabelText('适应全貌'));
+    expect(host(container).style.width).toBe('100%');
   });
 });
 
@@ -431,5 +501,95 @@ describe('默认自适应：一屏看全貌，细节交给放大 / 全屏', () =
     expect(computeFitScale({ viewBoxWidth: 136, viewBoxHeight: 800, containerWidth: 876, viewportHeight: 900 })).toBe(0.11);
     // 超长图夹到下限，不会缩到看不见
     expect(computeFitScale({ viewBoxWidth: 136, viewBoxHeight: 20000, containerWidth: 876, viewportHeight: 900 })).toBe(0.1);
+  });
+});
+
+describe('渲染失败：异常日志不许上页面', () => {
+  const syntaxError = () => new Error("Parse error on line 2:\ngraph TD; A --\n--------------^\nExpecting 'STR'");
+  const loadError = () => new Error(
+    'Failed to fetch dynamically imported module: https://datapilot.example.com/assets/sequenceDiagram-P04LG4MO.js',
+  );
+
+  beforeEach(() => {
+    // 上一个用例重试的尾巴（600ms 后才发第二次 render）可能把残留带过来，用例内断言必须从干净 body 开始
+    document.querySelectorAll('div[id^="dmermaid-"]').forEach((el) => el.remove());
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  it('initialize 关掉 mermaid 自带的错误 SVG（否则它会画到 body 且失败不清理）', () => {
+    expect(mermaidState.initializeCalls[0]).toMatchObject({ suppressErrorRendering: true });
+  });
+
+  it('失败后 body 不留临时容器（页面左下角不再堆叠英文报错）', async () => {
+    mermaidState.outcomes.push(syntaxError());
+    await renderBlock();
+    expect(document.querySelectorAll('div[id^="dmermaid-"]')).toHaveLength(0);
+  });
+
+  it('页面只给中文原因 + 控制台提示，不显示英文原文与内部资源 URL', async () => {
+    vi.useFakeTimers();
+    try {
+      mermaidState.outcomes.push(loadError(), loadError());
+      const { container } = render(<MermaidBlock code={CODE} />);
+      await act(async () => {});
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+
+      expect(within(container).getByText('Mermaid 渲染失败')).toBeInTheDocument();
+      expect(within(container).getByText('流程图组件资源加载失败，请刷新页面重试')).toBeInTheDocument();
+      expect(within(container).getByText('详细错误信息已输出到浏览器控制台')).toBeInTheDocument();
+      expect(container.textContent).not.toContain('dynamically imported module');
+      expect(container.textContent).not.toContain('datapilot.example.com');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('语法错误给的是语法类提示，且不重试（重试没意义）', async () => {
+    mermaidState.outcomes.push(syntaxError());
+    const { container } = await renderBlock();
+
+    expect(within(container).getByText('图表语法有误，无法渲染')).toBeInTheDocument();
+    expect(mermaidState.renderIds).toHaveLength(1);
+  });
+
+  it('原文完整进控制台（失败必须可诊断）', async () => {
+    const error = syntaxError();
+    mermaidState.outcomes.push(error);
+    await renderBlock();
+
+    expect(console.error).toHaveBeenCalledWith('[MermaidBlock] 渲染失败', error);
+  });
+
+  it('模块加载失败重试一次：重试成功就正常出图', async () => {
+    vi.useFakeTimers();
+    try {
+      mermaidState.outcomes.push(loadError(), null);
+      const { container } = render(<MermaidBlock code={CODE} />);
+      await act(async () => {});
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+
+      expect(mermaidState.renderIds).toHaveLength(2);
+      expect(host(container).style.width).toBe('100%');
+      expect(within(container).queryByText('Mermaid 渲染失败')).toBeNull();
+      expect(document.querySelectorAll('div[id^="dmermaid-"]')).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('模块加载失败两次仍失败：显式报错，不静默出空白', async () => {
+    vi.useFakeTimers();
+    try {
+      mermaidState.outcomes.push(loadError(), loadError());
+      const { container } = render(<MermaidBlock code={CODE} />);
+      await act(async () => {});
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+
+      expect(mermaidState.renderIds).toHaveLength(2);
+      expect(within(container).getByText('流程图组件资源加载失败，请刷新页面重试')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
