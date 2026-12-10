@@ -22,7 +22,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Switch } from '@/components/ui/switch';
 import { Network, Tag as TagIcon, Maximize2, Minimize2, X, Plus, Pencil, Trash2, AlertTriangle, ArrowUp, ArrowDown, Loader2, Search } from 'lucide-react';
-import { findObjectIndex, normalizeDocObjects, writeObjectField } from '@/lib/ontologyObjects';
+import { findObjectIndex, normalizeDocObjects, resolveObjectKey, writeObjectField, type DocObjectIssue } from '@/lib/ontologyObjects';
 import { useTranslation } from 'react-i18next';
 import { t } from '@/i18n/runtime';
 import { hasPerm } from '@/stores/permissionStore';
@@ -1077,15 +1077,24 @@ function propEnumLabels(obj: any, propName: string): string[] {
   return [];
 }
 
-function parseM234(jsonContent: string): M234Doc | null {
+/** M2/M3/M4 解析结果：展示用 doc（对象字段名已归一）+ 无法展示的对象清单。 */
+type M234Parsed = { doc: M234Doc | null; issues: DocObjectIssue[] };
+
+function parseM234(jsonContent: string): M234Parsed {
   try {
     const doc = JSON.parse(jsonContent || '{}');
     // 存量源本体 doc 用旧字段名（object_key/name）：在读取边界补齐 key/display_name，
     // 否则对象下拉与标签会渲染出 undefined（只适配展示，不改写保存内容）
-    if (Array.isArray(doc?.objects)) doc.objects = normalizeDocObjects(doc.objects).objects;
-    return doc as M234Doc;
+    let issues: DocObjectIssue[] = [];
+    if (Array.isArray(doc?.objects)) {
+      const norm = normalizeDocObjects(doc.objects);
+      doc.objects = norm.objects;
+      // 被剔除的元素必须点名：否则它的建模声明在本页静默消失、左侧计数也对不上（no-silent-degradation）
+      issues = norm.issues;
+    }
+    return { doc: doc as M234Doc, issues };
   } catch {
-    return null;
+    return { doc: null, issues: [] };
   }
 }
 
@@ -1097,16 +1106,49 @@ function M234Empty({ hint }: { hint: string }) {
   return <div className="p-4 text-sm text-muted-foreground">{hint}</div>;
 }
 
-/** 编辑落库统一入口：mutate 改 doc，onSave 走 ontologyApi.save（save_draft 级联重建派生物）。 */
-function applyEdit(jsonContent: string, mutate: (doc: any) => void, onSave: (next: string) => void) {
+/** mutate 的中止原因：false=已在上方报错条点名的结构非法；'not_found'=写入口没定位到对象。 */
+type EditAbort = false | 'not_found';
+
+/**
+ * 编辑落库统一入口：mutate 改 doc，onSave 走 ontologyApi.save（save_draft 级联重建派生物）。
+ * mutate 返回中止原因时**不发保存**——否则会把内容没变的整份 doc 提交上去，
+ * 前端照常提示「保存成功」而改动实际丢了（假成功）。
+ */
+function applyEdit(jsonContent: string, mutate: (doc: any) => EditAbort | void,
+  onSave: (next: string) => void): EditAbort | true {
   let doc: any;
   try {
     doc = JSON.parse(jsonContent || '{}');
   } catch {
-    return;
+    return false;
   }
-  mutate(doc);
+  const aborted = mutate(doc);
+  // `false` 也是中止（结构非法项已在上方报错）：写成 `if (aborted)` 会把它当放行 → 又发一次未变更的保存
+  if (aborted !== undefined) return aborted;
   onSave(JSON.stringify(doc, null, 2));
+  return true;
+}
+
+/**
+ * 在**原始** doc 里按对象身份取对象（与读边界 `normalizeDocObjects` 同一口径）。
+ * 历史缺陷：写入口按 `o.key === key` 匹配，存量 doc 只有 `object_key` → 永远找不到 →
+ * 弹窗照常关闭、还发一次内容没变的保存并提示成功。找不到返回 null，由调用方显式报错。
+ */
+function rawObject(d: any, key: string): any | null {
+  const items = Array.isArray(d?.objects) ? d.objects : [];
+  const i = findObjectIndex(items, key);
+  return i >= 0 ? items[i] : null;
+}
+
+/** 无法展示的对象（不是对象 / 缺身份）：必须点名，否则它的建模声明在本页静默消失、左侧计数也对不上。 */
+function ObjectIssuesBanner({ issues }: { issues: DocObjectIssue[] }) {
+  if (!issues.length) return null;
+  return (
+    <div className="mb-3 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">
+      <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+      <span>{t('k_c0d45135f7', { p0: issues.length, p1: issues.map((i) => `objects[${i.index}]`).join('、') })}</span>
+    </div>
+  );
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
@@ -1292,7 +1334,7 @@ function CheckList({ options, value, onChange, empty }: {
 /** M2 行为页签：对象级分析/操作行为（支持新建/编辑/删除，落库走 save_draft 级联）。 */
 export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jsonContent: string; onSave: (next: string) => void; readonly?: boolean }) {
   const { t } = useTranslation('ui');
-  const doc = parseM234(jsonContent);
+  const { doc, issues } = parseM234(jsonContent);
   const [editing, setEditing] = useState<null | {
     mode: 'create' | 'edit'; origKey?: string; objectKey: string; key: string;
     label: string; effect: string; nature: 'static' | 'dynamic'; affects: string[];
@@ -1311,9 +1353,9 @@ export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jso
   const submit = () => {
     if (readonly) return;
     if (!editing || !editing.key.trim() || !editing.objectKey) return;
-    applyEdit(jsonContent, (d) => {
-      const obj = (d.objects || []).find((o: any) => o.key === editing.objectKey);
-      if (!obj) return;
+    const res = applyEdit(jsonContent, (d) => {
+      const obj = rawObject(d, editing.objectKey);
+      if (!obj) return 'not_found';
       obj.actions = obj.actions || [];
       const payload: any = {
         key: editing.key.trim(), label: editing.label.trim() || editing.key.trim(),
@@ -1346,16 +1388,19 @@ export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jso
         obj.actions.push(payload);
       }
     }, onSave);
+    if (res === 'not_found') { toast.error(t('k_15c42ad8e5', { p0: editing.objectKey })); return; }
     setEditing(null);
   };
 
   const remove = (objKey: string, akey: string) => {
     if (readonly) return;
     if (!window.confirm(t('k_b83544c032', { p0: akey }))) return;
-    applyEdit(jsonContent, (d) => {
-      const obj = (d.objects || []).find((o: any) => o.key === objKey);
-      if (obj) obj.actions = (obj.actions || []).filter((a: any) => a.key !== akey);
+    const res = applyEdit(jsonContent, (d) => {
+      const obj = rawObject(d, objKey);
+      if (!obj) return 'not_found';
+      obj.actions = (obj.actions || []).filter((a: any) => a.key !== akey);
     }, onSave);
+    if (res === 'not_found') toast.error(t('k_15c42ad8e5', { p0: objKey }));
   };
 
   return (
@@ -1367,6 +1412,7 @@ export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jso
             mode: 'create', objectKey: objects[0]?.key || '', key: '', label: '',
             effect: '', nature: 'static', affects: [], read_only: true, risk: 'medium', requires_approval: true,
           })} />
+        <ObjectIssuesBanner issues={issues} />
         {totalActs === 0 && <M234Empty hint={t('k_b5f73c3b86')} />}
         <div className="space-y-3">
           {actionsByObj.map(({ obj, acts }) => (
@@ -1517,7 +1563,7 @@ export function ModelActionsTab({ jsonContent, onSave, readonly = false }: { jso
  */
 export function ModelStateMachinesTab({ jsonContent, onSave, readonly = false }: { jsonContent: string; onSave: (next: string) => void; readonly?: boolean }) {
   const { t } = useTranslation('ui');
-  const doc = parseM234(jsonContent);
+  const { doc, issues } = parseM234(jsonContent);
   const [editing, setEditing] = useState<null | {
     mode: 'create' | 'edit'; objectKey: string; index: number;
     dimension: string; composite: boolean; property: string; properties: string[];
@@ -1578,11 +1624,11 @@ export function ModelStateMachinesTab({ jsonContent, onSave, readonly = false }:
 
   const submit = () => {
     if (readonly || !editing || !valid) return;
-    applyEdit(jsonContent, (d) => {
-      const obj = (d.objects || []).find((o: any) => o.key === editing.objectKey);
-      if (!obj) return;
+    const res = applyEdit(jsonContent, (d) => {
+      const obj = rawObject(d, editing.objectKey);
+      if (!obj) return 'not_found';
       const { items } = readStateMachines(obj);
-      if (items.some((x) => x === null)) return;   // 有结构非法项：拒绝保存（按钮已 disable，双保险）
+      if (items.some((x) => x === null)) return false;   // 结构非法项：顶部已报错，不发未变更的保存（按钮已 disable，双保险）
       const base: any = editing.mode === 'edit' && items[editing.index] ? { ...items[editing.index] } : {};
       const dim = editing.dimension.trim();
       if (dim) base.dimension = dim; else delete base.dimension;
@@ -1614,21 +1660,24 @@ export function ModelStateMachinesTab({ jsonContent, onSave, readonly = false }:
       // 存量单数简写并入规范形态：二者并存会被服务端判 error（两份口径）
       delete obj.state_machine;
     }, onSave);
+    if (res === 'not_found') { toast.error(t('k_15c42ad8e5', { p0: editing.objectKey })); return; }
     setEditing(null);
   };
 
   const remove = (objKey: string, index: number) => {
     if (readonly) return;
     if (!window.confirm(t('k_7565f9daa5'))) return;
-    applyEdit(jsonContent, (d) => {
-      const obj = (d.objects || []).find((o: any) => o.key === objKey);
-      if (!obj) return;
+    const res = applyEdit(jsonContent, (d) => {
+      const obj = rawObject(d, objKey);
+      if (!obj) return 'not_found';
       const { items } = readStateMachines(obj);
-      if (items.some((x) => x === null)) return;
+      if (items.some((x) => x === null)) return false;   // 结构非法项：顶部已报错，不发未变更的保存
       const list = items.filter((_, i) => i !== index);
       if (list.length) obj.state_machines = list; else delete obj.state_machines;
       delete obj.state_machine;
     }, onSave);
+    if (res === 'not_found') toast.error(t('k_15c42ad8e5', { p0: objKey }));
+    else if (res === false) toast.error(t('k_167894481e'));   // 结构非法：删了会连带丢掉非法项原值，宁可显式拒绝
   };
 
   const toDraft = (o: NonNullable<M234Doc['objects']>[number], sm: StateMachine | null, index: number, mode: 'create' | 'edit') => {
@@ -1662,6 +1711,7 @@ export function ModelStateMachinesTab({ jsonContent, onSave, readonly = false }:
             const o = objects[0];
             toDraft(o || { key: '' }, null, readStateMachines(o).items.length, 'create');
           }} />
+        <ObjectIssuesBanner issues={issues} />
         {brokenRows.length > 0 && (
           <div className="mb-3 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">
             <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
@@ -1969,10 +2019,334 @@ export function ModelStateMachinesTab({ jsonContent, onSave, readonly = false }:
   );
 }
 
+/** 一条长尾边界（`objects[].edge_cases[]`）：编辑器只写这五个键，其余键原样回写（不静默抹）。 */
+const EDGE_CASE_KNOWN_KEYS = ['name', 'situation', 'handling', 'related_states', 'related_rules'] as const;
+
+/**
+ * 编辑态的一行长尾边界。
+ * - 读成 `null`：原值不是对象（服务端判 error）——只允许在 JSON 里修，保存整体禁用，原值不静默丢；
+ * - `statesRaw` / `rulesRaw`：原 `related_states` / `related_rules` 不是数组（服务端按字符迭代判一堆悬空），
+ *   保留原值用于显式报错，用户一旦勾选/取消即转成数组；
+ * - `extra`：编辑器不管理的键，原样保留并在卡片上显式告知。
+ */
+type EdgeCaseRow = {
+  name: string;
+  situation: string;
+  handling: string;
+  related_states: string[];
+  related_rules: string[];
+  statesRaw?: any;
+  rulesRaw?: any;
+  extra: Record<string, any>;
+};
+
+/** 读对象的长尾边界为编辑行；结构非法项保留为 null（fail-loud，不静默丢）。 */
+function readEdgeCases(o: any): { items: (EdgeCaseRow | null)[]; invalidShape: boolean } {
+  const raw = o?.edge_cases;
+  if (raw === undefined || raw === null) return { items: [], invalidShape: false };
+  if (!Array.isArray(raw)) return { items: [], invalidShape: true };
+  const items = raw.map((ec: any): EdgeCaseRow | null => {
+    if (!ec || typeof ec !== 'object' || Array.isArray(ec)) return null;
+    const extra: Record<string, any> = {};
+    for (const [k, v] of Object.entries(ec)) {
+      if (!(EDGE_CASE_KNOWN_KEYS as readonly string[]).includes(k)) extra[k] = v;
+    }
+    const rs = ec.related_states;
+    const rr = ec.related_rules;
+    const rsIsArray = Array.isArray(rs);
+    const rrIsArray = Array.isArray(rr);
+    return {
+      name: String(ec.name ?? ''),
+      situation: String(ec.situation ?? ''),
+      handling: String(ec.handling ?? ''),
+      related_states: rsIsArray ? rs.map((x: any) => String(x ?? '')) : [],
+      related_rules: rrIsArray ? rr.map((x: any) => String(x ?? '')) : [],
+      ...(rs === undefined || rs === null || rsIsArray ? {} : { statesRaw: rs }),
+      ...(rr === undefined || rr === null || rrIsArray ? {} : { rulesRaw: rr }),
+      extra,
+    };
+  });
+  return { items, invalidShape: false };
+}
+
+/** 编辑行 → 落库形态（未知键与非数组原值原样回写，删除其它条目时也不改动它们）。 */
+function edgeCasePayload(r: EdgeCaseRow): any {
+  return {
+    name: r.name,
+    situation: r.situation,
+    handling: r.handling,
+    ...(r.statesRaw !== undefined ? { related_states: r.statesRaw }
+      : (r.related_states.length ? { related_states: [...r.related_states] } : {})),
+    ...(r.rulesRaw !== undefined ? { related_rules: r.rulesRaw }
+      : (r.related_rules.length ? { related_rules: [...r.related_rules] } : {})),
+    ...r.extra,
+  };
+}
+
+/** related_states 的合法值域（与后端 `_sm_state_names` 同口径：显式 states[].name ∪ transitions 的 from/to）。 */
+function edgeCaseStateNames(o: any): string[] {
+  const names: string[] = [];
+  const push = (v: any) => {
+    const n = String(v || '').trim();
+    if (n && !names.includes(n)) names.push(n);
+  };
+  for (const sm of readStateMachines(o).items) {
+    if (!sm) continue;
+    for (const s of (sm.states || [])) push(s?.name);
+    for (const tr of (sm.transitions || [])) { push(tr?.from); push(tr?.to); }
+  }
+  return names;
+}
+
+/**
+ * 对象级长尾边界页签（`objects[].edge_cases[]`）：异常/罕见情况下业务怎么处理。
+ * 没有它，模型遇到例外只能自行推测处置口径（见 rag/edge_case.py 与 knowledge_search 的 edge_cases[]）。
+ * 落库走 save_draft 级联；本地校验与后端 `validate_edge_cases` 同口径（服务端仍会再校一遍）。
+ */
+export function ModelEdgeCasesTab({ jsonContent, onSave, readonly = false }: { jsonContent: string; onSave: (next: string) => void; readonly?: boolean }) {
+  const { t } = useTranslation('ui');
+  const { doc, issues } = parseM234(jsonContent);
+  const [editing, setEditing] = useState<null | {
+    mode: 'create' | 'edit'; objectKey: string; index: number;
+    name: string; situation: string; handling: string;
+    related_states: string[]; related_rules: string[];
+    statesRaw?: any; rulesRaw?: any;
+    extra: Record<string, any>;
+  }>(null);
+
+  if (!doc) return <M234Empty hint={t('k_0814573a76')} />;
+  const objects = doc.objects || [];
+  const ruleKeys = (doc.rules || []).map((r) => String(r.key || '').trim()).filter(Boolean);
+  /** 展平到「一个对象的一条长尾边界」粒度；结构非法项保留为 null（fail-loud，不静默丢） */
+  const rows = objects.flatMap((o) => {
+    const { items } = readEdgeCases(o);
+    const stateNames = edgeCaseStateNames(o);
+    return items.map((ec, index) => ({ o, ec, index, stateNames }));
+  });
+  const brokenRows = rows.filter((r) => r.ec === null);
+  const invalidShapeObjects = objects.filter((o) => readEdgeCases(o).invalidShape);
+  /** 结构非法清单：顶部报错条与弹窗禁存原因共用同一份（保存被禁用时必须看得到原因） */
+  const brokenLabels = [
+    ...invalidShapeObjects.map((o) => o.key || '?'),
+    ...brokenRows.map((r) => `${r.o.key || '?'}#${r.index + 1}`),
+  ];
+
+  const editingObj = editing ? objects.find((o) => o.key === editing.objectKey) : undefined;
+  const validStates = edgeCaseStateNames(editingObj);
+  const danglingStates = (editing?.related_states || []).filter((s) => s.trim() && !validStates.includes(s.trim()));
+  const danglingRules = (editing?.related_rules || []).filter((r) => r.trim() && !ruleKeys.includes(r.trim()));
+  // 悬空项也进选项：否则用户无法取消勾选，只能干看着保存按钮禁用
+  const stateOptions = [...new Set([...validStates, ...danglingStates])].map((v) => ({ value: v, label: v }));
+  const ruleOptions = [...new Set([...ruleKeys, ...danglingRules])].map((v) => ({
+    value: v,
+    label: String((doc.rules || []).find((r) => String(r.key || '').trim() === v)?.statement || v),
+  }));
+
+  // —— 与 validate_edge_cases 同口径的本地校验（服务端仍会再校一遍）——
+  const problems: string[] = [];
+  if (editing) {
+    if (!editing.objectKey) problems.push(t('k_0d14cc5e65'));
+    const nm = editing.name.trim();
+    if (!nm) problems.push(t('k_df09fff77b'));
+    else {
+      const others = readEdgeCases(editingObj).items
+        .filter((_, i) => editing.mode === 'create' || i !== editing.index)
+        .filter((x): x is EdgeCaseRow => !!x);
+      if (others.some((x) => x.name.trim() === nm)) problems.push(t('k_b9c825ea3e', { p0: nm }));
+    }
+    if (!editing.situation.trim()) problems.push(t('k_b456441725'));
+    if (!editing.handling.trim()) problems.push(t('k_3bb5484595'));
+    if (editing.statesRaw !== undefined) problems.push(t('k_8626c932e2', { p0: 'related_states' }));
+    if (editing.rulesRaw !== undefined) problems.push(t('k_8626c932e2', { p0: 'related_rules' }));
+    if (danglingStates.length) problems.push(t('k_258567366e', { p0: danglingStates.join('、') }));
+    if (danglingRules.length) problems.push(t('k_258567366e', { p0: danglingRules.join('、') }));
+    if (brokenLabels.length) problems.push(t('k_8626c932e2', { p0: brokenLabels.join('、') }));
+  }
+  const valid = !!editing && problems.length === 0;
+
+  const submit = () => {
+    if (readonly || !editing || !valid) return;
+    const res = applyEdit(jsonContent, (d) => {
+      const obj = rawObject(d, editing.objectKey);
+      if (!obj) return 'not_found';
+      const { items, invalidShape } = readEdgeCases(obj);
+      if (invalidShape || items.some((x) => x === null)) return false;   // 有结构非法项：拒绝保存（按钮已 disable，双保险）
+      const row: EdgeCaseRow = {
+        name: editing.name.trim(),
+        situation: editing.situation.trim(),
+        handling: editing.handling.trim(),
+        related_states: editing.related_states.map((s) => s.trim()).filter(Boolean),
+        related_rules: editing.related_rules.map((r) => r.trim()).filter(Boolean),
+        ...(editing.statesRaw !== undefined ? { statesRaw: editing.statesRaw } : {}),
+        ...(editing.rulesRaw !== undefined ? { rulesRaw: editing.rulesRaw } : {}),
+        extra: editing.extra,
+      };
+      const list = items.slice();
+      if (editing.mode === 'edit') list[editing.index] = row; else list.push(row);
+      const payloads = list.map((x) => edgeCasePayload(x as EdgeCaseRow));
+      if (payloads.length) obj.edge_cases = payloads; else delete obj.edge_cases;
+    }, onSave);
+    if (res === 'not_found') { toast.error(t('k_15c42ad8e5', { p0: editing.objectKey })); return; }
+    setEditing(null);
+  };
+
+  const remove = (objKey: string, index: number) => {
+    if (readonly) return;
+    const obj = objects.find((o) => o.key === objKey);
+    const row = obj ? readEdgeCases(obj).items[index] : null;
+    if (!window.confirm(t('k_5b440bc411', { p0: row?.name || `#${index + 1}` }))) return;
+    const res = applyEdit(jsonContent, (d) => {
+      const target = rawObject(d, objKey);
+      if (!target) return 'not_found';
+      const { items, invalidShape } = readEdgeCases(target);
+      if (invalidShape || items.some((x) => x === null)) return false;
+      const list = items.filter((_, i) => i !== index).map((x) => edgeCasePayload(x as EdgeCaseRow));
+      if (list.length) target.edge_cases = list; else delete target.edge_cases;
+    }, onSave);
+    if (res === 'not_found') toast.error(t('k_15c42ad8e5', { p0: objKey }));
+    else if (res === false) toast.error(t('k_167894481e'));   // 结构非法：删了会连带丢掉非法项原值，宁可显式拒绝
+  };
+
+  const toDraft = (o: any, ec: EdgeCaseRow | null, index: number, mode: 'create' | 'edit') => {
+    setEditing({
+      mode, objectKey: o?.key || '', index,
+      name: ec?.name || '', situation: ec?.situation || '', handling: ec?.handling || '',
+      related_states: ec ? [...ec.related_states] : [],
+      related_rules: ec ? [...ec.related_rules] : [],
+      ...(ec?.statesRaw !== undefined ? { statesRaw: ec.statesRaw } : {}),
+      ...(ec?.rulesRaw !== undefined ? { rulesRaw: ec.rulesRaw } : {}),
+      extra: ec ? { ...ec.extra } : {},
+    });
+  };
+
+  return (
+    <ScrollArea className="h-full">
+      <div className="p-4">
+        <TabToolbar title={t('k_9ec8dcadf3')} count={rows.length} unit={t('k_71f7202c3d')}
+          createLabel={t('k_8d57d1ca00')}
+          onCreate={readonly ? undefined : () => {
+            const o = objects[0];
+            toDraft(o || { key: '' }, null, o ? readEdgeCases(o).items.length : 0, 'create');
+          }} />
+        <ObjectIssuesBanner issues={issues} />
+        {(brokenLabels.length > 0) && (
+          <div className="mb-3 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">
+            <AlertTriangle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            <span>{t('k_8626c932e2', { p0: brokenLabels.join('、') })}</span>
+          </div>
+        )}
+        {rows.length === 0 && <M234Empty hint={t('k_cab2f6ac41')} />}
+        <div className="space-y-2">
+          {rows.map(({ o, ec, index, stateNames }) => {
+            if (!ec) return null;   // 已在上方报错条里显式暴露，不静默丢
+            const dangling = [
+              ...ec.related_states.filter((s) => s.trim() && !stateNames.includes(s.trim())),
+              ...ec.related_rules.filter((r) => r.trim() && !ruleKeys.includes(r.trim())),
+            ];
+            const rawFields = [ec.statesRaw !== undefined ? 'related_states' : '', ec.rulesRaw !== undefined ? 'related_rules' : ''].filter(Boolean);
+            return (
+              <div key={`${o.key}#${index}`} className="border rounded-lg p-3">
+                <div className="flex items-center gap-2 mb-1.5 flex-wrap">
+                  <span className="text-sm font-medium">{ec.name || t('k_df09fff77b')}</span>
+                  <Badge variant="outline" className="text-[10px]">{o.display_name || o.key}</Badge>
+                  <span className="text-xs text-muted-foreground">{o.key}</span>
+                  {!readonly && (
+                    <ItemOps onEdit={() => toDraft(o, ec, index, 'edit')} onDelete={() => remove(o.key || '', index)} />
+                  )}
+                </div>
+                <div className="text-xs text-muted-foreground">{t('k_c47e474a5f')}：{ec.situation || '—'}</div>
+                <div className="text-xs text-muted-foreground mt-0.5">{t('k_48f69d313d')}：{ec.handling || '—'}</div>
+                {ec.related_states.length > 0 && (
+                  <div className="text-xs text-muted-foreground mt-0.5">{t('k_7fe8c123ff')}：{ec.related_states.join('、')}</div>
+                )}
+                {ec.related_rules.length > 0 && (
+                  <div className="text-xs text-muted-foreground mt-0.5">{t('k_5f6aa9e406')}：{ec.related_rules.join('、')}</div>
+                )}
+                {(dangling.length > 0 || rawFields.length > 0) && (
+                  <div className="mt-1 flex items-start gap-1 text-[11px] text-destructive">
+                    <AlertTriangle className="h-3 w-3 mt-0.5 shrink-0" />
+                    <span>
+                      {dangling.length > 0 && t('k_258567366e', { p0: dangling.join('、') })}
+                      {rawFields.length > 0 && t('k_8626c932e2', { p0: rawFields.join('、') })}
+                    </span>
+                  </div>
+                )}
+                {Object.keys(ec.extra).length > 0 && (
+                  <div className="mt-1 text-[10px] text-muted-foreground">{t('k_c18f66be4d', { p0: Object.keys(ec.extra).join('、') })}</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <Dialog open={!readonly && !!editing} onOpenChange={(v) => !v && setEditing(null)}>
+        <DialogContent className="max-w-2xl max-h-[88vh] overflow-y-auto overflow-x-hidden">
+          <DialogHeader>
+            <DialogTitle>{editing?.mode === 'edit' ? t('k_1fc7f555aa') : t('k_8d57d1ca00')}</DialogTitle>
+          </DialogHeader>
+          {editing && (
+            <div className="space-y-3">
+              <Field label={t('k_36c16b14cf')}>
+                <Select value={editing.objectKey} disabled={editing.mode === 'edit'}
+                  onValueChange={(v) => {
+                    // 换对象 = 换值域：相关状态必须重置，否则会把上一对象的状态名带过来（服务端判悬空）
+                    const next = objects.find((o) => o.key === v);
+                    setEditing({
+                      ...editing, objectKey: v, index: readEdgeCases(next).items.length,
+                      related_states: [], statesRaw: undefined,
+                    });
+                  }}>
+                  <SelectTrigger><SelectValue placeholder={t('k_0d14cc5e65')} /></SelectTrigger>
+                  <SelectContent>
+                    {objects.map((o) => (
+                      <SelectItem key={o.key} value={o.key || ''}>
+                        {o.display_name || o.key}（{o.key}）
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field label={t('k_1be7ae4fc2')}>
+                <Input value={editing.name} onChange={(e) => setEditing({ ...editing, name: e.target.value })} />
+              </Field>
+              <Field label={t('k_c47e474a5f')}>
+                <Textarea rows={2} value={editing.situation}
+                  onChange={(e) => setEditing({ ...editing, situation: e.target.value })} />
+              </Field>
+              <Field label={t('k_48f69d313d')}>
+                <Textarea rows={2} value={editing.handling}
+                  onChange={(e) => setEditing({ ...editing, handling: e.target.value })} />
+              </Field>
+              <Field label={t('k_7fe8c123ff')}>
+                <CheckList options={stateOptions} value={editing.related_states} empty={t('k_743342e7cb')}
+                  onChange={(v) => setEditing({ ...editing, related_states: v, statesRaw: undefined })} />
+              </Field>
+              <Field label={t('k_5f6aa9e406')}>
+                <CheckList options={ruleOptions} value={editing.related_rules} empty={t('k_95718bb1db')}
+                  onChange={(v) => setEditing({ ...editing, related_rules: v, rulesRaw: undefined })} />
+              </Field>
+              {problems.length > 0 && (
+                <div className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive space-y-1">
+                  {problems.map((p, i) => <div key={i}>{p}</div>)}
+                </div>
+              )}
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditing(null)}>{t('k_4d0b4688c7')}</Button>
+            <Button onClick={submit} disabled={!valid}>{t('k_fadf24dbc5')}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </ScrollArea>
+  );
+}
+
 /** M3 规则页签：口径/约束/质量/权限规则（支持新建/编辑/删除）。 */
 export function ModelRulesTab({ jsonContent, onSave, readonly = false }: { jsonContent: string; onSave: (next: string) => void; readonly?: boolean }) {
   const { t } = useTranslation('ui');
-  const doc = parseM234(jsonContent);
+  const { doc, issues } = parseM234(jsonContent);
   const [editing, setEditing] = useState<null | {
     mode: 'create' | 'edit'; origKey?: string; key: string; type: string;
     statement: string; source: string;
@@ -2022,6 +2396,7 @@ export function ModelRulesTab({ jsonContent, onSave, readonly = false }: { jsonC
             mode: 'create', key: '', type: 'business_constraint', statement: '', source: '',
             subject: 'role:admin', action: '*', level: 'allow', applies_to: [],
           })} />
+        <ObjectIssuesBanner issues={issues} />
         {rules.length === 0 && <M234Empty hint={t('k_9d43a19751')} />}
         <div className="space-y-2">
           {rules.map((r) => (
@@ -2214,7 +2589,7 @@ function flowStepsOf(s: any): { steps: any[]; invalid: boolean } {
 /** M4 场景页签：使用场景（支持新建/编辑/删除）+ 任务流 `flow[]` 编辑器。 */
 export function ModelScenariosTab({ jsonContent, onSave, readonly = false }: { jsonContent: string; onSave: (next: string) => void; readonly?: boolean }) {
   const { t } = useTranslation('ui');
-  const doc = parseM234(jsonContent);
+  const { doc, issues } = parseM234(jsonContent);
   const [editing, setEditing] = useState<null | {
     mode: 'create' | 'edit'; origKey?: string; key: string; title: string; goal: string;
     uses_objects: string[]; uses_actions: string[]; uses_rules: string[]; eval_seed: string;
@@ -2313,7 +2688,11 @@ export function ModelScenariosTab({ jsonContent, onSave, readonly = false }: { j
       // 不猜绑定；未选路由源时置 undefined（spread 后丢弃，等效删除旧 route）。
       if (editing.route_sources.length) {
         const routeByKey: Record<string, any> = {};
-        (d.objects || []).forEach((o: any) => { if (o.route) routeByKey[o.key] = o.route; });
+        (Array.isArray(d.objects) ? d.objects : []).forEach((o: any) => {
+          // 写入口与读边界同一口径：存量 doc 只有 object_key 时 `o.key` 为空，路由会被静默丢掉
+          const k = resolveObjectKey(o);
+          if (k && o.route) routeByKey[k] = o.route;
+        });
         payload.route = {
           sources: editing.route_sources.map((name) => {
             const rs = editing.uses_objects
@@ -2361,6 +2740,7 @@ export function ModelScenariosTab({ jsonContent, onSave, readonly = false }: { j
             uses_objects: [], uses_actions: [], uses_rules: [], eval_seed: '',
             route_sources: [], join_hint: '', flowRows: [], flowInvalidShape: false,
           })} />
+        <ObjectIssuesBanner issues={issues} />
         {scenarios.length === 0 && <M234Empty hint={t('k_792634f3c2')} />}
         <div className="space-y-2">
           {scenarios.map((s) => (

@@ -37,8 +37,8 @@ import {
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { toast } from '@/lib/toast';
 import {
-  Activity, Archive, BookMarked, BookOpen, CheckCircle2, Dna, FileText, GitCompare, History,
-  Layers, LayoutGrid, Loader2, MapPin, Pencil, Plus, RefreshCw, ScrollText, Share2, Sparkles,
+  Activity, AlertTriangle, Archive, BookMarked, BookOpen, CheckCircle2, Dna, FileText, GitCompare, History,
+  Layers, LayoutGrid, Loader2, MapPin, Pencil, Plus, RefreshCw, RotateCcw, ScrollText, Share2, Sparkles,
   Tags, Trash2, Undo2, Upload, Workflow, Zap,
 } from 'lucide-react';
 import CapabilityFlowsTab from './CapabilityFlowsTab';
@@ -55,7 +55,7 @@ import ModelDraftReview from './ModelDraftReview';
 import GraphRebuildButton from './GraphRebuildButton';
 import KbSyncButton from './KbSyncButton';
 import Glossary from './Glossary';
-import { ModelActionsTab, ModelGraphTab, ModelRulesTab, ModelScenariosTab, ModelSitesTab, ModelStateMachinesTab, ObjectTagsTab, SyncBadges } from './ModelAssetTabs';
+import { ModelActionsTab, ModelEdgeCasesTab, ModelGraphTab, ModelRulesTab, ModelScenariosTab, ModelSitesTab, ModelStateMachinesTab, ObjectTagsTab, SyncBadges } from './ModelAssetTabs';
 import { metricsApi } from '@/api/metrics';
 import { useAsBotStore } from '@/stores/asBotStore';
 import { hasPerm } from '@/stores/permissionStore';
@@ -607,9 +607,12 @@ export default function OntologyModeling() {
         stateMachines: objs.reduce((n: number, o: any) => n
           + (Array.isArray(o?.state_machines) ? o.state_machines.length : 0)
           + (o?.state_machine && typeof o.state_machine === 'object' && !Array.isArray(o.state_machine) ? 1 : 0), 0),
+        // 长尾边界与 ModelEdgeCasesTab 的行数同口径：逐对象累加 edge_cases 条数
+        // （非数组的 edge_cases 不计——它由页签显式报错，不是“0 条”）
+        edgeCases: objs.reduce((n: number, o: any) => n + (Array.isArray(o?.edge_cases) ? o.edge_cases.length : 0), 0),
       };
     } catch {
-      return { actions: 0, rules: 0, scenarios: 0, stateMachines: 0 };
+      return { actions: 0, rules: 0, scenarios: 0, stateMachines: 0, edgeCases: 0 };
     }
   }, [activeJson]);
 
@@ -680,6 +683,7 @@ export default function OntologyModeling() {
           { key: 'rules', label: t('k_ed904c685a'), icon: <ScrollText className="h-3.5 w-3.5" />, count: docCounts.rules },
           { key: 'scenarios', label: t('k_625b392c7b'), icon: <Sparkles className="h-3.5 w-3.5" />, count: docCounts.scenarios },
           { key: 'states', label: t('k_1fb4fcf44e'), icon: <GitCompare className="h-3.5 w-3.5" />, count: docCounts.stateMachines },
+          { key: 'edgecases', label: t('k_9ec8dcadf3'), icon: <AlertTriangle className="h-3.5 w-3.5" />, count: docCounts.edgeCases },
         ] : []),
         // 能力流程（运行台账）：只在系统能力本体视图 + 有 capability:run 时出现
         ...(systemReadOnly && canRunFlows ? [
@@ -788,6 +792,7 @@ export default function OntologyModeling() {
             : activeTab === 'rules' ? headTitle(t('k_ed904c685a'), docCounts.rules)
               : activeTab === 'scenarios' ? headTitle(t('k_625b392c7b'), docCounts.scenarios)
                 : activeTab === 'states' ? headTitle(t('k_1fb4fcf44e'), docCounts.stateMachines)
+                  : activeTab === 'edgecases' ? headTitle(t('k_9ec8dcadf3'), docCounts.edgeCases)
                 : activeTab === 'flows' ? headTitle(t('k_5d1e9a7c50'))
                 : activeTab === 'sites' ? headTitle(t('k_c308156eae'))
                   : activeTab === 'models' ? headTitle(t('k_688facc5f5'), models.length, t('k_bd92232894'))
@@ -904,6 +909,10 @@ export default function OntologyModeling() {
     <div className="h-full overflow-hidden p-2">
       <ModelStateMachinesTab jsonContent={activeJson} onSave={saveDocFromTab} readonly={systemReadOnly} />
     </div>
+  ) : activeTab === 'edgecases' ? (
+    <div className="h-full overflow-hidden p-2">
+      <ModelEdgeCasesTab jsonContent={activeJson} onSave={saveDocFromTab} readonly={systemReadOnly} />
+    </div>
   ) : activeTab === 'flows' ? (
     <div className="h-full overflow-hidden">
       <CapabilityFlowsTab />
@@ -985,6 +994,14 @@ export default function OntologyModeling() {
                 </div>
               </PopoverContent>
             </Popover>
+            {/* 重置只清空本栏的两项选择（给哪个源生成 + 参考哪些知识库），不动任何已生成模型、
+                草案与后台在跑的任务（模型列表本就不按数据源过滤，见 loadModels 注释）。
+                无可清内容时禁用——不渲染点了没反应的死按钮。 */}
+            <Button size="sm" variant="ghost" className="h-8"
+              disabled={!datasourceId && !kbIds.length}
+              onClick={() => { setDatasourceId(0); setKbIds([]); }}>
+              <RotateCcw className="h-3.5 w-3.5 mr-1" />{t('k_3d81345303')}
+            </Button>
             </>}
             {/* 生成/进度/取消都按 ontology:generate 裁决（无码不渲染点了必 403 的按钮） */}
             {!systemReadOnly && hasPerm('ontology:generate') && (

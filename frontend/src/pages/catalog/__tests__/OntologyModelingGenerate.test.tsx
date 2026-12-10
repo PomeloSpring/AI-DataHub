@@ -16,10 +16,11 @@ vi.mock('@/api/metrics', () => ({
 /**
  * 「生成本体模型」入口回归（用户拍板：后台静默执行 + AS-BOT 侧边栏呈现 + 数据源不是筛选器）。
  *
- * 锁住三条行为：
+ * 锁住四条行为：
  * 1. 选数据源只决定“给哪个源生成”，模型列表不得随之过滤（旧实现会把源本体藏起来）；
  * 2. 点生成 = 派发后台任务（POST 带 kb_ids）并直接打开 AS-BOT 侧边会话，页面不再持有流；
- * 3. 参考知识库从清单选择（显示 name），不是手输 id。
+ * 3. 参考知识库从清单选择（显示 name），不是手输 id；
+ * 4. 「重置」只清空本栏两项选择（给哪个源生成 + 参考哪些知识库），不动模型列表与后台任务。
  */
 
 const MODEL = {
@@ -104,5 +105,34 @@ describe('本体建模 · 生成入口', () => {
     await waitFor(() => expect(useAsBotStore.getState().panelOpen).toBe(true));
     await waitFor(() => expect(useAsBotStore.getState().conversationId).toBe(777));
     expect(screen.queryByText('生成进度')).toBeNull();
+  });
+
+  it('重置：清空「给哪个源生成 + 参考哪些知识库」，不动模型列表也不派发任务', async () => {
+    renderPage();
+    await screen.findByText('联耀业务本体');
+    const before = listCalls().length;
+
+    // 无可清内容时禁用——不渲染点了没反应的死按钮
+    const reset = screen.getByRole('button', { name: '重置' });
+    expect(reset).toBeDisabled();
+
+    await userEvent.click(screen.getByRole('combobox'));
+    await userEvent.click(await screen.findByText('prd-sls-cn（sls）'));
+    await userEvent.click(screen.getByRole('button', { name: /参考知识库/ }));
+    await userEvent.click(await screen.findByText('业务知识库'));
+    expect(reset).toBeEnabled();
+
+    await userEvent.click(reset);
+
+    // 两项选择都回到未选
+    await waitFor(() => expect(screen.getByRole('combobox').textContent).toContain('选择数据源'));
+    expect(screen.getByRole('button', { name: /参考知识库/ }).textContent).toContain('未选');
+    // 没有目标源 → 生成重新不可点；重置自身也回到禁用
+    expect(screen.getByRole('button', { name: /生成本体模型/ })).toBeDisabled();
+    expect(reset).toBeDisabled();
+    // 模型列表与请求都不受影响：清选择不是筛选器，也不是重新拉列表
+    expect(screen.getByText('联耀业务本体')).toBeTruthy();
+    expect(listCalls().length).toBe(before);
+    expect(vi.mocked(client.post).mock.calls.some(([url]) => url === '/catalog/ontology/generate')).toBe(false);
   });
 });
