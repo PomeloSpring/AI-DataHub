@@ -56,7 +56,12 @@ def _placeholder_embedding() -> str:
 # ═══════════════════════════════════════════════════════════════════
 
 def _collect_metadata(datasource_id: int) -> dict:
-    """采集数据源的表/列/术语/指标/关系，作为本体生成输入。"""
+    """采集数据源的表/列/术语/指标/关系，作为本体生成输入。
+
+    字典类清单**不设 LIMIT**：素材是 agent 归纳的唯一依据，DB 侧静默截断会让它
+    以为素材完整而漏掉后面的术语/指标/维度（no-silent-degradation）。展示侧的上限
+    由 `_schema_text` 的 `_capped` 统一处理，且截断事实会写进素材。
+    """
     with get_metadata_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -78,7 +83,7 @@ def _collect_metadata(datasource_id: int) -> dict:
             cur.execute(
                 "SELECT term_cn, term_en, term_aliases, term_type, target_table, "
                 "target_column, calculation, description FROM adh_business_terms "
-                "WHERE (datasource_id = %s OR datasource_id = 0) AND is_active = 1 LIMIT 200",
+                "WHERE (datasource_id = %s OR datasource_id = 0) AND is_active = 1",
                 (datasource_id,),
             )
             terms = cur.fetchall()
@@ -86,7 +91,7 @@ def _collect_metadata(datasource_id: int) -> dict:
             cur.execute(
                 "SELECT source_table, source_column, target_table, target_column, "
                 "relation_type, join_type, description FROM adh_table_relations "
-                "WHERE datasource_id = %s AND is_active = 1 LIMIT 200",
+                "WHERE datasource_id = %s AND is_active = 1",
                 (datasource_id,),
             )
             relations = cur.fetchall()
@@ -96,7 +101,7 @@ def _collect_metadata(datasource_id: int) -> dict:
                 cur.execute(
                     "SELECT name, name_en, agg_type, formula, target_table, "
                     "description FROM adh_metrics "
-                    "WHERE (datasource_id = %s OR datasource_id = 0) AND is_active = 1 LIMIT 200",
+                    "WHERE (datasource_id = %s OR datasource_id = 0) AND is_active = 1",
                     (datasource_id,),
                 )
                 metrics = cur.fetchall()
@@ -108,7 +113,7 @@ def _collect_metadata(datasource_id: int) -> dict:
                 cur.execute(
                     "SELECT name, name_en, target_table, target_column, category, "
                     "aliases, value_labels, description FROM adh_dimensions "
-                    "WHERE (datasource_id = %s OR datasource_id = 0) AND is_active = 1 LIMIT 300",
+                    "WHERE (datasource_id = %s OR datasource_id = 0) AND is_active = 1",
                     (datasource_id,),
                 )
                 dimensions = cur.fetchall()
@@ -128,6 +133,18 @@ def _collect_metadata(datasource_id: int) -> dict:
         "relations": relations,
         "dimensions": dimensions,
     }
+
+
+def _capped(items: list, cap: int, label: str) -> tuple[list, str]:
+    """按展示上限截取，并**显式回报被截断的事实**（no-silent-degradation）。
+
+    素材是 agent 归纳的唯一依据：静默截断会让它以为素材完整，从而漏掉后面的
+    术语/指标/维度，且产物里看不出任何痕迹。超限时把总数与上限一起写进素材。
+    """
+    items = list(items or [])
+    if len(items) <= cap:
+        return items, ""
+    return items[:cap], f"（本批相关{label}共 {len(items)} 条，仅列前 {cap} 条，其余未展示）"
 
 
 def _schema_text(batch_tables: list, meta: dict, kb_text: str = "") -> str:
@@ -170,8 +187,9 @@ def _schema_text(batch_tables: list, meta: dict, kb_text: str = "") -> str:
     terms = [tm for tm in meta["terms"]
              if not tm.get("target_table") or tm["target_table"] in table_names]
     if terms:
+        shown_terms, terms_note = _capped(terms, 60, "业务术语")
         lines.append("Business terms:")
-        for tm in terms[:60]:
+        for tm in shown_terms:
             line = f"  - {tm['term_cn']}"
             if tm.get("term_aliases"):
                 line += f"(别名: {tm['term_aliases']})"
@@ -180,13 +198,16 @@ def _schema_text(batch_tables: list, meta: dict, kb_text: str = "") -> str:
             if tm.get("calculation"):
                 line += f" [口径: {tm['calculation']}]"
             lines.append(line)
+        if terms_note:
+            lines.append(terms_note)
         lines.append("")
 
     metrics = [m for m in meta["metrics"]
                if not m.get("target_table") or m["target_table"] in table_names]
     if metrics:
+        shown_metrics, metrics_note = _capped(metrics, 40, "指标")
         lines.append("Metrics:")
-        for m in metrics[:40]:
+        for m in shown_metrics:
             line = f"  - {m['name']}"
             if m.get("name_en"):
                 line += f" ({m['name_en']})"
@@ -195,6 +216,8 @@ def _schema_text(batch_tables: list, meta: dict, kb_text: str = "") -> str:
             if m.get("description"):
                 line += f" ({m['description']})"
             lines.append(line)
+        if metrics_note:
+            lines.append(metrics_note)
         lines.append("")
 
     # 语义维度字典(含枚举业务标签): 让 NL2SQL 老管道也能把码值翻成业务含义
@@ -209,7 +232,8 @@ def _schema_text(batch_tables: list, meta: dict, kb_text: str = "") -> str:
                     return None
             return v
         lines.append("Semantic dimensions (name | aliases | enum labels):")
-        for d in dims[:80]:
+        shown_dims, dims_note = _capped(dims, 80, "语义维度")
+        for d in shown_dims:
             line = f"  - {d['name']} @ {d['target_table']}.{d.get('target_column') or ''}"
             al = _json_field(d.get("aliases")) or []
             if al:
@@ -218,6 +242,8 @@ def _schema_text(batch_tables: list, meta: dict, kb_text: str = "") -> str:
             if vl:
                 line += " | 枚举: " + ", ".join(f"{k}={v}" for k, v in sorted(vl.items()))
             lines.append(line)
+        if dims_note:
+            lines.append(dims_note)
 
     if kb_text:
         lines.append("")
@@ -242,24 +268,24 @@ ONTOLOGY_SCHEMA_SPEC = """你是数据架构师，负责从物理表结构中归
     {
       "key": "英文小写标识，如 order",
       "display_name": "中文名，如 订单",
-      "aliases": ["别名1", "别名2"],
+      "aliases": ["确有业务叫法的别名"],
       "description": "业务对象说明，包含使用场景",
-      "primary_table": "主物理表名",
+      "primary_table": "主物理表名（与 execution_dataset 二者必有其一）",
       "properties": [
         {
           "column": "table.column 全限定名",
-          "name": "中文属性名",
+          "name": "中文属性名（必填，不得留空）",
           "type": "物理类型",
           "is_key": false,
           "description": "业务含义",
-          "enum": ["0=待支付", "1=已支付"]
+          "enum": {"0": "待支付", "1": "已支付"}
         }
       ],
       "links": [
         {
           "target": "目标对象 key",
           "type": "belongs_to / has_many / references",
-          "join": "a.col = b.col",
+          "join_on": "关联键的业务属性名（仅两表有多个同名业务列时才需要）",
           "join_type": "left | inner（可选，缺省 left）",
           "cardinality": "N:1",
           "description": ""
@@ -274,11 +300,20 @@ ONTOLOGY_SCHEMA_SPEC = """你是数据架构师，负责从物理表结构中归
 1. 对象命名面向业务（订单、客户、商品），不要直接照搬表名堆砌
 2. 每张重要业务表至少被一个对象覆盖；日志/配置/临时表可忽略
 3. properties 只列业务相关列（主键、业务字段、状态枚举），忽略纯技术字段
-4. enum 仅对低基数状态/类型字段填写，格式 {"0": "待支付", "1": "已支付"}（code→业务标签），不确定就留空对象
-5. links 优先使用已知 relations，其次根据列名语义推断（需给出 join 表达式）；join_type 可选（inner 仅保留匹配行，其余/缺省一律 left，保守不丢主表行）
-6. metrics 只引用指标名字符串（口径/formula/单位统一登记在指标字典，对象不内嵌口径）；
+4. **每个属性必须给业务中文名 `name`**：缺业务名的属性在上云文档与用户提示里不渲染，
+   等于把物理列名泄露出去；纯技术列没有业务含义就别列进 properties
+5. enum 仅对低基数状态/类型字段填写，**必须是 {code: 业务标签} 对象**（如 {"0": "待支付", "1": "已支付"}）；
+   字符串数组是已废弃的旧格式，保存/激活会被写闸拒收。不确定就留空对象
+6. **links 不要写 join 表达式**：服务端按两端主表的同名业务列确定性推导单跳 join。
+   两表有多个同名业务列时用 `join_on`=<目标或源对象的业务属性名> 指名关联键；
+   推导不出时回执会显式告警——该关系不进 SQL，跨对象取数用不到它
+7. links 优先依据素材里的 Known relations，其次按列名语义推断；join_type 可选
+   （inner 仅保留匹配行，其余/缺省一律 left，保守不丢主表行）
+8. metrics 只引用指标名字符串（口径/formula/单位统一登记在指标字典，对象不内嵌口径）；
    指标优先采用给定 Metrics/Terms 中的名字
-7. 描述按 5W2H 槽位组织（与检索侧槽位规划同骨架）：what=业务含义/口径、when=时间口径、
+9. aliases 只写**确有业务叫法**的别名，没有就留空数组：别名应由解析失败数据驱动，
+   为凑数堆砌同义词会污染字典与图谱投影
+10. 描述按 5W2H 槽位组织（与检索侧槽位规划同骨架）：what=业务含义/口径、when=时间口径、
    who/where=归属主体/维度范围、howMuch=单位量纲；指标的 what/how/howMuch（口径文字、聚合、单位）
    写进指标字典 description，不在对象里重复"""
 
@@ -970,6 +1005,42 @@ def save_generated_draft(datasource_id: int, objects: list, domain: str = "",
 
     # 落库：替换该源已有 draft（按 kind 限定，不动同 datasource_id 下其他域的草案）
     model_id = _gen_id()
+
+    # ── 关系 join 确定性推导（与 patch_object 同口径）──
+    # 生成链路直接落库、不经 patch_object，原本**没有任何推导兜底**：agent 不写 join
+    # 或写错，关系就不进 SQL（planner 只把两表单跳 join 编进 SQL），跨对象取数永远走不通。
+    # 这里按 update_ontology_object 的同一口径补推导；推导不出必须显式告警，
+    # 不静默留半截关系（no-silent-degradation）。
+    model_stub = {"id": model_id, "datasource_id": datasource_id}
+    join_derived: list = []
+    join_missing: list = []
+    for obj in doc["objects"]:
+        for link in (obj.get("links") or []):
+            if not isinstance(link, dict):
+                continue
+            # join_on 是**输入提示**（业务属性名），不落库——与 patch_object 一致
+            hint = link.pop("join_on", None)
+            if str(link.get("join") or "").strip():
+                continue
+            join_sql, why = derive_link_join(
+                doc, model_stub, obj, {**link, "join_on": hint} if hint else link)
+            ident = f"{obj.get('key')}→{link.get('target')}"
+            if join_sql:
+                link["join"] = join_sql
+                join_derived.append(ident)
+            else:
+                join_missing.append((ident, why or "无从推导关联键"))
+
+    # ── 属性缺业务中文名（建模规范 §2）──
+    # 缺 name 的属性在上云文档与用户提示里不渲染，等于把物理列名直接泄露出去。
+    # 生成链路一批落整份草案，阻断代价过大；这里只显式告警（回执带回），
+    # 由 agent 下一批修正或用户在建模页补齐。
+    nameless_props: list = []
+    for obj in doc["objects"]:
+        for p in (obj.get("properties") or []):
+            if isinstance(p, dict) and not str(p.get("name") or "").strip():
+                nameless_props.append(f"{obj.get('key')}.{p.get('column') or '?'}")
+
     json_content = json.dumps(doc, ensure_ascii=False, indent=2)
     yaml_content = to_yaml(doc)
     md_content = to_md(doc)
@@ -1017,6 +1088,16 @@ def save_generated_draft(datasource_id: int, objects: list, domain: str = "",
                        len(merge_warnings), merge_warnings)
         # 合并事实显式带回给调用方，避免被当成"生成结果本来就干净"
         result["generation_warnings"] = merge_warnings
+    if join_derived:
+        result["links_join_derived"] = join_derived
+    if join_missing:
+        logger.warning("[Ontology] save_generated_draft 模型 %s 有 %d 条关系未推出单跳 join: %s",
+                       model_id, len(join_missing), join_missing)
+        result["links_without_join"] = join_missing
+    if nameless_props:
+        logger.warning("[Ontology] save_generated_draft 模型 %s 有 %d 个属性缺业务中文名: %s",
+                       model_id, len(nameless_props), nameless_props[:20])
+        result["properties_without_business_name"] = nameless_props[:50]
     return result
 
 

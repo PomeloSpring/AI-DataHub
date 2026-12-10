@@ -403,14 +403,30 @@ async def save_ontology_draft(args):
         return _text({"error": str(e)}, is_error=True)
 
     warnings = model.get("generation_warnings") or []
+    join_missing = model.get("links_without_join") or []
+    join_derived = model.get("links_join_derived") or []
+    nameless = model.get("properties_without_business_name") or []
+    issues: list = list(warnings)
+    issues += [f"关系「{ident}」未推出单跳 join（{why}）：该关系不进 SQL，跨对象取数用不到；"
+               "可补 join_on=<业务属性名> 重提交，或在建模页手工补 join"
+               for ident, why in join_missing]
+    if nameless:
+        issues.append(
+            f"有 {len(nameless)} 个属性缺业务中文名（{', '.join(nameless[:5])}"
+            f"{' 等' if len(nameless) > 5 else ''}）：缺业务名的属性不上云、不进用户提示，"
+            "等于把物理列名泄露出去；请补 name 后重提交")
     return _text({
         "success": True,
         "model_id": model["id"],
         "object_count": model.get("object_count", 0),
         "merged": len(warnings),
-        "warnings": warnings,
-        "note": ("草案已落库；系统本体如需生效请继续调用 activate_ontology_model，"
-                 "业务源草案请用户在建模页检查后激活"),
+        "links_join_derived": join_derived,
+        "warnings": issues,
+        "note": ("草案已落库（独立草案模型，未生效）。转正请调用 activate_ontology_model——"
+                 "本工具落的是 status='draft' 的独立模型行，publish_ontology_model 只作用于"
+                 "已有生效模型上的草案列，对它无效。注意：激活前对象绑定的物理表必须已登记为"
+                 "数据产品，否则激活会被门禁硬阻断（先在数据产品页登记）。"
+                 "系统本体不由本链路生成，不得对系统本体调用激活。"),
     })
 
 
