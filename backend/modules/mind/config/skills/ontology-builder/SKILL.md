@@ -45,8 +45,44 @@ description_en: "Draft, edit and prepare publication of the business ontology (o
 - **口径不在对象里**：指标与维度的计算口径登记在字典（`adh_metrics` / `adh_dimensions`），
   对象只挂属性与关系；问「这个指标怎么算」答字典，不答对象。
 - **具体清单必须查证**：本节只讲结构分层。某个模型里到底有哪些对象、哪些状态机、哪些动作，
-  一律用 `list_ontology_models` / `search_ontology` / `get_ontology_model` 查（工具不在册时如实说明需到建模页查看），
-  **不得凭印象列举对象名或状态名**。
+  一律用 `list_ontology_models` / `search_ontology` / `get_ontology_model` 查（取回方式见下一节；
+  工具不在册时如实说明需到建模页查看），**不得凭印象列举对象名或状态名**。
+
+## 读接口口径：静态层 / 行为层 / 模型级怎么取（必读）
+
+`search_ontology` 与 `get_ontology_model` 返回的是**业务投影**：物理表/列、join 表达式、formula、
+执行器引用与工具全限定名、契约摘要、超时/幂等/错误码**一律不下发**（护栏 §7），下发的都是业务语义。
+**不要因为读接口不给物理细节就改走 `knowledge_search` 捞上云文档碎片**——知识库按预算压到
+「每问 1 个 chunk」，拼出来的本体会缺号（equipment.r10 被判「未下发」）、跨对象编号撞车、
+规则挂不到动作上。读接口已覆盖静态层 + 行为层 + 模型级，知识库只作补充。
+
+摘要面只给计数，明细必须显式下钻：
+
+| 要看什么 | 怎么调 | 返回什么 |
+|---|---|---|
+| 有哪些对象 | `search_ontology(keyword=...)` / `get_ontology_model(model_id=...)` | 对象摘要 + `property_count` / `link_count` / `action_count` / `rule_count` / `state_machine_count` / `edge_case_count` |
+| 某对象的属性 / 关系 / 行为层 | 加 `object_key=<对象 key>` | 属性业务名/类型/枚举、关系 `target/type/cardinality`（无 join）、动作、状态机、归属规则、长尾边界、口径说明、派生字段 |
+| 顶层规则 / 场景任务流 / 权限原则 | `get_ontology_model(model_id=..., include_model_level=true)` | `model_level.rules` / `.scenarios` / `.permission_principles` |
+| 某个场景的步骤顺序 | `get_ontology_model(model_id=..., scenario_key=<场景 key>)` | 该场景 flow 全文（一次一个） |
+
+硬口径：
+
+- **计数为 0 才表示该对象确实没登记**。摘要面没展开 ≠ 本体没有：属性、关系、行为层都要传
+  `object_key` 才展开。
+- **规则的真值源是顶层 `rules[]`**（对象级 `rules` 实测为空）。下钻时工具按「key 前缀 /
+  `trigger.on` 指向 / `governs_actions` 落在该对象动作上」三口径取回归属规则；
+  下钻没看到某条规则时先看是不是被压缩档砍了（见下条），**不是**直接断言本体没登记。
+- **编号纪律**：规则 / 动作 / 场景的 key 是完整标识（`equipment.r01`、`equipment.a01`、`user.s01`），
+  引用时**原样保留，不得脱掉对象前缀**（脱了会和别的对象的同号规则撞车），
+  **也不得按相邻顺序推断编号**（看到 r01、r02 不得编出 r03）。
+- **压缩标注必须读**：返回里出现 `budget_limited` / `dynamic_level` / `model_level_level` /
+  `*_truncated` / `properties_shown` 时，说明**本次没下发全**，按对应的 `*_note` 指引收窄范围重取，
+  **不得据此断言本体没登记**。`model_level_level=count` 时场景只有 `flow_step_count`，
+  步骤内容要传 `scenario_key` 或加 `object_key` 收窄后再取。
+- 未知 `scenario_key` 会被**显式拒绝**（不是返回空）：先 `include_model_level=true` 拿
+  `scenarios[].key` 清单。
+- `search_ontology` 是发现面，**不收** `include_model_level` / `scenario_key`；要模型级内容先用它
+  定位 `model_id`，再调 `get_ontology_model`。
 
 ## 核心能力
 
@@ -66,8 +102,9 @@ description_en: "Draft, edit and prepare publication of the business ontology (o
 
 ### 2. 本体模型管理
 - 使用 `list_ontology_models` 查看所有本体模型
-- 使用 `get_ontology_model` 查看模型详情（JSON/YAML/MD 格式）
-- 使用 `search_ontology` 搜索已有本体对象和关系
+- 使用 `get_ontology_model` 查看模型详情：默认对象摘要；带 `object_key` 展开该对象的属性/关系/行为层；
+  带 `include_model_level=true` 取顶层规则/场景任务流/权限原则；带 `scenario_key` 取单个场景 flow 全文
+- 使用 `search_ontology` 搜索已有本体对象（返回摘要与各层计数，带 `object_key` 可下钻）
 - **两套草案机制不得搞混**（转正入口不同，选错白跑一趟）：
   - `save_ontology_draft`（生成链路）落的是**独立的 `status='draft'` 模型行**（内容在 `json_content`），
     转正只能靠 `activate_ontology_model`；`publish_ontology_model` 读的是生效模型上的草案列，对它无效
@@ -114,7 +151,8 @@ description_en: "Draft, edit and prepare publication of the business ontology (o
 - **发布前必须先用 `ask_user` 向用户确认**：`publish_ontology_model` 不带 `confirmed=true`
   时只会返回确认提示。流程：存草案 → `ask_user` 问是否发布 → 同意后带 `confirmed=true` 再调。
 - **改已有对象只能局部提交（2026-11-25 事故后的硬口径）**：
-  `get_ontology_model` 出于脱敏只回对象摘要（属性无物理列、关系无 join），**拿摘要重建整份 JSON != 原定义**。
+  `get_ontology_model` 出于脱敏只回业务投影（属性无物理列、关系无 join、不含执行器与契约细节），
+  **拿它重建整份 JSON != 原定义**。
   所以改对象一律用 `update_ontology_object`：只写要改的字段（标量 / properties / links / aliases），
   服务端按**属性业务名**与**关系 `type→target`** 合并，未提交的属性、关系、物理列绑定一律保留；
   新增属性可不给 `column`（服务端按该表列元数据的业务描述解析，不猜）。
@@ -157,7 +195,8 @@ description_en: "Draft, edit and prepare publication of the business ontology (o
 
 ### 编辑已有模型
 1. 用 `list_ontology_models` 或 `search_ontology` 找到目标模型
-2. 用 `get_ontology_model`（可带 `object_key`）看清对象、属性与**关系清单**（物理列/join 不外发，也不需要你提交）
+2. 用 `get_ontology_model`（可带 `object_key`）看清对象、属性与**关系清单**（物理列/join 不外发，也不需要你提交）；
+   要行为层就带 `object_key` 下钻，要顶层规则与场景任务流就带 `include_model_level=true`（口径见「读接口口径」一节）
 3. 用 `update_ontology_object` **只提交要改的字段**：改标量传标量、加属性传新增项（可不带 column）、
    加关系传 links（按 `type→target` 追加，服务端推导 join；多同名列时带 `join_on`）；确要删的用 `remove_properties` / `remove_links` 显式点名
 4. 写动作由**菜单与功能权限码把关后直执行**（无“提议→审批→执行”回路）：

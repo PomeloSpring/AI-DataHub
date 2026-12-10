@@ -2,9 +2,8 @@
 import json
 
 from backend.common.db import execute_query
-from backend.modules.mind.execution.sdk_tools.catalog_tools import (
-    MAX_TOOL_PAYLOAD_CHARS, enforce_payload_budget, payload_chars,
-)
+from backend.modules.mind.execution.sdk_tools import ontology_view as ov
+from backend.modules.mind.execution.sdk_tools.catalog_tools import MAX_TOOL_PAYLOAD_CHARS
 from backend.modules.mind.execution.sdk_tools.semantic_tools import (
     KEYWORD_REQUIRED_HINT, _prop_view, _public_aliases, _sanitize_dict_desc, build_object_hits,
     fit_metrics_payload, metric_keywords,
@@ -25,49 +24,15 @@ def _clip_ontology_desc(text, limit: int = 300) -> str:
 
 
 def fit_ontology_payload(out: dict, tool_name: str) -> dict:
-    """本体发现/下钻的硬预算：先压属性，再缩对象，最后显式报错。"""
-    if not isinstance(out, dict) or payload_chars(out) <= MAX_TOOL_PAYLOAD_CHARS:
-        return out
-    objects = list(out.get("objects") or [])
-    for prop_cap in (_MAX_ONTOLOGY_PROPERTIES, 20, 8, 0):
-        view = dict(out)
-        rows = []
-        for obj in objects:
-            row = dict(obj)
-            props = list(row.get("properties") or [])
-            if props:
-                row["properties"] = props[:prop_cap]
-                if len(props) > prop_cap:
-                    row["properties_truncated"] = True
-                    row["properties_shown"] = min(prop_cap, len(props))
-                    row["properties_note"] = (
-                        f"该对象共 {row.get('property_count', len(props))} 个属性，"
-                        f"本次仅下发 {min(prop_cap, len(props))} 个；未下发不代表没有。")
-            rows.append(row)
-        view["objects"] = rows
-        if payload_chars(view) <= MAX_TOOL_PAYLOAD_CHARS:
-            view["budget_limited"] = True
-            view["truncated"] = True
-            return view
+    """本体发现/下钻的硬预算：动态层档位 × 属性上限 → 缩对象数 → 显式报错。
 
-    for obj_cap in (10, 5, 2, 1):
-        view = dict(out)
-        if len(objects) > obj_cap:
-            view["objects"] = objects[:obj_cap]
-            view["objects_truncated"] = True
-            view["objects_shown"] = obj_cap
-            view["objects_total"] = len(objects)
-        models = list(out.get("models") or [])
-        if len(models) > obj_cap:
-            view["models"] = models[:obj_cap]
-            view["models_truncated"] = True
-            view["models_shown"] = obj_cap
-            view["models_total"] = len(models)
-        if payload_chars(view) <= MAX_TOOL_PAYLOAD_CHARS:
-            view["budget_limited"] = True
-            view["truncated"] = True
-            return view
-    return enforce_payload_budget(out, MAX_TOOL_PAYLOAD_CHARS, tool_name)
+    阶梯只有一份（ontology_view.fit_ontology_view）：读接口现在会带动态行为层，
+    旧的「只压属性」阶梯压不住，但也不能在这里另写第二套预算逻辑。
+    每一档压缩都在结果里显式标注（budget_limited / *_truncated / dynamic_level），
+    模型与审计都能分辨「本体没登记」与「本次没下发」。
+    """
+    return ov.fit_ontology_view(out, MAX_TOOL_PAYLOAD_CHARS, tool_name,
+                                rows_key="objects", prop_cap=_MAX_ONTOLOGY_PROPERTIES)
 
 
 def system_scope(ctx) -> bool:
@@ -281,8 +246,8 @@ def execute(name, args, ctx, resource_scope=None):
         out["keyword_note"] = (
             "只回命中条目（BM25+子串排序取前 {n} 条），不是对象全量；每个对象带 "
             "metric_total/dimension_total（该对象一共多少条），truncated=true 表示还有命中未下发。"
-            "要看某对象全量：get_metrics(object=\"<object>\")；要换角度再排：调 整 keyword 或 top_k。"
-            "未出现的对象=名称/英文名/别名/枚举业务名不含这些词，不代表平台没有 该口径。").format(n=top_k)
+            "要看某对象全量：get_metrics(object=\"<object>\")；要换角度再排：调整 keyword 或 top_k。"
+            "未出现的对象=名称/英文名/别名/枚举业务名不含这些词，不代表平台没有该口径。").format(n=top_k)
         # 对象级命中（对象名/别名/描述）+ 跨对象可执行写法。字典行检索看不到本体对象自身
         # 的业务名（如「第三方集成」→ isv），也没有跨对象链路的提示——这两件缺失会让模型
         # 只看到部分对象的同名字段就反问口径（2026-11-26 联耀「第三方集成用户类型」实测）。
@@ -325,12 +290,56 @@ def execute(name, args, ctx, resource_scope=None):
     models, candidates = [], []
     keyword = str(args.get("query") or args.get("keyword") or args.get("table_name") or "").strip().lower()
     object_key_want = str(args.get("object_key") or args.get("key") or "").strip()
-    for row in rows:
+    # 动态行为层只对本体读接口下发：search_metadata 的语义是「找物理表对应的业务对象」，
+    # 给它挂行为层既没用又白吃预算。
+    want_dynamic = name in ("search_ontology", "get_ontology_model")
+    # 模型级 / 场景下钻只在 get_ontology_model 上提供（语义清晰：已指定 model_id）；
+    # search_ontology 是发现面，给模型级全量会撞预算，模型应先定位模型再下钻。
+    is_model_tool = name == "get_ontology_model"
+    include_model_level = is_model_tool and ov.truthy(args.get("include_model_level"))
+    scenario_key_want = str(args.get("scenario_key") or "").strip() if is_model_tool else ""
+
+    def _doc_of(row) -> dict:
         doc = row["json_content"]
         if isinstance(doc, str):
             doc = json.loads(doc)
+        return doc or {}
+
+    if scenario_key_want:
+        # 场景不归属任何对象（uses_objects 只是引用），模型级压缩档拿不到 flow 全文，
+        # 没有这个下钻出口模型就会回到「只看得到标题、自己编步骤顺序」的老路。
+        found = []
+        for row in rows:
+            doc = _doc_of(row)
+            sv = ov.scenario_by_key(doc, scenario_key_want, ov.label_maps(doc))
+            if sv:
+                found.append({"model_id": row["id"], "model_name": row.get("name"), **sv})
+        if not found:
+            raise PermissionError(
+                f"场景 {scenario_key_want} 不在当前 AS-BOT 资源域的本体中"
+                "（先传 include_model_level=true 看 scenarios[].key 清单）")
+        return fit_ontology_payload(_scope_note({
+            "scenarios": found,
+            "scenario_key": scenario_key_want,
+            "view": "business_ontology_scenario",
+            "note": ("场景任务流：flow[].order 是执行顺序；flow[].channel 标明该步谁能做——"
+                     "ai=AS-BOT 可直调，human=必须人去界面完成，"
+                     "business_process=业务过程描述（AI 不可执行）。"
+                     "**不得自行编造步骤顺序，也不得声称已完成 human 步骤**；"
+                     "gated_by 是约束该步的规则 key，规则正文按 object_key 下钻取回。"),
+        }), name)
+
+    ml_counts: dict = {}
+    for row in rows:
+        doc = _doc_of(row)
+        # maps/index 是 O(doc) 的反查表：只有要下发动态层才值得算
+        maps = ov.label_maps(doc) if want_dynamic else {}
+        index = ov.rule_index(doc) if want_dynamic else {}
+        if want_dynamic:
+            for k, v in ov.model_level_counts(doc).items():
+                ml_counts[k] = int(ml_counts.get(k, 0)) + int(v)
         models.append({"id": row["id"], "name": row["name"], "status": row["status"]})
-        for obj in (doc or {}).get("objects", []):
+        for obj in doc.get("objects", []):
             display = obj.get("display_name") or obj.get("label")
             if not display:
                 continue
@@ -352,27 +361,59 @@ def execute(name, args, ctx, resource_scope=None):
                                                  for p in raw_props]}, ensure_ascii=False).lower()
                 hit = (not keyword) or keyword in hay
             if hit:
-                candidates.append((view, raw_props))
+                candidates.append((view, raw_props, obj, doc, maps, index))
     # 发现面只回对象摘要；属性是明细，必须显式传 object_key 下钻。
     # 旧实现把 50 个对象 × 全部属性一次展开，直接撞穿运行时输出上限。
     expand = bool(object_key_want)
     objects = []
     candidate_limit = result_limit if name in ("search_metadata", "search_ontology") else 50
-    for view, raw_props in candidates[:candidate_limit]:
+    for view, raw_props, obj, doc, maps, index in candidates[:candidate_limit]:
+        if want_dynamic:
+            # 关系与动态层计数：摘要面必须给（**0 也给**），否则模型把「本次没下发」当「本体没登记」
+            view["link_count"] = len([l for l in (obj.get("links") or []) if isinstance(l, dict)])
+            view.update(ov.object_dynamic_counts(obj, doc, index))
+            view.update(ov.object_extra_view(obj))
         if expand:
             props = [v for v in (_prop_view(p) for p in raw_props) if v]
             view["properties"] = props
             if raw_props and not props:
                 # 登记了属性却投影不出业务名 = 建模数据缺业务名，必须显式暴露，不得伪装成“无字段”
                 view["properties_note"] = "该对象已登记属性但缺失业务名，无法投影；不得据此认为对象没有字段"
+            if want_dynamic:
+                links = ov.object_links(obj, maps)
+                if links:
+                    view["links"] = links
+                dyn = ov.object_dynamic_view(obj, doc, maps, index)
+                if dyn:
+                    view.update(dyn)
+                view["dynamic_note"] = ov.dynamic_note(True, ml_counts, include_model_level,
+                                                       can_model_level=is_model_tool)
         else:
             view["properties_note"] = (f"属性未展开（已登记 {len(raw_props)} 个）；"
                                        "需要字段清单时传 object_key=该对象 key 重新调用")
         objects.append(view)
     if name == "list_ontology_models":
         return fit_ontology_payload(_scope_note({"models": models}), name)
-    return fit_ontology_payload(_scope_note({
+    out = {
         "objects": objects, "models": models if requested else [],
         "view": "business_ontology",
         "notice": "仅提供已授权的业务本体摘要；属性需传 object_key 下钻，不提供物理表结构",
-    }), name)
+    }
+    if want_dynamic:
+        out["dynamic_note"] = ov.dynamic_note(expand, ml_counts, include_model_level,
+                                              can_model_level=is_model_tool)
+    if include_model_level:
+        levels = []
+        for row in rows:
+            # object_key 一起传下去：全量场景的 flow 骨架实测 15,423 字符（预算 15,000），
+            # 不收窄就只剩标题——收窄到该对象相关的场景才装得下真 flow 骨架。
+            ml = ov.model_level_view(_doc_of(row), object_key_want)
+            if ml:
+                levels.append({"model_id": row["id"], "model_name": row.get("name"), **ml})
+        if levels:
+            out["model_level"] = levels[0] if len(levels) == 1 else levels
+        else:
+            out["model_level_note"] = "该模型没有顶层规则/场景任务流/权限原则（不是未下发）。"
+    elif ml_counts and want_dynamic:
+        out["model_level_counts"] = ml_counts
+    return fit_ontology_payload(_scope_note(out), name)
