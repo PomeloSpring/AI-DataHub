@@ -5,6 +5,7 @@
 AS-BOT 只绑定到用户角色，不绑定到工作空间。
 """
 
+from backend.common.role_names import is_admin_role
 import json
 import logging
 from datetime import datetime
@@ -255,11 +256,18 @@ def tool_catalog(user: dict = Depends(get_current_user)):
         # 不静默返回空清单：宁可让编辑器显式报错，也不让人以为"没功能可用"
         raise HTTPException(status_code=500, detail="读取功能能力清单失败，请稍后重试") from e
 
-    allowed, denied = perm_link.resolve_function_actions(
-        function_tools.FUNCTION_ACTION_SPECS, perms)
+    try:
+        menu_gates = role_service.get_menu_ai_gates()
+    except Exception as e:  # noqa: BLE001
+        logger.error("读取菜单功能权限失败: %s", e)
+        # 与权限码同口径：不静默当成“无菜单限制”，否则面板会显示得比实际裁决宽。
+        raise HTTPException(status_code=500, detail="读取菜单功能权限失败，请稍后重试") from e
+
+    allowed, denied, denied_codes = perm_link.resolve_function_actions(
+        function_tools.FUNCTION_ACTION_SPECS, perms, menu_gates=menu_gates)
     functions = {
         "source": "role_inherited",
-        "desc": "平台功能动作，从角色权限码自动继承；此处只能关闭（减法），不能开启",
+        "desc": "平台功能动作，从角色权限码自动继承（同时受菜单功能权限裁剪）；此处只能关闭（减法），不能开启",
         "items": [
             {"action_key": action,
              "name": spec["tool_name"],
@@ -270,7 +278,8 @@ def tool_catalog(user: dict = Depends(get_current_user)):
              "read_only": bool(spec["read_only"]),
              "available": action in allowed,
              "level": allowed.get(action, "none"),
-             "reason": denied.get(action, "")}
+             "reason": denied.get(action, ""),
+             "reason_code": denied_codes.get(action, "")}
             for action, spec in sorted(function_tools.FUNCTION_ACTION_SPECS.items())
         ],
     }
@@ -362,7 +371,7 @@ def update_as_bot(as_bot_id: int, req: AsBotUpdate, user: dict = Depends(get_cur
     existing = execute_query("SELECT * FROM adh_as_bots WHERE id = %s", (as_bot_id,), fetchone=True)
     if not existing:
         raise HTTPException(status_code=404, detail="AS-BOT not found")
-    if existing.get("is_builtin") and (user.get("role") or "") != "admin":
+    if existing.get("is_builtin") and not is_admin_role(user.get("role")):
         raise HTTPException(status_code=403, detail="系统内置 AS-BOT 仅管理员可编辑")
     data = req.model_dump(exclude_none=True)
     if "tools" in data or "mcp_server_ids" in data:

@@ -90,6 +90,9 @@ class ToolPolicy:
     function_names: tuple = ()
     descriptions: dict = field(default_factory=dict, compare=False)
     unavailable: dict = field(default_factory=dict)
+    # 功能动作被拒的**原因码**（与 unavailable 同键）：区分菜单不可见 / 域未对 AI 开放 /
+    # 涉密上界 / 角色无码 / AS-BOT 关闭 / 写动作级别不足，供清单分类与测试断言。
+    unavailable_codes: dict = field(default_factory=dict, compare=False)
     # 本次全量解析读到的 DB 事实（owner/as_bot/role_perms）：同一 HTTP 请求内下游
     # （claim_session）可作为 inputs 复用，只重编译不重读；不参与 digest/比较。
     resolved_inputs: dict = field(default_factory=dict, compare=False)
@@ -110,10 +113,12 @@ class ToolPolicy:
                 "tools": [{"name": name, "description": self.descriptions.get(name) or labels.get(name.rsplit("__", 1)[-1], name.rsplit("__", 1)[-1])}
                           for name in sorted(self.allowed)],
                 "workspace_scope": "仅当前会话", "empty": not self.allowed,
-                "unavailable_tools": [{"name": name, "reason": reason} for name, reason in self.unavailable.items()]}
+                "unavailable_tools": [{"name": name, "reason": reason,
+                                      "reason_code": self.unavailable_codes.get(name, "")}
+                                     for name, reason in self.unavailable.items()]}
 
 
-def compile_policy(as_bot, ceiling=None, role_perms=None):
+def compile_policy(as_bot, ceiling=None, role_perms=None, menu_gates=None):
     """编译 AS-BOT 生效策略。
 
     两个正交维度（见 perm_link 模块顶部）：
@@ -123,7 +128,7 @@ def compile_policy(as_bot, ceiling=None, role_perms=None):
         做减法。
 
     Args:
-        role_perms: ``{perm_code: {ai_access, label, ai_note}}`` —— 当前用户角色的
+        role_perms: ``{perm_code: {ai_access, label, ai_note, menu_key}}`` —— 当前用户角色的
             权限码集合。``None`` 表示本次调用**不参与**功能能力继承（如存量单测），
             此时不注册任何功能工具、也不产生 unavailable 条目；空 dict 表示角色
             无权限码，逐项回传不可用原因。
@@ -131,6 +136,12 @@ def compile_policy(as_bot, ceiling=None, role_perms=None):
             生产路径必须经 :func:`resolve_policy`（恒传 role_perms）；
             "resolve_policy 必传" 的契约由 tests/test_function_ai_access.py 锁定，
             避免日后有人绕过它导致功能能力静默消失。
+        menu_gates: ``{menu_key: {label, perm_code, ai_access, is_active}}`` —— 菜单登记表
+            事实（``role_service.get_menu_ai_gates()``），用于**第二道裁剪**：菜单不可见
+            （停用 / 角色未持显隐码，含归属反查）或菜单所在域 ``ai_access`` 上界低于动作
+            所需级别时，该动作不可用并回传原因码（``menu_inactive`` / ``menu_not_visible``
+            / ``menu_ai_none`` / ``menu_ai_level``）。``None`` 表示**显式不参与**菜单裁剪
+            （与 role_perms=None 同语义，仅供存量单测），生产路径恒传。
     """
     from backend.modules.mind.execution.sdk_tools import TOOL_SERVER_TOOLS
     from backend.modules.mind.execution.tool_catalog import parse_allowed_tools
@@ -178,19 +189,22 @@ def compile_policy(as_bot, ceiling=None, role_perms=None):
     from backend.core import perm_link
     from backend.modules.mind.execution import function_tools
     function_names: tuple = ()
+    unavailable_codes: dict = {}
     if role_perms is None:
         # 本次调用不参与功能能力继承（非生产路径）。不产生 unavailable 条目：
         # 这不是"某个功能被拒"，而是"功能能力本就不在这次策略范围内"。
         # 生产路径经 resolve_policy 恒传 role_perms，契约由 test_function_ai_access.py 锁定。
         logger.debug("[tool_policy] compile_policy 未传 role_perms，跳过功能能力继承")
     else:
-        fn_allowed, fn_denied = perm_link.resolve_function_actions(
+        fn_allowed, fn_denied, fn_codes = perm_link.resolve_function_actions(
             function_tools.FUNCTION_ACTION_SPECS, role_perms,
-            tools.get("functions", {}).get("disabled") or ())
+            tools.get("functions", {}).get("disabled") or (), menu_gates=menu_gates)
         for action_key in fn_allowed:
             allowed.add(function_tools.qualified_tool_name(action_key))
         for action_key, reason in fn_denied.items():
             unavailable[function_tools.qualified_tool_name(action_key)] = reason
+            unavailable_codes[function_tools.qualified_tool_name(action_key)] = fn_codes.get(
+                action_key, "")
         function_names = tuple(sorted(
             function_tools.tool_name_for(a) for a in fn_allowed))
         if fn_allowed:
@@ -211,7 +225,8 @@ def compile_policy(as_bot, ceiling=None, role_perms=None):
     payload = {"as_bot": as_bot, "allowed": sorted(allowed)}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
     return ToolPolicy(as_bot, standard, selection, external, frozenset(allowed), digest,
-                      function_names=function_names, unavailable=unavailable)
+                      function_names=function_names, unavailable=unavailable,
+                      unavailable_codes=unavailable_codes)
 
 
 def is_system_scope(policy: ToolPolicy) -> bool:
@@ -229,7 +244,7 @@ def resolve_policy(ctx, ceiling=None, inputs: dict | None = None, *,
                    use_cache: bool = False, live: bool = False) -> ToolPolicy:
     """解析 AS-BOT 生效策略（生产入口，恒传 role_perms）。
 
-    inputs: 同一请求内已取过的 DB 事实（owner/as_bot/role_perms，见 preflight 的
+    inputs: 同一请求内已取过的 DB 事实（owner/as_bot/role_perms/menu_gates，见 preflight 的
     `policy_inputs` 透传）——命中时跳过重复查询，只用当前 ceiling 重新编译。
     适用窗口限于单次 HTTP 请求内（preflight → claim）。
 
@@ -246,10 +261,15 @@ def resolve_policy(ctx, ceiling=None, inputs: dict | None = None, *,
     * 写入口必须同批 invalidate（AST 漂移守卫锁住，见 tests/test_as_bot_config_cache.py）。
     """
     from backend.modules.mind.execution import as_bots
+    from backend.core.role_service import role_service
     if inputs:
         user = inputs["owner"]
         as_bot = inputs["as_bot"]
         role_perms = inputs["role_perms"]
+        # 菜单门控事实必须与 role_perms 同批：缺了它就等于悄悄关掉第二道裁剪。
+        menu_gates = inputs.get("menu_gates")
+        if menu_gates is None:
+            menu_gates = role_service.get_menu_ai_gates(use_cache=use_cache, live=live)
     else:
         from backend.common.auth import resolve_execution_owner
         user = resolve_execution_owner(ctx.user_id, ctx.workspace_id)
@@ -259,9 +279,11 @@ def resolve_policy(ctx, ceiling=None, inputs: dict | None = None, *,
         as_bot = as_bots.default_as_bot(candidates)
         # 功能能力从角色权限码继承。读取失败不静默当成"无权限"：
         # 直接抛错，让调用方看到工具不可用，而不是把功能悄悄少注册一批。
-        from backend.core.role_service import role_service
         role_perms = role_service.get_user_role_ai_perms(ctx.user_id, ctx.workspace_id,
                                                          use_cache=use_cache, live=live)
+        # 菜单功能权限（第二道裁剪）：菜单登记事实读取失败同样 fail-loud，
+        # 不得退化成"只看权限点"的旧口径。
+        menu_gates = role_service.get_menu_ai_gates(use_cache=use_cache, live=live)
     ctx.user_role = user["role"]
     ctx.username = user["username"]
     if not as_bot:
@@ -272,11 +294,12 @@ def resolve_policy(ctx, ceiling=None, inputs: dict | None = None, *,
         raise PermissionError("所选模型未授权给当前 AS-BOT")
     if not requested_model and models:
         ctx.extra["model_ref"] = models[0]
-    policy = compile_policy(as_bot, ceiling, role_perms=role_perms)
+    policy = compile_policy(as_bot, ceiling, role_perms=role_perms, menu_gates=menu_gates)
     if not inputs:
         # 记录本次读到的 DB 事实，供同一请求下游（claim_session）以 inputs 复用，
         # 只重编译不重读（见 session_workspace._preflight_inputs）。
-        policy.resolved_inputs.update({"owner": user, "as_bot": as_bot, "role_perms": role_perms})
+        policy.resolved_inputs.update({"owner": user, "as_bot": as_bot, "role_perms": role_perms,
+                                       "menu_gates": menu_gates})
     return policy
 
 

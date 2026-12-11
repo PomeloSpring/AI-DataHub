@@ -387,6 +387,11 @@ OBJECTS: list[dict] = [
         [
             _l("quality_rule", "produced_by", "N:1", "结果由该规则产出"),
         ],
+        [
+            _a("quality_result.list", "查看质量检核结果",
+               "列出质量检核结果（规则业务名/检核时间/是否通过/总行数/失败行数/通过率/耗时）；"
+               "只含通过率统计，失败明细采样（业务数据行）与规则表达式不在可见范围", read_only=True),
+        ],
     ),
     _obj(
         "dataset", "数据集", ["分析数据集", "DATASET"],
@@ -633,6 +638,11 @@ OBJECTS: list[dict] = [
             _l("report", "renders", "1:N", "该模板渲染出的报表"),
             _l("scheduled_task", "used_by", "N:N", "定时任务按模板生成报告"),
         ],
+        [
+            _a("report_template.list", "查看报告模板",
+               "列出可用的报告版式模板（名称/说明/输出格式/是否内置），含系统内置与本工作空间模板；"
+               "模板正文不在可见范围", read_only=True),
+        ],
     ),
     _obj(
         "dashboard_design", "看板设计草稿", ["仪表盘设计", "DASHBOARD_DESIGN"],
@@ -650,6 +660,11 @@ OBJECTS: list[dict] = [
         [
             _l("conversation", "derived_from", "N:1", "设计会话来源"),
             _l("dashboard", "publishes_to", "1:1", "发布后生成的看板"),
+        ],
+        [
+            _a("dashboard_design.list", "查看看板设计草稿",
+               "列出本人的看板设计草稿（版本/状态/预览过期时间）；"
+               "设计内容与预览结果不在可见范围，发布必须由人在看板设计页完成", read_only=True),
         ],
     ),
     _obj(
@@ -671,6 +686,11 @@ OBJECTS: list[dict] = [
         ],
         [
             _l("dashboard", "styles", "N:N", "看板引用字模/主题包统一渲染"),
+        ],
+        [
+            _a("vis_component.list", "查看字模库",
+               "列出 UI 字模库组件（编码/名称/分类/适用图表类型/上下架）；"
+               "样式配置与缩略图不在可见范围", read_only=True),
         ],
     ),
     _obj(
@@ -957,6 +977,11 @@ OBJECTS: list[dict] = [
         [
             _l("dataset", "applies_to", "N:N", "标准约束的数据集"),
         ],
+        [
+            _a("data_standard.list", "查看数据标准",
+               "列出本工作空间的数据标准（名称/类型/说明/是否启用）；"
+               "校验规则配置（服务端校验用）不在可见范围", read_only=True),
+        ],
     ),
     _obj(
         "lineage_node", "血缘节点", ["血缘", "LINEAGE_NODE"],
@@ -1177,6 +1202,11 @@ OBJECTS: list[dict] = [
         [
             _l("dataset", "materialized_as", "N:1", "查询可沉淀为数据集"),
             _l("user", "owned_by", "N:1", "创建人"),
+        ],
+        [
+            _a("saved_query.list", "查看已保存查询",
+               "列出本人保存的查询/查询数据集（名称/说明/是否数据集）；"
+               "SQL 正文与数据源标识不在可见范围", read_only=True),
         ],
     ),
     _obj(

@@ -78,6 +78,15 @@ class _FakeCursor:
 
     def fetchall(self):
         s = self._sql
+        # 分页三件套的 total 走 COUNT(*) AS n：必须按**同一 WHERE 口径**数，
+        # 否则 total 会与实际可翻到的行数对不上（模型拿 total 回答「有多少个」）。
+        if "COUNT(*) AS n" in s:
+            rows = [dict(d) for d in self.db.dashboards]
+            if "id IN" in s:
+                params = list(self._params)
+                ids = set(params[1:] if "workspace_id = %s" in s else params)
+                rows = [r for r in rows if r["id"] in ids]
+            return [{"n": len(rows)}]
         if "SELECT DISTINCT rda.dashboard_id" in s:
             return [{"dashboard_id": i} for i in self.db.allowed]
         if "SELECT role_id FROM adh_user_roles" in s:
@@ -89,11 +98,16 @@ class _FakeCursor:
             if "id IN" in s:
                 params = list(self._params)
                 if "LIMIT %s" in s:
-                    params = params[:-1]          # 末位是 limit, 不是 id
+                    # 末位是 limit / offset，不是 id：OFFSET 分页后要裁掉末两位
+                    params = params[:-2] if "OFFSET %s" in s else params[:-1]
                 ids = set(params[1:] if "workspace_id = %s" in s else params)
                 rows = [r for r in rows if r["id"] in ids]
             if "LIMIT %s" in s:
-                rows = rows[:int(self._params[-1])]
+                if "OFFSET %s" in s:
+                    limit, offset = int(self._params[-2]), int(self._params[-1])
+                    rows = rows[offset:offset + limit]
+                else:
+                    rows = rows[:int(self._params[-1])]
             return rows
         return []
 
@@ -503,13 +517,21 @@ def test_function_tool_list_dashboards_non_admin_stays_grant_scoped(db, monkeypa
 
 
 def test_function_tool_list_dashboards_truncation_is_explicit(db, monkeypatch):
-    """截断必须显式：撞到 limit 上限时 note 要告知还有未展示的看板。"""
+    """截断必须显式：撞到 limit 上限时 truncated/next_offset 要告知还有未展示的看板。
+
+    口径演进：早期靠 note 里的「截断」二字提示，现在走分页三件套
+    （total 真总数 + truncated + next_offset）—— 模型能直接翻页继续取，
+    而不是只知道“被截断了”却无路可走。断言锁结构化字段，不锁文案措辞。
+    """
     ft = _patch_function_tool_identity(
         monkeypatch, {"user_id": 1, "role": "admin", "workspace_id": 3})
     db.dashboards = [_dash(101), _dash(102)]
     payload = _tool_payload(ft._list_dashboards({"limit": 1}))
     assert len(payload["dashboards"]) == 1
-    assert "截断" in payload["note"]
+    assert payload["total"] == 2, "total 必须是真总数（不受 limit 影响）"
+    assert payload["truncated"] is True
+    assert payload["next_offset"] == 1
+    assert "truncated" in payload["note"]
 
 
 

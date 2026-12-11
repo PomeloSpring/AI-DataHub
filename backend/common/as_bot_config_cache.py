@@ -59,6 +59,7 @@ _cache = TTLCache(name="as_bot_cfg", maxsize=512, ttl=_TTL)
 KEY_ROLE_IDS = "roles:"          # 用户 → 角色 id 清单
 KEY_AS_BOTS = "bots:"            # (角色 id 集 + as_bot_key) → 归一化 AS-BOT 配置
 KEY_ROLE_PERMS = "perms:"        # 用户 → 角色权限码（AI 级别）
+KEY_MENU_GATES = "menus:"        # 菜单登记表 → AI 门控事实（菜单显隐码/域级 ai_access/启用）
 KEY_KB = "kb:"                   # 知识库 id 清单 → 启用的知识库元信息
 KEY_KB_NOTEBOOK = "kbnb:"        # 知识库 id 清单 → (notebook_id/top_k) 解析结果
 KEY_KB_SOURCES = "kbsrc:"        # 知识库 id 清单 → 全类型绑定库（含接入配置，多源检索入口）

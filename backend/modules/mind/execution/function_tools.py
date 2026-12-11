@@ -22,6 +22,7 @@ user_id / workspace_id（security-guardrails §2）。
 """
 
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import json
 import logging
@@ -105,7 +106,8 @@ def _enforce_result_budget(result: dict, tool_name: str,
     return _text({
         "error": f"功能「{tool_name}」本次结果 {used} 字符，超过单次下发预算 {max_chars}，"
                  "已停止发送不完整结果（不落盘成文件）。请缩小范围后重试："
-                 "清单类功能调小 limit（默认 50，最大 200）；"
+                 "清单类功能传更小的 limit，并用 offset=next_offset 翻页（total 是真总数，"
+                 "不是返回的条数）；"
                  f"功能清单本身过大时用 {DISCOVER_TOOL} 的 domain 参数只看某个能力域。",
         "code": "TOOL_OUTPUT_BUDGET_EXCEEDED",
         "truncated": True,
@@ -152,6 +154,46 @@ def _limit(args, default: int = 50, cap: int = 200) -> int:
         return default
 
 
+def _offset(args, default: int = 0, cap: int = 100_000) -> int:
+    """分页起点（与 ``limit`` 成对，缺一不可）。
+
+    实测缺陷（2026-12-10）：清单类动作只有 ``limit``、没有 ``total``/``offset``，
+    用户问「有多少个」时模型只能把返回的条数当总数去数，三轮都在做不可能的事。
+    分页三件套（total / limit / offset）必须一起给，且 total 是不受 limit 影响的真总数。
+    """
+    try:
+        return max(0, min(int(args.get("offset") or default), cap))
+    except (TypeError, ValueError):
+        return default
+
+
+def _count(sql: str, params: tuple = ()) -> int:
+    """``SELECT COUNT(*) AS n`` 标量；与清单同 WHERE 口径，total 才是真总数。
+
+    取不到整数直接抛（不吞成 0）：把「数不出来」伪装成「有 0 条」比报错危害大。
+    """
+    rows = _select(sql, params)
+    return int(rows[0]["n"]) if rows else 0
+
+
+def _page_meta(rows, total: int, limit: int, offset: int) -> dict:
+    """清单统一分页信封：total=真总数，truncated=还有没翻到的，next_offset=下一页起点。"""
+    total = int(total or 0)
+    meta = {"total": total, "limit": int(limit), "offset": int(offset),
+            "returned": len(rows), "truncated": int(offset) + len(rows) < total}
+    if meta["truncated"]:
+        meta["next_offset"] = int(offset) + len(rows)
+    return meta
+
+
+_PAGE_NOTE = ("total 是符合条件的总条数（不受 limit 影响，回答「有多少个」用它，"
+              "不要去数返回的条数）；truncated=true 表示还有没翻到的，"
+              "用 offset=next_offset 继续取。")
+
+#: 清单类动作的 offset 入参说明（schema 里统一用这一句，避免各处口径漂移）。
+_OFFSET_DESC = "分页起点，默认 0；配合返回里的 total / next_offset 翻页"
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # 只读安全视图 — 显式列白名单，绝不 SELECT *
 # ═════════════════════════════════════════════════════════════════════════════
@@ -165,12 +207,18 @@ def _list_reports(args):
     ident = _identity()
     if not ident:
         return _text({"error": "无法确认调用者身份"}, is_error=True)
+    limit, offset = _limit(args), _offset(args)
+    uid = int(ident["user_id"])
+    where = "FROM adh_reports WHERE owner_id = %s"
+    total = _count(f"SELECT COUNT(*) AS n {where}", (uid,))
     rows = _select(
         "SELECT id, title, format, generation_status, source_type, view_count, created_at "
-        "FROM adh_reports WHERE owner_id = %s ORDER BY created_at DESC LIMIT %s",
-        (int(ident["user_id"]), _limit(args)))
+        f"{where} ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+        (uid, limit, offset))
     return _text({"reports": [_iso(r, "created_at") for r in rows],
-                  "note": "仅含本人创建报表的业务摘要；报表正文与分享令牌不在 AI 可见范围内"})
+                  **_page_meta(rows, total, limit, offset),
+                  "note": "仅含本人创建报表的业务摘要；报表正文与分享令牌不在 AI 可见范围内。"
+                          + _PAGE_NOTE})
 
 
 def _list_dashboards(args):
@@ -186,25 +234,27 @@ def _list_dashboards(args):
         return _text({"error": "无法确认调用者身份"}, is_error=True)
     ws = int(ident.get("workspace_id") or 0)
     ids = visible_dashboard_ids(int(ident["user_id"]), ident.get("role") or "", ws)
-    limit = _limit(args)
+    limit, offset = _limit(args), _offset(args)
     cols = "id, name, description, status, is_public, is_default, sort_order, updated_at"
-    # 排序与服务端目录同口径(is_default→sort_order→id), 末尾 id 兜底保证 limit 截断确定
-    order = "ORDER BY is_default DESC, sort_order, id LIMIT %s"
+    # 排序与服务端目录同口径(is_default→sort_order→id), 末尾 id 兜底保证 OFFSET 分页确定
+    order = "ORDER BY is_default DESC, sort_order, id LIMIT %s OFFSET %s"
     if ids is None:                      # admin：全可见（与「数据看板」页同口径）
-        rows = _select(f"SELECT {cols} FROM adh_dashboards {order}", (limit,))
+        total = _count("SELECT COUNT(*) AS n FROM adh_dashboards", ())
+        rows = _select(f"SELECT {cols} FROM adh_dashboards {order}", (limit, offset))
         note = "管理员可见全部看板；布局与筛选参数不在 AI 可见范围内"
     elif not ids:                        # fail-closed：角色未获授任何看板
-        return _text({"dashboards": [],
+        return _text({"dashboards": [], **_page_meta([], 0, limit, offset),
                       "note": "当前角色未获授任何看板（角色授权为空即一律不可见）"})
     else:
         ph = ",".join(["%s"] * len(ids))
+        total = _count(f"SELECT COUNT(*) AS n FROM adh_dashboards WHERE id IN ({ph})", tuple(ids))
         rows = _select(
             f"SELECT {cols} FROM adh_dashboards WHERE id IN ({ph}) {order}",
-            (*ids, limit))
+            (*ids, limit, offset))
         note = "可见范围以角色授权为准；布局与筛选参数不在 AI 可见范围内"
-    if len(rows) >= limit:               # 截断必须显式（不得静默少给）
-        note += f"；结果已按上限 {limit} 条截断，可调大 limit（最大 200）"
-    return _text({"dashboards": [_iso(r, "updated_at") for r in rows], "note": note})
+    return _text({"dashboards": [_iso(r, "updated_at") for r in rows],
+                  **_page_meta(rows, total, limit, offset),
+                  "note": note + "。" + _PAGE_NOTE})
 
 
 def _list_scheduled_tasks(args):
@@ -216,13 +266,19 @@ def _list_scheduled_tasks(args):
     ident = _identity()
     if not ident:
         return _text({"error": "无法确认调用者身份"}, is_error=True)
+    limit, offset = _limit(args), _offset(args)
+    uid = int(ident["user_id"])
+    where = "FROM adh_scheduled_tasks WHERE owner_id = %s"
+    total = _count(f"SELECT COUNT(*) AS n {where}", (uid,))
     rows = _select(
         "SELECT id, name, description, task_type, cron_expression, trigger_type, timezone, "
         "       is_active, last_run_at, last_status, run_count, created_at "
-        "FROM adh_scheduled_tasks WHERE owner_id = %s ORDER BY created_at DESC LIMIT %s",
-        (int(ident["user_id"]), _limit(args)))
+        f"{where} ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+        (uid, limit, offset))
     return _text({"tasks": [_iso(r, "last_run_at", "created_at") for r in rows],
-                  "note": "仅含本人创建的调度任务；Webhook 密钥与上次错误原文不在 AI 可见范围内"})
+                  **_page_meta(rows, total, limit, offset),
+                  "note": "仅含本人创建的调度任务；Webhook 密钥与上次错误原文不在 AI 可见范围内。"
+                          + _PAGE_NOTE})
 
 
 def _list_quality_rules(args):
@@ -230,12 +286,17 @@ def _list_quality_rules(args):
     ident = _identity()
     if not ident:
         return _text({"error": "无法确认调用者身份"}, is_error=True)
+    limit, offset = _limit(args), _offset(args)
+    ws = int(ident.get("workspace_id") or 0)
+    where = "FROM adh_quality_rules WHERE workspace_id = %s"
+    total = _count(f"SELECT COUNT(*) AS n {where}", (ws,))
     rows = _select(
         "SELECT id, rule_name, description, rule_type, severity, is_active, created_at "
-        "FROM adh_quality_rules WHERE workspace_id = %s ORDER BY created_at DESC LIMIT %s",
-        (int(ident.get("workspace_id") or 0), _limit(args)))
+        f"{where} ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+        (ws, limit, offset))
     return _text({"rules": [_iso(r, "created_at") for r in rows],
-                  "note": "物理表列名与规则表达式不在 AI 可见范围内"})
+                  **_page_meta(rows, total, limit, offset),
+                  "note": "物理表列名与规则表达式不在 AI 可见范围内。" + _PAGE_NOTE})
 
 
 def _list_datasets(args):
@@ -252,7 +313,7 @@ def _list_datasets(args):
     ident = _identity()
     if not ident:
         return _text({"error": "无法确认调用者身份"}, is_error=True)
-    limit = _limit(args)
+    limit, offset = _limit(args), _offset(args)
     cols = ("d.id, d.name, d.description, d.source_type, d.object_key, d.chart_type, "
             "d.status, d.available_datasources, d.visibility, d.owner_id, "
             "COALESCE(u.username, '') AS owner_name, ds.name AS datasource_name, "
@@ -261,10 +322,11 @@ def _list_datasets(args):
             "LEFT JOIN adh_datasources ds ON ds.id = d.datasource_id "
             "LEFT JOIN adh_users u ON u.id = d.owner_id "
             "WHERE d.status = 'active'")
-    # updated_at 同秒的行很多, 末尾 d.id 兜底保证 LIMIT 截断确定（list-pagination §2）
-    order = "ORDER BY d.updated_at DESC, d.id DESC LIMIT %s"
-    if (ident.get("role") or "") == "admin":
-        rows = _select(f"SELECT {cols} {base} {order}", (limit,))
+    # updated_at 同秒的行很多, 末尾 d.id 兜底保证 OFFSET 分页确定（list-pagination §2）
+    order = "ORDER BY d.updated_at DESC, d.id DESC LIMIT %s OFFSET %s"
+    if is_admin_role(ident.get("role")):
+        total = _count(f"SELECT COUNT(*) AS n {base}", ())
+        rows = _select(f"SELECT {cols} {base} {order}", (limit, offset))
     else:
         from backend.core.role_service import role_service
 
@@ -272,8 +334,10 @@ def _list_datasets(args):
         ph = ",".join(["%s"] * len(allowed_ids)) if allowed_ids else ""
         scope = ("d.owner_id = %s OR (d.visibility = 'workspace'"
                  + (f" AND d.id IN ({ph})" if ph else " AND 1=0") + ")")
+        scope_params = (int(ident["user_id"]), *sorted(allowed_ids))
+        total = _count(f"SELECT COUNT(*) AS n {base} AND ({scope})", scope_params)
         rows = _select(f"SELECT {cols} {base} AND ({scope}) {order}",
-                       (int(ident["user_id"]), *sorted(allowed_ids), limit))
+                       (*scope_params, limit, offset))
     for r in rows:
         r["datasource"] = str(r.pop("datasource_name", "") or "") or "默认引擎"
         r["visibility"] = str(r.pop("visibility", "") or "workspace")
@@ -290,10 +354,9 @@ def _list_datasets(args):
             r["available_datasources"] = names
     note = ("清单 = 你创建的数据集 + 已按角色共享给你的数据集（他人私有集不可见不可用）；"
             "SQL 原文与字段配置不在 AI 可见范围内；数据源只给业务名，"
-            "跨源数据集按 site/datasource 指定其一（不得传 id）")
-    if len(rows) >= limit:                   # 截断必须显式（不得静默少给）
-        note += f"；结果已按上限 {limit} 条截断，可调大 limit（最大 200）"
+            "跨源数据集按 site/datasource 指定其一（不得传 id）。" + _PAGE_NOTE)
     return _text({"datasets": [_iso(r, "created_at", "updated_at") for r in rows],
+                  **_page_meta(rows, total, limit, offset),
                   "note": note})
 
 
@@ -305,20 +368,157 @@ def _list_registered_datasources(args):
     连接地址 / 账号 / 密码 / 连接串一律不查、不回（security-guardrails §7）。
     注：adh_datasources 无启用/停用状态列，只列已注册项。
     """
+    limit, offset = _limit(args), _offset(args)
+    total = _count("SELECT COUNT(*) AS n FROM adh_datasources", ())
     rows = _select(
         "SELECT name, db_type, created_at FROM adh_datasources "
-        "ORDER BY name LIMIT %s", (_limit(args),))
+        "ORDER BY name LIMIT %s OFFSET %s", (limit, offset))
     return _text({"datasources": [_iso(r, "created_at") for r in rows],
-                  "note": "仅含名称/类型；连接地址与凭据不在 AI 可见范围内"})
+                  **_page_meta(rows, total, limit, offset),
+                  "note": "仅含名称/类型；连接地址与凭据不在 AI 可见范围内。" + _PAGE_NOTE})
 
 
 def _list_knowledge_bases(args):
     """知识库清单：只回名称/类型/状态。不含接入配置（notebook_id / 凭据）。"""
+    limit, offset = _limit(args), _offset(args)
+    where = "FROM adh_knowledge_bases WHERE status = 'active'"
+    total = _count(f"SELECT COUNT(*) AS n {where}", ())
     rows = _select(
-        "SELECT id, name, kb_type, status, created_at FROM adh_knowledge_bases "
-        "WHERE status = 'active' ORDER BY name LIMIT %s", (_limit(args),))
+        "SELECT id, name, kb_type, status, created_at "
+        f"{where} ORDER BY name, id LIMIT %s OFFSET %s", (limit, offset))
     return _text({"knowledge_bases": [_iso(r, "created_at") for r in rows],
-                  "note": "接入配置与凭据不在 AI 可见范围内"})
+                  **_page_meta(rows, total, limit, offset),
+                  "note": "接入配置与凭据不在 AI 可见范围内。" + _PAGE_NOTE})
+
+
+# ── 系统能力补齐（2026-12-11）：平台有登记、AI 通道看不到的只读能力 ──────────────
+#
+# 选入标准（三条同时成立才补，缺一即不补——补了就是空承诺）：
+#   ① 表有真实写入方/有数据（不是零行孤儿表）；
+#   ② 该能力的读权限码 ai_access=read 且归属菜单启用、菜单域对 AI 开放；
+#   ③ 返回列能做成纯业务投影（不含 SQL 正文 / 物理表列 / 数据源 id / 规则与样式配置 / 正文）。
+# 明确**不补**（本批已核）：知识库文档（adh_knowledge_documents 是零行孤儿表，
+# 真值源是云端 qmind source list 且 HTTP 面 require_admin 把门，见 knowledge_bases.py）；
+# 标签/术语（tags:read ai_access=none；术语已由 terminology_manager 在检索侧消费）；
+# 数据产品（product_name/product_class 就是物理表名，会绕过语义投影边界）；
+# 血缘（已有 get_lineage 工具走 B 维度逐工具授权，不再造第二条功能动作通道）；
+# 站点（waker-datasource-domain §1：站点侧可见性只能收敛到 site_service.authorized_sites
+# 派生口径 —— 另给一份「登记名册」就是第二套可见性，而派生视图已有 REST 与
+# list_datasources 覆盖，不补功能动作）。
+def _list_report_templates(args):
+    """报告模板清单：只回名称/说明/格式/是否内置。不含模板正文。"""
+    ident = _identity()
+    if not ident:
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+    limit, offset = _limit(args), _offset(args)
+    ws = int(ident.get("workspace_id") or 0)
+    where = "FROM adh_report_templates WHERE workspace_id IN (0, %s)"
+    total = _count(f"SELECT COUNT(*) AS n {where}", (ws,))
+    rows = _select(
+        "SELECT id, name, description, format, is_system, created_at, updated_at "
+        f"{where} ORDER BY is_system DESC, id LIMIT %s OFFSET %s", (ws, limit, offset))
+    return _text({"templates": [_iso(r, "created_at", "updated_at") for r in rows],
+                  **_page_meta(rows, total, limit, offset),
+                  "note": "含系统内置与本工作空间模板；模板正文不在 AI 可见范围内。"
+                          "生成报告时 template 传这里的 name。" + _PAGE_NOTE})
+
+
+def _list_quality_results(args):
+    """质量检核结果清单：通过率统计，不含失败明细采样（那是业务数据行）。"""
+    ident = _identity()
+    if not ident:
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+    limit, offset = _limit(args), _offset(args)
+    ws = int(ident.get("workspace_id") or 0)
+    base = ("FROM adh_quality_results r "
+            "LEFT JOIN adh_quality_rules q ON q.id = r.rule_id "
+            "WHERE r.workspace_id = %s")
+    total = _count(f"SELECT COUNT(*) AS n {base}", (ws,))
+    rows = _select(
+        "SELECT r.id, COALESCE(q.rule_name, '') AS rule_name, r.check_time, r.passed, "
+        "       r.total_rows, r.failed_rows, r.pass_rate, r.elapsed_ms "
+        f"{base} ORDER BY r.check_time DESC, r.id DESC LIMIT %s OFFSET %s",
+        (ws, limit, offset))
+    for r in rows:
+        if not str(r.get("rule_name") or "").strip():
+            r["rule_name"] = "（规则已删除）"
+    return _text({"results": [_iso(r, "check_time") for r in rows],
+                  **_page_meta(rows, total, limit, offset),
+                  "note": "只含通过率统计；失败明细采样（业务数据行）与规则表达式不在 AI 可见范围内。"
+                          + _PAGE_NOTE})
+
+
+def _list_data_standards(args):
+    """数据标准清单：名称/类型/说明/是否启用。不含规则配置（服务端校验用）。"""
+    ident = _identity()
+    if not ident:
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+    limit, offset = _limit(args), _offset(args)
+    ws = int(ident.get("workspace_id") or 0)
+    where = "FROM adh_data_standards WHERE workspace_id = %s"
+    total = _count(f"SELECT COUNT(*) AS n {where}", (ws,))
+    rows = _select(
+        "SELECT id, standard_type, name, description, is_active, created_at, updated_at "
+        f"{where} ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s", (ws, limit, offset))
+    return _text({"standards": [_iso(r, "created_at", "updated_at") for r in rows],
+                  **_page_meta(rows, total, limit, offset),
+                  "note": "规则配置（校验表达式）不在 AI 可见范围内。" + _PAGE_NOTE})
+
+
+def _list_vis_components(args):
+    """UI 字模库清单：编码/名称/分类/适用图表类型/上下架。不含样式配置与缩略图。"""
+    ident = _identity()
+    if not ident:
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+    limit, offset = _limit(args), _offset(args)
+    ws = int(ident.get("workspace_id") or 0)
+    where = "FROM adh_vis_components WHERE workspace_id IN (0, %s)"
+    total = _count(f"SELECT COUNT(*) AS n {where}", (ws,))
+    rows = _select(
+        "SELECT id, code, name, category, chart_type, description, source, "
+        "       is_active, is_enabled, is_builtin, sort_order, created_at, updated_at "
+        f"{where} ORDER BY category, sort_order, id LIMIT %s OFFSET %s", (ws, limit, offset))
+    return _text({"components": [_iso(r, "created_at", "updated_at") for r in rows],
+                  **_page_meta(rows, total, limit, offset),
+                  "note": "样式配置与缩略图不在 AI 可见范围内；图表与控件样式分两个命名空间，"
+                          "字模的 chart_type 必须是真实存在的图型。" + _PAGE_NOTE})
+
+
+def _list_saved_queries(args):
+    """已保存查询清单：只回本人保存的查询名称/说明/是否数据集。不含 SQL 正文与数据源标识。"""
+    ident = _identity()
+    if not ident:
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+    limit, offset = _limit(args), _offset(args)
+    uid = int(ident["user_id"])
+    where = "FROM adh_saved_queries WHERE owner_id = %s"
+    total = _count(f"SELECT COUNT(*) AS n {where}", (uid,))
+    rows = _select(
+        "SELECT id, name, description, is_dataset, dataset_keywords, created_at, updated_at "
+        f"{where} ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s", (uid, limit, offset))
+    return _text({"queries": [_iso(r, "created_at", "updated_at") for r in rows],
+                  **_page_meta(rows, total, limit, offset),
+                  "note": "仅含本人保存的查询；SQL 正文与数据源标识不在 AI 可见范围内。"
+                          + _PAGE_NOTE})
+
+
+def _list_dashboard_designs(args):
+    """看板设计草稿清单：只回本人草稿的版本/状态/预览过期时间。不含设计内容与预览结果。"""
+    ident = _identity()
+    if not ident:
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+    limit, offset = _limit(args), _offset(args)
+    uid = int(ident["user_id"])
+    where = "FROM adh_as_bot_dashboard_designs WHERE user_id = %s"
+    total = _count(f"SELECT COUNT(*) AS n {where}", (uid,))
+    rows = _select(
+        "SELECT id, version, status, preview_expires_at, created_at, updated_at "
+        f"{where} ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s", (uid, limit, offset))
+    return _text({"designs": [_iso(r, "preview_expires_at", "created_at", "updated_at")
+                              for r in rows],
+                  **_page_meta(rows, total, limit, offset),
+                  "note": "仅含本人的看板设计草稿；设计内容与预览结果不在 AI 可见范围内，"
+                          "发布必须由人在看板设计页完成。" + _PAGE_NOTE})
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -791,20 +991,26 @@ def _list_content_articles(args):
         size = max(1, min(int(args.get("limit") or 20), 50))
     except (TypeError, ValueError):
         return _text({"error": "limit 必须是整数"}, is_error=True)
+    offset = _offset(args)
+    if offset % size:
+        # 服务层按页取数：不对齐的 offset 会拿到「偏了的另一页」，宁可拒收也不给错窗口。
+        return _text({"error": f"offset={offset} 不是 limit={size} 的整数倍：内容清单按页取数，"
+                               "请直接用上一次返回的 next_offset 翻页"}, is_error=True)
     try:
         data = cs.list_articles(category=str(args.get("category") or ""),
                                 kind=str(args.get("kind") or ""),
                                 tag=str(args.get("tag") or ""),
                                 q=str(args.get("q") or ""),
                                 status=str(args.get("status") or "all"),
-                                page=1, page_size=size)
+                                page=offset // size + 1, page_size=size)
     except cs.ContentError as e:
         return _text({"error": _err(e)}, is_error=True)
     keys = _content_cat_keys()
     return _text({"articles": [_content_out(a, keys) for a in data["items"]],
-                  "total": data["total"],
+                  **_page_meta(data["items"], data["total"], size, offset),
                   "note": "定位条目请用 slug；正文要看得用 get_content_article。"
-                          "发布/下架/审核不在 AI 可调用范围内，需由人在内容中心操作。"})
+                          "发布/下架/审核不在 AI 可调用范围内，需由人在内容中心操作。"
+                          + _PAGE_NOTE})
 
 
 def _get_content_article(args):
@@ -987,16 +1193,146 @@ def _live_function_policy():
     return ctx, policy
 
 
-def _list_platform_functions(args):
-    """按当前用户角色返回可用平台功能清单（域分组/场景/规则/参数/读写 + 不可用原因）。
+def _compact_len(data) -> int:
+    """紧凑序列化后的字符数（与 ``_text(compact=True)`` 同一口径，量预算用）。"""
+    return len(json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str))
 
-    清单数据源就是会话能力面板那一份（``policy.function_names`` / ``policy.unavailable``），
-    所以“模型看到的功”与“管理员在面板上配出的功”天然同口径，不会两套真相。
+
+def _menu_label_for(perm_code: str, role_perms: dict, menu_gates: dict) -> str:
+    """权限点归属菜单的业务名（取不到回空串，不编造名称）。"""
+    grant = (role_perms or {}).get(perm_code) or {}
+    menu_key = str(grant.get("menu_key") or "").strip()
+    if not menu_key:
+        return ""
+    menu = (menu_gates or {}).get(menu_key) or {}
+    return str(menu.get("label") or menu_key)
+
+
+def _param_brief(props: dict) -> dict:
+    """参数简表：名字 → 类型（枚举直接列出可选值）。
+
+    枚举值必须随**默认**清单下发：run 壳按 schema 严格校验，模型看不到值域就只能猜，
+    猜错会被显式拒收（no-silent-degradation §1）—— 与其让它白耗一轮，不如把值域写进清单。
+    """
+    out = {}
+    for name, prop in (props or {}).items():
+        jtype = str((prop or {}).get("type") or "")
+        enum = (prop or {}).get("enum") or []
+        out[name] = f"{jtype}[{'|'.join(str(x) for x in enum)}]" if enum else jtype
+    return out
+
+
+def _arg_type_ok(value, jtype: str) -> bool:
+    """schema 声明的类型是否被接受（与各 handler 既有取值方式对齐，不放宽也不误拒）。
+
+    数值型允许数字字符串：handler 一律 ``int()``/``float()`` 转换，拒掉只会白耗一轮；
+    但**非数字**字符串必须拒 —— 原来会被 ``_limit``/``_offset`` 静默吞成默认值
+    （把「传错了」伪装成「按默认跑」，正是 no-silent-degradation §1 禁止的掩盖）。
+    """
+    if jtype == "string":
+        return isinstance(value, str)
+    if jtype == "boolean":
+        # 只收真布尔：handler 用 ``bool(args.get(x))``，传字符串 "false" 会被当成 True。
+        return isinstance(value, bool)
+    if jtype == "object":
+        return isinstance(value, dict)
+    if jtype == "array":
+        return isinstance(value, list)
+    if jtype in ("integer", "number"):
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            return True
+        if isinstance(value, float):
+            return jtype == "number" or float(value).is_integer()
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return False
+            try:
+                int(text) if jtype == "integer" else float(text)
+                return True
+            except ValueError:
+                return False
+        return False
+    return True  # 未声明类型：不猜，交 handler 自己判（不在壳里造第二套 schema）
+
+
+def _validate_action_args(spec: dict, args: dict) -> str:
+    """按该动作声明的 schema 校验入参；返回可操作错因（空串 = 通过）。
+
+    为什么必须在壳里做：动作已不再逐个注册成工具，SDK 不会替我们按 schema 校验入参，
+    未知参数此前被 handler **静默忽略** —— 模型以为传生效了，实际没有（no-silent-degradation §1）。
+    本函数只拒**契约外**的入参，不改写、不补默认值（默认值仍由 handler 自己决定）。
+    """
+    label = spec.get("label") or spec.get("tool_name") or ""
+    schema = spec.get("schema") or {}
+    props = schema.get("properties") or {}
+    required = list(schema.get("required") or [])
+    problems: list[str] = []
+    unknown = sorted(k for k in args if k not in props)
+    if unknown:
+        allowed = "、".join(sorted(props)) or "（该功能不接受任何参数）"
+        problems.append(
+            f"不接受参数 {', '.join(unknown)}（未知参数不会被忽略，传了也不生效）；"
+            f"该功能只接受：{allowed}")
+    missing = [k for k in required if args.get(k) is None]
+    if missing:
+        problems.append(f"缺少必填参数 {', '.join(missing)}（必填项：{'、'.join(required)}）")
+    for name, value in args.items():
+        if value is None or name not in props:
+            continue  # 显式 null = 未提供，交 handler 自己判
+        prop = props.get(name) or {}
+        jtype = str(prop.get("type") or "")
+        if jtype and not _arg_type_ok(value, jtype):
+            problems.append(f"参数 {name} 类型不对：应为 {jtype}，实际收到 {type(value).__name__}")
+        enum = prop.get("enum") or []
+        if enum and value not in enum:
+            problems.append(f"参数 {name} 取值不合法：{value!r} 不在可选值内，"
+                            f"可选：{'、'.join(str(x) for x in enum)}")
+    if not problems:
+        return ""
+    return (f"功能「{label}」入参未通过校验：" + "；".join(problems) +
+            f"。参数说明见 {DISCOVER_TOOL}（传 detail=true 看逐项说明）。")
+
+
+def _function_denial_detail(qualified: str) -> tuple[str, str]:
+    """被拒时补上本次生效策略里的精确原因 → ``(补充文案, reason_code)``。
+
+    只做**解释**，不参与裁决：``check_tool`` 仍是唯一权威；这里读不到就回空，
+    调用方原样透传权威错因（读不到解释 ≠ 放行）。
+    """
+    try:
+        _ctx, policy = _live_function_policy()
+    except Exception as exc:  # noqa: BLE001 — 解释性信息读不到不得改写权威拒因
+        logger.warning("[function_tools] 拒因补全失败（不影响裁决）: %s", exc)
+        return "", ""
+    if policy is None:
+        return "", ""
+    reason = str((getattr(policy, "unavailable", None) or {}).get(qualified) or "").strip()
+    if not reason:
+        return "", ""
+    code = str((getattr(policy, "unavailable_codes", None) or {}).get(qualified) or "").strip()
+    return f"；本次被裁原因：{reason}" + (f"（reason_code={code}）" if code else ""), code
+
+
+def _list_platform_functions(args):
+    """按【角色权限码 + 菜单功能权限】返回可用平台功能清单（域分组/场景/规则/参数/读写 + 不可用原因码）。
+
+    清单数据源就是会话能力面板那一份（``policy.function_names`` / ``policy.unavailable``
+    / ``policy.unavailable_codes``），所以“模型看到的功”与“管理员在面板上配出的功”天然同口径，
+    不会两套真相。
 
     每项携带能力域标签（``domain``）与适用场景/规则提示（从系统本体反查投影）：
     解决“系统能力 vs 数据分析”分不清导致的工具误选——LLM 第一跳先按域缩小
     选择面（可选入参 ``domain``），再在域内挑功能。这只是选择引导，
     能不能做仍由 run 内的 check_tool/require_write_perm 按权限码裁决。
+
+    **预算形状（实测，36 个动作全放行）**：逐项 description + 参数说明 + 权限依据
+    紧凑序列化 15,484 字符，超过 15,000 下发预算 —— 超限会被 ``enforce_payload_budget``
+    整份拒发（模型连有哪些功能都拿不到，比超限更糟）。因此默认走**紧凑形状**
+    （``params`` 只给类型与枚举值，权限依据只随 ``unavailable`` 下发；实测 13,703），
+    ``detail=true`` 才展开全量；超预算时显式报错并指路，不静默截断（no-silent-degradation §1）。
     """
     from backend.modules.mind.execution.capability_contracts import (
         action_context_index, action_domain,
@@ -1009,14 +1345,31 @@ def _list_platform_functions(args):
     if policy is None:
         return _text({"error": "无法确认调用者身份"}, is_error=True)
     domain_filter = str(args.get("domain") or "").strip().lower()
+    detail = bool(args.get("detail"))
     allowed = set(policy.function_names or ())
+    unavailable_codes = getattr(policy, "unavailable_codes", None) or {}
+    # 权限依据（菜单业务名）取本次裁决读到的同一份事实；取不到就显式标注，
+    # 不编造依据、也不因此少列功能（可用性仍以 policy 为唯一权威）。
+    inputs = getattr(policy, "resolved_inputs", None) or {}
+    role_perms = inputs.get("role_perms")
+    menu_gates = inputs.get("menu_gates")
+    basis_error = ""
+    if not isinstance(role_perms, dict) or not isinstance(menu_gates, dict):
+        basis_error = ("本次未取到角色权限码/菜单登记事实：清单仍按 AS-BOT 生效策略给出，"
+                       "但逐项权限依据（菜单名）暂缺；被裁原因以 unavailable 为准")
+        role_perms, menu_gates = {}, {}
     # 场景/规则反查索引：构建失败显式标注（不静默空清单装作“无约束”）
     context_error = ""
     try:
         ctx_index = action_context_index()
     except Exception as exc:  # noqa: BLE001 — 反查失败不得拖垮清单本身
         ctx_index = {}
-        context_error = f"场景/规则提示暂不可用：{exc}"
+        # 异常原文只进日志：DB/解析类异常的文案会带库表名甚至 SQL，拼进下发结果会被
+        # 出站守卫整条拒发（护栏 §7「原始细节仅进服务端日志，对外回通用文案」）。
+        # 对外保留异常**类型名**——可诊断，且不含任何值形态的敏感内容。
+        logger.warning("action_context_index 构建失败，清单缺场景/规则提示: %s", exc)
+        context_error = (f"场景/规则提示暂不可用（{type(exc).__name__}），"
+                         "本次清单不含 scenarios/rules_hint；详见服务端日志")
     items = []
     for action_key, spec in FUNCTION_ACTION_SPECS.items():
         if spec["tool_name"] not in allowed:
@@ -1027,39 +1380,93 @@ def _list_platform_functions(args):
         schema = spec.get("schema") or {}
         props = schema.get("properties") or {}
         item_ctx = ctx_index.get(action_key) or {}
-        items.append({
+        item = {
             "function": spec["tool_name"],
             "domain": domain,
             "label": spec.get("label") or spec["tool_name"],
             "description": spec.get("description") or "",
             "read_only": bool(spec.get("read_only", True)),
-            "params": {k: str(v.get("description") or "") for k, v in props.items()},
+            "params": ({k: str(v.get("description") or "") for k, v in props.items()} if detail
+                       else _param_brief(props)),
             "required": list(schema.get("required") or []),
             "scenarios": list(item_ctx.get("scenarios") or []),
             "rules_hint": list(item_ctx.get("rules") or []),
-        })
+        }
+        if detail:
+            perm_code = str(spec.get("perm_code") or "")
+            item["action_key"] = action_key
+            item["perm_code"] = perm_code
+            item["menu"] = _menu_label_for(perm_code, role_perms, menu_gates)
+        items.append(item)
     items.sort(key=lambda x: (x["domain"], x["function"]))
+    # functions 窗口分页：total 是**可用功能总数**（不受 limit 影响）。
+    # 默认 limit 覆盖当前全部动作 —— 不靠默认分页把能力藏起来（模型不知道的功能等于不存在）。
+    limit = _limit(args, default=200, cap=200)
+    offset = _offset(args)
+    page = items[offset:offset + limit]
     prefix = f"mcp__{SERVER_NAME}__"
-    unavailable = sorted(
-        ({"function": str(k).rsplit("__", 1)[-1], "reason": str(v)}
-         for k, v in (policy.unavailable or {}).items() if str(k).startswith(prefix)),
-        key=lambda r: r["function"])
+    action_by_tool = _tool_action_map()
+    unavailable = []
+    for key, reason in (policy.unavailable or {}).items():
+        name = str(key)
+        if not name.startswith(prefix):
+            continue
+        tool_name = name.rsplit("__", 1)[-1]
+        action_key = action_by_tool.get(tool_name, "")
+        entry = {"function": tool_name, "reason": str(reason),
+                 "reason_code": str(unavailable_codes.get(name) or "")}
+        if action_key:
+            perm_code = str(FUNCTION_ACTION_SPECS[action_key].get("perm_code") or "")
+            entry["action_key"] = action_key
+            entry["perm_code"] = perm_code
+            menu = _menu_label_for(perm_code, role_perms, menu_gates)
+            if menu:
+                entry["menu"] = menu
+        unavailable.append(entry)
+    unavailable.sort(key=lambda r: r["function"])
     out = {
-        "functions": items,
+        "functions": page,
+        **_page_meta(page, len(items), limit, offset),
         "unavailable": unavailable,
         "how_to_call": (f'用 {INVOKE_TOOL} 调用：{{"function": "<上面某个 function>", '
-                        f'"arguments": {{...}}}}；无参数的功能 arguments 传 {{}}'),
-        "note": "清单按你当前角色的权限码实时生成，按能力域分组：system=平台运营/编排，"
-                "data=数据分析取数，modeling=本体/字典建模，content=内容/知识，"
-                "governance=治理/进化/评测，operations=调度/流程。"
+                        f'"arguments": {{...}}}}；无参数的功能 arguments 传 {{}}；'
+                        f"arguments 只能填该功能 params 里声明过的参数（未知参数会被拒收）"),
+        # 字段名必须避开 outbound_guard.SENSITIVE_OUTPUT_KEYS：守卫按**完整键名**判定、
+        # 不看值，`authorization` 正在黑名单里 → 整条清单被拒发（2026-12-11 事故，
+        # 与 RAG 侧 `provenance` 撞名同型）。改字段名，不给守卫加白名单。
+        "access_basis": {
+            "basis": "角色权限码（adh_role_perms）+ 菜单功能权限（adh_menu_registry 可见性与域 "
+                     "ai_access）+ 权限点 ai_access + 涉密硬上界",
+            "detail": "functions 是上述口径全放行的；unavailable 逐项给出被裁原因与 reason_code",
+        },
+        "note": "清单按你当前角色的权限码与菜单功能权限实时裁剪，按能力域分组："
+                "system=平台自身资源，data=数据分析取数，modeling=本体/字典建模，"
+                "content=内容/知识，governance=治理/进化/评测，operations=调度/流程。"
                 "选工具先看 domain 与 scenarios，不要跨域误用（如拿平台功能答取数问题）；"
                 "rules_hint 是该功能的专属约束，调用前必须遵守。"
                 "unavailable 里的功能对本会话不可用，原因需原样告知用户；"
-                "不得凭记忆猜功能名或参数，也不得换工具绕过。",
+                "不得凭记忆猜功能名或参数，也不得换工具绕过。"
+                "params 默认只给类型与枚举可选值（run 会按 schema 严格校验：未知参数、类型不符、"
+                "枚举越界一律显式拒收，不会静默忽略）；要看参数说明与逐项权限依据传 detail=true；"
+                "truncated=true 时用 offset=next_offset 继续取（total 是可用功能总数）。",
     }
     if context_error:
         out["context_error"] = context_error  # 显式降级标注（no-silent-degradation）
-    # 清单是固定 30 个动作的全量投影：indent=2 实测 16451 字符已超预算，必须紧凑序列化，
+    if basis_error:
+        out["basis_error"] = basis_error
+    size = _compact_len(out)
+    if size > MAX_FUNCTION_RESULT_CHARS:
+        hint = ("请改用 detail=false（默认，params 只给类型与枚举值）、domain 只看某个能力域，"
+                "或 limit/offset 翻页" if detail else
+                "请用 domain 只看某个能力域，或 limit/offset 分页取（total 是可用功能总数）")
+        return _text({
+            "error": f"{'detail=true 的全量' if detail else '本次'}清单 {size} 字符，"
+                     f"超过单次下发预算 {MAX_FUNCTION_RESULT_CHARS}，已停止发送不完整结果。{hint}。",
+            "code": "TOOL_OUTPUT_BUDGET_EXCEEDED",
+            "truncated": True,
+            "max_chars": MAX_FUNCTION_RESULT_CHARS,
+        }, is_error=True)
+    # 清单是全部动作的投影：indent=2 实测 16451 字符已超预算，必须紧凑序列化，
     # 否则加了预算闸门就等于把功能清单永久拒发（模型连有哪些功能都拿不到）。
     return _text(out, compact=True, max_chars=MAX_FUNCTION_RESULT_CHARS)
 
@@ -1069,13 +1476,17 @@ def _tool_action_map() -> dict[str, str]:
     return {s["tool_name"]: k for k, s in FUNCTION_ACTION_SPECS.items()}
 
 
-def run_action_by_key(action_key: str, args: dict, *, ctx=None):
+def run_action_by_key(action_key: str, args: dict, *, ctx=None, denial_detail=None):
     """按 action key 直接执行功能动作（P2 内部入口）。
 
     壳是**注册表直通**（``check_tool`` + ``validate_tool_resources`` + handler，
     与逐工具注册时同一条裁决线），不受 active 系统本体发布状态约束 ——
     保持 run 壳行为不变；流程/运行时的契约执行链（指纹、Schema、超时、
     输出校验、幂等）见 ``capability_runtime.execute_action``（P3 按步骤执行用）。
+
+    ``denial_detail``：可选的 ``(qualified_name) -> (补充文案, reason_code)``，只在
+    ``check_tool`` 拒绝时用来把“未授权该工具”换成**精确拒因**（菜单不可见 / 域未对 AI
+    开放 / 角色无码 / AS-BOT 关闭）。它不参与裁决：``check_tool`` 仍是唯一权威。
     """
     spec = FUNCTION_ACTION_SPECS.get(action_key)
     if spec is None:
@@ -1089,28 +1500,43 @@ def run_action_by_key(action_key: str, args: dict, *, ctx=None):
     runtime_ctx = ctx if ctx is not None else get_execution_context()
     try:
         check_tool(runtime_ctx, qualified)
+    except (PermissionError, ValueError) as exc:
+        # 拒因透传（可诊断），只补上业务功能名与精确拒因；不换成“联系管理员”兑底文案
+        detail, code = denial_detail(qualified) if denial_detail else ("", "")
+        out = {"error": f"功能「{label}」本次不可用：{exc}{detail}"}
+        if code:
+            out["reason_code"] = code
+        return _text(out, is_error=True)
+    try:
         call_args = validate_tool_resources(runtime_ctx, qualified, args or {})
     except (PermissionError, ResourceScopeError, ValueError) as exc:
-        # 拒因透传（可诊断），只补上业务功能名；不换成“联系管理员”兑底文案
+        # 资源域拒绝自带可操作文案（只含业务名），不再叠加功能级拒因（那是另一回事）
         return _text({"error": f"功能「{label}」本次不可用：{exc}"}, is_error=True)
     # 动作结果统一过下发预算（壳与 P2 内部入口同口径，不留第二条无闸门的路）
     return _enforce_result_budget(spec["handler"](call_args), spec["tool_name"])
 
 
 def _run_platform_function(args):
-    """把一个功能调用派发给对应动作 handler（逐动作实时裁决）。
+    """把一个功能调用派发给对应动作 handler（逐动作实时裁决 + 入参按 schema 严格校验）。
 
     这里不是新裁决点：派发经 ``run_action_by_key``（按 action key 直接执行，
     不在运行时按 tool_name 反查），``check_tool`` 按动作精确名重裁（角色权限码 +
-    涉密上界 + AS-BOT 减法 + 执行层上限），``validate_tool_resources`` 与逐工具
-    注册时同一资源门。handler 自己返回业务级错误文案（不抛），
+    菜单功能权限 + 涉密上界 + AS-BOT 减法 + 执行层上限），``validate_tool_resources``
+    与逐工具注册时同一资源门。handler 自己返回业务级错误文案（不抛），
     权限/资源类异常补上功能名，其余异常仍交给 compat 收口。
+
+    入参校验是本层新增的**唯一**职责：动作不再逐个注册成工具，SDK 不会替我们按 schema
+    校验，未知参数此前被 handler 静默忽略（模型以为传生效了）。校验只拒契约外的入参，
+    不改写、不补默认值；顺序固定为 身份字段 → schema → 派发，身份字段必须先走
+    ``reject_identity``，否则会被“未知参数”改写掉安全文案。
     """
     name = str(args.get("function") or "").strip()
-    inner = args.get("arguments") or {}
+    inner = args.get("arguments")
     if not name:
         return _text({"error": f"缺少 function（先用 {DISCOVER_TOOL} 取本角色可用清单）"},
                      is_error=True)
+    if inner is None:
+        inner = {}
     if not isinstance(inner, dict):
         return _text({"error": f"arguments 必须是对象（无参数传 {{}}；"
                                f"参数清单见 {DISCOVER_TOOL} 返回的 params）"}, is_error=True)
@@ -1118,27 +1544,45 @@ def _run_platform_function(args):
     if not action_key:
         return _text({"error": f"未知功能「{name}」，请先用 {DISCOVER_TOOL} 获取清单"},
                      is_error=True)
-    return run_action_by_key(action_key, inner)
+    spec = FUNCTION_ACTION_SPECS[action_key]
+    label = spec.get("label") or action_key
+    from backend.modules.mind.execution.resource_guard import reject_identity
+    try:
+        reject_identity(inner)
+    except PermissionError as exc:
+        return _text({"error": f"功能「{label}」本次不可用：{exc}"}, is_error=True)
+    bad = _validate_action_args(spec, inner)
+    if bad:
+        return _text({"error": bad, "code": "INVALID_FUNCTION_ARGUMENTS"}, is_error=True)
+    return run_action_by_key(action_key, inner, denial_detail=_function_denial_detail)
 
 
 SHELL_TOOL_SPECS: list[dict] = [
     {"name": DISCOVER_TOOL, "read_only": True,
-     "description": "拉取【当前用户角色】可用的平台功能清单（报表/看板/调度任务/质量检核/"
-                    "数据集/内容等平台操作），按能力域分组，含每个功能的适用场景、"
-                    "规则提示、参数与不可用原因。需要操作平台功能时先调它，"
-                    "不要凭记忆猜功能名；取到后用 " + INVOKE_TOOL + " 执行。"
+     "description": "拉取【当前用户角色 + 菜单功能权限】可用的平台功能清单（报表/看板/调度任务/"
+                    "质量检核/数据集/内容等平台操作），按能力域分组，含每个功能的适用场景、"
+                    "规则提示、参数（名称/类型/枚举可选值/必填项）与不可用原因及原因码。"
+                    "需要操作平台功能时先调它，不要凭记忆猜功能名；取到后用 " + INVOKE_TOOL + " 执行。"
                     "已知问题属于哪个域时传 domain 过滤（system/data/modeling/content/"
-                    "governance/operations），只看该域能力面。",
+                    "governance/operations），只看该域能力面；要看逐项参数说明与权限依据传 detail=true。",
      "schema": {"type": "object", "properties": {
          "domain": {"type": "string",
                     "description": "可选：只看某能力域的清单（system/data/modeling/"
-                                   "content/governance/operations）"}},
+                                   "content/governance/operations）"},
+         "detail": {"type": "boolean",
+                    "description": "可选：true 时展开逐项参数说明与权限依据（action_key/"
+                                   "perm_code/菜单）；全量可能超下发预算，此时会显式报错并指路"},
+         "limit": {"type": "integer",
+                   "description": "可选：本次最多返回多少个可用功能（默认覆盖全部，"
+                                  "不靠默认分页把能力藏起来）"},
+         "offset": {"type": "integer", "description": _OFFSET_DESC}},
          "required": []},
      "handler": _list_platform_functions},
     {"name": INVOKE_TOOL, "read_only": False,
      "description": f"执行一个平台功能。function 必须来自 {DISCOVER_TOOL} 的返回，"
-                    "arguments 按该功能声明的参数填写。写动作先向用户说明要做什么并取得确认再调；"
-                    "功能不可用时把原因原样告知用户。",
+                    "arguments 按该功能声明的参数填写（未知参数、类型不符、枚举越界一律显式拒收，"
+                    "不会被静默忽略）。写动作先向用户说明要做什么并取得确认再调；"
+                    "功能不可用时把原因（含原因码）原样告知用户。",
      "schema": {"type": "object", "properties": {
          "function": {"type": "string",
                       "description": f"功能名（{DISCOVER_TOOL} 返回的 function 字段）"},
@@ -1226,18 +1670,19 @@ def _list_decision_trees(args):
     if not ident:
         return _text({"error": "无法确认调用者身份"}, is_error=True)
     rows = decision_service.active_trees(int(ident.get("workspace_id") or 0))
-    limit = _limit(args)
+    limit, offset = _limit(args), _offset(args)
     items = []
-    for r in rows[:limit]:
+    for r in rows[offset:offset + limit]:
         sites = [s.get("site_code") for s in (r.get("apply_sites") or []) if isinstance(s, dict)]
         items.append({"name": r.get("name"), "tree": r.get("tree_key"),
                       "description": r.get("description") or "",
                       "applies_to_sites": sites or ["按角色授权站点派生"],
                       "version": int(r.get("version") or 0)})
     return _text({
-        "decision_trees": items, "total": len(rows),
+        "decision_trees": items, **_page_meta(items, len(rows), limit, offset),
         "note": "只含已发布的决策树（草案未生效不列出）。具体阈值与判定结构不在 AI 可见范围，"
-                "需要看口径请到「决策中心」由有权限的人查看；要拿建议请用 run_decision_evaluation。",
+                "需要看口径请到「决策中心」由有权限的人查看；要拿建议请用 run_decision_evaluation。"
+                + _PAGE_NOTE,
     })
 
 
@@ -1437,6 +1882,11 @@ def _list_evolution_review_queue(args):
     datasource = str(args.get("datasource") or "").strip()
     try:
         limit = _limit(args, default=30, cap=queries.MAX_PAGE_SIZE)
+        offset = _offset(args)
+        if offset % limit:
+            raise ValueError(f"offset={offset} 不是 limit={limit} 的整数倍："
+                             "待办清单按页取数，请直接用上一次返回的 next_offset 翻页")
+        page_no = offset // limit + 1
         if kind and kind not in evo.KINDS:
             raise ValueError(f"kind 不合法（{kind!r}），应为 {list(evo.KINDS)}")
         _, evo_ctx, _ = _evo_query_context()
@@ -1444,10 +1894,9 @@ def _list_evolution_review_queue(args):
             return _text({"error": "无法确认调用者身份"}, is_error=True)
         page = queries.list_candidates(evo_ctx, status="pending", kind=kind,
                                        datasource_name=datasource,
-                                       page=1, page_size=limit)
+                                       page=page_no, page_size=limit)
         prop_page = queries.list_proposals(
-            evo_ctx, status="pending", page=1,
-            page_size=min(limit, queries.MAX_PAGE_SIZE))
+            evo_ctx, status="pending", page=page_no, page_size=limit)
         overview = queries.overview(evo_ctx)
     except ValueError as exc:
         return _text({"error": _err(exc)}, is_error=True)
@@ -1457,10 +1906,17 @@ def _list_evolution_review_queue(args):
         view["kind_label"] = _EVO_KIND_LABELS.get(str(view.get("kind") or ""), "")
         candidates.append(view)
     proposals = [queries.proposal_for_ai(p) for p in prop_page.get("items") or []]
-    return _text({
+    cand_total = int(page.get("total") or 0)
+    prop_total = int(prop_page.get("total") or 0)
+    has_more = (offset + len(candidates) < cand_total
+                or offset + len(proposals) < prop_total)
+    out = {
         "candidates": candidates,
-        "candidate_counts": overview.get("pending_by_kind") or {},
+        "candidate_total": cand_total,
         "proposals": proposals,
+        "proposal_total": prop_total,
+        "limit": limit, "offset": offset, "truncated": has_more,
+        "candidate_counts": overview.get("pending_by_kind") or {},
         "proposal_counts": overview.get("proposal_counts") or {},
         "how_to_act": (
             "候选：收编别名 adopt_evolution_alias(term,target_type,target)；"
@@ -1472,8 +1928,13 @@ def _list_evolution_review_queue(args):
             "驳回 reject_evolution_proposal(title,note)。"),
         "note": ("这里只有待处置项；term/title 必须与清单里的业务名一字不差，"
                  "不得批量臆测、不得替用户挑目标。收编目标与对象/属性必须来自清单，"
-                 "查不到就把可选清单原样给用户，不猜。驳回类动作先征得用户确认。"),
-    })
+                 "查不到就把可选清单原样给用户，不猜。驳回类动作先征得用户确认。"
+                 "candidate_total/proposal_total 是全部待处置条数（回答「有多少个」用它，"
+                 "不要去数返回的条数）；truncated=true 时用 offset=next_offset 继续取。"),
+    }
+    if has_more:
+        out["next_offset"] = offset + limit
+    return _text(out)
 
 
 def _adopt_evolution_alias(args):
@@ -1774,7 +2235,8 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
                        "不返回报表正文与分享令牌。",
         "perm_code": "report:read", "object_key": "report", "read_only": True,
         "schema": {"type": "object", "properties": {
-            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"}},
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
             "required": []},
         "handler": _list_reports,
     },
@@ -1786,7 +2248,8 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
                        "不返回布局与筛选参数。",
         "perm_code": "dashboard:read", "object_key": "dashboard", "read_only": True,
         "schema": {"type": "object", "properties": {
-            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"}},
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
             "required": []},
         "handler": _list_dashboards,
     },
@@ -1797,7 +2260,8 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
                        "任务跟随创建者，不含他人任务；不返回 Webhook 密钥与上次错误原文。",
         "perm_code": "scheduled:read", "object_key": "scheduled_task", "read_only": True,
         "schema": {"type": "object", "properties": {
-            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"}},
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
             "required": []},
         "handler": _list_scheduled_tasks,
     },
@@ -1808,7 +2272,8 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
                        "不返回物理表列名与规则表达式。",
         "perm_code": "quality:read", "object_key": "quality_rule", "read_only": True,
         "schema": {"type": "object", "properties": {
-            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"}},
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
             "required": []},
         "handler": _list_quality_rules,
     },
@@ -1819,7 +2284,8 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
                        "不返回 SQL 原文与字段配置。",
         "perm_code": "dataset:read", "object_key": "dataset", "read_only": True,
         "schema": {"type": "object", "properties": {
-            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"}},
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
             "required": []},
         "handler": _list_datasets,
     },
@@ -1830,7 +2296,8 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
                        "这是平台资源清单，不返回连接地址、账号与凭据。",
         "perm_code": "datasource:read", "object_key": "datasource", "read_only": True,
         "schema": {"type": "object", "properties": {
-            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"}},
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
             "required": []},
         "handler": _list_registered_datasources,
     },
@@ -1840,9 +2307,84 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
         "description": "列出启用中的知识库（名称/类型/状态）。不返回接入配置与凭据。",
         "perm_code": "kb:read", "object_key": "knowledge_base", "read_only": True,
         "schema": {"type": "object", "properties": {
-            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"}},
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
             "required": []},
         "handler": _list_knowledge_bases,
+    },
+    # ── 系统能力补齐（2026-12-11）：平台有登记、AI 通道看不到的只读能力 ──────────
+    # 选入标准与**明确不补**的清单见上方 handler 区的注释块。每个动作必须同批挂到
+    # 系统本体的对应对象上（system_ontology_catalog.OBJECTS 的 actions[]），
+    # 否则目录自检会判「动作绑定引用了不存在的动作」。
+    "report_template.list": {
+        "tool_name": "list_report_templates",
+        "label": "查看报告模板",
+        "description": "列出可用的报告版式模板（名称/说明/输出格式/是否内置），含系统内置与本工作空间模板。"
+                       "不返回模板正文。generate_report 的 template 传这里的 name。",
+        "perm_code": "report-template:read", "object_key": "report_template", "read_only": True,
+        "schema": {"type": "object", "properties": {
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
+            "required": []},
+        "handler": _list_report_templates,
+    },
+    "quality_result.list": {
+        "tool_name": "list_quality_results",
+        "label": "查看质量检核结果",
+        "description": "列出质量检核结果（规则业务名/检核时间/是否通过/总行数/失败行数/通过率/耗时）。"
+                       "只含通过率统计，不含失败明细采样与规则表达式。",
+        "perm_code": "quality:read", "object_key": "quality_result", "read_only": True,
+        "schema": {"type": "object", "properties": {
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
+            "required": []},
+        "handler": _list_quality_results,
+    },
+    "data_standard.list": {
+        "tool_name": "list_data_standards",
+        "label": "查看数据标准",
+        "description": "列出当前工作空间的数据标准（名称/类型/说明/是否启用）。不含校验规则配置。",
+        "perm_code": "standard:read", "object_key": "data_standard", "read_only": True,
+        "schema": {"type": "object", "properties": {
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
+            "required": []},
+        "handler": _list_data_standards,
+    },
+    "vis_component.list": {
+        "tool_name": "list_vis_components",
+        "label": "查看字模库",
+        "description": "列出 UI 字模库组件（编码/名称/分类/适用图表类型/上下架）。不含样式配置与缩略图。",
+        "perm_code": "vis:read", "object_key": "vis_component", "read_only": True,
+        "schema": {"type": "object", "properties": {
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
+            "required": []},
+        "handler": _list_vis_components,
+    },
+    "saved_query.list": {
+        "tool_name": "list_saved_queries",
+        "label": "查看已保存查询",
+        "description": "列出本人保存的查询/查询数据集（名称/说明/是否数据集）。不含 SQL 正文与数据源标识；"
+                       "generate_report 的 saved_query_id 取这里的 id。",
+        "perm_code": "playground:read", "object_key": "saved_query", "read_only": True,
+        "schema": {"type": "object", "properties": {
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
+            "required": []},
+        "handler": _list_saved_queries,
+    },
+    "dashboard_design.list": {
+        "tool_name": "list_dashboard_designs",
+        "label": "查看看板设计草稿",
+        "description": "列出本人的看板设计草稿（版本/状态/预览过期时间）。不含设计内容与预览结果；"
+                       "发布必须由人在看板设计页完成。",
+        "perm_code": "dashboard:read", "object_key": "dashboard_design", "read_only": True,
+        "schema": {"type": "object", "properties": {
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
+            "required": []},
+        "handler": _list_dashboard_designs,
     },
     "quality_rule.run_check": {
         "tool_name": "run_quality_check",
@@ -1938,7 +2480,9 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
             "kind": {"type": "string", "enum": ["markdown", "link", "file"],
                      "description": "内容形态：站内正文 / 外链 / 附件"},
             "q": {"type": "string", "description": "标题或摘要关键词"},
-            "limit": {"type": "integer", "description": "返回条数上限，默认 20，最大 50"}},
+            "limit": {"type": "integer", "description": "返回条数上限，默认 20，最大 50"},
+            "offset": {"type": "integer", "description":
+                       _OFFSET_DESC + "（本功能按页取数，offset 必须是 limit 的整数倍）"}},
             "required": []},
         "handler": _list_content_articles,
     },
@@ -2069,7 +2613,9 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
                      "description": "只看某一类候选（缺省全部）"},
             "datasource": {"type": "string",
                            "description": "数据源业务名（缺省全部；多源同名时用来限定）"},
-            "limit": {"type": "integer", "description": "候选返回条数上限，默认 30，最大 100"}},
+            "limit": {"type": "integer", "description": "候选返回条数上限，默认 30，最大 100"},
+            "offset": {"type": "integer", "description":
+                       _OFFSET_DESC + "（本功能按页取数，offset 必须是 limit 的整数倍）"}},
             "required": []},
         "handler": _list_evolution_review_queue,
     },
@@ -2236,7 +2782,8 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
                        "草案状态的树不出现（草案未生效，拿它回答用户等于报未上线的判断标准）。",
         "perm_code": "decision:read", "object_key": "decision_advice", "read_only": True,
         "schema": {"type": "object", "properties": {
-            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"}},
+            "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
             "required": []},
         "handler": _list_decision_trees,
     },
