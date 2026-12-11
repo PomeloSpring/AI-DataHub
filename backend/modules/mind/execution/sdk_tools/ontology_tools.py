@@ -25,7 +25,7 @@ save_ontology_draft 提交；工具本身**不调用任何 LLM**（归纳属 AS-
 import asyncio
 import json
 import logging
-from typing import Annotated, Optional
+from typing import Annotated, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,11 @@ async def search_ontology(args):
         )
         from backend.modules.mind.execution.sdk_tools.semantic_tools import _prop_view, _public_aliases
         from backend.modules.mind.execution.sdk_tools import ontology_view as ov
+        from backend.modules.mind.execution.sdk_tools.catalog_tools import MAX_TOOL_PAYLOAD_CHARS
+        try:
+            layers = ov.normalize_layers(args.get("layers"))
+        except ValueError as e:
+            return _text({"error": str(e)}, is_error=True)
 
         # 顶层规则在 doc 的 rules[] 里，而 hits 只带单个对象 → 按 model_id 取回所属模型 doc。
         # 不取 doc 就只能回 rule_count=0，那是**假事实**（把「没读到」说成「本体没登记」）。
@@ -129,7 +134,9 @@ async def search_ontology(args):
             results = [r for r in results if str(r.get("object_key") or "") == object_key_want]
             if not results:
                 return _text({"error": f"对象 {object_key_want} 不在检索结果中"}, is_error=True)
-        return _text({
+        # 原生路径生产不可达（compat 恒走业务投影），但直接调用/测试可达：同样过预算，
+        # 不留一条无上限的返回通道
+        return _text(ov.fit_ontology_view({
             "results": results,
             "total": len(results),
             "properties_note": "" if object_key_want else (
@@ -137,7 +144,7 @@ async def search_ontology(args):
                 "属性为空≠对象没有字段。"),
             "dynamic_note": ov.dynamic_note(bool(object_key_want), None, False,
                                             can_model_level=False),
-        })
+        }, MAX_TOOL_PAYLOAD_CHARS, "search_ontology", rows_key="results", layers=layers))
     except Exception as e:
         logger.error("search_ontology error: %s", e)
         return _text({"error": str(e)}, is_error=True)
@@ -172,6 +179,13 @@ async def get_ontology_model(args):
         object_key_want = str(args.get("object_key") or "").strip()
         include_model_level = ov.truthy(args.get("include_model_level"))
         scenario_key_want = str(args.get("scenario_key") or "").strip()
+        try:
+            layers = ov.normalize_layers(args.get("layers"))
+        except ValueError as e:
+            return _text({"error": str(e)}, is_error=True)
+        if layers and scenario_key_want:
+            return _text({"error": "layers 只筛选对象级层，与 scenario_key 互斥："
+                                   "要单个场景的步骤顺序请去掉 layers"}, is_error=True)
         maps = ov.label_maps(doc)
         index = ov.rule_index(doc)
         ml_counts = ov.model_level_counts(doc)
@@ -242,7 +256,7 @@ async def get_ontology_model(args):
         # 原生路径生产不可达（compat 恒走业务投影），但直接调用/测试可达：同样过预算，
         # 不留一条无上限的返回通道
         out = ov.fit_ontology_view(out, MAX_TOOL_PAYLOAD_CHARS, "get_ontology_model",
-                                   rows_key="objects_summary")
+                                   rows_key="objects_summary", layers=layers)
         return _text(out)
     except Exception as e:
         logger.error("get_ontology_model error: %s", e)
@@ -1063,11 +1077,15 @@ TOOL_SPECS = [
             "nature/channel/perm_code, state machines, rules governing it, edge cases). "
             "Physical columns and join expressions are never returned. A non-empty "
             "property_count with no properties means the projection failed, not that the "
-            "object has no fields. For model-level rules / scenarios use get_ontology_model."
+            "object has no fields. For model-level rules / scenarios use get_ontology_model. "
+            "When the drill-down exceeds the payload budget you get a budget bill instead of "
+            "partial data — re-call with the `layers` it suggests (never answer from half the "
+            "ontology, and never fall back to knowledge_search)."
         ),
         "schema": {
             "keyword": Annotated[str, "Search keyword, e.g. '订单' or 'Shipment'"],
             "object_key": Annotated[Optional[str], "Optional exact object key to expand its properties"],
+            "layers": Annotated[Optional[List[str]], "Optional subset of object-level layers to return when object_key is given: properties/links/actions/state_machines/rules/edge_cases/notes/derived_metrics/dimensions/route. Omit for all."],
             "datasource_id": Annotated[Optional[int], "Filter by datasource (0 or omit = all)"],
             "limit": Annotated[Optional[int], "Max results (default 10, max 20)"],
         },
@@ -1092,11 +1110,15 @@ TOOL_SPECS = [
             "(flow[].channel tells you whether AI may run that step). Physical columns and "
             "join expressions are internal and never returned. To EDIT an object use "
             "update_ontology_object with only the fields to change — do NOT rebuild the "
-            "whole JSON from this summary."
+            "whole JSON from this summary. When the drill-down exceeds the payload budget "
+            "you get a budget bill instead of partial data — re-call with the `layers` it "
+            "suggests (never answer from half the ontology, and never fall back to "
+            "knowledge_search)."
         ),
         "schema": {
             "model_id": Annotated[int, "The ontology model ID"],
             "object_key": Annotated[Optional[str], "Optional object key to expand its properties, relations and behaviour layer"],
+            "layers": Annotated[Optional[List[str]], "Optional subset of object-level layers to return: properties/links/actions/state_machines/rules/edge_cases/notes/derived_metrics/dimensions/route. Omit for all. Mutually exclusive with scenario_key."],
             "include_model_level": Annotated[Optional[bool], "Also return model-level rules / scenarios (task flows) / permission principles (large; use when you need rule text or scenario step order)"],
             "scenario_key": Annotated[Optional[str], "Return one scenario's full task flow by key (get keys via include_model_level=true)"],
         },

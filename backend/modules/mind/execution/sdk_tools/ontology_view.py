@@ -30,9 +30,9 @@ software_version.r02 脱掉对象前缀后同名）、规则挂不到动作上�
 """
 from __future__ import annotations
 
-from backend.modules.mind.execution.sdk_tools.catalog_tools import (
-    enforce_payload_budget, payload_chars,
-)
+import json
+
+from backend.modules.mind.execution.sdk_tools.catalog_tools import payload_chars
 
 # ── 白名单（唯一真值源，与 to_cloud_md 同口径）───────────────────────
 # 动作：云端渲染 label/effect/channel/perm_code/read_only，static 另出 trigger/affects，
@@ -43,25 +43,16 @@ _ACTION_FIELDS = (
     "channel", "perm_code", "required_perm_codes", "read_only",
     "risk", "requires_approval",
 )
-_ACTION_KEY_FIELDS = ("key", "label", "nature", "effect", "channel", "perm_code",
-                      "read_only", "risk", "requires_approval",
-                      # 约束边必须留在压缩档：规则↔动作的连线断了，模型又会自己猜编号
-                      "rules", "related_object_keys")
 # 规则：云端渲染 key/statement/source/category/governs_states/governs_actions/related_objects。
 # type 与 trigger 不上云但同属业务语义（trigger.on 只装对象/动作/场景 key），且规则归属
 # 判定要读 trigger，缺了模型无法判断「这条规则管哪片业务」。
 _RULE_FIELDS = ("key", "type", "statement", "category", "source", "trigger",
                 "governs_states", "governs_actions", "related_objects")
-_RULE_KEY_FIELDS = ("key", "statement", "category",
-                    # 同样保留约束边：governs_actions / governs_states 是「这条规则管哪片业务」的骨架
-                    "governs_actions", "governs_states")
 # 场景：云端渲染 title/key/aliases/goal/actors/trigger/result/path/flow/route；
 # uses_* 是业务 key 引用，不含物理信息，缺了模型无法判断场景覆盖哪些对象与动作。
 _SCENARIO_FIELDS = ("key", "title", "aliases", "goal", "actors", "trigger", "result",
                     "uses_objects", "uses_actions", "uses_rules", "uses_principles",
                     "path", "flow", "route")
-_SCENARIO_KEY_FIELDS = ("key", "title", "aliases", "goal")
-_SCENARIO_COUNT_FIELDS = ("key", "title", "aliases")
 # 任务流步骤：云端渲染 order/action/purpose/channel/perm_code/consumes/produces/gated_by。
 # 不下发：input_bindings/output_bindings（机器执行依据）、retry/on_failure/timeout_ms/
 # auto_executable 等执行管线细节——channel 已表达「AI 能做还是人去界面做」。
@@ -69,31 +60,20 @@ _FLOW_FIELDS = ("order", "action", "action_key", "action_label", "purpose", "cha
                 "perm_code", "required_perm_codes", "produces", "consumes",
                 "gated_by", "gated_by_principles")
 _EDGE_CASE_FIELDS = ("name", "situation", "handling", "related_states", "related_rules")
-_EDGE_CASE_KEY_FIELDS = ("name",)
 # 权限原则：§9.6「系统能力本体是权限口径的 LLM 可读层」——能力→码→接口必须让模型读得到。
 _PRINCIPLE_FIELDS = ("key", "type", "statement", "source", "applies_to", "level", "perm_code")
-_PRINCIPLE_KEY_FIELDS = ("key", "statement", "level", "perm_code")
 _SM_STATE_FIELDS = ("name", "meaning", "is_initial")
 _SM_TRANSITION_FIELDS = ("from", "to", "trigger", "condition", "by_action", "reversible")
-_SM_KEY_FIELDS = ("dimension", "properties", "derivation", "composite")
 _OBJECT_ROUTE_FIELDS = ("source_ontology", "datasource_name", "object_key", "filter_hints")
 _SCENARIO_ROUTE_SOURCE_FIELDS = ("datasource_name", "source_ontology", "object_keys")
 # 关系：join（含物理表/列的表达式）不上云也不下发；target/type/cardinality/业务名/说明是结构层。
 _LINK_FIELDS = ("target", "type", "cardinality", "display_name", "description")
 
-# 动态层压缩档位：0=全量，1=只留关键字段，2=只留计数
-DYN_FULL, DYN_KEY, DYN_COUNT = 0, 1, 2
-_LEVEL_NAMES = {DYN_FULL: "full", DYN_KEY: "key", DYN_COUNT: "count"}
-#: 模型级压缩档位（与对象动态层**分开**）：实测 153 规则 + 51 场景 = 83,642 字符，
-#: 15,000 预算装不下任何「规则正文 + 场景任务流」的组合，必须分档取舍。
-ML_FULL, ML_KEY, ML_FLOW, ML_COUNT = 0, 1, 2, 3
-_ML_LEVEL_NAMES = {ML_FULL: "full", ML_KEY: "key", ML_FLOW: "flow", ML_COUNT: "count"}
-#: flow 骨架只留「顺序/动作/业务名/通道/权限码」——purpose 实测占 5,501 字符（122 步），
-#: 是骨架里最大的一块，按 scenario_key 下钻取全文；consumes/produces/gated_by 同理
-_FLOW_SKELETON_FIELDS = ("order", "action", "action_label", "channel", "perm_code")
-#: 动态层里随档位压缩的键（fit_ontology_view 按档位重写它们）
-_DYNAMIC_ROW_KEYS = ("actions", "state_machines", "rules", "edge_cases", "notes",
-                     "derived_metrics", "dimensions")
+#: 可按 ``layers`` 参数选取的对象级层（摘要面不含这些层，只有下钻面有）。
+#: 预算装不下时**不做静默降档**：要么全给，要么返回预算账单让调用方按层分批取
+#: （历史缺陷：降档把用户明确要的状态机砍成 transitions_count=10，模型只能给半张图）。
+OBJECT_LAYERS = ("properties", "links", "actions", "state_machines", "rules",
+                 "edge_cases", "notes", "derived_metrics", "dimensions", "route")
 
 
 def _texts(v) -> list:
@@ -638,9 +618,9 @@ def model_level_view(doc: dict, object_key: str = "") -> dict:
     「按什么顺序做、哪步 AI 能代做」的串联层——两层都不下发的话模型只能靠知识库碎片拼。
 
     ``object_key`` 非空时场景收窄为 `uses_objects` 含该对象的那些：实测 51 个场景 / 122 步的
-    flow 骨架最精简也要 15,423 字符，而 15,000 预算里还要留规则与对象层，整份装不下；
-    按对象收窄（用到 equipment 的 19 个）才装得下真 flow 骨架。不传 object_key 时给全量，
-    由预算阶梯压到 count 档（仍带 flow_step_count）并显式指引 scenario_key 下钻。
+    flow 全量装不进 15,000 预算，按对象收窄（用到 equipment 的 19 个）才装得下。
+    不传 object_key 时给全量——装不下由 ``fit_ontology_view`` 返回预算账单（不静默降档），
+    账单里会给出按 scenario_key 逐个下钻的建议。
     """
     doc = doc or {}
     maps = label_maps(doc)
@@ -698,145 +678,6 @@ def scenario_by_key(doc: dict, scenario_key: str, maps: dict = None) -> dict:
     return {}
 
 
-# ── 档位压缩（对已构建的视图做纯函数降档，不重新投影）───────────────
-def compress_dynamic_view(dyn: dict, level: int) -> dict:
-    """把对象动态层视图降到指定档位。
-
-    压缩必须**显式可见**：降档后仍要能看出「这一层存在、只是本次没下发全文」，
-    否则又回到「读接口没返回 = 本体没登记」的老缺陷。
-    """
-    if not isinstance(dyn, dict) or not dyn:
-        return {}
-    if level <= DYN_FULL:
-        return dyn
-    if level >= DYN_COUNT:
-        # 0 也保留：压缩档的语义是「只给计数」，缺键会被读成「没算过」而非「确实为 0」
-        return {"dynamic_counts": {
-            "action_count": len(dyn.get("actions") or []),
-            "state_machine_count": len(dyn.get("state_machines") or []),
-            "rule_count": len(dyn.get("rules") or []),
-            "edge_case_count": len(dyn.get("edge_cases") or []),
-        }}
-    out: dict = {}
-    for a in dyn.get("actions") or []:
-        out.setdefault("actions", []).append(_pick(a, _ACTION_KEY_FIELDS))
-    for r in dyn.get("rules") or []:
-        out.setdefault("rules", []).append(_pick(r, _RULE_KEY_FIELDS))
-    for sm in dyn.get("state_machines") or []:
-        row = _pick(sm, _SM_KEY_FIELDS)
-        row["states_count"] = len(sm.get("states") or [])
-        row["transitions_count"] = len(sm.get("transitions") or [])
-        out.setdefault("state_machines", []).append(row)
-    for ec in dyn.get("edge_cases") or []:
-        out.setdefault("edge_cases", []).append(_pick(ec, _EDGE_CASE_KEY_FIELDS))
-    if dyn.get("notes"):
-        out["notes"] = dyn["notes"]
-    for key in ("derived_metrics", "dimensions"):
-        for item in dyn.get(key) or []:
-            out.setdefault(key, []).append(_pick(item, ("name", "is_time")))
-    return out
-
-
-def _flow_skeleton(s: dict) -> dict:
-    """场景的 flow 骨架：key/title/aliases/goal + 每步 order/action/label/channel/perm_code。
-
-    purpose / consumes / produces / gated_by 全文按 scenario_key 下钻取回（实测 purpose
-    单项就占 122 步里的 5,501 字符，是骨架里最大的一块）。
-    """
-    view = _pick(s, _SCENARIO_KEY_FIELDS)
-    flow = [f for f in (s.get("flow") or []) if isinstance(f, dict)]
-    if flow:
-        rows = [r for r in (_pick(f, _FLOW_SKELETON_FIELDS)
-                            for f in sorted(flow, key=_flow_order)) if r]
-        if rows:
-            view["flow"] = rows
-    return view
-
-
-def compress_model_level_view(ml: dict, level: int) -> dict:
-    """模型级视图降档。
-
-    档位取舍（实测 153 规则 + 51 场景 = 83,642 字符，预算 15,000）：
-
-    * ``ML_KEY``  规则留 key/statement/category + 约束边，场景留 key/title/aliases/goal；
-    * ``ML_FLOW`` 规则只留 rule_keys（正文按 object_key 下钻），场景留 **flow 骨架**；
-    * ``ML_COUNT`` 规则只留 rule_keys，场景只留 key/title/aliases。
-
-    为什么 ``ML_FLOW`` 把预算让给场景：规则 key 自带对象前缀（equipment.r01），模型能自己
-    推断归属并按 object_key 下钻取正文；场景不归属任何对象，flow 只能整体给或按
-    scenario_key 逐个取——把 flow 砍光等于 ``include_model_level`` 白传（实测落 COUNT 档
-    时场景只剩标题，正是「只看得到标题、自己编步骤顺序」的老缺陷）。
-    """
-    if not isinstance(ml, dict) or not ml:
-        return {}
-    if level <= ML_FULL:
-        return ml
-    out = {k: v for k, v in ml.items() if k not in ("rules", "scenarios", "permission_principles")}
-    rules = ml.get("rules") or []
-    scenarios = ml.get("scenarios") or []
-    principles = ml.get("permission_principles") or []
-    if level >= ML_COUNT:
-        if rules:
-            out["rule_count"] = len(rules)
-            out["rule_keys"] = [str(r.get("key")) for r in rules if r.get("key")]
-        if scenarios:
-            out["scenario_count"] = len(scenarios)
-            rows = []
-            for s in scenarios:
-                row = _pick(s, _SCENARIO_COUNT_FIELDS)
-                # 步骤数必须给：否则模型只能看到标题，无法判断这个场景值不值得下钻
-                n = len([f for f in (s.get("flow") or []) if isinstance(f, dict)])
-                if n:
-                    row["flow_step_count"] = n
-                rows.append(row)
-            out["scenarios"] = rows
-    elif level == ML_FLOW:
-        if rules:
-            out["rule_count"] = len(rules)
-            out["rule_keys"] = [str(r.get("key")) for r in rules if r.get("key")]
-        if scenarios:
-            out["scenario_count"] = len(scenarios)
-            out["scenarios"] = [_flow_skeleton(s) for s in scenarios]
-    else:
-        if rules:
-            out["rules"] = [_pick(r, _RULE_KEY_FIELDS) for r in rules]
-        if scenarios:
-            out["scenarios"] = [_pick(s, _SCENARIO_KEY_FIELDS) for s in scenarios]
-    if principles:
-        out["permission_principles"] = [_pick(p, _PRINCIPLE_KEY_FIELDS) for p in principles]
-    return out
-
-
-#: 各压缩档位砍掉了什么——必须随结果一起告诉模型，否则它会把「本次没下发」当成「本体没登记」
-_LEVEL_DROPS = {
-    DYN_KEY: ("本次动态层为压缩档（dynamic_level=key）：动作只留 key/label/nature/effect/"
-              "执行通道/权限码/只读/风险/审批 + 受哪些规则约束的 key 清单；规则只留 "
-              "key/statement/category + 约束的动作与状态；状态机只留维度/属性/派生规则与计数；"
-              "长尾边界只留名称。**被砍掉的是长文本，不是编号与约束边**——"
-              "谁来做/前置条件/迁移触发条件等细节本次未下发，不得据此断言本体没登记。"),
-    DYN_COUNT: ("本次动态层只下发计数（dynamic_level=count）：动作/状态机/规则/长尾边界的正文"
-                "**均未下发**。需要正文请缩窄范围后重试（单对象下钻），"
-                "不得据此断言该对象没有行为层。"),
-}
-#: 模型级压缩档的说明（规则正文/场景任务流是 payload 大头）
-_MODEL_LEVEL_DROPS = {
-    ML_KEY: ("模型级为压缩档（model_level_level=key）：规则只留 key/statement/category + "
-             "约束边，场景只留 key/title/aliases/goal，**任务流 flow 未下发**；"
-             "需要某个场景的步骤顺序传 scenario_key=<场景 key> 取回。"),
-    ML_FLOW: ("模型级为 flow 骨架档（model_level_level=flow）：规则**只下发 rule_keys（无正文）**，"
-              "场景下发 key/title/aliases + 每步 order/action/action_label/channel/perm_code；"
-              "purpose 与 consumes/produces/gated_by 的反查文本本次未下发。"
-              "规则正文按对象下钻 object_key=<对象 key> 取回（rule_keys 自带对象前缀，"
-              "可据此定位归属对象），单场景全文传 scenario_key=<场景 key> 取回；"
-              "不得自行编造规则条文或步骤目的。"),
-    ML_COUNT: ("模型级为最压缩档（model_level_level=count）：规则只下发 rule_keys（无正文），"
-               "场景只下发 key/title/aliases + flow_step_count，**步骤内容未下发**。"
-               "规则正文按对象下钻 object_key=<对象 key> 取回；"
-               "场景步骤顺序传 scenario_key=<场景 key> 取回（一次一个），"
-               "或加 object_key=<对象 key> 把场景收窄到该对象相关后重试以拿到 flow 骨架；"
-               "不得自行编造规则条文或步骤顺序。"),
-}
-
 
 def dynamic_note(expand: bool, model_level_counts: dict = None, model_level_sent: bool = False,
                  can_model_level: bool = True) -> str:
@@ -874,100 +715,211 @@ def dynamic_note(expand: bool, model_level_counts: dict = None, model_level_sent
 
 
 # ── 预算 ────────────────────────────────────────────────────────────
-def _row_dynamic(row: dict) -> dict:
-    return {k: row[k] for k in _DYNAMIC_ROW_KEYS if k in row}
+def _entry_count(vals) -> int:
+    n = 0
+    for v in vals:
+        n += len(v) if isinstance(v, (list, dict)) else 1
+    return n
 
 
-def _apply_level(row: dict, level: int) -> dict:
-    out = {k: v for k, v in row.items() if k not in _DYNAMIC_ROW_KEYS}
-    dyn = compress_dynamic_view(_row_dynamic(row), level)
-    out.update(dyn)
-    if level != DYN_FULL and _row_dynamic(row):
-        out["dynamic_level"] = _LEVEL_NAMES.get(level, str(level))
-        out["dynamic_level_note"] = _LEVEL_DROPS.get(level, "")
+def normalize_layers(raw) -> list:
+    """归一 ``layers`` 参数：空 = 全部（返回 ``[]``）；未知层**显式拒**。
+
+    未声明的参数不得静默丢弃：模型传 ``layers=["state_machine"]``（少个 s）若被忽略，
+    会拿到一份「看起来全」的结果、实际少一层——那正是这次要消灭的静默失败。
+    """
+    if raw is None or raw == "" or raw == []:
+        return []
+    if isinstance(raw, str):
+        items = [x.strip() for x in raw.split(",")]
+    elif isinstance(raw, (list, tuple)):
+        items = [str(x).strip() for x in raw]
+    else:
+        raise ValueError(f"layers 必须是字符串或数组，收到 {type(raw).__name__}")
+    items = [x for x in items if x]
+    unknown = sorted({x for x in items if x not in OBJECT_LAYERS})
+    if unknown:
+        raise ValueError(
+            f"未知的 layers: {', '.join(unknown)}（可选: {', '.join(OBJECT_LAYERS)}）")
+    return sorted(set(items))
+
+
+def apply_layers(payload: dict, layers: list, rows_key: str = "objects") -> dict:
+    """按 ``layers`` 过滤行内各层；被过滤掉的层必须显式标注。
+
+    不标注的话，模型会把「本次按 layers 没取」读成「本体没登记这一层」（假事实）。
+
+    ``rows_key`` 不在 payload 里时**不动行**：场景下钻等 payload 本来就没有对象行，
+    凭空塞一个空列表会让模型以为「该模型没有对象」。
+    """
+    if not layers:
+        return payload
+    want = set(layers)
+    out = dict(payload)
+    out["layers"] = list(layers)
+    if rows_key not in payload:
+        return out
+    rows = []
+    for row in (payload.get(rows_key) or []):
+        if not isinstance(row, dict):
+            rows.append(row)
+            continue
+        r = {k: v for k, v in row.items() if k not in OBJECT_LAYERS or k in want}
+        dropped = sorted(k for k in OBJECT_LAYERS if k in row and k not in want)
+        if dropped:
+            r["layers_not_sent"] = dropped
+        rows.append(r)
+    out[rows_key] = rows
     return out
 
 
-def fit_ontology_view(payload: dict, max_chars: int, tool_name: str,
-                      rows_key: str = "objects", prop_cap: int = 40) -> dict:
-    """本体视图的硬预算：按「信息损失从小到大」的阶梯压缩，超限显式拒（不静默截断）。
+def count_layers(payload: dict, rows_key: str = "objects") -> dict:
+    """按层 count 字符数（只量，不重投影）——预算账单与分层建议的唯一依据。"""
+    out: dict = {}
+    rows = [r for r in (payload.get(rows_key) or []) if isinstance(r, dict)]
+    if rows:
+        keys: list = []
+        for r in rows:
+            for k in r:
+                if k not in keys:
+                    keys.append(k)
+        for k in keys:
+            vals = [r.get(k) for r in rows if k in r]
+            out[k] = {"count": _entry_count(vals), "chars": payload_chars({k: vals})}
+    for k, v in payload.items():
+        if k == rows_key or k in out:
+            continue
+        out[k] = {"count": _entry_count([v]), "chars": payload_chars({k: v})}
+    return out
 
-    阶梯 = 动态层档位 × 属性上限 → 再缩对象数 → 兜底 enforce_payload_budget（显式错误）。
-    每一档压缩都在结果里显式标注（budget_limited / *_truncated / dynamic_level），
-    模型与审计都能分辨「本体没登记」与「本次没下发」。
+
+def _retry_identifiers(payload: dict, rows_key: str) -> tuple:
+    """从 payload 里抠出可照抄的重试标识（model_id / object_key）。"""
+    ids = [str(m.get("id")) for m in (payload.get("models") or [])
+           if isinstance(m, dict) and m.get("id")]
+    if payload.get("id"):
+        ids.append(str(payload["id"]))
+    keys: list = []
+    for r in (payload.get(rows_key) or []):
+        if not isinstance(r, dict):
+            continue
+        k = str(r.get("object_key") or r.get("key") or "").strip()
+        if k and k not in keys:
+            keys.append(k)
+    return ids[:1], keys[:1]
+
+
+def _render_call(tool_name: str, ids: list, keys: list, layers: list) -> str:
+    parts: list = []
+    if ids:
+        parts.append(f"model_id={ids[0]}")
+    if keys:
+        parts.append(f'object_key="{keys[0]}"')
+    parts.append("layers=" + json.dumps(list(layers), ensure_ascii=False))
+    return f"{tool_name}({', '.join(parts)})"
+
+
+def budget_bill(payload: dict, max_chars: int, tool_name: str,
+                rows_key: str = "objects", requested=None) -> dict:
+    """预算账单：装不下时**只回账单，不回任何层的数据**。
+
+    账单按**过滤前**的全量 payload 算：模型必须看见「一共有哪些层、各占多少」才知道
+    该补取什么；只量已过滤后的 payload 会把被 ``layers`` 砍掉的层从账单里抹掉
+    （那就等于用账单把「擅自做主」再演一遍）。
+
+    历史缺陷（会话 1783069459408）：旧实现「试装 → 撞线 → 静默降档」，把用户明确要的
+    状态机砍成 ``transitions_count=10``，模型既拿不到明细、也没有出口再取，
+    只能给半张图或改走知识库——那是替用户决定砍掉他需要的东西。
     """
-    if not isinstance(payload, dict) or payload_chars(payload) <= max_chars:
+    breakdown = count_layers(payload, rows_key)
+    total = payload_chars(payload)
+    shell = max(0, total - sum(v["chars"] for v in breakdown.values()))
+    # 分层估算是按 `{层: 各行该层值}` 单独计的，与真实 payload 差在 key 名重复与分隔符上，
+    # 实测偏小约 1.6%（equipment：估 14,577 / 实 14,804）。建议按 92% 留余量，
+    # 否则会出现「标 fits=true、照抄却撞线」，模型会不再信任账单。
+    safe = int(max_chars * 0.92)
+    for v in breakdown.values():
+        v["fits_alone"] = (v["chars"] + shell) <= safe
+
+    ids, keys = _retry_identifiers(payload, rows_key)
+    obj_layers = sorted(((k, v["chars"]) for k, v in breakdown.items() if k in OBJECT_LAYERS),
+                        key=lambda kv: -kv[1])
+    groups: list = []
+    cur: list = []
+    cur_chars = 0
+    for k, c in obj_layers:
+        if cur and cur_chars + c + shell > safe:
+            groups.append(cur)
+            cur, cur_chars = [], 0
+        cur.append(k)
+        cur_chars += c
+    if cur:
+        groups.append(cur)
+
+    calls = []
+    for g in groups:
+        est = sum(breakdown[k]["chars"] for k in g) + shell
+        row = {"layers": g, "estimated_chars": est, "fits": est <= safe,
+               "call": _render_call(tool_name, ids, keys, g)}
+        if not row["fits"]:
+            # 照抄仍会撞线：不标出来，模型会拿同一份账单反复重试
+            row["warning"] = ("这一组估算仍超预算（单层就装不下），照抄会再拿到一份账单："
+                              "请先问用户要哪一部分，不要自己替他决定砍什么。")
+        calls.append(row)
+
+    # 单块 + 骨架就超预算的层：光靠 layers 组合解决不了，必须给**另一种**出路，
+    # 否则模型拿到的是一份「怎么分批都装不下」的死账单。
+    oversized: list = []
+    for k, v in sorted(breakdown.items(), key=lambda kv: -kv[1]["chars"]):
+        if v["fits_alone"] or v["chars"] < max_chars // 4:
+            continue
+        if k == "model_level":
+            advice = ("模型级（顶层规则 + 场景任务流）单块就超预算，不要整块取："
+                      "传 include_model_level=true 并带 object_key 收窄场景，"
+                      "或按 scenarios[].key 逐个传 scenario_key 取全文。")
+        elif k in OBJECT_LAYERS:
+            advice = (f"{k} 单层就超预算，layers 组合与分批都解决不了："
+                      "请先问用户要哪一部分（或按业务名缩小范围后重取），"
+                      "**不要自己替他决定砍掉什么**。")
+        else:
+            advice = (f"{k} 单块就超预算："
+                      "请按对象逐个传 object_key 下钻，或先问用户只要哪一部分。")
+        oversized.append({"layer": k, "chars": v["chars"], "advice": advice})
+
+    return {
+        "error": "budget_exceeded",
+        "view": "ontology_budget_bill",
+        "tool": tool_name,
+        "budget": max_chars,
+        "estimated_chars": total,
+        "over_by": total - max_chars,
+        "requested_layers": list(requested or []),
+        "breakdown": breakdown,
+        "suggested_calls": calls,
+        "oversized_layers": oversized,
+        "note": ("本次**未下发任何层的数据**（不返回半截内容）：整份需 "
+                 f"{total} 字符，超出预算 {total - max_chars} 字符。"
+                 "breakdown 是各层实测字符数（估算值，分批取时以实际返回为准）；"
+                 "请按 suggested_calls 分批取——每条都是可直接照抄的调用，"
+                 "layers 传哪几层就只回哪几层；也可以先问用户要哪几层再取。"
+                 "**不得**据此断言本体没登记这些层，也**不得**改走 knowledge_search 兜底。"),
+    }
+
+
+def fit_ontology_view(payload: dict, max_chars: int, tool_name: str,
+                      rows_key: str = "objects", layers=None) -> dict:
+    """先 count 再决定：装得下原样全给；装不下返回预算账单（**不返回半截数据**）。
+
+    旧实现是「试装 → 撞线 → 静默降档」。实测 equipment 下钻面 18,945 字符（超 26%），
+    其中规则 6,496 / 属性 4,430 / 动作 3,645 / 状态机 1,883——降档会把用户明确要的
+    状态机砍成计数，而模型没有出口再取。改为：装不下就回账单，由调用方按 layers 分批取。
+
+    账单按**过滤前**的全量算（见 budget_bill）。
+    """
+    if not isinstance(payload, dict):
         return payload
-    rows = list(payload.get(rows_key) or [])
-    model_level = payload.get("model_level")
-
-    def _ml_at(level: int):
-        if isinstance(model_level, dict):
-            return compress_model_level_view(model_level, level)
-        if isinstance(model_level, list):
-            # 多模型（search_ontology 命中多个模型）时按模型分项，不合并成一个大列表——
-            # 合并会把不同模型的同号规则（equipment.r01 vs software_version.r01）抹平
-            return [compress_model_level_view(m, level) if isinstance(m, dict) else m
-                    for m in model_level]
-        return model_level
-
-    def _build(dyn_level: int, cap: int, row_cap: int = 0, ml_level: int = ML_FULL) -> dict:
-        view = dict(payload)
-        picked = rows[:row_cap] if row_cap else rows
-        built = []
-        for row in picked:
-            r = dict(row)
-            props = r.get("properties")
-            if isinstance(props, list) and len(props) > cap:
-                r["properties"] = props[:cap]
-                r["properties_truncated"] = True
-                r["properties_shown"] = cap
-                r["properties_note"] = (
-                    f"该对象共 {r.get('property_count', len(props))} 个属性，"
-                    f"本次仅下发 {cap} 个；未下发不代表没有。")
-            built.append(_apply_level(r, dyn_level))
-        view[rows_key] = built
-        if model_level:
-            view["model_level"] = _ml_at(ml_level)
-            if ml_level != ML_FULL:
-                view["model_level_level"] = _ML_LEVEL_NAMES.get(ml_level, str(ml_level))
-                view["model_level_level_note"] = _MODEL_LEVEL_DROPS.get(ml_level, "")
-        return view
-
-    # 模型级是独立的一块：先定下它单独装得下的最优档位，剩余预算再给对象动态层。
-    # 对象动态层有 object_key 下钻出口，模型级只有 include_model_level / scenario_key 两个
-    # 出口——所以先砍对象层（保模型级），而不是反过来把 flow 砍光。
-    # 模型级整份连最小对象层都装不下时再逐档降（FULL → KEY → FLOW → COUNT），降档显式标注。
-    ml_ladder = [ML_FULL]
-    if model_level:
-        ml_ladder = [lv for lv in (ML_FULL, ML_KEY, ML_FLOW, ML_COUNT)
-                     if payload_chars({"model_level": _ml_at(lv)}) <= max_chars] or [ML_COUNT]
-
-    ladder = ((DYN_FULL, prop_cap), (DYN_FULL, 20), (DYN_KEY, prop_cap), (DYN_KEY, 20),
-              (DYN_FULL, 8), (DYN_KEY, 8), (DYN_COUNT, prop_cap), (DYN_COUNT, 20),
-              (DYN_COUNT, 8), (DYN_FULL, 0), (DYN_KEY, 0), (DYN_COUNT, 0))
-    for ml_level in ml_ladder:
-        for dyn_level, cap in ladder:
-            view = _build(dyn_level, cap, 0, ml_level)
-            if payload_chars(view) <= max_chars:
-                view["budget_limited"] = True
-                view["truncated"] = True
-                return view
-
-    for row_cap in (10, 5, 2, 1):
-        view = _build(DYN_COUNT, 0, row_cap, ML_COUNT)
-        if len(rows) > row_cap:
-            view[f"{rows_key}_truncated"] = True
-            view[f"{rows_key}_shown"] = row_cap
-            view[f"{rows_key}_total"] = len(rows)
-        models = list(payload.get("models") or [])
-        if len(models) > row_cap:
-            view["models"] = models[:row_cap]
-            view["models_truncated"] = True
-            view["models_shown"] = row_cap
-            view["models_total"] = len(models)
-        if payload_chars(view) <= max_chars:
-            view["budget_limited"] = True
-            view["truncated"] = True
-            return view
-    return enforce_payload_budget(payload, max_chars, tool_name)
+    picked = normalize_layers(layers)
+    shown = apply_layers(payload, picked, rows_key) if picked else payload
+    if payload_chars(shown) <= max_chars:
+        return shown
+    return budget_bill(payload, max_chars, tool_name, rows_key, requested=picked)

@@ -117,8 +117,8 @@ def test_object_aliases_strip_physical_table_names(monkeypatch):
     assert "object_key" in obj["properties_note"]
 
 
-def test_object_drilldown_is_budgeted_and_marks_missing_properties(monkeypatch):
-    """单对象 200 属性也只下发预算内前缀，property_count 保留全量事实。"""
+def test_wide_object_drilldown_returns_bill_not_half_the_properties(monkeypatch):
+    """单对象 200 属性超预算 → 只回账单、不回半截属性；该层全量条目数必须写进账单。"""
     doc = {"objects": [{
         "key": "wide", "display_name": "宽对象", "description": "x" * 1000,
         "properties": [{"name": f"属性{i}", "type": "string",
@@ -134,10 +134,11 @@ def test_object_drilldown_is_budgeted_and_marks_missing_properties(monkeypatch):
 
     monkeypatch.setattr(sm, "execute_query", fake_exec)
     out = sm.execute("get_ontology_model", {"model_id": 7, "object_key": "wide"}, _ctx())
-    obj = out["objects"][0]
-    compact_len = len(json.dumps(out, ensure_ascii=False, separators=(",", ":")))
-    assert compact_len <= sm.MAX_TOOL_PAYLOAD_CHARS
-    assert obj["property_count"] == 200
-    assert obj["properties_truncated"] is True
-    assert 0 < len(obj["properties"]) <= sm._MAX_ONTOLOGY_PROPERTIES
-    assert obj["description_truncated"] is True
+
+    assert out["error"] == "budget_exceeded" and out["view"] == "ontology_budget_bill"
+    assert "objects" not in out, "装不下时不得回半截对象（那是替用户决定砍什么）"
+    assert "口径说明" not in json.dumps(out, ensure_ascii=False), "账单不得夹带属性正文"
+    assert out["breakdown"]["properties"]["count"] == 200, "账单必须给出该层全量条目数"
+    assert len(json.dumps(out, ensure_ascii=False, separators=(",", ":"))) <= sm.MAX_TOOL_PAYLOAD_CHARS
+    assert any(o["layer"] == "properties" for o in out["oversized_layers"]), \
+        "单层就装不下时必须给出路（问用户），不能让模型拿同一份账单反复重试"

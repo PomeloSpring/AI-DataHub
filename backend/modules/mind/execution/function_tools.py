@@ -47,12 +47,71 @@ INVOKE_TOOL = "run_platform_function"
 
 # ── 共用小工具 ────────────────────────────────────────────────────────────────
 
-def _text(data, is_error: bool = False) -> dict:
-    """统一 CallToolResult 构造（content 块 + MCP 标准 isError 键）。"""
-    body = data if isinstance(data, str) else json.dumps(
-        data, ensure_ascii=False, indent=2, default=str)
+#: 平台功能动作结果的单次下发预算（按模型实际收到的正文字符数度量）。
+#: 与 ``catalog_tools.MAX_TOOL_PAYLOAD_CHARS`` 同值：留 1K 给工具边界技能细则
+#: （``content-writer`` / ``process-freeze`` 的 ``requires_any`` 含两个壳名，
+#: 首次调用壳工具时会把正文挂在结果尾部），整次输出仍受 compat 的
+#: ``MAX_TOOL_RESULT_CHARS`` 约束。
+MAX_FUNCTION_RESULT_CHARS = 15000
+
+
+def _text(data, is_error: bool = False, *, compact: bool = False,
+          max_chars: int | None = None) -> dict:
+    """统一 CallToolResult 构造（content 块 + MCP 标准 isError 键）。
+
+    ``compact=True`` 去掉 indent 空白 —— 实测同一份功能清单 indent=2 是 16451 字符、
+    紧凑是 12362，indent 白占 33% 预算；不压掉它清单本身就超预算，**加了闸门等于把
+    功能清单永久拒发**（比超限更糟）。``max_chars`` 是最后一道硬闸门：超限**显式拒绝**
+    不完整结果，绝不交给运行时静默落盘成文件指针（模型读不到，只能去 bash 找文件，
+    而沙箱路径与宿主机不同 —— 实测缺陷见 ``_enforce_result_budget``）。
+    """
+    if max_chars is not None and not isinstance(data, str):
+        from backend.modules.mind.execution.sdk_tools.catalog_tools import enforce_payload_budget
+
+        data = enforce_payload_budget(data, max_chars, "platform_function")
+        is_error = is_error or bool(isinstance(data, dict)
+                                    and data.get("code") == "TOOL_OUTPUT_BUDGET_EXCEEDED")
+    if isinstance(data, str):
+        body = data
+    elif compact:
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
+    else:
+        body = json.dumps(data, ensure_ascii=False, indent=2, default=str)
     return {"content": [{"type": "text", "text": body}],
             **({"isError": True} if is_error else {})}
+
+
+def _enforce_result_budget(result: dict, tool_name: str,
+                           *, max_chars: int = MAX_FUNCTION_RESULT_CHARS) -> dict:
+    """对**已构造好**的动作结果做最后一道硬闸门（壳与 P2 内部入口同一口径）。
+
+    30 个动作 handler 各自返回 CallToolResult，此前没有统一预算口。实测缺陷：
+    ``run_platform_function`` 回 139,274 字符 → SDK 报 ``exceeds maximum allowed
+    tokens. Output has been saved to ...`` → 模型读不到正文，转去 bash 找文件又因
+    沙箱路径与宿主机不同失败，整轮答非所问（用户看到的错误答案，不是超限提示）。
+
+    超限换成**可操作**错误（怎么缩小范围写清楚），不静默截断成半份 JSON
+    （no-silent-degradation §1：做不到要让人看见，不是伪装成「查到了」）。
+    """
+    if not isinstance(result, dict):
+        return result
+    content = result.get("content")
+    if not isinstance(content, list):
+        return result
+    used = sum(len(str(b.get("text") or "")) for b in content if isinstance(b, dict))
+    if used <= max_chars:
+        return result
+    logger.error("[%s] 动作结果 %s 字符，超过下发预算 %s", tool_name, used, max_chars)
+    return _text({
+        "error": f"功能「{tool_name}」本次结果 {used} 字符，超过单次下发预算 {max_chars}，"
+                 "已停止发送不完整结果（不落盘成文件）。请缩小范围后重试："
+                 "清单类功能调小 limit（默认 50，最大 200）；"
+                 f"功能清单本身过大时用 {DISCOVER_TOOL} 的 domain 参数只看某个能力域。",
+        "code": "TOOL_OUTPUT_BUDGET_EXCEEDED",
+        "truncated": True,
+        "original_chars": used,
+        "max_chars": max_chars,
+    }, is_error=True)
 
 
 def _identity():
@@ -1000,7 +1059,9 @@ def _list_platform_functions(args):
     }
     if context_error:
         out["context_error"] = context_error  # 显式降级标注（no-silent-degradation）
-    return _text(out)
+    # 清单是固定 30 个动作的全量投影：indent=2 实测 16451 字符已超预算，必须紧凑序列化，
+    # 否则加了预算闸门就等于把功能清单永久拒发（模型连有哪些功能都拿不到）。
+    return _text(out, compact=True, max_chars=MAX_FUNCTION_RESULT_CHARS)
 
 
 def _tool_action_map() -> dict[str, str]:
@@ -1032,7 +1093,8 @@ def run_action_by_key(action_key: str, args: dict, *, ctx=None):
     except (PermissionError, ResourceScopeError, ValueError) as exc:
         # 拒因透传（可诊断），只补上业务功能名；不换成“联系管理员”兑底文案
         return _text({"error": f"功能「{label}」本次不可用：{exc}"}, is_error=True)
-    return spec["handler"](call_args)
+    # 动作结果统一过下发预算（壳与 P2 内部入口同口径，不留第二条无闸门的路）
+    return _enforce_result_budget(spec["handler"](call_args), spec["tool_name"])
 
 
 def _run_platform_function(args):

@@ -21,8 +21,9 @@ description: 数据源可用性唯一由"用户角色授权"裁决（工作空�
 ## 3. 元数据工具按 AS-BOT 工具授权分域
 - `search_metadata` / `get_table_schema` 等元数据/目录工具的返回 **按工具授权分域**（路由见 `backend/modules/mind/execution/sdk_tools/compat.py`）：
   - **可写 SQL 的 AS-BOT**（策略授权了 `execute_sql`，如 `nl2sql_expert`/数据分析师）：走原始 catalog handler，返回真实表/列元数据（`adh_table_info`/`adh_column_metadata` 的表名/列名/类型/注释/business_desc），输出前经 `catalog_tools._strip_physical_ids` 剥除 `datasource_id`/内部 id。
-  - **语义层 AS-BOT**（无 `execute_sql`，如 `data_analyst`/ChatBI分析师）：走 `scoped_metadata` 本体业务投影，只回已授权业务对象属性，不给物理结构。
-- 判定口径统一读**工具授权**（policy），不得另写一套：物理/投影分域用 `compat._as_bot_can_write_sql(runtime)`（读 `policy.allowed` 是否含 `__execute_sql`）；系统/业务可见域用 `tool_policy.is_system_scope(policy)`（策略是否授权 `system` 工具组）——**能力叠加**（域规则更新：系统域只是权限的一部分）：授权则在业务双轨（业务+本源源）之上**叠加** `kind='system'` 系统本体，不屏蔽业务；未授权仅业务双轨（旧 `as_bot_key='__system_bot__'` 哨兵判定已退役）。
+  - **系统能力面 AS-BOT**（策略授权了 `system` 工具组，如 `admin`）：**同样走原始 catalog handler**。读 catalog 元数据不返回数据行、不经取数治理入口，与 `execute_sql` 是两件事；而本体建模的必需输入就是物理形状（`primary_table` / `column_map` / 属性业务名对齐），「元数据更新了、本体要补什么」这类需求没有物理元数据根本做不了。系统能力面的 `query` 组通常为空 → 调不到 `execute_sql` → 不构成取数旁路。
+  - **语义层 AS-BOT**（既无 `execute_sql` 也无 `system` 组，如 `data_analyst`/ChatBI分析师）：走 `scoped_metadata` 本体业务投影，只回已授权业务对象属性，不给物理结构；`get_table_schema` 在该通道**显式说明无物理表结构并指路**（不得静默回空对象列表——工具名与返回不匹配会让模型认定元数据能力不可用）。
+- 判定口径统一读**工具授权**（policy），不得另写一套：物理/投影分域用 `compat._as_bot_can_read_physical_metadata(runtime)`（= `policy.allowed` 含 `__execute_sql` **或** `tool_policy.is_system_scope(policy)`；历史缺陷：旧判据只看能否写 SQL，把系统能力面 AS-BOT 归成语义层，元数据能力凭空消失）；系统/业务可见域用 `tool_policy.is_system_scope(policy)`（策略是否授权 `system` 工具组）——**能力叠加**（域规则更新：系统域只是权限的一部分）：授权则在业务双轨（业务+本源源）之上**叠加** `kind='system'` 系统本体，不屏蔽业务；未授权仅业务双轨（旧 `as_bot_key='__system_bot__'` 哨兵判定已退役）。
 - 同一工具对不同 AS-BOT 返回不同视图是 **有意设计**，不得"图省事统一成一种"；新增元数据/目录类工具时必须先声明面向哪类 AS-BOT、返回物理元数据还是业务投影。
 
 ## 4. 改动纪律与回归

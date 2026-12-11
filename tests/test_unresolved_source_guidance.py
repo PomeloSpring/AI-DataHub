@@ -335,20 +335,26 @@ def test_aggregate_scope_note_precedes_unselected_source_note(monkeypatch):
     ctx.extra["site_code"] = "global"
     out = sm.execute("get_metrics", {"keyword": "订单"}, ctx)
     note = out.get("note", "")
-    assert "聚合态" in note and "已按授权集内各具体站点纳入业务本体" in note
+    assert "聚合态" in note and "目录已按角色授权集纳入业务本体" in note
     assert "仅系统本体可见" not in note, note
     assert not out.get("incomplete_scope"), "聚合态不是'上下文不完整'"
 
 
-def test_unselected_business_source_still_marks_incomplete_scope(monkeypatch):
-    """具体站点未选源且无系统能力：仍按旧口径显式标注（行为零变化）。"""
+def test_unselected_business_source_sees_authorized_models_not_incomplete(monkeypatch):
+    """具体站点未选源但有角色授权集：不再硬拒，也不再标「目录不完整」。
+
+    站点是默认取数范围**偏好**，不是权限边界（waker-datasource-domain §1：可查站点是授权集的
+    派生视图，不是第二套裁决）。旧口径把「没选源」当「目录不全」，角色已授权的业务本体被整体
+    排除，侧边 AS-BOT 连「对比两个本体」这类纯读模型的需求都做不了。
+    """
     from backend.modules.mind.execution.sdk_tools import scoped_metadata as sm
 
     monkeypatch.setattr(sm, "execute_query",
                         lambda sql, params=None, fetchone=False: [])
-    with pytest.raises(PermissionError):
-        sm.execute("get_metrics", {"keyword": "订单"},
+    out = sm.execute("get_metrics", {"keyword": "订单"},
                  _ctx(site_code="cn", datasource_id=0, system=False))
+    assert "incomplete_scope" not in out
+    assert "角色授权集" in (out.get("note") or "")
 
 
 def test_get_metrics_business_projection_requires_keyword_before_any_sql(monkeypatch):

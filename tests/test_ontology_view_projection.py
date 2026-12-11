@@ -9,7 +9,9 @@ knowledge_search 捞上云文档碎片，于是缺号（equipment.r10 被判「�
 1. 行为层与模型级真的下发了（不是只补了 actions）；
 2. 物理/执行细节零泄露（白名单投影，脱敏边界 fail-closed）；
 3. 编号原样保留（不脱对象前缀、不按相邻顺序推断）；
-4. 压缩必须显式标注，且 0 值计数不被过滤成「没算过」。
+4. 装不下**只回预算账单、绝不回半截数据**（会话 1783069459408：旧实现静默降档把
+   用户明确要的状态机砍成 transitions_count=10，模型只能给半张图），
+   且 0 值计数不被过滤成「没算过」。
 """
 import json
 from types import SimpleNamespace
@@ -283,25 +285,19 @@ def test_rule_ownership_is_union_of_three_criteria():
     assert "orphan.r01" not in owned
 
 
-def test_compress_levels_keep_numbering_and_drop_text_only():
-    """降档只砍长文本：编号与约束边必须留，flow 骨架按 order 留，COUNT 档给步骤数。"""
+def test_no_silent_compression_levels_remain():
+    """降档必须彻底下线：留着一个「装不下就砍」的分档，就留了擅自做主的入口。"""
+    for gone in ("compress_dynamic_view", "compress_model_level_view",
+                 "DYN_KEY", "DYN_COUNT", "ML_KEY", "ML_FLOW", "ML_COUNT"):
+        assert not hasattr(ov, gone), f"{gone} 是静默降档入口，必须删除"
+
+    # 编号纪律不靠降档保：全量投影本身就原样保留 key 与约束边
     ml = ov.model_level_view(DOC)
-
-    key_lv = ov.compress_model_level_view(ml, ov.ML_KEY)
-    assert "flow" not in key_lv["scenarios"][0]
-    assert key_lv["rules"][0]["key"] == "equipment.r01"
-    assert key_lv["rules"][0]["governs_actions"] == ["equipment.a01"]
-
-    flow_lv = ov.compress_model_level_view(ml, ov.ML_FLOW)
-    assert flow_lv["rule_keys"] == [r["key"] for r in DOC["rules"]]
-    assert "rules" not in flow_lv, "flow 档规则只留 key，正文按 object_key 下钻"
-    steps = flow_lv["scenarios"][0]["flow"]
-    assert [s["order"] for s in steps] == [1, 2]
-    assert "purpose" not in steps[0], "purpose 是骨架里最大的一块，按 scenario_key 取全文"
-
-    cnt_lv = ov.compress_model_level_view(ml, ov.ML_COUNT)
-    assert cnt_lv["scenarios"][0]["flow_step_count"] == 2
-    assert "flow" not in cnt_lv["scenarios"][0]
+    assert [r["key"] for r in ml["rules"]] == [r["key"] for r in DOC["rules"]]
+    assert ml["rules"][0]["governs_actions"] == ["equipment.a01"]
+    steps = ml["scenarios"][0]["flow"]
+    assert [s["order"] for s in steps] == [1, 2], "flow 按 order 排序"
+    assert all(s.get("action_label") for s in steps), "步骤必须反查动作业务名"
 
 
 def _big_doc():
@@ -318,23 +314,123 @@ def _big_doc():
     return doc
 
 
-def test_fit_marks_model_level_compression_explicitly():
-    """超预算必须显式标注档位与砍掉了什么，且编号不得被压缩抹掉。"""
+def test_over_budget_returns_bill_and_no_partial_data():
+    """装不下 → 只回账单，**一层数据都不给**；账单给可照抄的分批调用与出路。"""
     doc = _big_doc()
     payload = {"objects": [{"object_key": "equipment", "name": "设备",
                             "property_count": 0, "properties": []}],
                "model_level": ov.model_level_view(doc)}
     view = ov.fit_ontology_view(payload, 15000, "get_ontology_model", rows_key="objects")
 
-    assert payload_chars(view) <= 15000
-    assert view["budget_limited"] is True
-    assert view["model_level_level"] in ("key", "flow", "count")
-    assert view["model_level_level_note"], "降档必须写清砍掉了什么"
-    ml = view["model_level"]
-    keys = ml.get("rule_keys") or [r["key"] for r in (ml.get("rules") or [])]
-    assert len(keys) == 60 and all(str(k).startswith("equipment.r") for k in keys)
-    if view["model_level_level"] == "count":
-        assert all(s.get("flow_step_count") == 3 for s in ml["scenarios"])
+    assert view["error"] == "budget_exceeded"
+    assert view["view"] == "ontology_budget_bill"
+    assert "objects" not in view and "model_level" not in view, "账单不得夹带任何层数据"
+    assert "规则条文" not in json.dumps(view, ensure_ascii=False), "账单里不得残留半截正文"
+    assert payload_chars(view) <= 15000, "账单本身也必须装得下"
+    assert view["over_by"] > 0 and view["estimated_chars"] > view["budget"]
+    assert view["breakdown"]["model_level"]["chars"] > 0
+    assert view["suggested_calls"] and all("layers=" in c["call"] for c in view["suggested_calls"])
+    assert any(o["layer"] == "model_level" for o in view["oversized_layers"]), \
+        "模型级单块超预算必须给出另一种下钻口径，否则是死账单"
+    assert "knowledge_search" in view["note"], "必须明令不得改走知识库兜底"
+
+
+def test_bill_counts_layers_dropped_by_request():
+    """账单按**过滤前**的全量算：被 layers 砍掉的层也要在账单里，否则模型不知道该补取。"""
+    payload = {"objects": [{"object_key": "equipment", "name": "设备",
+                            "properties": [{"name": f"属性{i}", "description": "口径" * 40}
+                                           for i in range(300)],
+                            "rules": [{"key": "equipment.r01", "statement": "规则条文" * 200}]}]}
+    view = ov.fit_ontology_view(payload, 8000, "get_ontology_model",
+                                rows_key="objects", layers=["properties"])
+
+    assert view["error"] == "budget_exceeded"
+    assert view["requested_layers"] == ["properties"]
+    assert "rules" in view["breakdown"], "被 layers 砍掉的层必须仍在账单里"
+    assert any("rules" in c["layers"] for c in view["suggested_calls"]), \
+        "分批建议必须覆盖被砍掉的层，否则模型永远补不全"
+
+
+def test_single_layer_over_budget_is_flagged_not_silently_retried():
+    """单层就超预算时，建议必须标 fits=false + warning，不能让模型拿同一份账单反复重试。"""
+    payload = {"objects": [{"object_key": "equipment", "name": "设备",
+                            "properties": [{"name": f"属性{i}", "description": "口径说明" * 100}
+                                           for i in range(200)]}]}
+    view = ov.fit_ontology_view(payload, 15000, "get_ontology_model", rows_key="objects")
+
+    assert view["error"] == "budget_exceeded"
+    assert all(c["fits"] is False and c.get("warning") for c in view["suggested_calls"])
+    over = [o for o in view["oversized_layers"] if o["layer"] == "properties"]
+    assert over and "问用户" in over[0]["advice"], "单层装不下时出路是问用户，不是替用户砍"
+
+
+def test_apply_layers_does_not_invent_empty_rows():
+    """场景下钻 payload 没有对象行：layers 不得凭空塞一个空 objects（会被读成「该模型没有对象」）。"""
+    payload = {"scenarios": [{"key": "s01"}], "view": "business_ontology_scenario"}
+
+    out = ov.apply_layers(payload, ["rules"], rows_key="objects")
+
+    assert "objects" not in out and out["scenarios"] == [{"key": "s01"}]
+
+
+def test_layers_filter_marks_what_was_not_sent(monkeypatch):
+    """layers 按层取；被砍掉的层必须显式标注，否则模型读成「本体没登记这一层」。"""
+    _patch(monkeypatch, DOC)
+    out = sm.execute("get_ontology_model",
+                     {"model_id": 7, "object_key": "equipment", "layers": ["state_machines"]},
+                     _ctx())
+    obj = out["objects"][0]
+
+    assert obj["state_machines"], "点名的层必须真下发"
+    assert "actions" not in obj and "rules" not in obj and "properties" not in obj
+    assert {"actions", "rules", "properties"} <= set(obj["layers_not_sent"])
+    assert obj["property_count"] == 2, "骨架与计数不受 layers 影响"
+    assert out["layers"] == ["state_machines"]
+
+
+def test_unknown_layer_is_rejected_not_ignored(monkeypatch):
+    """未知层名必须显式拒：静默忽略会把「少个 s」变成一份看起来全、实际少一层的结果。"""
+    _patch(monkeypatch, DOC)
+    with pytest.raises(PermissionError) as e:
+        sm.execute("get_ontology_model",
+                   {"model_id": 7, "object_key": "equipment", "layers": ["state_machine"]},
+                   _ctx())
+    assert "state_machine" in str(e.value) and "state_machines" in str(e.value)
+
+
+def test_layers_rejected_where_there_are_no_object_layers(monkeypatch):
+    """没有对象级层的面传 layers = 静默忽略，必须拒。"""
+    _patch(monkeypatch, DOC)
+    for tool, args in (("list_ontology_models", {"layers": ["rules"]}),
+                       ("search_metadata", {"keyword": "设备", "layers": ["rules"]}),
+                       ("get_ontology_model", {"model_id": 7, "scenario_key": "equipment.s01",
+                                               "layers": ["rules"]}),
+                       # 摘要面没有对象级层：传了 layers 却没 object_key 同样不能静默无效果
+                       ("get_ontology_model", {"model_id": 7, "layers": ["rules"]}),
+                       ("search_ontology", {"keyword": "设备", "layers": ["rules"]})):
+        with pytest.raises(PermissionError):
+            sm.execute(tool, args, _ctx())
+
+
+def test_suggested_call_estimate_keeps_safety_margin():
+    """分层估算实测偏小（equipment 估 14,577 / 实 14,804），建议必须留余量。
+
+    标 fits=true 却照抄撞线会让模型不再信任账单，转而自己编或改走知识库。
+    """
+    payload = {"objects": [{"object_key": "equipment", "name": "设备",
+                            "properties": [{"name": f"属性{i}", "description": "口径" * 30}
+                                           for i in range(120)],
+                            "rules": [{"key": f"equipment.r{i:02d}", "statement": "规则条文" * 30}
+                                      for i in range(25)]}]}
+    view = ov.fit_ontology_view(payload, 15000, "get_ontology_model", rows_key="objects")
+
+    assert view["error"] == "budget_exceeded", "构造必须真的超预算，否则本用例测不到余量"
+    assert len(view["suggested_calls"]) >= 2
+    for c in view["suggested_calls"]:
+        if c["fits"]:
+            real = ov.fit_ontology_view(payload, 15000, "get_ontology_model",
+                                        rows_key="objects", layers=c["layers"])
+            assert not real.get("error"), f"标 fits=true 的建议照抄却撞线: {c['layers']}"
 
 
 def test_no_forbidden_keys_on_any_surface(monkeypatch):
