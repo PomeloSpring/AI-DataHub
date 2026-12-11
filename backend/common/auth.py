@@ -6,6 +6,7 @@ Includes:
 Sensitive fields (email, phone) are encrypted with AES-256-GCM.
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import logging
 import re
@@ -95,7 +96,7 @@ def authorize_workspace(user: dict, workspace_id: int) -> int:
         raise HTTPException(status_code=400, detail="工作空间无效") from None
     if ws < 0:
         raise HTTPException(status_code=400, detail="工作空间无效")
-    if user.get("role") == "admin":
+    if is_admin_role(user.get("role")):
         return ws
     if not ws:
         raise HTTPException(status_code=403, detail="请选择已授权工作空间")
@@ -204,7 +205,7 @@ async def require_admin(
     user: dict = Depends(get_current_user),
 ) -> dict:
     """FastAPI dependency that requires admin role."""
-    if user.get("role") != "admin":
+    if not is_admin_role(user.get("role")):
         raise HTTPException(status_code=403, detail="Admin access required")
     return user
 

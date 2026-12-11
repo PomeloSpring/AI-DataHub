@@ -15,6 +15,7 @@
 save/list/get 不返回数据行。预制 SQL 属于数据集职责（已治理的查询资产），不在字模库。
 """
 
+from backend.common.role_names import is_admin_role
 import asyncio
 import json
 import logging
@@ -3290,7 +3291,7 @@ async def save_vis_component(args: dict) -> dict:
 
     ctx = ExecutionContextVar.get()
     user_id = (ctx.user_id if ctx else 0) or 0
-    is_admin = bool(ctx and getattr(ctx, "user_role", "") == "admin")
+    is_admin = bool(ctx and is_admin_role(getattr(ctx, "user_role", "")))
     payload = dict(args)
     try:
         # style_config 入库存 json.dumps：字符串原样传会被二次编码，存成一段“配置字符串”

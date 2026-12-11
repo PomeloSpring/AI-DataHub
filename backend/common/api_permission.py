@@ -17,6 +17,7 @@
        纯路径条目(不含空格)行为与旧版完全一致(向后兼容), 不动任何既有登记。
 """
 
+from backend.common.role_names import is_admin_role
 import fnmatch
 import logging
 import re
@@ -121,7 +122,7 @@ def role_has_perm_code(role_name: str, perm_code: str) -> bool:
 
     admin 旁路与 check_api_permission 保持一致（admin 恒放行）。
     """
-    if role_name == "admin":
+    if is_admin_role(role_name):
         return True
     if not role_name or not perm_code:
         return False
@@ -210,7 +211,7 @@ def check_api_permission(role_name: str, method: str, path: str) -> bool:
     Returns True = 允许, False = 拒绝.
     """
     # admin 始终放行
-    if role_name == "admin":
+    if is_admin_role(role_name):
         return True
 
     if (method.upper(), path.rstrip("/")) in _PUBLIC_ROUTES:

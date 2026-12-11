@@ -1,5 +1,6 @@
 """Workspace API routes — workspace management and user membership."""
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import json
 import logging
@@ -149,7 +150,7 @@ def get_workspace(workspace_id: int, user: dict = Depends(get_current_user)):
     cached = workspace_cache.get(cache_key)
     if cached is not None:
         # 缓存命中仍需校验属主（缓存只缓存数据，不缓存权限）
-        if user.get("role") != "admin" and cached.get("owner_id") != user["user_id"]:
+        if not is_admin_role(user.get("role")) and cached.get("owner_id") != user["user_id"]:
             raise HTTPException(status_code=403, detail="无权访问该工作空间")
         return cached
     try:
@@ -164,7 +165,7 @@ def get_workspace(workspace_id: int, user: dict = Depends(get_current_user)):
                 workspace = cur.fetchone()
                 if not workspace:
                     raise HTTPException(status_code=404, detail="工作空间不存在")
-                if user.get("role") != "admin" and workspace.get("owner_id") != user["user_id"]:
+                if not is_admin_role(user.get("role")) and workspace.get("owner_id") != user["user_id"]:
                     raise HTTPException(status_code=403, detail="无权访问该工作空间")
                 if isinstance(workspace.get("config"), str):
                     workspace["config"] = json.loads(workspace["config"])
@@ -230,7 +231,7 @@ def update_workspace(workspace_id: int, req: UpdateWorkspaceRequest,
                 membership = cur.fetchone()
                 if not membership:
                     raise HTTPException(status_code=403, detail="无权访问此工作空间")
-                if membership["role"] not in ("owner", "admin") and user["role"] != "admin":
+                if membership["role"] not in ("owner", "admin") and not is_admin_role(user["role"]):
                     raise HTTPException(status_code=403, detail="需要管理员权限")
 
                 updates = []
@@ -302,7 +303,7 @@ def list_workspace_users(workspace_id: int, user: dict = Depends(get_current_use
                     "SELECT 1 FROM adh_workspace_users WHERE workspace_id = %s AND user_id = %s",
                     (workspace_id, user["user_id"]),
                 )
-                if not cur.fetchone() and user["role"] != "admin":
+                if not cur.fetchone() and not is_admin_role(user["role"]):
                     raise HTTPException(status_code=403, detail="无权访问此工作空间")
 
                 cur.execute(
@@ -336,7 +337,7 @@ def add_user_to_workspace(workspace_id: int, req: AddWorkspaceUserRequest,
                 membership = cur.fetchone()
                 if not membership:
                     raise HTTPException(status_code=403, detail="无权访问此工作空间")
-                if membership["role"] not in ("owner", "admin") and user["role"] != "admin":
+                if membership["role"] not in ("owner", "admin") and not is_admin_role(user["role"]):
                     raise HTTPException(status_code=403, detail="需要管理员权限")
 
                 # Check target user exists
@@ -378,7 +379,7 @@ def remove_user_from_workspace(workspace_id: int, target_user_id: int,
                 membership = cur.fetchone()
                 if not membership:
                     raise HTTPException(status_code=403, detail="无权访问此工作空间")
-                if membership["role"] not in ("owner", "admin") and user["role"] != "admin":
+                if membership["role"] not in ("owner", "admin") and not is_admin_role(user["role"]):
                     raise HTTPException(status_code=403, detail="需要管理员权限")
 
                 # Cannot remove the owner
@@ -409,7 +410,7 @@ def _check_membership(cur, workspace_id: int, user: dict, require_admin_role: bo
     if not row:
         raise HTTPException(status_code=404, detail="工作空间不存在")
     is_owner = row["owner_id"] == user["user_id"]
-    if not is_owner and user["role"] != "admin":
+    if not is_owner and not is_admin_role(user["role"]):
         raise HTTPException(status_code=403, detail="无权访问此工作空间")
     return {"role": "owner" if is_owner else "admin"}
 

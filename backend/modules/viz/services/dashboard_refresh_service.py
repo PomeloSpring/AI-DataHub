@@ -4,6 +4,7 @@
 图表内交互查询仍走 ChartService，但不得覆盖本模块管理的共享缓存。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import hashlib
 import json
@@ -107,7 +108,7 @@ def assert_refresh_manageable(dashboard_id: int, user: dict) -> None:
     role = str((user or {}).get("role") or "")
     if uid <= 0:
         raise PermissionError("缺少可信用户身份")
-    if role != "admin" and not check_api_permission(
+    if not is_admin_role(role) and not check_api_permission(
             role, "POST", f"/api/dashboard/{int(dashboard_id)}/refresh-config"):
         raise PermissionError("仅管理员或具备看板管理权限的角色可控制整板刷新")
     if not _dashboard(dashboard_id):
@@ -275,7 +276,7 @@ def _security_scope_base(user_id: int, user_role: str, workspace_id: int) -> str
     from backend.core.role_service import role_service
 
     role_ids: list[int] = []
-    if user_role != "admin":
+    if not is_admin_role(user_role):
         role_ids = sorted(int(row.get("id") or 0) for row in role_service.get_user_roles(user_id) or [])
         if not role_ids:
             return hashlib.sha256(f"no-role:{int(user_id)}".encode()).hexdigest()
@@ -296,13 +297,11 @@ def _security_scope_base(user_id: int, user_role: str, workspace_id: int) -> str
         "SELECT 'rls_col', CAST(c.id AS CHAR), c.column_name, CONCAT(c.access_type, ':', c.mask_pattern) "
         "FROM adh_rls_column_policies c JOIN adh_role_rls_policies rp ON rp.policy_id=c.policy_id "
         f"WHERE rp.role_id IN ({placeholders}) UNION ALL "
-        "SELECT 'table', CAST(datasource_id AS CHAR), table_name, access_type FROM adh_role_table_access "
-        f"WHERE role_id IN ({placeholders}) UNION ALL "
         "SELECT 'datasource', CAST(datasource_id AS CHAR), '', '' FROM adh_role_datasource_access "
         f"WHERE role_id IN ({placeholders}) UNION ALL "
         "SELECT 'dataset', CAST(dataset_id AS CHAR), '', '' FROM adh_role_dataset_access "
         f"WHERE role_id IN ({placeholders})",
-        params + params + params + params + params + params + params + params) or []
+        params + params + params + params + params + params + params) or []
     policy_rows = sorted(policy_rows, key=lambda row: json.dumps(row, ensure_ascii=False, sort_keys=True, default=str))
     global_rows = execute_query(
         "SELECT 'sensitive' AS kind, CONCAT(CAST(workspace_id AS CHAR), ':', CAST(datasource_id AS CHAR)), "
@@ -717,7 +716,7 @@ def decorate_dashboard_payload(payload: dict, user_id: int, user_role: str = "",
     base_scope = _security_scope_base(int(user_id), str(user_role or ""),
                                       int(workspace_id or dashboard.get("workspace_id") or 0))
     allowed_sources = None
-    if user_role != "admin":
+    if not is_admin_role(user_role):
         allowed_sources = {int(v) for v in role_service.get_user_allowed_datasources(
             int(user_id), int(workspace_id or dashboard.get("workspace_id") or 0)) or []}
     stale = False
@@ -734,7 +733,7 @@ def decorate_dashboard_payload(payload: dict, user_id: int, user_role: str = "",
             continue
         accessible = True
         dataset = None
-        if user_role != "admin":
+        if not is_admin_role(user_role):
             if chart.get("source_type") == "dataset" and chart.get("source_id"):
                 dataset = dataset_service.get_dataset(int(chart["source_id"])) or {}
                 accessible = dataset_service.dataset_visible_to(

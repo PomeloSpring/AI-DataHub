@@ -5,6 +5,7 @@
 写操作另受权限码中间件 `task-monitor:manage` 门控。
 """
 
+from backend.common.role_names import is_admin_role
 import logging
 from typing import Optional
 
@@ -25,7 +26,7 @@ async def _monitor_access(request: Request):
             raise HTTPException(status_code=401, detail="请先登录")
         user = resolve_current_user(header[7:])
         request.state.current_user = user
-    if user.get("role") != "admin":
+    if not is_admin_role(user.get("role")):
         raise HTTPException(status_code=403, detail="任务监控仅管理员可用")
     return user
 

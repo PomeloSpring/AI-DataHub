@@ -4,6 +4,7 @@ Handles LLM-powered report generation from templates and query data.
 Tables: adh_reports, adh_saved_queries（报告模板不在库里：唯一事实源 = 字模库 report_template）
 """
 
+from backend.common.role_names import is_admin_role
 import asyncio
 import json
 import logging
@@ -2615,7 +2616,7 @@ def save_report_as_template(report_id: int, user: dict, *, name: str = "",
                           "content": template_skeleton_from_layout(layout)},
          "description": str(description or "").strip() or f"由报告「{title}」沉淀",
          "is_builtin": False},
-        int(user["user_id"]), bool(user.get("role") == "admin"))
+        int(user["user_id"]), is_admin_role(user.get("role")))
     return {"component_id": cid, "name": tpl_name, "format": fmt, "theme": theme, "layout": layout}
 
 
@@ -2707,7 +2708,7 @@ def save_report_template(payload: dict, user: dict, template_id: int = 0) -> dic
             "style_config": {"format": fmt, "theme": theme, "layout": layout, "content": content},
             "is_builtin": bool(payload.get("is_builtin"))}
     uid = int((user or {}).get("user_id") or 0)
-    is_admin = bool((user or {}).get("role") == "admin")
+    is_admin = is_admin_role((user or {}).get("role"))
     if template_id:
         vis_library_service.update_component(int(template_id), data, uid, is_admin)
         return {"id": int(template_id), "layout": layout}
@@ -2727,7 +2728,7 @@ def delete_report_template(template_id: int, user: dict) -> dict:
                          "再删除 —— 直接删会让任务跑到执行时才失败")
     vis_library_service.delete_component(int(template_id),
                                          int((user or {}).get("user_id") or 0),
-                                         bool((user or {}).get("role") == "admin"))
+                                         is_admin_role((user or {}).get("role")))
     return {"success": True}
 
 

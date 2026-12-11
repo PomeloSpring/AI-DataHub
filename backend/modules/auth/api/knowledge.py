@@ -18,6 +18,7 @@
 语义层配置页的读权限塞给每个用户。故消费面只回标题 + 适用场景（不含正文、不含物理表列名）。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import json
 import logging
@@ -57,12 +58,12 @@ RETIRED_TYPES = {
 def _held_codes(user: dict) -> set:
     """用户经角色持有的权限码（唯一真值源，与中间件/AS-BOT 同一口径）。
 
-    admin 恒放行 —— 与 ``check_api_permission`` 对 role='admin' 的处理一致，不是本模块
-    新增特权；否则补了类型校验反而会把超级用户挡在门外。
+    admin 恒放行 —— 与 ``check_api_permission`` 对系统管理员角色的处理一致（同一
+    ``is_admin_role()`` 真值源），不是本模块新增特权；否则补了类型校验反而会把超级用户挡在门外。
     """
     if not isinstance(user, dict):
         return set()
-    if str(user.get("role") or "") == "admin":
+    if is_admin_role(user.get("role")):
         return {"*"}
     uid = int(user.get("user_id") or 0)
     if not uid:

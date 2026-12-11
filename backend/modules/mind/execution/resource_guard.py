@@ -1,4 +1,5 @@
 """工具资源的服务端身份边界；工具授权不等于数据源或工作空间授权。"""
+from backend.common.role_names import is_admin_role
 import json
 import logging
 
@@ -192,7 +193,7 @@ def validate_tool_resources(ctx, qualified_name, args):
             _check_source(parsed, source_scope)
     _check_source(args, source_scope)
     if system_scope:
-        if name in ("system_usage", "system_overview") and ctx.user_role != "admin":
+        if name in ("system_usage", "system_overview") and not is_admin_role(ctx.user_role):
             raise PermissionError("系统工具仅允许管理员")
     # 直建大屏逐图定源（`site`/`datasource` 业务名，只在角色授权集内解析，越权即拒）。
     # 会话没有单一源（授权集含多个源且未选定站点、或站点内多源）时不得一刀切拦死：

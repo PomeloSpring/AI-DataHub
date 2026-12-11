@@ -4,6 +4,7 @@ Migrated from backend/api/admin.py (mcp-servers section)
 Table: adh_mcp_servers
 """
 
+from backend.common.role_names import is_admin_role
 import json
 import logging
 
@@ -126,7 +127,7 @@ def list_mcp_servers(workspace_id: Optional[int] = Query(None), user: dict = Dep
             marks = ','.join(['%s'] * len(ids))
             rows = execute_query(f"SELECT * FROM adh_mcp_servers WHERE id IN ({marks}) AND is_active=1 ORDER BY name", tuple(ids))
         else:
-            if user.get("role") != "admin":
+            if not is_admin_role(user.get("role")):
                 raise HTTPException(403, "系统 MCP 目录仅管理员可访问，请选择已授权工作空间")
             rows = execute_query("SELECT * FROM adh_mcp_servers ORDER BY name")
 
@@ -141,7 +142,7 @@ def list_mcp_servers(workspace_id: Optional[int] = Query(None), user: dict = Dep
                 if hasattr(r.get(k), "isoformat"):
                     r[k] = r[k].isoformat()
         from backend.modules.mind.execution import builtin_mcp
-        if user.get("role") != "admin":
+        if not is_admin_role(user.get("role")):
             keep = ("id", "name", "description", "transport", "is_active")
             out = []
             for r in rows:

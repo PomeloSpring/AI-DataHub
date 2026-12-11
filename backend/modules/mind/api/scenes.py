@@ -14,6 +14,7 @@
 身份一律服务端解析（护栏 §2）：属主从 JWT 取，不信请求体；`owner_id` 永不由前端传。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import json
 import logging
@@ -49,7 +50,7 @@ def _viewer(user: dict):
 
 def _can_manage_all(user: dict) -> bool:
     """是否持 knowledge:manage / admin（可改他人场景、可勾「不限主体」）。"""
-    if str(user.get("role") or "") == "admin":
+    if is_admin_role(user.get("role")):
         return True
     try:
         from backend.core.role_service import role_service

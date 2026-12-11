@@ -9,6 +9,7 @@ AS-BOT 是应用内运维助手，回答“本系统”的用量/健康/建模�
 - 不回显数据源主机/账号/密码等基础设施细节。
 """
 
+from backend.common.role_names import is_admin_role
 import json
 import logging
 from datetime import date, datetime, timedelta
@@ -34,7 +35,7 @@ def _admin_identity():
         identity = resolve_execution_owner(uid, ws)
     except Exception:
         return None
-    return identity if identity.get("role") == "admin" else None
+    return identity if is_admin_role(identity.get("role")) else None
 
 
 def _period(args) -> tuple[str, str]:

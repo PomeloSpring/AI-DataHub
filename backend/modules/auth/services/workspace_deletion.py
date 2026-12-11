@@ -13,6 +13,7 @@
 （重试幂等：目录已不存在即视为无残留）；反过来会留下无从定位的孤儿目录。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import logging
 
@@ -187,7 +188,7 @@ def get_delete_impact(workspace_id: int, user: dict) -> dict:
 
 def _assert_requester_owns(cur, workspace: dict, user: dict) -> None:
     """工作空间随用户走：仅属主或 admin 可删（与 _check_membership 同口径）。"""
-    if user.get("role") == "admin":
+    if is_admin_role(user.get("role")):
         return
     if int(workspace.get("owner_id") or 0) != int(user.get("user_id") or 0):
         raise HTTPException(status_code=403, detail="只能删除自己创建的工作空间")

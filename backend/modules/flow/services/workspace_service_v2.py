@@ -7,6 +7,7 @@ agents, prompts, and metadata.
 Datasources are shared globally but can be associated with workspaces.
 """
 
+from backend.common.role_names import is_admin_role
 import json
 import logging
 from typing import Optional
@@ -290,7 +291,7 @@ class WorkspaceService:
                         # Check if user is system admin → give owner role
                         cur.execute("SELECT role FROM adh_users WHERE id = %s", (user_id,))
                         user_row = cur.fetchone()
-                        ws_role = 'owner' if user_row and user_row.get('role') == 'admin' else 'member'
+                        ws_role = 'owner' if user_row and is_admin_role(user_row.get('role')) else 'member'
                         cur.execute(
                             """INSERT IGNORE INTO adh_workspace_users (workspace_id, user_id, role, is_default)
                                VALUES (%s, %s, %s, 1)""",
@@ -328,7 +329,7 @@ class WorkspaceService:
                 if ws and ws.get('is_default'):
                     cur.execute("SELECT role FROM adh_users WHERE id = %s", (user_id,))
                     user_row = cur.fetchone()
-                    ws_role = 'owner' if user_row and user_row.get('role') == 'admin' else 'member'
+                    ws_role = 'owner' if user_row and is_admin_role(user_row.get('role')) else 'member'
                     cur.execute(
                         """INSERT IGNORE INTO adh_workspace_users (workspace_id, user_id, role, is_default)
                            VALUES (%s, %s, %s, 1)""",

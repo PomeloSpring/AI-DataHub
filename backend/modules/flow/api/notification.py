@@ -11,6 +11,7 @@ AUTO_INCREMENT —— 所以「新建渠道」始终 500、「测试发送」发
 「删除渠道」则根本没有对应路由（405）。两套真值源的代价由本次实测暴露。
 """
 
+from backend.common.role_names import is_admin_role
 import logging
 from typing import Optional
 
@@ -72,7 +73,7 @@ def list_notification_channels(
     渠道 config 里是 webhook 密钥 / SMTP 口令，所以非 admin 只能看到自己建的（
     与 ``/scheduled-tasks/channels`` 同一口径，不在两个入口上给两套可见性）。
     """
-    owner_id = None if user.get("role") == "admin" else user["user_id"]
+    owner_id = None if is_admin_role(user.get("role")) else user["user_id"]
     return scheduled_task_service.list_channels(workspace_id=workspace_id, owner_id=owner_id)
 
 

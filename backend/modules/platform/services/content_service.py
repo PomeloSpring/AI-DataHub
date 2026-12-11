@@ -29,6 +29,7 @@
   带可读原因，不静默回退成"看起来能用"。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import hashlib
 import json
@@ -210,17 +211,20 @@ EDIT_PERM = "article:manage"
 
 
 def is_admin_user(user: dict) -> bool:
-    """admin 判定的**唯一口径**（与 ``check_api_permission`` 对 ``role='admin'`` 的判定同源）。
+    """admin 判定的**本模块入口**：委托真值源 ``role_names.is_admin_role()``，不自造口径。
+
+    全仓唯一判定点在 ``backend/common/role_names.py``（精确匹配角色内部名，不做大小写/空格归一化）。
+    本函数只多一层入参形状校验（dict）—— ``check_api_permission`` 等其他门禁同样走 ``is_admin_role()``。
 
     身份只信服务端：role 由 ``get_current_user`` 从库里 ``user_role`` 读出，不接受请求体传入。
     """
-    return isinstance(user, dict) and str(user.get("role") or "") == "admin"
+    return isinstance(user, dict) and is_admin_role(user.get("role"))
 
 
 def viewer_can_edit(user: dict, workspace_id: int = 0) -> bool:
     """当前用户能否看到/编辑草稿（复用角色权限码这一唯一裁决源，不另造判断）。
 
-    admin 天然放行 —— 与 ``check_api_permission`` 对 ``role='admin'`` 的口径一致，
+    admin 天然放行 —— 与 ``check_api_permission`` 对系统管理员角色的口径一致，
     不是本模块新增的特权。
     """
     if not isinstance(user, dict):

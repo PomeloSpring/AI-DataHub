@@ -8,6 +8,7 @@
 - 报表跟随属主（report_service.list_reports 已硬绑 owner_id，无 admin 旁路）。
 """
 
+from backend.common.role_names import is_admin_role
 import logging
 import re
 from datetime import datetime
@@ -74,7 +75,7 @@ async def _scheduled_access(request: Request):
         # GET 无 ws：放行——列表端点按身份圈范围（tasks 恒按创建者、reports 按属主、
         # channels 按 owner+内置），任何人（含 admin）都不得读全量任务；
         # 此处不再 authorize_workspace(user, 0)（非 admin 恒 403，曾致任务调度页打不开）
-    if "/logs/cleanup" in request.url.path and user.get("role") != "admin":
+    if "/logs/cleanup" in request.url.path and not is_admin_role(user.get("role")):
         raise HTTPException(status_code=403, detail="仅管理员可执行全局清理")
 
 
@@ -406,7 +407,7 @@ def list_notification_channels(
 ):
     """List notification channels, scoped by workspace."""
     # 非 admin 全局视图只给自建 + 无主内置渠道（config 含 webhook/密钥，不泄露他人）
-    owner_id = None if user.get("role") == "admin" else user["user_id"]
+    owner_id = None if is_admin_role(user.get("role")) else user["user_id"]
     return scheduled_task_service.list_channels(workspace_id=workspace_id, owner_id=owner_id)
 
 

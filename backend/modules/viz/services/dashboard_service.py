@@ -9,6 +9,7 @@ Uses shared DB connection from backend/common/db.
 Tables: adh_dashboards, adh_charts, adh_chart_snapshots, adh_saved_queries
 """
 
+from backend.common.role_names import ADMIN_ROLE_NAME, is_admin_role
 import copy
 import hashlib
 import json
@@ -1035,7 +1036,7 @@ def _is_admin_user(user_id: int, user_role: str = "") -> bool:
     仅当角色缺失才回查 adh_user_roles ⋈ adh_roles —— 这与 docstring 原有口径一致,
     也与 list_current_permissions 的 JWT 口径一致(DB 里新增 admin 未换令牌前按最小权限)。
     """
-    if (user_role or "").lower() == "admin":
+    if is_admin_role(user_role):
         return True
     if not user_id:
         return False
@@ -1047,8 +1048,8 @@ def _is_admin_user(user_id: int, user_role: str = "") -> bool:
             cur.execute(
                 "SELECT COUNT(*) AS cnt FROM adh_user_roles ur "
                 "JOIN adh_roles r ON r.id = ur.role_id "
-                "WHERE ur.user_id = %s AND r.name = 'admin'",
-                (user_id,),
+                "WHERE ur.user_id = %s AND r.name = %s",
+                (user_id, ADMIN_ROLE_NAME),
             )
             return int((cur.fetchone() or {}).get("cnt") or 0) > 0
     finally:

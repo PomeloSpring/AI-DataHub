@@ -4,6 +4,7 @@
 发布走直执行（菜单与功能权限码 dashboard:manage 把关），不再经审批回路。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -168,7 +169,7 @@ def _accessible_kbs(user, workspace_id):
 
 def _accessible_datasource_ids(user, workspace_id):
     """None=不限制(admin)；否则返回授权集合（空集合=无权，不回退全量）。"""
-    if user["role"] == "admin":
+    if is_admin_role(user["role"]):
         return None
     from backend.core.role_service import role_service
     return set(role_service.get_user_allowed_datasources(user["user_id"], workspace_id))

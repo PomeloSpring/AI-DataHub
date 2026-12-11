@@ -3,6 +3,7 @@
 均为元数据级端点(不含数据行)。系统内置字模(is_builtin)的编辑/下架仅 admin。
 """
 
+from backend.common.role_names import is_admin_role
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query as QueryParam
@@ -132,7 +133,7 @@ def get_component(component_id: int, user: dict = Depends(get_current_user)):
 @router.post("/components")
 def create_component(req: ComponentUpsert, user: dict = Depends(get_current_user)):
     try:
-        cid = _service.create_component(req.model_dump(), user["user_id"], user.get("role") == "admin")
+        cid = _service.create_component(req.model_dump(), user["user_id"], is_admin_role(user.get("role")))
         return {"id": cid}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -149,7 +150,7 @@ def update_component(
 ):
     try:
         ok = _service.update_component(
-            component_id, req.model_dump(exclude_none=True), user["user_id"], user.get("role") == "admin",
+            component_id, req.model_dump(exclude_none=True), user["user_id"], is_admin_role(user.get("role")),
         )
         if not ok:
             raise HTTPException(status_code=404, detail="字模不存在或无变化")
@@ -174,7 +175,7 @@ def set_component_enabled(
     """启用/禁用字模。与"下架"（软删除）分档：禁用后条目仍在库里可查、可再启用，但一律不可被选用。"""
     try:
         result = _service.set_enabled(
-            component_id, req.enabled, user["user_id"], user.get("role") == "admin",
+            component_id, req.enabled, user["user_id"], is_admin_role(user.get("role")),
         )
         return {"success": True, **result}
     except BuiltinProtectedError as e:
@@ -191,7 +192,7 @@ def set_component_enabled(
 @router.delete("/components/{component_id}")
 def delete_component(component_id: int, user: dict = Depends(get_current_user)):
     try:
-        ok = _service.delete_component(component_id, user["user_id"], user.get("role") == "admin")
+        ok = _service.delete_component(component_id, user["user_id"], is_admin_role(user.get("role")))
         if not ok:
             raise HTTPException(status_code=404, detail="字模不存在")
         return {"success": True}

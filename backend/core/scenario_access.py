@@ -30,6 +30,7 @@
 `visibility_sql_predicate` 这两个裁决点，只过滤列表等于假私有。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import json
 import logging
@@ -157,7 +158,7 @@ def visible_subject_keys(user_id: int, workspace_id: int = 0, *, role: str = "",
     catalog = subject_catalog()
     if not catalog:
         return set()
-    if (role or "").strip().lower() == "admin":
+    if is_admin_role(role):
         return {c["key"] for c in catalog if c.get("key")}
 
     ids = allowed_datasource_ids
@@ -295,7 +296,7 @@ def viewer_from_user(user_id, role: str = "", *, manage_all: bool = False) -> Sc
     """从可信身份构造 viewer（身份只信服务端传入，不从请求体取）。"""
     uid = int(user_id or 0)
     return ScenarioViewer(user_id=uid, role_ids=user_role_ids(uid),
-                          is_admin=str(role or "").strip().lower() == "admin",
+                          is_admin=is_admin_role(role),
                           manage_all=bool(manage_all))
 
 

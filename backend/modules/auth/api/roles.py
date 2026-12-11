@@ -1,5 +1,6 @@
 """Roles API routes — RBAC role and permission management."""
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
@@ -8,7 +9,6 @@ from typing import Optional
 from backend.common.auth import get_current_user, require_admin
 from backend.common.db import execute_query, execute_write
 from backend.common import as_bot_config_cache
-from backend.modules.auth.services import rbac_service
 from backend.core.role_service import role_service
 from backend.core.rls_service import rls_service
 
@@ -236,7 +236,7 @@ def get_current_user_permissions(user: dict = Depends(get_current_user)):
     role_name = user.get("role") or ""
     all_menus = [r["menu_key"] for r in (execute_query(
         "SELECT menu_key FROM adh_menu_registry WHERE is_active=1") or [])]
-    if role_name == "admin":
+    if is_admin_role(role_name):
         return {"permissions": ["*"], "menus": all_menus, "unrestricted": True}
 
     role_rows = execute_query("SELECT id FROM adh_roles WHERE name=%s", (role_name,))

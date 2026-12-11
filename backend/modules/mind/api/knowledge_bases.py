@@ -9,6 +9,7 @@ Supports:
 - Cloud RAG services (Aliyun, Tencent, Baidu, etc.)
 """
 
+from backend.common.role_names import is_admin_role
 import json
 import asyncio
 import logging
@@ -215,7 +216,7 @@ async def list_knowledge_bases(
         allowed_ids = set(visible_resource_ids(user, workspace_id, "knowledge_base_ids"))
         if not allowed_ids:
             return []
-    elif user.get("role") != "admin":
+    elif not is_admin_role(user.get("role")):
         raise HTTPException(403, "系统知识库目录仅管理员可访问，请选择已授权工作空间")
     conn = get_metadata_conn()
     try:
@@ -249,7 +250,7 @@ async def list_knowledge_bases(
                     description=row.get("description") or "",
                     kb_type=row["kb_type"],
                     retrieval=_retrieval_view(row),
-                    source_config=_mask_config(row.get("source_config")) if user.get("role") == "admin" else None,
+                    source_config=_mask_config(row.get("source_config")) if is_admin_role(user.get("role")) else None,
                     status=row["status"],
                     document_count=row.get("document_count") or 0,
                     chunk_count=row.get("chunk_count") or 0,

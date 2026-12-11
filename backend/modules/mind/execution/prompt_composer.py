@@ -4,6 +4,7 @@
 使 Agent 具备角色化人格、可见的前端图表格式、以及当前用户的角色与数据权限边界。
 """
 
+from backend.common.role_names import is_admin_role
 import logging
 
 from backend.common import as_bot_config_cache as config_cache
@@ -937,14 +938,14 @@ def _permission_summary(
     parts = [f"- 当前用户: {username}", f"- 用户角色: {user_role or '未知'}"]
     # 合规屏蔽列: 与身份无关, admin 也注入
     blocked = _blocked_columns(workspace_id, datasource_id)
-    if user_role == "admin":
+    if is_admin_role(user_role):
         parts.append("- 权限: 管理员,可访问全部数据源与数据范围(但合规屏蔽列仍不可查询)")
     else:
         # 从角色数据范围属性补充边界(尽力而为,失败不影响主流程)
         parts.extend(_role_scope_lines(user_role))
         parts.append("- 只能访问被授权的数据源与表,涉及越权请求应说明并拒绝")
     # RLS 行范围摘要(非 admin 且可取到身份时)
-    if user_role != "admin":
+    if not is_admin_role(user_role):
         parts.extend(_rls_scope_lines(workspace_id, datasource_id))
     # 合规屏蔽列(最强护栏, 放最后并显式强调)
     if blocked:

@@ -4,6 +4,7 @@ Uses bcrypt for password hashing, JWT for tokens, and the shared DB pool.
 Sensitive fields (email, phone) are encrypted with AES-256-GCM.
 """
 from __future__ import annotations
+from backend.common.role_names import ADMIN_ROLE_NAME, is_admin_role
 
 import logging
 import time as _time
@@ -400,7 +401,7 @@ def get_user_profile(user_id: int) -> dict | None:
 
     在 ``get_user_by_id`` 之上追加：
     - ``roles``：``[{name, display_name}]`` 生效角色清单；
-    - ``role``：角色内部名（取首个，供既有 ``role === 'admin'`` 判定消费）；
+    - ``role``：角色内部名（取首个，供 ``is_admin_role()`` 判定消费）；
     - ``role_name``：角色显示名（``adh_roles.display_name``，多角色以「、」连接）。
 
     口径（见 ``backend/core/role_service.write_user_role_binding``）：``adh_user_roles``
@@ -558,6 +559,10 @@ def create_user(username: str, password: str, role: str = "viewer",
 # ── 管理员底线护栏（内置种子账号 + 最后管理员）──────────────────────────
 # delete_user / update_user_status / update_user(降级) 共用：防止把活跃管理员
 # 清零导致系统锁死（无人能登录管理端救场），以及误删内置 admin 种子账号。
+#
+# 注意同名不同义：这里判的是**内置种子账号的用户名**（adh_users.username），
+# 不是系统管理员角色名（adh_roles.name）。后者走 ``ADMIN_ROLE_NAME`` / ``is_admin_role()``，
+# 两者恰好都叫 "admin" 但不可互相替代。
 _BUILTIN_ADMIN = "admin"
 
 
@@ -568,16 +573,21 @@ def _is_admin_role_user(cur, user_id: int) -> bool:
         "JOIN adh_roles r ON r.id = ur.role_id WHERE ur.user_id = %s",
         (user_id,),
     )
-    return any((row or {}).get("name") == "admin" for row in (cur.fetchall() or []))
+    return any(is_admin_role((row or {}).get("name")) for row in (cur.fetchall() or []))
 
 
 def _active_admin_count(cur) -> int:
-    """活跃管理员数（真值源：adh_user_roles ⋈ adh_roles.name='admin' ⋈ status='active'）。"""
+    """活跃管理员数（真值源：adh_user_roles ⋈ adh_roles.name=ADMIN_ROLE_NAME ⋈ status='active'）。
+
+    角色名以参数传入（不写死字面量），与 ``is_admin_role()`` 共用同一真值源，
+    避免改口径时 SQL 侧漏改形成第二套判定。
+    """
     cur.execute(
         "SELECT COUNT(DISTINCT u.id) AS n FROM adh_users u "
         "JOIN adh_user_roles ur ON ur.user_id = u.id "
         "JOIN adh_roles r ON r.id = ur.role_id "
-        "WHERE r.name = 'admin' AND u.status = 'active'"
+        "WHERE r.name = %s AND u.status = 'active'",
+        (ADMIN_ROLE_NAME,),
     )
     return int((cur.fetchone() or {}).get("n") or 0)
 
@@ -648,7 +658,7 @@ def update_user(user_id: int, username: str = None, email: str = None,
 
                 # 降级保护必须在任何 UPDATE 之前：拒绝路径若已改了显示列，
                 # with 正常退出会提交 = 半态（改了名却没改角色）。
-                if role is not None and role != "admin" and _is_admin_role_user(cur, user_id):
+                if role is not None and not is_admin_role(role) and _is_admin_role_user(cur, user_id):
                     if existing["username"] == _BUILTIN_ADMIN:
                         return False, "内置 admin 账号不可降级角色"
                     if _active_admin_count(cur) <= 1:
