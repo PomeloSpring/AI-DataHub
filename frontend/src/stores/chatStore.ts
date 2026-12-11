@@ -7,6 +7,15 @@ import { listAuthorizedSites, type AuthorizedSite } from '../api/sites';
 import type { DecisionAdvicePayload } from '../api/decisions';
 import { decisionsApi, runToOutcome } from '../api/decisions';
 import type { KnowledgeResult } from '../components/InlineDetails';
+// 流式解析/定稿/入库投影的唯一实现处（工作空间 Chat 与侧边 AS-BOT 面板共用）
+import {
+  deriveTitle, clipConversationTitle, projectMessagesForPersist,
+  createStreamAccumulator, applyStreamEvent,
+  finalizeAssistantMessage, interruptedAssistantMessage,
+  cancelledAssistantMessage, failedAssistantMessage,
+  postAskResponse, pollExecutionRelease,
+  STOP_POLL_INTERVAL_MS, STOP_CONFIRM_TIMEOUT_MS,
+} from '@/lib/chatStream';
 
 export interface ProgressStage {
   stage: string;
@@ -552,17 +561,9 @@ interface ChatState {
   deleteTurn: (idx: number) => Promise<boolean>;
 }
 
-// ── 有序时间线(process)辅助 ──────────────────────────────────────
-
-/** 追加思考增量:连续的 thinking 事件合并进同一段,被工具打断后另起新段。 */
-function appendThinkingToProcess(process: ProcessSegment[] | undefined, text: string): ProcessSegment[] {
-  const prev = process || [];
-  const last = prev[prev.length - 1];
-  if (last && last.kind === 'thinking') {
-    return [...prev.slice(0, -1), { kind: 'thinking', text: last.text + text }];
-  }
-  return [...prev, { kind: 'thinking', text }];
-}
+// ── 执行层统计展示辅助 ────────────────────────────────────────────
+// 有序时间线(process)、排队/重试(capacity)与入库投影的解析已收进 `@/lib/chatStream`：
+// 工作空间 Chat 与侧边 AS-BOT 面板共用同一份，两侧不得再各写一套。
 
 /**
  * 执行层统计是否有可展示内容。
@@ -576,89 +577,6 @@ export function hasModelStats(stats?: {
   if (!stats) return false;
   return (Number(stats.num_turns) || 0) + (Number(stats.tool_call_count) || 0)
     + (Number(stats.duration_ms) || 0) > 0;
-}
-
-/** 把流式构建的 process 与 done 的后端权威 tool_calls 对齐:
- *  1) tool_call_id 全部可匹配 → 保留;
- *  2) done 清单无 id 且数量一致 → 按位次回填 step;
- *  3) 对不上 → 丢弃,前端回落旧的分开展示。 */
-function reconcileProcess(
-  process: ProcessSegment[] | undefined,
-  toolCalls: ToolCall[] | undefined,
-): ProcessSegment[] | undefined {
-  if (!process || process.length === 0) return undefined;
-  const toolSegs = process.filter(p => p.kind === 'tool');
-  const tc = toolCalls || [];
-  if (toolSegs.length === 0) return tc.length === 0 ? process : undefined;
-  if (tc.length === toolSegs.length) {
-    const ids = new Set(tc.map(t => t.tool_call_id).filter(Boolean));
-    if (toolSegs.every(s => s.kind === 'tool' && s.tool_call_id && ids.has(s.tool_call_id))) {
-      return process;
-    }
-    if (tc.every(t => !t.tool_call_id)) {
-      let idx = -1;
-      return process.map(s => s.kind === 'tool'
-        ? { kind: 'tool' as const, step: tc[++idx].step ?? idx + 1 }
-        : s);
-    }
-  }
-  return undefined;
-}
-
-/** 把排队/重试的 SSE 事件翻译成可见状态 + 进度文案。
- *
- * 为什么不只看 loading："正在思考"掩盖了三种完全不同事实（在排队、提供商繁忙在重试、
- * 已耗尽），用户面对同样的转圈只能反复刷新。排队位置与预计等待由服务端给出真实值
- * （基于已完成回合均值），前端不自己编倒计时。
- */
-function capacityPatch(data: any): { patch: Partial<CapacityState>; step: string } {
-  const event = data?.event;
-  if (event === 'queued') {
-    const pos = Number(data.position) || 1;
-    const wait = data.estimated_wait_s;
-    return {
-      patch: { phase: 'queued', position: pos, limit: Number(data.limit) || 0,
-               estimated_wait_s: (typeof wait === 'number' ? wait : null) },
-      step: typeof wait === 'number'
-        ? i18n.t('chat:capacity.queued', { position: pos, estimate: i18n.t('chat:capacity.queuedEstimate', { seconds: Math.max(1, Math.round(wait)) }) })
-        : i18n.t('chat:capacity.queued', { position: pos, estimate: i18n.t('chat:capacity.queuedNoEstimate') }),
-    };
-  }
-  if (event === 'started') {
-    const waited = Math.round((Number(data.waited_ms) || 0) / 1000);
-    return { patch: { phase: 'started', waited_ms: Number(data.waited_ms) || 0 },
-             step: waited > 0 ? i18n.t('chat:capacity.startedWaited', { seconds: waited }) : i18n.t('chat:capacity.started') };
-  }
-  if (event === 'retrying') {
-    const attempt = Number(data.attempt) || 1;
-    const max = Number(data.max_attempts) || attempt;
-    const wait = Math.max(1, Math.round(Number(data.wait_s) || 5));
-    return {
-      patch: { phase: 'retrying', attempt, max_attempts: max, wait_s: wait,
-               reason: data.reason || i18n.t('chat:capacity.modelBusy') },
-      step: i18n.t('chat:capacity.retrying', {
-        reason: data.reason || i18n.t('chat:capacity.modelBusy'),
-        attempt, max, wait: i18n.t('chat:capacity.stepRetryWait', { seconds: wait }),
-      }),
-    };
-  }
-  return { patch: { phase: 'idle' }, step: '' };
-}
-
-/**
- * 会话入库投影的前端侧镜像（只省带宽，不是权威口径）。
- *
- * 权威规则在 backend/core/conversation_store.py:project_message()（服务端写入前必过），
- * 这里的上限与它保持一致：工具原始返回体/思考链不是用户资产而是中间产物，
- * 实测占会话体积 ~50%（tool_calls.result 22% + process 14% + thinking 13%），
- * 把整份数组 PUT 上去时先截一刀，避免每次保存都上传几百 KB 无人可看的明细。
- */
-const PERSIST_TOOL_RESULT_MAX = 4000;
-const PERSIST_THINKING_MAX = 4000;
-
-function clipForPersist(value: unknown, max: number): { value: unknown; clipped: boolean } {
-  if (typeof value !== 'string') return { value, clipped: false };
-  return value.length > max ? { value: value.slice(0, max) + '…', clipped: true } : { value, clipped: false };
 }
 
 /** 长会话详情页首屏只读最近这么多条（更早的按需“加载更早消息”）。 */
@@ -734,63 +652,7 @@ async function attachDecisionAdvice(convId: number, msgs: ChatMessage[]): Promis
 export async function saveMessages(
   convId: number, messages: ChatMessage[], title?: string, baseSeq?: number,
 ): Promise<boolean> {
-  const slimMessages = messages.map(m => {
-    const slim: any = { ...m };
-    // Keep full result (SQL already has LIMIT 1000)
-    if (slim.result) {
-      slim.result = {
-        columns: slim.result.columns,
-        row_count: slim.result.row_count,
-        elapsed_ms: slim.result.elapsed_ms,
-        rows: slim.result.rows || [],
-      };
-    }
-    // 工具原始返回体按上限截断（预览仍在 result_preview，明细在工作区产物里）
-    if (Array.isArray(slim.tool_calls) && slim.tool_calls.length) {
-      slim.tool_calls = slim.tool_calls.map((tc: any) => {
-        if (!tc || typeof tc !== 'object' || tc.result === undefined) return tc;
-        const raw = typeof tc.result === 'string' ? tc.result : JSON.stringify(tc.result);
-        const { value, clipped } = clipForPersist(raw, PERSIST_TOOL_RESULT_MAX);
-        return clipped ? { ...tc, result: value, result_truncated: true } : { ...tc, result: value };
-      });
-    }
-    // 思考链同理截断
-    if (typeof slim.thinking === 'string' && slim.thinking) {
-      const { value, clipped } = clipForPersist(slim.thinking, PERSIST_THINKING_MAX);
-      slim.thinking = value;
-      if (clipped) slim.thinking_truncated = true;
-    }
-    // 原始模型输出与正文同值就是同一份文本的第三份拷贝，不重复上传
-    if (typeof slim.ai_raw_response === 'string'
-      && slim.ai_raw_response === (slim.content ?? slim.reply)) {
-      delete slim.ai_raw_response;
-    }
-    // Keep RAG detail arrays for inline details
-    if (slim.rag) {
-      slim.rag = {
-        rag_source: slim.rag.rag_source,
-        table_info: slim.rag.table_info,
-        table_info_count: slim.rag.table_info_count,
-        column_metadata: slim.rag.column_metadata,
-        column_metadata_count: slim.rag.column_metadata_count,
-        saved_datasets: slim.rag.saved_datasets,
-        business_terms: slim.rag.business_terms,
-        business_terms_count: slim.rag.business_terms_count,
-        datasets_count: slim.rag.datasets_count,
-      };
-    }
-    // 附件仅持久化工作区引用,本地 blob 预览地址不入库
-    if (slim.attachments) {
-      slim.attachments = slim.attachments.map(({ blobUrl: _blobUrl, ...rest }: any) => rest);
-    }
-    // reportable 是服务端读取时重算的展示派生标记, 不回存会话 JSON
-    delete slim.reportable;
-    delete slim.reportable_reason;
-    // 决策建议同样不回存：回放走 /decisions/query/turn-advice（实例是唯一来源，
-    // 不把同一份建议复制进会话历史正文）
-    delete slim.decision_advice;
-    return slim;
-  });
+  const slimMessages = projectMessagesForPersist(messages);
   const payload: any = { messages: slimMessages };
   if (title) payload.title = title;
   // 窗口起点：不传就是“整份历史”旧口径。分页加载后本地数组并不完整，
@@ -816,28 +678,13 @@ export async function saveMessages(
   }
 }
 
-export function deriveTitle(messages: ChatMessage[]): string | undefined {
-  const firstUser = messages.find(m => m.role === 'user');
-  return firstUser ? clipConversationTitle(firstUser.content) : undefined;
-}
-
-/**
- * 标题截断口径（与 `deriveTitle` 同一个 30 字上限）。
- * 单独提出是为了让建会话时还能用首条提问直接当初始标题（那时消息数组还没成形）。
- */
-export function clipConversationTitle(text: string): string {
-  const t = String(text || '').slice(0, 30);
-  return t.length < String(text || '').length ? t + '...' : t;
-}
+// 标题派生与截断已收进 `@/lib/chatStream`（两个入口同一口径），这里只做再导出：
+// 既有 import 路径（`from '../stores/chatStore'`）保持不变。
+export { deriveTitle, clipConversationTitle };
 
 let chatContextVersion = 0;
 let conversationListVersion = 0;
 
-// 「正在停止…」轮询参数：点停止只是断开 SSE，后端要先确认在跑的工具任务与
-// SDK 子进程已收尾才会释放执行权（典型几秒，最坏到整轮跑完）。
-// 超过上限就如实报错，不静默放开输入框让用户反复撞 409。
-const STOP_POLL_INTERVAL_MS = 1000;
-const STOP_CONFIRM_TIMEOUT_MS = 120000;
 // 空会话回滚前的执行权释放等待上限（清理是后台动作，不值得像"续聊"那样等 120s）
 const EMPTY_CONV_RELEASE_TIMEOUT_MS = 20000;
 
@@ -1558,13 +1405,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const reader = response.body!.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
-      let streamingText = '';
-      let streamingThinking = '';
-      let doneData: any = null;
-      // error 事件不再中断读流：后端每条 error 之后必发同文案的 done（带 tool_calls / gate /
-      // trace_id 等元信息）。提前 throw 会让已流式输出的正文连同这些元信息一起被丢弃，
-      // 用户只看到一张错误卡 —— 中断要显式暴露，但不该把跑出来的结果一并抹掉。
-      let streamError = '';
+      // 跨事件累积量（正文/思考增量、done 快照、error 事件文案）由共享解析层持有；
+      // 事件 → 消息补丁也由它算（与侧边 AS-BOT 面板同一份实现）。
+      const acc = createStreamAccumulator();
 
       // Insert empty assistant message for streaming (only if still same conversation)
       if (isSameConv()) {
@@ -1594,144 +1437,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
               const data = JSON.parse(dataBuffer);
               console.debug('[SSE]', currentEvent, data);
 
-              if (currentEvent === 'capabilities') {
-                if (isSameConv()) set({ capabilities: data });
-              } else if (currentEvent === 'progress') {
-                if (isSameConv()) {
-                  set({ loadingStep: data.message });
-                  // Track progress stages on the streaming message
-                  set(state => {
-                    const msgs = [...state.messages];
-                    const lastIdx = msgs.length - 1;
-                    if (msgs[lastIdx]?.role === 'assistant') {
-                      const prev = msgs[lastIdx].progressStages || [];
-                      const stage = data.stage || '';
-                      const entry = { stage, message: data.message || '', timestamp: Date.now(), elapsed: data.elapsed, step: data.step };
-                      msgs[lastIdx] = {
-                        ...msgs[lastIdx],
-                        progressStages: [...prev, entry],
-                        activeStage: stage,
-                      };
-                    }
-                    return { messages: msgs };
-                  });
-                }
-              } else if (currentEvent === 'thinking') {
-                streamingThinking += data.text;
-                if (isSameConv()) {
-                  set(state => {
-                    const msgs = [...state.messages];
-                    const lastIdx = msgs.length - 1;
-                    if (msgs[lastIdx]?.role === 'assistant') {
-                      msgs[lastIdx] = {
-                        ...msgs[lastIdx],
-                        thinking: streamingThinking,
-                        process: appendThinkingToProcess(msgs[lastIdx].process, data.text),
-                      };
-                    }
-                    return { messages: msgs };
-                  });
-                }
-              } else if (currentEvent === 'token') {
-                streamingText += data.text;
-                if (isSameConv()) {
-                  set(state => {
-                    const msgs = [...state.messages];
-                    const lastIdx = msgs.length - 1;
-                    if (msgs[lastIdx]?.role === 'assistant') {
-                      msgs[lastIdx] = { ...msgs[lastIdx], content: streamingText };
-                    }
-                    return { messages: msgs };
-                  });
-                }
-              } else if (currentEvent === 'tool_start') {
-                // 执行层工具调用开始:时间线追加 pending 步骤,并记入有序 process
-                if (isSameConv()) {
-                  set(state => {
-                    const msgs = [...state.messages];
-                    const lastIdx = msgs.length - 1;
-                    if (msgs[lastIdx]?.role === 'assistant') {
-                      const prev = msgs[lastIdx].tool_calls || [];
-                      msgs[lastIdx] = {
-                        ...msgs[lastIdx],
-                        tool_calls: [...prev, {
-                          step: prev.length + 1,
-                          tool_call_id: data.tool_call_id,
-                          tool: data.tool,
-                          arguments: data.arguments,
-                        }],
-                        process: [...(msgs[lastIdx].process || []), {
-                          kind: 'tool' as const,
-                          tool_call_id: data.tool_call_id,
-                          step: prev.length + 1,
-                        }],
-                      };
-                    }
-                    return { messages: msgs };
-                  });
-                }
-              } else if (currentEvent === 'tool_result') {
-                // 执行层工具调用结果:按 tool_call_id 回填对应步骤
-                if (isSameConv()) {
-                  set(state => {
-                    const msgs = [...state.messages];
-                    const lastIdx = msgs.length - 1;
-                    if (msgs[lastIdx]?.role === 'assistant') {
-                      const updated = (msgs[lastIdx].tool_calls || []).map(tc =>
-                        tc.tool_call_id && tc.tool_call_id === data.tool_call_id
-                          ? {
-                              ...tc,
-                              result: data.error ? undefined : data.output,
-                              result_preview: (data.output || '').slice(0, 200),
-                              knowledge: data.knowledge || undefined,
-                              error: data.error || undefined,
-                              elapsed: data.elapsed,
-                            }
-                          : tc
-                      );
-                      msgs[lastIdx] = { ...msgs[lastIdx], tool_calls: updated };
-                    }
-                    return { messages: msgs };
-                  });
-                }
-              } else if (currentEvent === 'ask_user') {
-                // Agent is asking the user a question — show interactive card
-                if (isSameConv()) {
-                  set(state => {
-                    const msgs = [...state.messages];
-                    const lastIdx = msgs.length - 1;
-                    if (msgs[lastIdx]?.role === 'assistant') {
-                      msgs[lastIdx] = {
-                        ...msgs[lastIdx],
-                        pendingAsk: {
-                          request_id: data.request_id,
-                          question: data.question,
-                          options: data.options || [],
-                        },
-                      };
-                    }
-                    return { messages: msgs, loading: false, loadingStep: '' };
-                  });
-                }
-                // Keep reading SSE — the stream will resume after user responds
-              } else if (currentEvent === 'context') {
-                // CLI autoCompact 正在进行/已压缩：进度条走 indeterminate 动画。
-                // 压缩后的占用数值由 done 事件带回（回合中间发控制请求会抢同一读流，不值得冒险）
-                if (isSameConv()) set({ contextCompacting: data?.event === 'compacting' });
-              } else if (currentEvent === 'capacity') {
-                // 排队 / 自动重试：位置、预计等待、第几次重试都是服务端给的实况
-                const { patch, step } = capacityPatch(data);
-                if (isSameConv()) {
-                  set(state => ({
-                    capacity: { ...state.capacity, ...patch },
-                    ...(step ? { loadingStep: step } : {}),
-                  }));
-                }
-              } else if (currentEvent === 'done') {
-                doneData = data;
-              } else if (currentEvent === 'error') {
-                streamError = data.message || i18n.t('chat:store.serverError');
-                console.error('[SSE] error event:', streamError);
+              // 事件语义集中在 lib/chatStream（两侧同一份）：这里只负责把补丁落到本会话的 state。
+              // acc 无条件累积（与旧实现一致），但只有仍在同一会话时才写 state。
+              const effect = applyStreamEvent(
+                currentEvent, data, get().messages[get().messages.length - 1], acc,
+              );
+              if (isSameConv() && (effect.message || effect.top || effect.capacity)) {
+                set(state => {
+                  const msgs = [...state.messages];
+                  const lastIdx = msgs.length - 1;
+                  if (effect.message && msgs[lastIdx]?.role === 'assistant') {
+                    msgs[lastIdx] = effect.message;
+                  }
+                  return {
+                    messages: msgs,
+                    ...(effect.top || {}),
+                    ...(effect.capacity ? { capacity: { ...state.capacity, ...effect.capacity } } : {}),
+                  };
+                });
               }
             } catch (e: any) {
               if (currentEvent === 'error' || currentEvent === 'done' || !currentEvent) {
@@ -1747,6 +1470,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
 
       const elapsed = Date.now() - startTime;
+      const { streamingText, doneData } = acc;
       console.debug('[SSE] Stream ended, doneData=', doneData, 'streamingTextLen=', streamingText.length);
 
       // User switched conversation during streaming — just clean up loading state
@@ -1755,106 +1479,33 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!doneData) {
         // Stream ended without a 'done' event — show fallback error message
         console.error('[SSE] No done event received, stream ended unexpectedly');
-        if (isSameConv()) {
-          set(state => {
-            const msgs = [...state.messages];
-            const lastIdx = msgs.length - 1;
-            if (msgs[lastIdx]?.role === 'assistant') {
-              msgs[lastIdx] = {
-                ...msgs[lastIdx],
-                // 断流前已输出的内容保留展示，错误只说明「为什么没跑完」
-                content: streamingText || msgs[lastIdx].content || '',
-                error: streamError || i18n.t('chat:store.noDoneEvent'),
-                warnings: [...(msgs[lastIdx].warnings || []), i18n.t('chat:store.sseIncomplete')],
-              };
-            }
-            return { messages: msgs, loading: false, loadingStep: '', abortController: null,
-              capacity: IDLE_CAPACITY, contextCompacting: false,
-              // 本轮没跑出来：问题与待发附件送回输入框，不让用户重新打一遍
-              draftRestore: { question, attachments: attachments || [] } };
-          });
-          // 同异常收场：有正文就落库，不让刷新后连「跑到哪断的」都看不到
-          if (streamingText) {
-            const msgs = get().messages;
-            await saveMessages(convId, msgs, deriveTitle(msgs));
-            persisted = true;
+        set(state => {
+          const msgs = [...state.messages];
+          const lastIdx = msgs.length - 1;
+          if (msgs[lastIdx]?.role === 'assistant') {
+            msgs[lastIdx] = interruptedAssistantMessage(msgs[lastIdx], acc);
           }
+          return { messages: msgs, loading: false, loadingStep: '', abortController: null,
+            capacity: IDLE_CAPACITY, contextCompacting: false,
+            // 本轮没跑出来：问题与待发附件送回输入框，不让用户重新打一遍
+            draftRestore: { question, attachments: attachments || [] } };
+        });
+        // 同异常收场：有正文就落库，不让刷新后连「跑到哪断的」都看不到
+        if (streamingText) {
+          const msgs = get().messages;
+          await saveMessages(convId, msgs, deriveTitle(msgs));
+          persisted = true;
         }
         return;
       }
 
       // Finalize the assistant message with done data (result now comes from SSE)
       console.debug('[SSE] Building finalMsg: intent=', doneData.intent, 'sql=', doneData.sql?.substring(0, 100), 'hasResult=', !!doneData.result, 'hasError=', !!doneData.error);
-      // Preserve progress stages from streaming
+      // 定稿口径在 lib/chatStream（与侧边 AS-BOT 面板同一份）：失败回合保留已输出正文、
+      // 分类/可重试/时间线对齐都在那里算。
       const existingMsg = get().messages[get().messages.length - 1];
-      // done 携带完整清单优先(后端权威);否则保留流式聚合结果
-      const finalToolCalls = (doneData.tool_calls && doneData.tool_calls.length > 0)
-        ? doneData.tool_calls
-        : existingMsg?.tool_calls;
-      // done 带 error（超时/中断/执行失败）时，已流式输出的正文不得清空：
-      // 错误必须显式暴露，但不是把已经跑出来的答案一并抹掉只剩错误卡。
-      // streamError 只在 done 本身没给出成功回复时才生效（避免先到的 error 事件覆盖正常结果）。
-      const doneError = doneData.error || doneData.result?.error
-        || (streamError && !doneData.reply ? streamError : '');
-      const partialText = streamingText || existingMsg?.content || '';
-      // 失败分类由服务端给（前端不猜错误文案）：繁忙/限流类才拿“重试本轮/切换模型”出口，
-      // 否则用户分不清是自己问法问题还是平台过载。
-      const doneKind = doneData.error_kind || (doneError ? 'failed' : undefined);
-      const capacityExhausted = !!doneError && (doneData.retryable === true
-        || doneKind === 'provider_busy' || doneKind === 'rate_limited' || doneKind === 'capacity');
-      const finalMsg: ChatMessage = {
-        role: 'assistant',
-        content: doneError ? partialText : (doneData.reply || streamingText),
-        question: question,  // Save original user question for re-execute
-        intent: doneData.intent,
-        // 错误回合服务端会把错误文案同时塞进 reply；已有正文时不再重复承载，
-        // 避免错误文案以「正常回答」的身份进渲染与持久化
-        reply: doneError ? undefined : doneData.reply,
-        sql: doneData.error ? undefined : doneData.sql,
-        warnings: doneData.warnings,
-        thinking: doneData.thinking || streamingThinking,
-        rag: doneData.rag,
-        result: doneData.result,  // Result from SSE stream (auto-executed on backend)
-        chart_type: doneData.chart_type,
-        brief: doneData.brief,
-        tokens: doneData.tokens,
-        // 耗时口径以服务端为准（done.stats.elapsed_ms 与 trace.duration_ms 同源）：
-        // 浏览器 Date.now() 差值在长回合里会与实际跑满时间差出十几秒，
-        // 同一个回合两套数字就没法归因（服务端没给时退回本地计时，仅缺精度不改结论）。
-        elapsed_ms: (typeof doneData.stats?.elapsed_ms === 'number' && doneData.stats.elapsed_ms > 0)
-          ? doneData.stats.elapsed_ms : elapsed,
-        viewMode: doneData.chart_type && doneData.chart_type !== 'table' ? 'chart' : 'table',
-        ai_raw_response: doneData.ai_raw_response || streamingText,
-        timings: doneData.timings,
-        error: doneError,
-        progressStages: existingMsg?.progressStages,
-        activeStage: 'completed',
-        analysis: doneData.analysis,
-        workflow_info: doneData.workflow_info,
-        tool_calls: finalToolCalls,
-        // 本轮技能正文加载事实（服务端决议）：消息落库后聚合进会话侧栏徽标
-        skills_loaded: doneData.skills_loaded,
-        skills_attached: doneData.skills_attached,
-        skills_fetched: doneData.skills_fetched,
-        // 可观测关联键:赞踩反馈据此写入 adh_message_feedback 并能在 Trace 详情回显
-        trace_id: doneData.trace_id,
-        message_uuid: doneData.message_uuid,
-        // 前置意图漏斗：处理方与判定快照（历史回放同样带徽章）
-        handledBy: doneData.handled_by,
-        gate: doneData.gate,
-        // 报告入口标记(服务端判定, 只有真产出过数据/分析的回合才给按钮)
-        reportable: doneData.reportable,
-        reportable_reason: doneData.reportable_reason,
-        // 决策建议卡（服务端已判定，无该字段=本轮不相关，不渲染）
-        decision_advice: doneData.decision_advice,
-        // 有序时间线:流式 process 与最终 tool_calls 对齐,对不上则丢弃回落旧展示
-        process: reconcileProcess(existingMsg?.process, finalToolCalls),
-        executionStats: doneData.stats,
-        errorKind: doneError ? (doneKind as ChatMessage['errorKind']) : undefined,
-        retryable: doneError ? !!doneData.retryable : undefined,
-        retry_after_s: doneError ? doneData.retry_after_s : undefined,
-        retry_attempts: doneData.stats?.retry_attempts ?? doneData.retry_attempts,
-      };
+      const { message: finalMsg, doneError, partialText, capacityExhausted } =
+        finalizeAssistantMessage({ doneData, existing: existingMsg, acc, question, elapsed });
 
       requestFinished = true;
       set(state => {
@@ -1922,11 +1573,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             const msgs = [...state.messages];
             const lastIdx = msgs.length - 1;
             if (msgs[lastIdx]?.role === 'assistant') {
-              msgs[lastIdx] = {
-                ...msgs[lastIdx],
-                warnings: [...(msgs[lastIdx].warnings || []), i18n.t('chat:store.cancelled')],
-                elapsed_ms: elapsed,
-              };
+              msgs[lastIdx] = cancelledAssistantMessage(msgs[lastIdx], elapsed);
             }
             return { messages: msgs, loading: false, loadingStep: '', abortController: null };
           });
@@ -1937,14 +1584,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 异常收场（断连 / 解析失败 / error 事件后没等到 done）同样不得丢掉已输出的正文：
       // 流式 token 已逐个写进最后一条 assistant 消息，这里只补错误、不重置正文。
       const prev = isSameConv() ? get().messages[get().messages.length - 1] : undefined;
-      const mergeable = !!prev && prev.role === 'assistant' && !prev.sql;
-      const errorMsg: ChatMessage = {
-        ...(mergeable ? prev! : {}),
-        role: 'assistant',
-        content: prev?.content || '',
-        error: e.message,
-        elapsed_ms: elapsed,
-      };
+      const { message: errorMsg } = failedAssistantMessage(prev, e.message, elapsed);
       if (isSameConv()) {
         set(state => {
           const msgs = [...state.messages];
@@ -2056,22 +1696,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   waitForExecutionRelease: async (conversationId) => {
-    const deadline = Date.now() + STOP_CONFIRM_TIMEOUT_MS;
-    let released = false;
-    let queryFailed = false;
-    while (Date.now() < deadline) {
-      try {
-        const { data } = await client.get('/pipeline/send/status', {
-          params: { conversation_id: conversationId },
-        });
-        if (!data?.busy) { released = true; break; }
-      } catch {
-        // 查不到状态 ≠ 已停止：按“未确认”处理并提示，不假装成功
-        queryFailed = true;
-        break;
-      }
-      await new Promise(r => setTimeout(r, STOP_POLL_INTERVAL_MS));
-    }
+    const { released, queryFailed } = await pollExecutionRelease(conversationId, STOP_CONFIRM_TIMEOUT_MS);
     // 用户已切走/新开会话：只清 stopping，不弹提示打断新的上下文
     if (get().currentConvId !== conversationId) { set({ stopping: false }); return; }
     set({ stopping: false });
@@ -2093,19 +1718,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return { messages: msgs, loading: true, loadingStep: i18n.t('chat:store.agentContinuing') };
     });
     // POST response to backend to resume the agent loop
-    const token = localStorage.getItem('token');
-    try {
-      await fetch('/api/pipeline/ask/respond', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ request_id: requestId, response }),
-      });
-    } catch (e) {
-      console.error('[respondToAsk] Failed to send response:', e);
-    }
+    await postAskResponse(requestId, response);
     // The SSE stream will resume automatically after the backend receives this
   },
 
@@ -2120,19 +1733,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return { messages: msgs, loading: false, loadingStep: '' };
     });
     // Notify backend to cancel the agent loop
-    const token = localStorage.getItem('token');
-    try {
-      await fetch('/api/pipeline/ask/respond', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ request_id: requestId, response: '__CANCEL__' }),
-      });
-    } catch (e) {
-      console.error('[cancelAsk] Failed to cancel:', e);
-    }
+    await postAskResponse(requestId, '__CANCEL__');
   },
 
   setViewMode: (idx, mode) => {

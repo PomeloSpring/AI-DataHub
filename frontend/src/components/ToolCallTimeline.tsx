@@ -113,8 +113,9 @@ export function SingleToolItem({ tc, conversationId }: { tc: ToolCall & { _index
           {stepNum}
         </span>
 
-        {/* Tool name */}
-        <span className="font-medium text-foreground shrink-0">
+        {/* Tool name：窄容器（侧边 AS-BOT 面板 420px）里 shrink-0 会把整行撑宽、出横向滚动条，
+            工具名必须能截断；全名走 title 悬停，不静默丢信息（宽栏空间足够时照常完整显示） */}
+        <span className="font-medium text-foreground truncate min-w-0 max-w-[60%]" title={getToolLabel(tc.tool)}>
           {getToolLabel(tc.tool)}
         </span>
 

@@ -702,6 +702,7 @@
     "unknownError": "Unknown error",
     "emptyConvCleanupFailed": "The conversation with no output this turn could not be cleaned up automatically: {{error}}. You can delete it manually from the conversation list later.",
     "createFailed": "Failed to create the conversation; the message was not sent",
+    "createFailedNotSent": "Failed to create the conversation; the message was not sent. Please retry",
     "analyzingIntent": "Analyzing intent...",
     "sendFailedReason": "Send failed ({{status}}): {{reason}}",
     "sendFailedHttp": "Send failed (HTTP {{status}})",

@@ -690,6 +690,7 @@
     "unknownError": "未知错误",
     "emptyConvCleanupFailed": "本轮未产出内容的会话没能自动清理：{{error}}。稍后可在会话列表手动删除。",
     "createFailed": "创建会话失败，未发送消息",
+    "createFailedNotSent": "创建会话失败，消息未发送，请重试",
     "analyzingIntent": "正在分析意图...",
     "sendFailedReason": "发送失败（{{status}}）：{{reason}}",
     "sendFailedHttp": "发送失败（HTTP {{status}}）",

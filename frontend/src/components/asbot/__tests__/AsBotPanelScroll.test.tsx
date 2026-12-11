@@ -22,6 +22,17 @@ vi.mock('@/api/client', () => ({
 vi.mock('../../MarkdownWithCharts', () => ({ default: () => null }));
 vi.mock('../../ProcessTimeline', () => ({ default: () => null }));
 vi.mock('../../ScreenPreviewEntry', () => ({ TurnScreenPreview: () => null, default: () => null }));
+// 面板改用共享的 ChatMessageItem（与工作空间 Chat 同一渲染），它静态引 ChartPicker /
+// DashboardChart —— 那是 G2/xlsx/html2canvas/topojson 那一坨重依赖，本用例只验滚动跟随，
+// 桩掉即可（chartTypeLabel 是 ChatMessageItem 唯一取用的具名导出）。
+vi.mock('../../ChartPicker', () => ({ default: () => null }));
+vi.mock('../../DashboardChart', () => ({
+  default: () => null,
+  chartTypeLabel: (v: string) => v,
+}));
+// ExecutionProcess 挂载后自己会 setState（折叠/展开初值），与本用例验的滚动跟随无关，
+// 不桩掉会满屏 act(...) 警告。
+vi.mock('../../ExecutionProcess', () => ({ default: () => null }));
 
 const SCROLL_HEIGHT = 2000;
 const CLIENT_HEIGHT = 600;
