@@ -1865,6 +1865,7 @@ export function DatasourceTab() {
               <div className="space-y-2">
                 <Label>{tr('k_04c3dd6f32')}</Label>
                 <Input
+                  autoComplete="off"
                   value={formValues.username}
                   onChange={(e) => setFormValues({ ...formValues, username: e.target.value })}
                   placeholder="root"
@@ -1874,7 +1875,10 @@ export function DatasourceTab() {
                 <Label>{tr('k_c839a8ff17')}{' '}{editing ? tr('k_7289ea78d4') : '*'}</Label>
                 <Input
                   type="password"
-                  value={formValues.password}
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  onFocus={(e) => { if (e.currentTarget.value !== (formValues.password || '')) e.currentTarget.value = formValues.password || ''; }}
+                  value={formValues.password || ''}
                   onChange={(e) => setFormValues({ ...formValues, password: e.target.value })}
                   placeholder="••••••"
                 />
@@ -2062,6 +2066,7 @@ function UsersTab() {
   const [editForm, setEditForm] = useState<any>({});
   const [resetPwdForm, setResetPwdForm] = useState<any>({});
   const [showResetPwd, setShowResetPwd] = useState(false);
+  const resetPwdInputRef = useRef<HTMLInputElement>(null);
 
   const loadUsers = async (p?: number, sizeOverride?: number) => {
     setLoading(true);
@@ -2142,17 +2147,33 @@ function UsersTab() {
   };
 
   // ── Reset password ──
+  // 浏览器/密码管理器可能无视 autoComplete 把已保存的凭据直接写进 DOM，而 autofill 不触发
+  // React onChange：state 仍为空、界面却有值（提交时还会被判成"未填"）。这里把 DOM 恢复成 state
+  // 的值（state 空 → 清掉注入值；state 有值 → 恢复用户输入，避免所见非所提交），绝不静默把注入值
+  // 当成新密码提交。
+  const clearAutofilledResetPwd = () => {
+    const el = resetPwdInputRef.current;
+    const expected = resetPwdForm.new_password || '';
+    if (el && el.value !== expected) {
+      el.value = expected;
+    }
+  };
+
   const openResetPwd = (user: any) => {
     setSelectedUser(user);
     setResetPwdForm({ new_password: '' });
+    setShowResetPwd(false);
     setResetPwdOpen(true);
   };
 
   const handleResetPwd = async () => {
+    clearAutofilledResetPwd();
     if (!resetPwdForm.new_password) { toast.error(tr('k_abdd7ea830')); return; }
     try {
       await client.put(`/users/${selectedUser.id}/password`, resetPwdForm);
       toast.success(tr('k_2f1f1d2769'));
+      setResetPwdForm({ new_password: '' });
+      setShowResetPwd(false);
       setResetPwdOpen(false);
     } catch (e: any) {
       toast.error(e.response?.data?.detail || tr('k_4d71382234'));
@@ -2351,6 +2372,9 @@ function UsersTab() {
               <Label>{tr('k_3140c0460f')}</Label>
               <Input
                 type="password"
+                autoComplete="new-password"
+                spellCheck={false}
+                onFocus={(e) => { if (e.currentTarget.value !== (createForm.password || '')) e.currentTarget.value = createForm.password || ''; }}
                 placeholder={t("k_31273e6ecf")}
                 value={createForm.password || ''}
                 onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
@@ -2472,6 +2496,11 @@ function UsersTab() {
               <div className="relative">
                 <Input
                   type={showResetPwd ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  name="new-password"
+                  spellCheck={false}
+                  ref={resetPwdInputRef}
+                  onFocus={clearAutofilledResetPwd}
                   placeholder={t("k_31273e6ecf")}
                   value={resetPwdForm.new_password || ''}
                   onChange={(e) => setResetPwdForm({ ...resetPwdForm, new_password: e.target.value })}
@@ -3240,7 +3269,9 @@ function ModelConfigTab() {
             </div>
             <div className="space-y-2">
               <Label>API Key {editing && <span className="text-muted-foreground">{tr('k_e5c0be91b8')}</span>}</Label>
-              <Input type="password" value={form.api_key || ''} onChange={(e) => setForm({ ...form, api_key: e.target.value })}
+              <Input type="password" autoComplete="off" name="api_key" spellCheck={false}
+                onFocus={(e) => { if (e.currentTarget.value !== (form.api_key || '')) e.currentTarget.value = form.api_key || ''; }}
+                value={form.api_key || ''} onChange={(e) => setForm({ ...form, api_key: e.target.value })}
                 placeholder="sk-..." />
             </div>
             <div className="grid grid-cols-2 gap-4">

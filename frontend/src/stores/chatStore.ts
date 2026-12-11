@@ -399,6 +399,12 @@ export interface ChatAsBot {
   is_default: boolean;
   available?: boolean;
   unavailable_reason?: string;
+  /**
+   * 来源：role = 角色 1:1 绑定的默认 AS-BOT（问数定位）；
+   * extra = 经 adh_role_as_bot_grants 额外授权的 AS-BOT（Studio 系统能力模式）。
+   * 只有存在 extra 项时 Chat 顶部才渲染 Studio/Quest 切换器。
+   */
+  grant_source?: 'role' | 'extra';
 }
 
 interface ChatState {
@@ -828,7 +834,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const { data } = await client.get('/chat/as-bots', { params: { workspace_id: workspaceId } });
       const list: ChatAsBot[] = Array.isArray(data) ? data : [];
       const usable = list.filter(w => w.available !== false);
-      const def = usable.find((w) => w.is_default) || usable[0] || null;
+      // 默认选中**必须**只从角色绑定(role)里取：额外授权项(Studio)一旦参与默认选中，
+      // 用户不任何操作就落到系统能力面 = 权限放大（后端默认解析路径同样不读授权表）。
+      const roleBound = usable.filter(w => (w.grant_source || 'role') === 'role');
+      const def = roleBound.find((w) => w.is_default) || roleBound[0] || null;
       // 默认选中 is_default(或首个);selectedModelRef 置空→发送时派生为该 AS-BOT 首个模型
       if (context !== chatContextVersion || get().selectedWorkspaceId !== workspaceId) return;
       set({ asBots: list, selectedAsBotKey: get().currentConvId ? get().selectedAsBotKey : def?.as_bot_key ?? null, selectedModelRef: null, asBotsLoaded: true });
@@ -1056,7 +1065,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 全局会话(ws=0, 面板等全局入口所建)跨工作空间互见: 允许用当前工作空间清单兜底; 跨工作空间交由工作空间切换重载处理。
       const sameWs = !data.workspace_id || data.workspace_id === get().selectedWorkspaceId;
       const usable = sameWs ? (get().asBots || []).filter((w) => w.available !== false) : [];
-      const defaultAsBot = usable.find((w) => w.is_default)?.as_bot_key || usable[0]?.as_bot_key || null;
+      // 兜底默认 bot **必须**只从角色绑定(role)里取（与 loadAsBots 同口径）：额外授权项
+      // (Studio) 一旦参与兜底，打开一个未绑定 AS-BOT 的历史会话就会落到系统能力面 = 权限放大。
+      const roleBound = usable.filter((w) => (w.grant_source || 'role') === 'role');
+      const defaultAsBot = roleBound.find((w) => w.is_default)?.as_bot_key || roleBound[0]?.as_bot_key || null;
       set({
         currentConvId: convId,
         messages: msgs,
@@ -1346,8 +1358,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 回退到执行层运行时模型(model_ref)。上一轮会话 ID 以 session_id 回传 resume。
       if (state.pipelineMode === 'agent') {
         const asBot = state.asBots.find(w => w.as_bot_key === state.selectedAsBotKey) || null;
+        // 会话归属的 AS-BOT 必须上送：后端靠它在角色绑定与额外授权里 fail-closed 收窄
+        // （不传 = 按角色取默认问数 bot）。漏传会让 Studio/Quest Tab 形同虚设 ——
+        // 切换只换了模型，能力面没变。
+        requestBody.as_bot_key = state.selectedAsBotKey || '';
         if (asBot) {
-          // AS-BOT 与角色强绑定：不再向后端传 asBotId，后端按当前用户角色解析；这里仅派生 model_ref。
           const wm = asBot.models || [];
           const ref = state.selectedModelRef || (wm.length >= 1 ? wm[0] : '');
           if (ref) requestBody.model_ref = ref;

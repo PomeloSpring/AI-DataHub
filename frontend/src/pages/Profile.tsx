@@ -319,6 +319,7 @@ export default function Profile() {
               <Input
                 id="old_password"
                 type="password"
+                autoComplete="current-password"
                 placeholder={t('profile.password.oldPlaceholder')}
                 value={pwdForm.old_password || ''}
                 onChange={(e) => setPwdForm({ ...pwdForm, old_password: e.target.value })}
@@ -331,6 +332,7 @@ export default function Profile() {
                 <Input
                   id="new_password"
                   type="password"
+                  autoComplete="new-password"
                   placeholder={t('profile.password.newPlaceholder')}
                   value={pwdForm.new_password || ''}
                   onChange={(e) => setPwdForm({ ...pwdForm, new_password: e.target.value })}
@@ -341,6 +343,7 @@ export default function Profile() {
                 <Input
                   id="confirm_password"
                   type="password"
+                  autoComplete="new-password"
                   placeholder={t('profile.password.confirmPlaceholder')}
                   value={pwdForm.confirm_password || ''}
                   onChange={(e) => setPwdForm({ ...pwdForm, confirm_password: e.target.value })}

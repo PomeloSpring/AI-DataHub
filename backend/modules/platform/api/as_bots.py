@@ -11,7 +11,7 @@ import logging
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel
 
 from backend.common.db import execute_query, execute_insert, execute_write
@@ -284,6 +284,129 @@ def tool_catalog(user: dict = Depends(get_current_user)):
         ],
     }
     return {"standard": TOOL_CATALOG, "groups": groups, "functions": functions}
+
+
+# ── 角色级额外授权（Studio / Quest 双模式）───────────────────────────
+#
+# 必须登记在 `GET /{as_bot_id}` **之前**：FastAPI 按注册顺序匹配，
+# `/role-grants` 否则会被 `/{as_bot_id}` 抢先命中（as_bot_id="role-grants" → 422）。
+
+def _invalidate_grant_caches(reason: str) -> None:
+    """授权写入口同批失效两层缓存。
+
+    1. `as_bot_config_cache` —— 轮次起点/工具级裁决的解析事实（失效后 digest 不一致即显式重发）；
+    2. `conversation_cache` 的 `as_bots:` 前缀 —— Chat 端模式切换器候选清单
+       （TTL 30s；不失效则撤权后切换器仍展示已撤的 AS-BOT，表现为「点了报未授权」）。
+    """
+    _invalidate_config_cache(reason)
+    from backend.common.ttl_cache import conversation_cache
+    conversation_cache.invalidate_prefix("as_bots:")
+
+
+class RoleAsBotGrantPayload(BaseModel):
+    role_id: int
+    as_bot_key: str
+
+
+@router.get("/role-grants")
+def list_role_as_bot_grants(role_id: int = Query(0, description="按角色过滤；0 = 全部")):
+    """列出角色级额外 AS-BOT 授权，以及**可被授权**的 AS-BOT 清单。
+
+    可授权清单给 UI 选择框用（ui-resource-display：选 name，不手填 as_bot_key）；
+    同时带 `bound_role_display_name` 作为次要信息，提示该 AS-BOT 是否已 1:1 绑定某个角色。
+    """
+    try:
+        sql = (
+            "SELECT g.id, g.role_id, g.as_bot_key, g.created_at, "
+            "       r.name AS role_name, r.display_name AS role_display_name, "
+            "       b.name AS as_bot_name, b.display_name AS as_bot_display_name, "
+            "       b.description AS as_bot_description, b.is_active AS as_bot_is_active "
+            "  FROM adh_role_as_bot_grants g "
+            "  LEFT JOIN adh_roles r ON r.id = g.role_id "
+            "  LEFT JOIN adh_as_bots b ON b.as_bot_key = g.as_bot_key"
+        )
+        params: tuple = ()
+        if role_id:
+            sql += " WHERE g.role_id = %s"
+            params = (int(role_id),)
+        rows = execute_query(sql + " ORDER BY r.id, b.name", params) or []
+        grants = []
+        for r in rows:
+            row = dict(r)
+            if hasattr(row.get("created_at"), "isoformat"):
+                row["created_at"] = row["created_at"].isoformat()
+            grants.append(row)
+
+        grantable = [
+            {
+                "as_bot_key": r["as_bot_key"],
+                "name": r.get("name") or r["as_bot_key"],
+                "display_name": r.get("display_name") or r.get("name") or r["as_bot_key"],
+                "description": r.get("description") or "",
+                "role_id": r.get("role_id"),
+                "bound_role_display_name": r.get("bound_role_display_name") or "",
+            }
+            for r in (execute_query(
+                "SELECT b.as_bot_key, b.name, b.display_name, b.description, b.role_id, "
+                "       r.display_name AS bound_role_display_name "
+                "  FROM adh_as_bots b LEFT JOIN adh_roles r ON r.id = b.role_id "
+                " WHERE b.is_active = 1 ORDER BY b.name") or [])
+        ]
+        return {"grants": grants, "grantable": grantable}
+    except Exception as e:  # noqa: BLE001
+        logger.error("List role as-bot grants failed: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/role-grants")
+def create_role_as_bot_grant(req: RoleAsBotGrantPayload):
+    """把一个 AS-BOT 额外授予某个角色（Studio 模式入口）。
+
+    写时就校存在性：授权给不存在的角色 / 停用或不存在的 AS-BOT，症状是「切换器里
+    根本不出现」，原因藏在配置里；这里把它挡在入口并说清怎么改。
+    """
+    role = execute_query("SELECT id, name, display_name FROM adh_roles WHERE id = %s",
+                         (int(req.role_id),), fetchone=True)
+    if not role:
+        raise HTTPException(422, f"角色不存在（id={req.role_id}），请刷新后重新选择。")
+    bot = execute_query("SELECT as_bot_key, name, display_name, is_active FROM adh_as_bots "
+                        "WHERE as_bot_key = %s", (req.as_bot_key,), fetchone=True)
+    if not bot:
+        raise HTTPException(422, f"AS-BOT「{req.as_bot_key}」不存在，请刷新后重新选择。")
+    if not bot.get("is_active"):
+        raise HTTPException(422, f"AS-BOT「{bot.get('display_name') or bot.get('name')}」已停用，"
+                                 "请先启用它再授权。")
+    try:
+        grant_id = execute_insert(
+            "INSERT INTO adh_role_as_bot_grants (role_id, as_bot_key, created_at) "
+            "VALUES (%s, %s, %s)",
+            (int(req.role_id), req.as_bot_key, _now()),
+        )
+    except Exception as e:  # noqa: BLE001
+        # uk_role_as_bot 冲突 = 重复授权；其余错误不吞成 500 以外的假象
+        if "Duplicate" in str(e) or "1062" in str(e):
+            raise HTTPException(400, "该角色已获得这个 AS-BOT 的额外授权，无需重复授权。") from e
+        logger.error("Create role as-bot grant failed: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
+    _invalidate_grant_caches(f"create_role_as_bot_grant role={req.role_id} key={req.as_bot_key}")
+    return {"id": grant_id, "success": True}
+
+
+@router.delete("/role-grants/{grant_id}")
+def delete_role_as_bot_grant(grant_id: int):
+    """撤销一条角色级额外授权（撤权后已绑定该 AS-BOT 的会话会因 digest 不一致被显式重发）。"""
+    row = execute_query("SELECT id, role_id, as_bot_key FROM adh_role_as_bot_grants WHERE id = %s",
+                        (int(grant_id),), fetchone=True)
+    if not row:
+        raise HTTPException(status_code=404, detail="授权记录不存在")
+    try:
+        execute_write("DELETE FROM adh_role_as_bot_grants WHERE id = %s", (int(grant_id),))
+    except Exception as e:  # noqa: BLE001
+        logger.error("Delete role as-bot grant failed: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
+    _invalidate_grant_caches(
+        f"delete_role_as_bot_grant role={row.get('role_id')} key={row.get('as_bot_key')}")
+    return {"success": True}
 
 
 @router.get("/{as_bot_id}")

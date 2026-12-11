@@ -410,7 +410,11 @@ def test_system_group_registered():
     from backend.modules.mind.execution.sdk_tools import TOOL_SERVER_BUILDERS, TOOL_SERVER_TOOLS
     assert "system" in TOOL_SERVER_BUILDERS
     srv, tools = TOOL_SERVER_TOOLS["system"]
-    assert srv == "datahub_system" and set(tools) == {"system_usage", "system_overview"}
+    # system 组现有 3 个工具：system_usage / system_overview 之外还有
+    # system_capability_plan（任务流计划，ontology-modeling §10.5）—— 早先这条断言
+    # 只列两个，加该工具时漏改，在 HEAD 上就是红的。
+    assert srv == "datahub_system" and set(tools) == {
+        "system_usage", "system_overview", "system_capability_plan"}
 
 
 def test_system_scope_requires_system_tool_group():

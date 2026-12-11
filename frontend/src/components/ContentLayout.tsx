@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Outlet, useNavigate, useLocation } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import {
   FileEdit, Inbox, Tags, LogOut, Menu, Palette, X, ChevronLeft, ChevronRight, Compass,
   FolderTree, type LucideIcon
@@ -20,6 +20,8 @@ import ReleaseNotesButton from './ReleaseNotesButton';
 import { TOUR } from '@/lib/onboarding/guides';
 import { useGuideStore } from '../stores/guideStore';
 import { useMenuAccess } from '../hooks/useMenuAccess';
+import { useModuleMenuGuard } from '../hooks/useModuleMenuGuard';
+import ModuleMenuOutlet from './ModuleMenuOutlet';
 import { useHasPerm } from '../stores/permissionStore';
 import { SidebarMenuSkeleton } from './SidebarMenuSkeleton';
 import { pruneEmptySections } from '@/lib/menuUtils';
@@ -46,7 +48,8 @@ interface ContentMenuItem {
 // 内容中心只管 创作 → 审核 → 发布；资讯门户是独立模块（尚未开发），不在这里给入口。
 // 「审核发布」已于 2026-11-13 并入「内容管理」（审核与发布只是状态区别，都在行上发生）：
 // 菜单登记同步置为 is_active=0，待审角标改挂在内容管理上。
-const CONTENT_MENU_ITEMS: ContentMenuItem[] = [
+// 导出供 `lib/menuRegistry` 的漂移用例锁定：顺序 / 路由 / menu_key 必须与全局落点清单逐项一致。
+export const CONTENT_MENU_ITEMS: ContentMenuItem[] = [
   { section: 'section.contentWorkbench' },
   { key: '/content/drafts', menu: 'content:drafts', icon: FileEdit, labelKey: 'content.drafts' },
   { section: 'section.contentProduction' },
@@ -61,6 +64,9 @@ const CONTENT_MENU_ITEMS: ContentMenuItem[] = [
 ];
 
 const MENU_SKELETON_ROWS = CONTENT_MENU_ITEMS.filter(item => 'key' in item).length;
+
+/** 菜单登记键逐项写死（见 CONTENT_MENU_ITEMS 注释），守卫不需要派生，恒等即可 */
+const identityMenuKey = (routeKey: string) => routeKey;
 
 export default function ContentLayout() {
   const { t } = useTranslation('ui');
@@ -89,12 +95,15 @@ export default function ContentLayout() {
   useEffect(() => {
     if (!menuAccess.ready || !canReview) { setPendingCount(0); return; }
     let alive = true;
-    import('@/api/content').then(({ contentApi }) =>
-      contentApi.pendingReviews({ page: 1, page_size: 1 })
+    import('@/api/content').then(({ contentApi }) => {
+      // 卸载/依赖变更后不再发请求：响应本来就会被丢弃，白跑一次还会让
+      // 「只有审核权才拉队列」的判据失真（人已离开内容中心仍在打审核接口）。
+      if (!alive) return;
+      return contentApi.pendingReviews({ page: 1, page_size: 1 })
         .then(res => { if (alive) setPendingCount(res.data.total + res.data.review_expired.length); })
         // 拉不到就显示"无角标"而不是假装 0 条待审 —— 静默归零会让审核人以为没事干
-        .catch(() => { if (alive) setPendingCount(-1); })
-    );
+        .catch(() => { if (alive) setPendingCount(-1); });
+    });
     return () => { alive = false; };
   }, [menuAccess, canReview, currentPath]);
 
@@ -103,6 +112,12 @@ export default function ContentLayout() {
     CONTENT_MENU_ITEMS.filter(item => !('menu' in item && item.menu)
       || menuAccess.allowed(item.menu!))
   ) : [];
+  // 模块根(/content)与无权限菜单页落到侧栏顺序里第一个可进项。
+  const guard = useModuleMenuGuard({
+    items: CONTENT_MENU_ITEMS,
+    toMenuKey: identityMenuKey,
+    rootPath: '/content',
+  });
 
   const renderMenu = (mobile = false) => visibleMenu.map((item, idx) => {
     if ('section' in item && item.section) {
@@ -251,7 +266,7 @@ export default function ContentLayout() {
             relative 是兜底护栏：页面内 position:absolute 且祖先链无定位元素的后代（如 sr-only 标签）
             以 ICB 为包含块，会越过本口的裁剪把文档撑高 —— 表现为整个系统页面被滚动。 */}
         <main className="relative min-h-0 flex-1 overflow-auto bg-background p-6">
-          <Outlet />
+          <ModuleMenuOutlet verdict={guard} />
         </main>
       </div>
     </div>

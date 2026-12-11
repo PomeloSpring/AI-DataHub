@@ -1,12 +1,13 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
-import WorkspaceLayout from '../WorkspaceLayout';
+import WorkspaceLayout, { toMenuKey, workspaceMenuItems } from '../WorkspaceLayout';
 import { TooltipProvider } from '../ui/tooltip';
 import client from '@/api/client';
 import { usePermissionStore } from '@/stores/permissionStore';
 import { useAuthStore } from '@/stores/authStore';
 import { useWorkspaceStore, type Workspace } from '@/stores/workspaceStore';
+import { WORKSPACE_ID_PLACEHOLDER, WORKSPACE_MENU_ENTRIES } from '@/lib/menuRegistry';
 
 vi.mock('@/api/client', () => ({ default: { get: vi.fn(), put: vi.fn(), post: vi.fn(), delete: vi.fn() } }));
 
@@ -187,5 +188,36 @@ describe('工作空间切换下拉的入口取舍', () => {
     const names = (await screen.findAllByRole('menuitem')).map(i => i.textContent);
     expect(names).toEqual([expect.stringContaining('空间 7'), expect.stringContaining('空间 8')]);
     expect(screen.queryByText('新建工作空间')).not.toBeInTheDocument();
+  });
+});
+
+describe('全局落点清单与工作空间侧栏逐项一致', () => {
+  it('顺序 / 路由 / menu_key 必须与 lib/menuRegistry 一致（漂移会让兜底落到错页）', () => {
+    const fromSidebar = workspaceMenuItems(7, (key) => key).flatMap(item => (
+      typeof item.key === 'string'
+        ? [{
+            menuKey: toMenuKey(item.key),
+            path: item.key.replace('/ws/7', `/ws/${WORKSPACE_ID_PLACEHOLDER}`),
+            hidden: false,
+          }]
+        : []
+    ));
+    expect(fromSidebar).toEqual(
+      WORKSPACE_MENU_ENTRIES.map(e => ({ menuKey: e.menuKey, path: e.path, hidden: !!e.hidden })),
+    );
+  });
+});
+
+describe('跳进没有菜单权限的模块 → 落到有权限菜单清单里第一个', () => {
+  it('工作空间零权限时落到清单第一个（不再一律打回首页）', () => {
+    usePermissionStore.setState({ loaded: true, unrestricted: false, allowedMenus: ['data:tables'], perms: [] });
+    renderLayout('/ws/7');
+    expect(screen.getByTestId('path')).toHaveTextContent('/data/tables');
+  });
+
+  it('工作空间内还有可进项时不走跨模块兜底', () => {
+    usePermissionStore.setState({ loaded: true, unrestricted: false, allowedMenus: ['workspace:reports', 'data:tables'], perms: [] });
+    renderLayout('/ws/7');
+    expect(screen.getByTestId('path')).toHaveTextContent('/ws/7/reports');
   });
 });

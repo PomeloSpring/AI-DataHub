@@ -603,6 +603,8 @@
     "deleteSelected_other": "删除 {{count}} 个",
     "openConvListAria": "打开会话列表",
     "asBotModelsTitle": "AS-BOT「{{name}}」可用模型",
+    "modeQuest": "Quest",
+    "modeSwitchAria": "切换问数与系统能力模式",
     "selectModel": "选择模型",
     "defaultModel": "默认模型(Harness 配置 → 模型中心默认)",
     "siteScopeTitle": "查询站点范围（对话中直接说「查中国站点」可覆盖本轮）",

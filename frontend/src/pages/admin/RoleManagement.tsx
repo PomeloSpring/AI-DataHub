@@ -159,6 +159,18 @@ export default function RoleManagement() {
   const [permGroups, setPermGroups] = useState<MenuPermGroup[]>([]);
   const [standalonePerms, setStandalonePerms] = useState<PermItem[]>([]);
   const [rolePerms, setRolePerms] = useState<Set<string>>(new Set());
+  // 额外 AS-BOT 授权（Studio / Quest 双模式）：grants = 该角色已获得的额外授权；
+  // grantable = 可被授权的启用中 AS-BOT（选择框选项，按 name 展示，不手填 as_bot_key）。
+  const [asBotGrants, setAsBotGrants] = useState<Array<{
+    id: number; as_bot_key: string; as_bot_display_name: string; as_bot_name: string;
+    as_bot_description: string; as_bot_is_active: number | boolean;
+  }>>([]);
+  const [grantableBots, setGrantableBots] = useState<Array<{
+    as_bot_key: string; name: string; display_name: string; description: string;
+    bound_role_display_name: string;
+  }>>([]);
+  const [grantPick, setGrantPick] = useState<string>('');
+  const [grantBusy, setGrantBusy] = useState(false);
   const [expandedPerms, setExpandedPerms] = useState<Set<string>>(new Set());
   // 菜单分组展开/收起(长列表浏览用): key=menu_key, '__standalone__'=通用功能
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
@@ -325,6 +337,45 @@ export default function RoleManagement() {
       const { data: permData } = await client.get(`/roles/${role.id}/permissions`);
       setRolePerms(new Set(permData.permissions || []));
     }, tr('k_5e489875f5'));
+    await load(async () => {
+      const { data } = await client.get('/admin/as-bots/role-grants', { params: { role_id: role.id } });
+      setAsBotGrants(Array.isArray(data?.grants) ? data.grants : []);
+      setGrantableBots(Array.isArray(data?.grantable) ? data.grantable : []);
+      setGrantPick('');
+    }, tr('k_0915e06540'));
+  };
+
+  const addAsBotGrant = async () => {
+    if (!permTarget || !grantPick) return;
+    setGrantBusy(true);
+    try {
+      await client.post('/admin/as-bots/role-grants', {
+        role_id: permTarget.id, as_bot_key: grantPick,
+      });
+      toast.success(t('k_1324e4e45b'));
+      const { data } = await client.get('/admin/as-bots/role-grants', { params: { role_id: permTarget.id } });
+      setAsBotGrants(Array.isArray(data?.grants) ? data.grants : []);
+      setGrantPick('');
+    } catch (e: any) {
+      toast.error(e.response?.data?.detail || t('k_ac5744166b'));
+    } finally {
+      setGrantBusy(false);
+    }
+  };
+
+  const revokeAsBotGrant = async (grantId: number) => {
+    if (!permTarget) return;
+    setGrantBusy(true);
+    try {
+      await client.delete(`/admin/as-bots/role-grants/${grantId}`);
+      toast.success(t('k_ac24bc7615'));
+      const { data } = await client.get('/admin/as-bots/role-grants', { params: { role_id: permTarget.id } });
+      setAsBotGrants(Array.isArray(data?.grants) ? data.grants : []);
+    } catch (e: any) {
+      toast.error(e.response?.data?.detail || t('k_ac5744166b'));
+    } finally {
+      setGrantBusy(false);
+    }
   };
 
   /** 授权结果回写本地态：名称从数据源清单取（显示 name，不显示裸 id） */
@@ -661,12 +712,13 @@ export default function RoleManagement() {
             <DialogDescription>{t("k_4eeea0280e")}</DialogDescription>
           </DialogHeader>
           <Tabs value={permTab} onValueChange={setPermTab}>
-            <TabsList className="grid grid-cols-5 w-full">
+            <TabsList className="grid grid-cols-6 w-full">
               <TabsTrigger value="datasources"><Database className="h-3.5 w-3.5 mr-1" />{t("k_a3ccf702c5")}</TabsTrigger>
               <TabsTrigger value="datasets"><Layers className="h-3.5 w-3.5 mr-1" />{t("k_fc2b4735c3")}</TabsTrigger>
               <TabsTrigger value="policies"><Lock className="h-3.5 w-3.5 mr-1" />{t("k_e284beb40c")}</TabsTrigger>
               <TabsTrigger value="dashboards"><LayoutDashboard className="h-3.5 w-3.5 mr-1" />{t("k_9dc1a19f2c")}</TabsTrigger>
               <TabsTrigger value="functions"><ListChecks className="h-3.5 w-3.5 mr-1" />{t("k_eb0509962a")}</TabsTrigger>
+              <TabsTrigger value="asbots"><Bot className="h-3.5 w-3.5 mr-1" />{t("k_15e82758ce")}</TabsTrigger>
             </TabsList>
 
             {/* Datasource Access */}
@@ -877,6 +929,62 @@ export default function RoleManagement() {
                   )}
                   <Button size="sm" onClick={saveFunctionPerms}>{t("k_0a4cf60d5a")}</Button>
                 </div>
+              )}
+            </TabsContent>
+
+            {/* 额外 AS-BOT 授权（Studio / Quest 双模式） */}
+            <TabsContent value="asbots" className="space-y-3">
+              <p className="text-sm text-muted-foreground">{t('k_d59c9f643a')}</p>
+              <div className="flex items-center gap-2">
+                <Select value={grantPick} onValueChange={setGrantPick}>
+                  <SelectTrigger className="flex-1 h-9">
+                    <SelectValue placeholder={t('k_2e5f3afa2d')} />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {grantableBots
+                      .filter(b => !asBotGrants.some(g => g.as_bot_key === b.as_bot_key))
+                      .map((b) => (
+                        <SelectItem key={b.as_bot_key} value={b.as_bot_key}>
+                          {b.display_name || b.name}
+                          {b.bound_role_display_name
+                            ? ` — ${t('k_14b77550c6', { p0: b.bound_role_display_name })}`
+                            : ''}
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+                <Button size="sm" disabled={!grantPick || grantBusy} onClick={addAsBotGrant}>
+                  {t('k_8b53e773ff')}
+                </Button>
+              </div>
+              {asBotGrants.length === 0 && (
+                <p className="text-sm text-muted-foreground py-4 text-center">{t('k_c7ed0cc480')}</p>
+              )}
+              {asBotGrants.map((g) => (
+                <div key={g.id} className="flex items-center justify-between border rounded px-3 py-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <Bot className="h-4 w-4 text-muted-foreground" />
+                      <span className="text-sm font-medium">
+                        {g.as_bot_display_name || g.as_bot_name || g.as_bot_key}
+                      </span>
+                    </div>
+                    {g.as_bot_description && (
+                      <p className="text-xs text-muted-foreground mt-1">{g.as_bot_description}</p>
+                    )}
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={grantBusy}
+                    onClick={() => revokeAsBotGrant(g.id)}
+                  >
+                    {t('k_bd9fcf46b4')}
+                  </Button>
+                </div>
+              ))}
+              {grantableBots.length === 0 && (
+                <p className="text-sm text-muted-foreground py-2 text-center">{t('k_25247346e0')}</p>
               )}
             </TabsContent>
           </Tabs>

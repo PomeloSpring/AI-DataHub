@@ -183,17 +183,27 @@ def list_chat_as_bots(
 
     与运行时 resolve_as_bots 解析口径一致(工作空间绑定回退全局 + 角色白名单),
     确保聊天端选择器展示的候选与后端实际允许的集合对齐。
+
+    清单含两类来源(每项带 grant_source):role = 角色 1:1 绑定的默认 AS-BOT(问数定位);
+    extra = 经 adh_role_as_bot_grants 额外授权的 AS-BOT(Studio 系统能力模式)。
+    **只有存在 extra 项时前端才渲染 Studio/Quest 切换器**，单模式用户无感知。
+
+    本接口只负责列举「能主动切到哪些」，不参与裁决：真正能不能用某个 key 仍由
+    `resolve_as_bots(..., as_bot_key=...)` 在每轮起点与每次工具调用时 fail-closed 复核。
     """
     from backend.modules.mind.execution import as_bots as as_bot_service
 
-    cache_key = f"as_bots:{workspace_id}:{user.get('role', '')}"
+    # 缓存 key 必须带 user_id：解析走的是该用户的**全部角色**（get_user_roles），
+    # 而 user.role 只是主角色名；只按 role 名缓存会让同主角色不同角色组合的用户
+    # 互相读到对方的候选（额外授权放大了这个差异）。
+    cache_key = f"as_bots:{workspace_id}:{user.get('user_id')}"
     cached = conversation_cache.get(cache_key)
     if cached is not None:
         return cached
 
     authorize_workspace(user, workspace_id)
-    resolved = as_bot_service.resolve_as_bots(workspace_id, user.get("role") or "", user_id=user["user_id"],
-                                              include_unavailable=True)
+    resolved = as_bot_service.resolve_selectable_as_bots(
+        workspace_id, user.get("role") or "", user_id=user["user_id"], include_unavailable=True)
     result = [
         {
             "id": w.get("id"),
@@ -205,6 +215,7 @@ def list_chat_as_bots(
             "is_default": bool(w.get("is_default")),
             "available": w.get("available", True),
             "unavailable_reason": w.get("unavailable_reason", ""),
+            "grant_source": w.get("grant_source") or "role",
         }
         for w in resolved
     ]
@@ -253,10 +264,16 @@ def list_chat_slash_options(
             int(user["user_id"]), int(workspace_id or 0)))
         if datasource_id not in allowed_sources:
             raise HTTPException(status_code=403, detail="当前用户无权使用该数据源")
-    resolved = as_bot_service.resolve_as_bots(workspace_id, user.get("role") or "",
-                                             user_id=user["user_id"])
-    if as_bot_key:
-        resolved = [w for w in resolved if w.get("as_bot_key") == as_bot_key] or resolved
+    # 技能候选必须按**会话已选 AS-BOT** 解析（额外授权的 Studio 也在内）：授权表只在
+    # 显式传 as_bot_key 时参与，默认路径不读授权表，行为与改造前逐字一致。
+    # 未授权的 key 显式拒（403），不得静默回退到默认问数 bot —— 那会让 `/` 面板列出
+    # 「选了也不会展开」的假技能（口径与运行时 resolve_policy 同源）。
+    try:
+        resolved = as_bot_service.resolve_as_bots(
+            workspace_id, user.get("role") or "",
+            as_bot_key=as_bot_key or "", user_id=user["user_id"])
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
     from backend.common import i18n
 
     names = as_bot_service.collect_skill_names(resolved)

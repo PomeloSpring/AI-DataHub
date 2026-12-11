@@ -615,6 +615,8 @@
     "deleteSelected_other": "Delete {{count}}",
     "openConvListAria": "Open conversation list",
     "asBotModelsTitle": "Models available to AS-BOT \"{{name}}\"",
+    "modeQuest": "Quest",
+    "modeSwitchAria": "Switch between data Q&A and system capability modes",
     "selectModel": "Select model",
     "defaultModel": "Default model (Harness config → Model Center default)",
     "siteScopeTitle": "Query site scope (say e.g. \"query the China site\" in chat to override this turn)",

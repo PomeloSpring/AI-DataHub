@@ -550,7 +550,11 @@ def test_prompt_assembly_sites_pass_cache():
 
 _CONFIG_TABLES = ("adh_as_bots", "adh_role_perms", "adh_perm_registry",
                   "adh_knowledge_bases", "adh_rls_policies", "adh_user_roles",
-                  "adh_role_attributes", "adh_roles")
+                  "adh_role_attributes", "adh_roles",
+                  # 角色级额外授权：它决定 `resolve_as_bots(as_bot_key=...)` 能不能命中
+                  # Studio bot，属于轮次起点/工具级裁决都要读的**配置事实**，写入口不失效
+                  # 就等于把撤权窗口放大到 TTL。
+                  "adh_role_as_bot_grants")
 _WRITE_RE = re.compile(
     r"\b(INSERT INTO|UPDATE|DELETE FROM)\s+(" + "|".join(_CONFIG_TABLES) + r")\b", re.I)
 # 经这些 helper 间接失效（失效由调用方接线，由下一条测试保证）：

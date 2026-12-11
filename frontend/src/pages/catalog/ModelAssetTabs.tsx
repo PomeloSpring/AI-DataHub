@@ -12,6 +12,7 @@ import client from '@/api/client';
 import { ontologyApi, type ObjectColumnOption, type PropertyDriftEntry } from '@/api/ontology';
 import { useGraphStore } from '@/stores/graphStore';
 import KnowledgeGraphView, { NODE_CONFIG } from '@/components/graph/KnowledgeGraph';
+import { detailRows, nodeTitle } from '@/components/graph/nodeDetail';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -391,6 +392,8 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
   const [loading, setLoading] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [selected, setSelected] = useState<any | null>(null);
+  /** 详情下钻栈：点邻居 chip 进去看具体内容后，还能原路返回 */
+  const [navStack, setNavStack] = useState<any[]>([]);
   const { graphData, fetchGraphData } = useGraphStore();
 
   // ── SPARQL 查线路：命中节点 + 它们之间的边在图上高亮 ──────────────────
@@ -510,6 +513,7 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
   const load = useCallback(async () => {
     setLoading(true);
     setSelected(null);
+    setNavStack([]);
     // 画布内容要换：上一轮高亮是按旧节点集算的，留着会指着已经不在这张图上的东西
     setHighlightIds(new Set());
     setOffGraph([]);
@@ -559,18 +563,22 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
   // 旧实现把 node.data 原样 Object.entries 平铺，用户看到的是 iri/object_key/binding 之类内部键，
   // 「这个对象到底有哪些属性」根本看不出来（ui-resource-display：展示业务名，不展示内部标识）。
   const detailSections = useMemo(() => {
-    if (!selected || !graphData) return [] as { type: string; items: { id: string; label: string }[] }[];
+    if (!selected || !graphData) return [] as { type: string; items: { id: string; label: string; node: any }[] }[];
     const byId = new Map<string, any>(graphData.nodes.map((n: any) => [n.id, n]));
-    const groups = new Map<string, { id: string; label: string }[]>();
+    const groups = new Map<string, { id: string; label: string; node: any }[]>();
+    const seenNeighbors = new Set<string>();
     for (const e of graphData.edges) {
       const otherId = e.source === selected.id ? e.target : e.target === selected.id ? e.source : null;
-      if (!otherId) continue;
+      // 同一邻居只算一次：stepOfFlow/hasFlowStep 这类双向边各投一条，不去重会把
+      // 「2 个步骤」画成 4 个 chip（历史缺陷）。
+      if (!otherId || seenNeighbors.has(otherId)) continue;
       const n = byId.get(otherId);
       if (!n) continue;
+      seenNeighbors.add(otherId);
       const type = String(n.label || n.type || '');
       const label = n.properties?.label || n.properties?.name || n.id;
       if (!groups.has(type)) groups.set(type, []);
-      groups.get(type)!.push({ id: n.id, label });
+      groups.get(type)!.push({ id: n.id, label, node: n });
     }
     // 属性排最前：这是用户点开对象最想看的东西
     const order = ['Property', 'Metric', 'Dimension', 'Action', 'Rule', 'Scenario',
@@ -584,6 +592,9 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
       .sort((a, b) => rank(a[0]) - rank(b[0]))
       .map(([type, items]) => ({ type, items: items.sort((x, y) => x.label.localeCompare(y.label)) }));
   }, [selected, graphData]);
+
+  /** 选中节点的可读明细行（步骤序号/产出/消耗/规则类型/触发时机…） */
+  const selectedRows = useMemo(() => detailRows(selected?.properties), [selected]);
 
   return (
     <div className={fullscreen
@@ -740,19 +751,42 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
                 style={{ color: NODE_CONFIG[selected.label]?.color, borderColor: NODE_CONFIG[selected.label]?.color }}>
                 {NODE_CONFIG[selected.label]?.label || selected.label}
               </Badge>
-              <span className="text-sm font-medium truncate">
-                {selected.properties?.label || selected.properties?.name || selected.id}
-              </span>
-              <button className="ml-auto text-muted-foreground hover:text-foreground" onClick={() => setSelected(null)}>
+              {navStack.length > 0 && (
+                <button className="text-[11px] text-muted-foreground hover:text-foreground"
+                  onClick={() => setNavStack((stk) => {
+                    const prev = stk[stk.length - 1];
+                    if (prev) setSelected(prev);
+                    return stk.slice(0, -1);
+                  })}>
+                  {t('k_11d0241540')}
+                </button>
+              )}
+              <button className="ml-auto text-muted-foreground hover:text-foreground"
+                onClick={() => { setSelected(null); setNavStack([]); }}>
                 <X className="h-4 w-4" />
               </button>
             </div>
             <ScrollArea className="flex-1">
               <div className="p-3 space-y-3 text-xs">
+                {/* 标题完整显示：规则节点的标题就是规则内容，truncate 会把「这条规则说什么」截没 */}
+                <div className="text-sm font-medium break-words leading-snug" title={selected.id}>
+                  {nodeTitle(selected)}
+                </div>
                 {(selected.properties?.comment || selected.properties?.description) && (
-                  <p className="text-muted-foreground leading-relaxed">
+                  <p className="text-muted-foreground leading-relaxed break-words">
                     {String(selected.properties?.comment || selected.properties?.description)}
                   </p>
+                )}
+                {/* 节点具体内容（步骤序号/产出/消耗/规则类型/触发时机…）：代号只作次要信息 */}
+                {selectedRows.length > 0 && (
+                  <dl className="space-y-1.5">
+                    {selectedRows.map((row) => (
+                      <div key={row.key} className="grid grid-cols-[auto_1fr] gap-x-2">
+                        <dt className="text-[11px] text-muted-foreground whitespace-nowrap">{row.label}</dt>
+                        <dd className="break-words">{row.value}</dd>
+                      </div>
+                    ))}
+                  </dl>
                 )}
                 {detailSections.map((sec) => (
                   <div key={sec.type}>
@@ -764,10 +798,14 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
                     </div>
                     <div className="flex flex-wrap gap-1">
                       {sec.items.map((it) => (
-                        <span key={it.id} title={it.id}
-                          className="rounded bg-muted px-1.5 py-0.5 text-[11px] leading-tight">
+                        <button key={it.id} type="button" title={it.id}
+                          onClick={() => {
+                            setNavStack((stk) => [...stk, selected]);
+                            setSelected({ id: it.node.id, label: it.node.label, properties: it.node.properties });
+                          }}
+                          className="rounded bg-muted px-1.5 py-0.5 text-[11px] leading-tight text-left hover:bg-muted-foreground/20">
                           {it.label}
-                        </span>
+                        </button>
                       ))}
                     </div>
                   </div>

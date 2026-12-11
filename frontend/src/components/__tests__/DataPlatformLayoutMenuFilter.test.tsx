@@ -10,11 +10,13 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
-import DataPlatformLayout from '../DataPlatformLayout';
+import DataPlatformLayout, { DATA_PLATFORM_MENU_ITEMS, toMenuKey } from '../DataPlatformLayout';
 import { TooltipProvider } from '../ui/tooltip';
 import client from '@/api/client';
 import { usePermissionStore } from '@/stores/permissionStore';
 import { useAuthStore } from '@/stores/authStore';
+import { useWorkspaceStore } from '@/stores/workspaceStore';
+import { DATA_MENU_ENTRIES } from '@/lib/menuRegistry';
 
 vi.mock('@/api/client', () => ({
   default: { get: vi.fn(), put: vi.fn(), post: vi.fn(), delete: vi.fn() },
@@ -47,6 +49,9 @@ beforeEach(() => {
     data: url === '/admin/brand' ? { show_icon: true, show_text: true, app_name: 'AI-DataHub' } : [],
   }));
   useAuthStore.setState({ user: { id: 1, username: 'test', role: 'analyst' } as any });
+  // 菜单守卫的跨模块兜底会读工作空间清单；reset() 同时作废上一个用例在途的请求
+  // （否则它的响应会落到本用例：loaded 置真 → 落点从“等待”变成工作空间路由）。
+  useWorkspaceStore.getState().reset();
 });
 afterEach(() => cleanup());
 
@@ -113,5 +118,67 @@ describe('数据中台侧栏按菜单码显隐', () => {
     const labels = within(nav).getAllByRole('button').map(b => b.textContent?.trim()).filter(Boolean);
     expect(labels).toEqual(['数据集', '本体建模', '指标与维度']);
     expect(within(nav).queryByText('进化中心')).not.toBeInTheDocument();
+  });
+});
+
+describe('全局落点清单与数据中台侧栏逐项一致', () => {
+  it('顺序 / 路由 / menu_key 必须与 lib/menuRegistry 一致（漂移会让兜底落到错页）', () => {
+    const fromSidebar = DATA_PLATFORM_MENU_ITEMS.flatMap(item => (
+      typeof item.key === 'string' ? [{ menuKey: toMenuKey(item.key), path: item.key, hidden: false }] : []
+    ));
+    expect(fromSidebar).toEqual(
+      DATA_MENU_ENTRIES.map(e => ({ menuKey: e.menuKey, path: e.path, hidden: !!e.hidden })),
+    );
+  });
+});
+
+describe('跳进没有菜单权限的模块 → 落到有权限菜单清单里第一个', () => {
+  it('模块根：没有任何 data: 菜单时落到清单第一个（不再一律打回首页）', () => {
+    usePermissionStore.setState({ loaded: true, unrestricted: false, allowedMenus: ['content:drafts'], perms: [] });
+    renderLayout('/data');
+    expect(screen.getByTestId('path')).toHaveTextContent('/content/drafts');
+  });
+
+  it('无权限菜单页（手输 URL / 旧书签）同样落到清单第一个', () => {
+    usePermissionStore.setState({ loaded: true, unrestricted: false, allowedMenus: ['content:drafts'], perms: [] });
+    renderLayout('/data/metrics');
+    expect(screen.getByTestId('path')).toHaveTextContent('/content/drafts');
+  });
+
+  it('第一个可进项是工作空间菜单时落具体空间路由', () => {
+    usePermissionStore.setState({ loaded: true, unrestricted: false, allowedMenus: ['workspace:chat'], perms: [] });
+    useWorkspaceStore.setState({
+      loaded: true, loading: false, currentWorkspaceId: 7,
+      workspaces: [{ id: 7, name: '空间 7', user_default: true }],
+    } as any);
+    renderLayout('/data');
+    expect(screen.getByTestId('path')).toHaveTextContent('/ws/7/chat');
+  });
+
+  it('工作空间清单未就绪时先等（不得把人错落到后面的模块或首页）', () => {
+    usePermissionStore.setState({ loaded: true, unrestricted: false, allowedMenus: ['workspace:chat'], perms: [] });
+    // 工作空间接口在途（永不返回）：守卫必须停在 loading，而不是判「没有工作空间」改落别处
+    vi.mocked(client.get).mockImplementation((url: string) => {
+      if (url === '/workspaces') return new Promise(() => {}) as any;
+      return Promise.resolve({
+        data: url === '/admin/brand' ? { show_icon: true, show_text: true, app_name: 'AI-DataHub' } : [],
+      }) as any;
+    });
+    renderLayout('/data');
+    // 主区骨架（ModuleMenuOutlet 的 loading 态）；侧栏/顶栏另有 role=status，故限定在 main 内
+    expect(document.querySelector('main [role="status"]')).not.toBeNull();
+    expect(screen.getByTestId('path').textContent).toBe('/data');
+  });
+
+  it('模块内还有可进项时不走跨模块兜底', () => {
+    usePermissionStore.setState({ loaded: true, unrestricted: false, allowedMenus: ['data:metrics', 'content:drafts'], perms: [] });
+    renderLayout('/data');
+    expect(screen.getByTestId('path')).toHaveTextContent('/data/metrics');
+  });
+
+  it('一个菜单权限都没有 → 仍落首页（无人可落时不编造落点）', () => {
+    usePermissionStore.setState({ loaded: true, unrestricted: false, allowedMenus: [], perms: [] });
+    renderLayout('/data');
+    expect(screen.getByTestId('path')).toHaveTextContent('/home');
   });
 });

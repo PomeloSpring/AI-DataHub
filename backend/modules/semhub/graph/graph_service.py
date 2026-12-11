@@ -40,6 +40,29 @@ _TYPE_PRIORITY_DEFAULT = 99
 _FLOW_ANCHOR_TYPES = {"TaskFlow", "FlowStep"}
 _FLOW_EXPAND_TYPES = {"TaskFlow", "FlowStep", "Action", "Rule"}
 
+# 语义节点的字面量明细（RDF 谓词 → 响应属性键）。
+# 只列业务语义字段：详情面板靠它们回答「这个节点具体是什么」，
+# 白名单外的谓词一律不进响应（护栏 §7：join 表达式/物理信息不出图）。
+# 多值谓词（执行角色/前置条件/状态属性）在读侧合并成一行。
+_SEM_DETAIL_PROPS = {
+    # 流程步骤
+    "stepOrder": "step_order", "stepChannel": "step_channel", "stepPerm": "step_perm",
+    "stepProduces": "step_produces", "stepConsumes": "step_consumes",
+    # 行为
+    "actionKey": "action_key", "readOnly": "read_only", "actionNature": "action_nature",
+    "actionTrigger": "action_trigger", "actionActor": "action_actor",
+    "actionPrecondition": "action_precondition",
+    # 规则
+    "ruleType": "rule_type", "ruleCategory": "rule_category", "rulePhase": "rule_phase",
+    # 场景
+    "scenarioTrigger": "scenario_trigger", "scenarioResult": "scenario_result",
+    "scenarioActor": "scenario_actor",
+    # 状态流转 / 长尾边界
+    "smProperty": "sm_property", "smDimension": "sm_dimension", "smDerivation": "sm_derivation",
+    "isInitial": "is_initial", "transitionCondition": "transition_condition",
+    "situation": "situation",
+}
+
 
 class GraphService:
     """知识图谱服务 — Oxigraph SPARQL backend."""
@@ -670,6 +693,73 @@ class GraphService:
                     nodes.append(self._to_graph_node(iri, ntype, str(r.get("label", "")), props))
             except Exception as e:
                 logger.warning("Ontology overview: semantic node query failed (%s): %s", ntype_local, e)
+
+        # 4.5) 语义节点的字面量明细：步骤序号/产出/消耗/通道/权限码、规则类型与阶段、
+        #      场景触发与结果、动作性质与前置条件……只取白名单谓词，让详情面板能显示
+        #      「这个节点具体是什么」而不是只有一个标题。
+        sem_detail_sparql = f"""
+            {SPARQL_PREFIXES}
+            SELECT ?iri ?p ?o WHERE {{
+                GRAPH <{graph}> {{
+                    ?iri a ?ntype ; ?p ?o .
+                    FILTER(?ntype IN (adh:Action, adh:Rule, adh:Scenario, adh:TaskFlow,
+                                      adh:FlowStep, adh:StateMachine, adh:State,
+                                      adh:Transition, adh:EdgeCase, adh:Note))
+                    FILTER(isLiteral(?o))
+                }}
+            }} LIMIT {limit * 8}
+        """
+        try:
+            detail_map: Dict[str, Dict[str, str]] = {}
+            for r in self._client.query(sem_detail_sparql):
+                iri = str(r.get("iri", ""))
+                prop_key = _SEM_DETAIL_PROPS.get(str(r.get("p", "")).replace(ADH_NS, ""))
+                val = str(r.get("o", "")).strip()
+                if not iri or not prop_key or not val:
+                    continue
+                bucket = detail_map.setdefault(self._iri_to_node_id(iri), {})
+                # 多值谓词合并成一行，避免同名字段互相覆盖
+                bucket[prop_key] = f"{bucket[prop_key]}、{val}" if bucket.get(prop_key) else val
+            for n in nodes:
+                extra = detail_map.get(n.id)
+                if extra:
+                    n.properties.update(extra)
+        except Exception as e:
+            logger.warning("Ontology overview: semantic detail query failed: %s", e)
+
+        # 4.6) 流程步骤标题兜底：业务本体的 flow 步骤不写 action_label（ontology-modeling
+        #      §10.1 禁止手写），旧投影只能回落到动作 key，图上就显示 user.a05 这类编号。
+        #      沿 stepAction 边取动作业务名覆盖退化的标题，原 key 留在 action_key 供排查，
+        #      不重建图也能显示可读名（ui-resource-display：不得拿内部标识当名称）。
+        step_label_sparql = f"""
+            {SPARQL_PREFIXES}
+            SELECT ?step ?actLabel ?akey WHERE {{
+                GRAPH <{graph}> {{
+                    ?step adh:stepAction ?act .
+                    ?act rdfs:label ?actLabel .
+                    OPTIONAL {{ ?act adh:actionKey ?akey }}
+                }}
+            }} LIMIT {limit * 2}
+        """
+        try:
+            step_fix: Dict[str, tuple] = {}
+            for r in self._client.query(step_label_sparql):
+                step_id = self._iri_to_node_id(str(r.get("step", "")))
+                act_label = str(r.get("actLabel", "")).strip()
+                akey = str(r.get("akey", "")).strip()
+                if step_id and act_label and akey:
+                    step_fix[step_id] = (act_label, akey)
+            for n in nodes:
+                fix = step_fix.get(n.id)
+                if not fix or n.label != "FlowStep":
+                    continue
+                act_label, akey = fix
+                # 只在「标题就是动作 key」时覆盖；系统本体已注入 action_label 的步骤保持原样
+                if str(n.properties.get("label", "")) == akey:
+                    n.properties["action_key"] = akey
+                    n.properties["label"] = act_label
+        except Exception as e:
+            logger.warning("Ontology overview: flow step label fallback failed: %s", e)
 
         rel_names = {
             "hasAction": "行为", "hasProperty": "属性", "hasMetric": "指标",

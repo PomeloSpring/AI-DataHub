@@ -183,7 +183,7 @@ def ontology_json_to_turtle(json_content: str | dict, datasource_id: int = 0) ->
     # ── 任务流（scenarios[].flow）：场景→有序步骤→动作/规则门的可遍历链路 ──
     # 与 uses_actions（平铺清单）的区别：flow 表达先后顺序与「上一步产出喂下一步」。
     # 只参与检索与图展开，不参与 SQL JOIN（link_graph._iri_key 只认 obj: 前缀）。
-    _emit_flows(lines, model.get("scenarios") or [])
+    _emit_flows(lines, model.get("scenarios") or [], objects)
 
     # Process enums → owl:Class with owl:oneOf
     for enum in model.get("enums", []):
@@ -290,14 +290,31 @@ def _flow_step_iri(flow_key: str, order: Any) -> str:
     return f"adh:fstep:{_safe_uri(flow_key)}_{_safe_uri(str(order))}"
 
 
-def _emit_flows(lines: list[str], scenarios: list) -> None:
+def _emit_flows(lines: list[str], scenarios: list, objects: list | None = None) -> None:
     """把场景任务流投影成有序步骤图（任务联动的可遍历链路）。
 
     canonical 位置: scenarios[].flow = [{order, action, purpose, produces, consumes, gated_by}]。
     与 uses_actions（平铺清单）的区别：flow 回答"这个任务按什么顺序做、下一步是什么、
     上一步产出交给谁、卡在哪道规则"。投影后 adh:nextStep / adh:stepAction / adh:stepGatedBy
     即可在图上从左到右串起来（与血缘页同一 LR 方向语义）。
+
+    步骤标题口径：action_label（系统本体由 _attach_flow_bindings 注入）→ doc 内该动作的
+    业务名（objects[].actions[].label）→ action key → 第N步。
+    业务本体的 flow 步骤按 ontology-modeling §10.1 **不得手写** action_label，
+    若此处不按 doc 反查动作业务名，图上只能显示 user.a05 这类 key——
+    用户点开步骤看到的是编号而不是「这一步在做什么」（历史缺陷）。
     """
+    action_labels: dict[str, str] = {}
+    for obj in (objects or []):
+        if not isinstance(obj, dict):
+            continue
+        for act in (obj.get("actions") or []):
+            if not isinstance(act, dict):
+                continue
+            akey = str(act.get("key") or "").strip()
+            alabel = str(act.get("label") or "").strip()
+            if akey and alabel:
+                action_labels[akey] = alabel
     emitted = False
     for scn in scenarios or []:
         flow = scn.get("flow")
@@ -326,7 +343,11 @@ def _emit_flows(lines: list[str], scenarios: list) -> None:
         prev_iri = ""
         for order, st in ordered:
             s_iri = _flow_step_iri(skey, order)
-            label = str(st.get("action_label") or st.get("action") or f"第{order}步")
+            act = str(st.get("action") or "").strip()
+            label = (str(st.get("action_label") or "").strip()
+                     or action_labels.get(act, "")
+                     or act
+                     or f"第{order}步")
             lines.append(f"{s_iri} a adh:FlowStep ;")
             lines.append(f'    rdfs:label "{_escape(label)}"@zh ;')
             lines.append(f"    adh:stepOfFlow {f_iri} ;")
@@ -334,7 +355,6 @@ def _emit_flows(lines: list[str], scenarios: list) -> None:
             # 反向归属边（任务流→步骤）：与 hasRule 同因——步骤只作主语时会被
             # 「被归属」过滤整类丢掉，任务流在总览图上就断成孤点。
             lines.append(f"{f_iri} adh:hasFlowStep {s_iri} .")
-            act = str(st.get("action") or "").strip()
             if act:
                 lines.append(f"{s_iri} adh:stepAction adh:act:{_safe_uri(act)} .")
             if st.get("purpose"):

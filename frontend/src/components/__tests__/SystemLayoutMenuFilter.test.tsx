@@ -8,11 +8,12 @@
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import SystemLayout from '../SystemLayout';
+import SystemLayout, { SYSTEM_MENU_ITEMS, toMenuKey } from '../SystemLayout';
 import { TooltipProvider } from '../ui/tooltip';
 import client from '@/api/client';
 import { usePermissionStore } from '@/stores/permissionStore';
 import { useAuthStore } from '@/stores/authStore';
+import { SYSTEM_MENU_ENTRIES } from '@/lib/menuRegistry';
 
 vi.mock('@/api/client', () => ({
   default: { get: vi.fn(), put: vi.fn(), post: vi.fn(), delete: vi.fn() },
@@ -64,5 +65,18 @@ describe('系统配置侧栏不再承载进化中心', () => {
     renderLayout();
     expect(screen.getByLabelText('菜单加载中')).toBeInTheDocument();
     expect(screen.queryByText('评测中心')).not.toBeInTheDocument();
+  });
+});
+
+describe('全局落点清单与系统配置侧栏逐项一致', () => {
+  it('顺序 / 路由 / menu_key / hidden 必须与 lib/menuRegistry 一致（漂移会让兜底落到错页）', () => {
+    const fromSidebar = SYSTEM_MENU_ITEMS.flatMap(item => (
+      typeof item.key === 'string'
+        ? [{ menuKey: toMenuKey(item.key), path: item.key, hidden: !!(item as any).hidden }]
+        : []
+    ));
+    expect(fromSidebar).toEqual(
+      SYSTEM_MENU_ENTRIES.map(e => ({ menuKey: e.menuKey, path: e.path, hidden: !!e.hidden })),
+    );
   });
 });

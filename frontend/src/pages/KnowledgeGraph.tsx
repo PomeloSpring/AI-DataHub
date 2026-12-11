@@ -11,7 +11,8 @@ import { Textarea } from '@/components/ui/textarea';
 import {
   Database, Network, GitBranch, Search, Terminal,
 } from 'lucide-react';
-import KnowledgeGraphView from '@/components/graph/KnowledgeGraph';
+import KnowledgeGraphView, { NODE_CONFIG } from '@/components/graph/KnowledgeGraph';
+import { detailRows, nodeTitle } from '@/components/graph/nodeDetail';
 import { ModelGraphTab } from './catalog/ModelAssetTabs';
 import { useGraphStore } from '@/stores/graphStore';
 import axios from 'axios';
@@ -230,20 +231,33 @@ function KnowledgeGraphFull() {
                     <Label className="text-xs font-medium mb-2 block">{t("k_47571d7c1b")}</Label>
                     <Card>
                       <CardHeader className="p-3">
-                        <CardTitle className="text-sm flex items-center gap-2">
-                          <Badge>{selectedNode.label}</Badge>
-                          <span className="truncate">{selectedNode.properties.name || selectedNode.id}</span>
+                        <CardTitle className="text-sm flex items-start gap-2">
+                          <Badge className="shrink-0">{NODE_CONFIG[selectedNode.label]?.label || selectedNode.label}</Badge>
+                          {/* 标题用业务名：原实现只读 properties.name，拿不到就回退裸 IRI
+                              （adh:rule:user_r05 这种编号），用户读不出是什么 */}
+                          <span className="break-words" title={selectedNode.id}>{nodeTitle(selectedNode)}</span>
                         </CardTitle>
                       </CardHeader>
                       <CardContent className="p-3 pt-0">
                         <ScrollArea className="h-48">
                           <div className="space-y-2 text-xs">
-                            {Object.entries(selectedNode.properties).map(([key, value]) => (
-                              <div key={key}>
-                                <span className="text-muted-foreground">{key}: </span>
-                                <span className="font-mono">{String(value)}</span>
+                            {(selectedNode.properties?.comment || selectedNode.properties?.description) && (
+                              <p className="text-muted-foreground leading-relaxed break-words">
+                                {String(selectedNode.properties?.comment || selectedNode.properties?.description)}
+                              </p>
+                            )}
+                            {/* 明细走统一口径（与本体工作区图谱页同源）：字段名给人看中文，
+                                不再把内部属性键/编号原样平铺 */}
+                            {detailRows(selectedNode.properties).map((row) => (
+                              <div key={row.key} className="grid grid-cols-[auto_1fr] gap-x-2">
+                                <span className="text-muted-foreground whitespace-nowrap">{row.label}</span>
+                                <span className="break-words">{row.value}</span>
                               </div>
                             ))}
+                            {!detailRows(selectedNode.properties).length
+                              && !selectedNode.properties?.comment && !selectedNode.properties?.description && (
+                              <p className="text-muted-foreground">{t('k_cf3d8ea3c1')}</p>
+                            )}
                           </div>
                         </ScrollArea>
                       </CardContent>

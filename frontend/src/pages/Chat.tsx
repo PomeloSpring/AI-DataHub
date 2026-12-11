@@ -156,7 +156,7 @@ export default function Chat() {
     selectedDsId,
     selectedWorkspaceId, setSelectedWorkspaceId, loadWorkspaceConfig,
     executionLayer, selectedModelRef, loadExecutionLayer, setSelectedModelRef,
-    asBots, loadAsBots, asBotsLoaded,
+    asBots, loadAsBots, asBotsLoaded, selectedAsBotKey, setSelectedAsBotKey,
     loadConversations, loadDatasources, loadLLMModels, loadSystemConfig,
     // 会话历史滚动加载：首屏只取最近 20 条，滚到底再续一页
     convTotal, convHasMore, loadingMoreConversations, loadMoreConversations,
@@ -251,6 +251,9 @@ export default function Chat() {
       workspace_id: selectedWorkspaceId || 0,
       datasource_id: selectedSiteCode ? 0 : (selectedDsId || 0),
       site_code: selectedSiteCode || '',
+      // 候选必须跟着**会话已选 AS-BOT** 走：切到 Studio 后技能/场景要是 Studio 口径，
+      // 否则 `/` 面板会列出「选了也不会展开」的假技能（服务端按 key fail-closed 解析）。
+      as_bot_key: selectedAsBotKey || '',
     } })
       .then(({ data }) => {
         if (cancelled) return;
@@ -270,7 +273,7 @@ export default function Chat() {
         setSlashError(e?.response?.data?.detail || t('slash.searchFailed', { hint: slashTriggerHint() }));
       });
     return () => { cancelled = true; };
-  }, [selectedWorkspaceId, selectedDsId, selectedSiteCode]);
+  }, [selectedWorkspaceId, selectedDsId, selectedSiteCode, selectedAsBotKey]);
 
   const slashMenu = useSlashMenu(slashOptions, slashQuery);
   const slashOpen = slashQuery !== null;
@@ -1275,7 +1278,37 @@ export default function Chat() {
   // 输入卡片（参考千问起始页）：不横贯全屏，而是收窄居中（与消息列同量级）；
   // 附件/会话文件/发送都收进卡片底行，卡片自身是唯一边框（focus 时高亮）。
   // 新对话空态下这张卡片跟着欢迎语一起居中，有消息后落回底部。
-  const assistantName = asBots[0]?.display_name || asBots[0]?.name || t('page.defaultAssistantName');
+  // 当前会话归属的 AS-BOT（模式切换器 / 助手名 / 模型候选都读这一个，不各取 asBots[0]）。
+  const currentAsBot = useMemo(
+    () => asBots.find(w => w.as_bot_key === selectedAsBotKey) || null,
+    [asBots, selectedAsBotKey],
+  );
+
+  // 模式切换器（Quest 问数 / Studio 系统能力）：
+  // 只有存在**额外授权**（grant_source === 'extra'）的可用 AS-BOT 时才渲染 —— 没有 Studio
+  // 授权的角色看不到任何切换器，单模式用户无感知。
+  // Quest 固定指向角色 1:1 绑定的那个 AS-BOT；每个额外授权项一个 Tab（标签用它的 name）。
+  const modeTabs = useMemo(() => {
+    const usable = asBots.filter(w => w.available !== false);
+    const extras = usable.filter(w => w.grant_source === 'extra');
+    if (!extras.length) return null;
+    const roleBound = usable.filter(w => (w.grant_source || 'role') === 'role');
+    const tabs: Array<{ key: string; label: string; hint: string }> = [];
+    if (roleBound.length) {
+      const quest = roleBound.find(w => w.is_default) || roleBound[0];
+      tabs.push({ key: quest.as_bot_key, label: t('page.modeQuest'), hint: quest.description || '' });
+    }
+    extras.forEach((w) => {
+      tabs.push({
+        key: w.as_bot_key,
+        label: w.display_name || w.name || w.as_bot_key,
+        hint: w.description || '',
+      });
+    });
+    return tabs.length > 1 ? tabs : null;
+  }, [asBots, t]);
+
+  const assistantName = currentAsBot?.display_name || currentAsBot?.name || t('page.defaultAssistantName');
   const urlWsNum = Number(urlWorkspaceId);
   const pendingAskStage = pendingAsk?.sent
     ? t('page.stageSending')
@@ -1704,14 +1737,45 @@ export default function Chat() {
             <h1 className="text-lg font-bold">{independent ? t('page.workspaceTitle') : t('menu:workspace.chat')}</h1>
           </div>
           <div ref={modelPickerRef} className="flex items-center gap-2" data-tour={TOUR.chatModel}>
+            {/* 模式切换器（Quest 问数 / Studio 系统能力）：无额外授权时不渲染。
+                切换即新开会话（会话与 AS-BOT 一一绑定，后端对中途换 bot 恒 409）。 */}
+            {modeTabs && (
+              <div
+                className="inline-flex h-8 items-center rounded-md border bg-muted/40 p-0.5"
+                role="tablist"
+                aria-label={t('page.modeSwitchAria')}
+              >
+                {modeTabs.map((tab) => {
+                  const active = (selectedAsBotKey || modeTabs[0].key) === tab.key;
+                  return (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      title={tab.hint || undefined}
+                      onClick={() => setSelectedAsBotKey(tab.key)}
+                      className={`h-7 rounded px-3 text-xs font-medium transition-colors ${
+                        active
+                          ? 'bg-primary text-primary-foreground'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             {/* 模型选择器:
                 - AS-BOT 清单未拉取完成前**什么都不渲染**：旧写法把「还没加载」当成「确实没配
                   AS-BOT」，先走执行层兜底分支弹出选择框，清单回来又因只 1 个模型而返回 null
                   → 先弹后失（闪烁）。「只有一个模型」本来就不需要选择框，应一上来就不出现。
-                - 有 AS-BOT 时: 候选 = AS-BOT 的可用模型; >1 才展示 (=1 自动选中 / 留空用执行层默认)
+                - 有 AS-BOT 时: 候选 = **当前选中** AS-BOT 的可用模型; >1 才展示
+                  (=1 自动选中 / 留空用执行层默认)
                 - 无 AS-BOT 时: 回退执行层模型候选(原行为) */}
             {asBotsLoaded && (() => {
-              const asBot = asBots.length > 0 ? asBots[0] : null;
+              const asBot = currentAsBot || (asBots.length > 0 ? asBots[0] : null);
               if (asBots.length > 0 && asBot) {
                 const wm = asBot.models || [];
                 if (wm.length <= 1) return null;

@@ -16,6 +16,7 @@ import DashboardAutoRefresh from '@/components/DashboardAutoRefresh';
 import { useVisLibrary } from '@/hooks/useVisLibrary';
 import { useDashboardStore } from '@/stores/dashboardStore';
 import { useAuthStore } from '@/stores/authStore';
+import { useHasPerm } from '@/stores/permissionStore';
 import { fetchVisibleGroups, collectBoardTags, filterBoards, isBoardFilterActive,
   EMPTY_BOARD_FILTER, type BoardFilter, type GroupView } from '@/lib/dashboardCatalog';
 import { BoardFilterControl } from '@/components/DashboardBoardFilter';
@@ -38,6 +39,8 @@ export default function Analysis() {
   const navigate = useNavigate();
   const library = useVisLibrary();
   const user = useAuthStore(s => s.user);
+  // 整板刷新（手动/配置）归 `dashboard:manage` 权限码：谁能刷由角色配置决定，不看角色名。
+  const canRefreshBoard = useHasPerm('dashboard:manage');
   const root = useRef<HTMLDivElement>(null);
   const { fullscreen, toggleFullscreen } = useDashboardFullscreen(root);
   const managementPreview = location.pathname.startsWith('/system/dashboards/');
@@ -185,7 +188,7 @@ export default function Analysis() {
     );
   }
   const board = (liveBoard ?? detail) as any;
-  const canManageRefresh = !!board.refresh_manageable || user?.role === 'admin';
+  const canManageRefresh = !!board.refresh_manageable || canRefreshBoard;
   const wantedId = managementPreview ? dashboardId : current?.id ?? 0;
   const play = () => navigate(`/screen/${board.id}?group=${currentGroup?.id ?? 0}&from=${encodeURIComponent(location.pathname)}`, { state: { from: location.pathname } });
   const edit = () => navigate(`/dashboard/editor/${board.id}`, { state: { from: location.pathname } });
@@ -245,9 +248,9 @@ export default function Analysis() {
       <div className="ml-auto flex shrink-0 items-center gap-2">
         {!!updatedText && <span className="hidden whitespace-nowrap text-xs text-muted-foreground sm:block"
           title={t((board as any).data_updated_at ? 'browse.dataUpdatedTitle' : 'browse.updatedTitle', { time: updatedText })}>{t('browse.updatedAt', { time: updatedText })}</span>}
-        {board.cache_stale && !canManageRefresh && <span role="status" className="whitespace-nowrap text-xs text-amber-600 dark:text-amber-400">{t('autoRefresh.staleBadge')}</span>}
         <div role="toolbar" aria-label={t('browse.toolbarAria')} className="flex shrink-0 items-center gap-1 rounded-full bg-muted/60 p-1 ring-1 ring-border/60">
           <DashboardAutoRefresh key={board.id} dashboardId={board.id} refreshManageable={canManageRefresh}
+            canManualRefresh={canRefreshBoard}
             config={board.refresh_config} cacheStale={!!board.cache_stale} loading={detailLoading}
             onCompleted={() => loadDetail(board.id)} menuItems={<>
             <DropdownMenuItem disabled={board.status !== 'enabled'} onClick={play}><Play className="mr-2 h-4 w-4" />{t('browse.playScreen')}</DropdownMenuItem>
