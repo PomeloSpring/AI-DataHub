@@ -61,6 +61,20 @@ describe('401 拦截器：登录页不再整页重载', () => {
     expect(href()).toBe('/login');
   });
 
+  it('网关 401 保留 DataHub 登录和错误追踪号', async () => {
+    localStorage.setItem('token', 'still-valid');
+    const href = stubLocation('/data');
+    client.defaults.adapter = async config => Promise.reject({ config, response: {
+      status: 401, headers: { 'x-datahub-error-source': 'mysql-partner' },
+      data: { code: 'INVALID_TOKEN', message: '网关凭据失效', request_id: 'q1' },
+    } });
+    await expect(client.post('/datasources/42/execute')).rejects.toMatchObject({
+      response: { data: { detail: '网关凭据失效 [q1]' } },
+    });
+    expect(href()).toBe('');
+    expect(localStorage.getItem('token')).toBe('still-valid');
+  });
+
   it('刷新请求本身 401 且在 /login：同样不重载', async () => {
     localStorage.setItem('refresh_token', 'r');
     const href = stubLocation('/login');

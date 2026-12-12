@@ -161,8 +161,19 @@ class SemanticEngine:
         rewritten, _applied = _rewrite_federated_refs(sql, flat_of, owner_of, dialect)
 
         # 2. 各源表下推拉回（bounded 强制）注册进会话
-        ctx = self.session(policy)
+        from backend.semantics.execution.connectors.remote_http import RemoteHttpConnector
+
+        connectors = []
         for src in sources or []:
+            connector = get_connector(
+                src.get("db_type") or "mysql", datasource_id=int(src.get("datasource_id") or 0),
+                config=src.get("config"),
+            )
+            if isinstance(connector, RemoteHttpConnector):
+                raise ValueError("远程 MySQL 数据源仅支持单源 SQL 查询，无法执行联邦查询")
+            connectors.append(connector)
+        ctx = self.session(policy)
+        for src, connector in zip(sources, connectors):
             src_name = str(src.get("name") or "")
             for table in src.get("tables") or []:
                 flat = f"{src_name}__{table}" if src_name else str(table)
@@ -171,11 +182,6 @@ class SemanticEngine:
                     limit=int(max_rows or _DEFAULT_LIMIT),
                     dialect=("postgres" if str(src.get("db_type") or "").startswith("pg")
                              or src.get("db_type") in ("postgres", "postgresql") else "mysql"),
-                )
-                connector = get_connector(
-                    src.get("db_type") or "mysql",
-                    datasource_id=int(src.get("datasource_id") or 0),
-                    config=src.get("config"),
                 )
                 table_data = dedup_columns(connector.execute_pushdown(
                     pull_sql, max_rows=int(max_rows or _DEFAULT_LIMIT)))

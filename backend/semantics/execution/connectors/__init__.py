@@ -9,6 +9,20 @@ from backend.semantics.execution.connectors.base import RemoteConnector
 
 def get_connector(db_type: str, datasource_id: int = 0, **kwargs: Any) -> RemoteConnector:
     db_type = (db_type or "mysql").lower()
+    from backend.common.db.datasource_db import get_datasource_by_id, is_remote_http
+
+    row = kwargs.get("config")
+    if db_type == "mysql" and row is None and datasource_id and not kwargs.get("conn_factory"):
+        row = get_datasource_by_id(datasource_id)
+        if not row:
+            raise ValueError(f"数据源不存在: datasource_id={datasource_id}")
+        kwargs["config"] = row
+    if row and is_remote_http(row):
+        if db_type != "mysql":
+            raise ValueError("远程 HTTP 查询仅支持 MySQL 数据源")
+        from backend.semantics.execution.connectors.remote_http import RemoteHttpConnector
+
+        return RemoteHttpConnector(row)
     if db_type in ("mysql", "doris"):
         from backend.semantics.execution.connectors.mysql import MySQLConnector
 

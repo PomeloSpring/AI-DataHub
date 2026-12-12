@@ -76,11 +76,13 @@ def shadow_check(
     if not SHADOW_ENABLED:
         return None
     try:
-        if not db_type:
-            from backend.common.db.datasource_db import get_datasource_by_id
+        from backend.common.db.datasource_db import get_datasource_by_id, is_remote_http
 
-            row = get_datasource_by_id(int(datasource_id or 0)) or {}
-            db_type = row.get("db_type") or "mysql"
+        row = get_datasource_by_id(datasource_id) if datasource_id else None
+        # 对拍使用原始 SQL，不能用部署级令牌将其发往 partner。
+        if datasource_id and (not row or is_remote_http(row)):
+            return None
+        db_type = db_type or (row or {}).get("db_type") or "mysql"
 
         from backend.semantics.execution.engine import SemanticEngine
 
@@ -91,6 +93,7 @@ def shadow_check(
             guardrail=guardrail,
             dialect=dialect,
             max_rows=max_rows,
+            config=row,
         )
         shadow_columns = list(table.column_names)
         shadow_rows = table.to_pylist()

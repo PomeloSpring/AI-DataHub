@@ -16,7 +16,9 @@ from backend.common.config import (
     DORIS_HOST, DORIS_PORT, DORIS_USER, DORIS_PASSWORD, DORIS_DATABASE,
 )
 from backend.common.crypto import encrypt_password, decrypt_password, is_encrypted
+from backend.common.db.datasource_db import is_remote_http, require_direct_source, source_extra
 from backend.common.db.metadata_db import get_metadata_conn
+from backend.common.partner_query import gateway_response_limit, gateway_url, validate_gateway_token
 from backend.common.ttl_cache import datasource_cache
 
 logger = logging.getLogger(__name__)
@@ -98,7 +100,8 @@ def _supports_column(conn, column: str) -> bool:
     except Exception:  # noqa: BLE001 — 探不到就当不支持，回落旧列清单
         conn.rollback()
         ok = False
-    _COLUMN_SUPPORT_CACHE[column] = ok
+    if ok:
+        _COLUMN_SUPPORT_CACHE[column] = True
     return ok
 
 
@@ -214,7 +217,18 @@ def _validated_sql_extra(db_type: Any, extra: Any) -> Optional[dict]:
     if not extra:
         return None
     _normalized_numbers(extra, SQL_EXTRA_NUMBERS, label)
-    _reject_unknown_extra_keys(extra, tuple(SQL_EXTRA_NUMBERS), label)
+    keys = tuple(SQL_EXTRA_NUMBERS)
+    if is_remote_http({"db_type": db_type, "extra_config": extra}):
+        keys += ("connection_mode", "gateway_url", "remote_datasource", "max_response_bytes")
+        gateway_url(extra.get("gateway_url"))
+        gateway_response_limit(extra)
+        source = extra.get("remote_datasource")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("请填写网关中的数据源名")
+        extra["remote_datasource"] = source.strip()
+    else:
+        extra.pop("connection_mode", None)
+    _reject_unknown_extra_keys(extra, keys, label)
     return extra or None
 
 
@@ -492,7 +506,7 @@ class DatasourceService:
         return ds
 
     async def get_datasource_raw(self, ds_id: int) -> Optional[dict]:
-        """获取单个数据源（包含解密后的密码）。
+        """获取内部连接配置。直连密码在此解密，HTTP Token 交给连接器解密。
 
         Args:
             ds_id: 数据源 ID。
@@ -506,7 +520,7 @@ class DatasourceService:
                 with conn.cursor() as cur:
                     cur.execute("SELECT * FROM adh_datasources WHERE id = %s", (ds_id,))
                     row = cur.fetchone()
-                    if row and row.get("password"):
+                    if row and row.get("password") and not is_remote_http(row):
                         password = row["password"]
                         if is_encrypted(password):
                             try:
@@ -545,8 +559,19 @@ class DatasourceService:
         if not ds_name:
             raise ValueError("数据源名称不能为空")
         site_code = _validated_site_code(data.get("site_code"))
+        extra = _validated_extra(data.get("db_type"), data.get("extra_config"))
+        remote = (extra or {}).get("connection_mode") == "remote_http"
+        if remote and not (data.get("database_name") or "").strip():
+            raise ValueError("远程 MySQL 数据源需要业务库名")
+        credential = validate_gateway_token(data.get("gateway_token")) if remote else data.get("password", "")
         conn = get_metadata_conn()
         try:
+            has_ssl_mode = _supports_column(conn, "ssl_mode")
+            has_site_code = _supports_column(conn, "site_code")
+            has_extra = _supports_column(conn, "extra_config")
+            if remote and not has_extra:
+                raise ValueError("请先迁移 adh_datasources.extra_config 列")
+            conn.begin()
             with conn.cursor() as cur:
                 # name 为全局唯一标识：先查重，给出友好提示（DB 层另有 UNIQUE 兜底）
                 cur.execute("SELECT 1 FROM adh_datasources WHERE name = %s LIMIT 1", (ds_name,))
@@ -556,30 +581,28 @@ class DatasourceService:
                     cur.execute("UPDATE adh_datasources SET is_default = 0")
                 ssl_mode = (data.get("ssl_mode") or "disabled")
                 es_type = _is_es_db_type(data.get("db_type"))
-                # 高级配置按类型分派：ES 拿索引范围 + 超时/最大行/连接池，SQL 型拿连接/查询超时
-                es_extra = _validated_extra(data.get("db_type"), data.get("extra_config"))
                 # 列清单按实际库结构拼装（而不是主查询 + 失败回落两套写法）：
                 # 回落链里“剔除 ssl_mode/site_code 重试”会静默把站点归属抹成默认值，
                 # 那类“配置写进去了但丢字段”比直接报错难查得多。
                 col_pairs = [
                     ("id", ds_id), ("name", ds_name),
                     ("db_type", data.get("db_type", "mysql")),
-                    ("host", data["host"]),
-                    ("port", data.get("port") or (9200 if es_type else 3306)),
-                    ("username", data.get("username", "")),
-                    ("password", encrypt_password(data.get("password", ""))),
+                    ("host", "" if remote else data["host"]),
+                    ("port", 0 if remote else data.get("port") or (9200 if es_type else 3306)),
+                    ("username", "" if remote else data.get("username", "")),
+                    ("password", encrypt_password(credential)),
                     # ES 没有库名这一层（执行范围由索引别名决定），固定留空
                     ("database_name", "" if es_type else (data.get("database_name") or "")),
                     ("is_default", 1 if data.get("is_default") else 0),
                     ("`ssl`", 1 if data.get("ssl") else 0),
                     ("owner_id", owner_id), ("created_at", now), ("updated_at", now),
                 ]
-                if _supports_column(conn, "ssl_mode"):
+                if has_ssl_mode:
                     col_pairs.append(("ssl_mode", ssl_mode))
-                if _supports_column(conn, "site_code"):
+                if has_site_code:
                     col_pairs.append(("site_code", site_code))
-                if es_extra is not None and _supports_column(conn, "extra_config"):
-                    col_pairs.append(("extra_config", json.dumps(es_extra, ensure_ascii=False)))
+                if extra is not None and has_extra:
+                    col_pairs.append(("extra_config", json.dumps(extra, ensure_ascii=False)))
                 cols_sql = ", ".join(c for c, _ in col_pairs)
                 marks_sql = ",".join(["%s"] * len(col_pairs))
                 cur.execute(
@@ -587,11 +610,14 @@ class DatasourceService:
                     tuple(v for _, v in col_pairs),
                 )
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
-        # 清除缓存
         datasource_cache.invalidate(f"ds_{ds_id}")
+        datasource_cache.invalidate(f"ds:{ds_id}")
         _invalidate_topology_caches()
         _drop_es_sessions()
         _sync_query_gate(ds_id)
@@ -610,9 +636,40 @@ class DatasourceService:
         now = _now()
         conn = get_metadata_conn()
         try:
+            conn.begin()
             with conn.cursor() as cur:
                 updates = ["updated_at = %s"]
                 params = [now]
+                cur.execute("SELECT * FROM adh_datasources WHERE id = %s FOR UPDATE", (ds_id,))
+                current = cur.fetchone()
+                if not current:
+                    raise ValueError("数据源不存在")
+                merged = {**current, **{k: v for k, v in data.items()
+                                       if v is not None or k == "extra_config"}}
+                remote = is_remote_http(merged)
+                was_remote = is_remote_http(current)
+                password = data.get("password")
+                if remote:
+                    if "extra_config" not in current:
+                        raise ValueError("请先迁移 adh_datasources.extra_config 列")
+                    if not (merged.get("database_name") or "").strip():
+                        raise ValueError("远程 MySQL 数据源需要业务库名")
+                    data = {**data, "host": "", "port": 0, "username": ""}
+                    endpoint = gateway_url(source_extra(merged).get("gateway_url"))
+                    password = data.get("gateway_token")
+                    if password is not None and password != "":
+                        password = validate_gateway_token(password)
+                    else:
+                        old_url = source_extra(current).get("gateway_url") if was_remote else None
+                        if not old_url or not current.get("password"):
+                            raise ValueError("请填写 Bearer Token")
+                        previous = gateway_url(old_url)
+                        if (previous.scheme, previous.netloc) != (endpoint.scheme, endpoint.netloc):
+                            raise ValueError("更换网关主机、端口或协议时请重新填写 Bearer Token")
+                elif was_remote:
+                    if not (merged.get("host") or "").strip():
+                        raise ValueError("切换到直连模式需要填写主机")
+                    password = password or ""
 
                 if data.get("name") is not None:
                     new_name = (data["name"] or "").strip()
@@ -638,9 +695,9 @@ class DatasourceService:
                 if data.get("username") is not None:
                     updates.append("username = %s")
                     params.append(data["username"])
-                if data.get("password"):  # 跳过空密码，避免覆盖已有密码
+                if password or (was_remote and not remote):
                     updates.append("password = %s")
-                    params.append(encrypt_password(data["password"]))
+                    params.append(encrypt_password(password) if password else "")
                 if data.get("database_name") is not None:
                     updates.append("database_name = %s")
                     params.append(data["database_name"])
@@ -652,10 +709,10 @@ class DatasourceService:
                 if data.get("ssl") is not None:
                     updates.append("`ssl` = %s")
                     params.append(1 if data["ssl"] else 0)
-                if data.get("ssl_mode") is not None:
+                if data.get("ssl_mode") is not None and "ssl_mode" in current:
                     updates.append("ssl_mode = %s")
                     params.append(data["ssl_mode"])
-                if data.get("site_code") is not None:
+                if data.get("site_code") is not None and "site_code" in current:
                     updates.append("site_code = %s")
                     params.append(_validated_site_code(data["site_code"]))
                 if "extra_config" in data or _is_es_db_type(data.get("db_type")):
@@ -664,17 +721,9 @@ class DatasourceService:
                     # 而拒因看起来像数据问题而不是配置问题。
                     # 显式传 extra_config=null = 清空高级配置、回到代码缺省：只按
                     # `is not None` 判会让配上去的超时改不回来（只能加不能减 = 半个入口）。
-                    eff_type = data.get("db_type")
-                    extra_raw = data.get("extra_config")
-                    has_extra_col = _supports_column(conn, "extra_config")
-                    if eff_type is None:
-                        cur.execute("SELECT db_type FROM adh_datasources WHERE id = %s", (ds_id,))
-                        eff_type = (cur.fetchone() or {}).get("db_type")
-                    if extra_raw is None and has_extra_col and "extra_config" not in data:
-                        cur.execute(
-                            "SELECT extra_config FROM adh_datasources WHERE id = %s", (ds_id,))
-                        extra_raw = (cur.fetchone() or {}).get("extra_config")
-                    extra_json = _validated_extra(eff_type, extra_raw)
+                    eff_type = merged["db_type"]
+                    has_extra_col = "extra_config" in current
+                    extra_json = _validated_extra(eff_type, merged.get("extra_config"))
                     if _is_es_db_type(eff_type):
                         # ES 的范围/预算是必需项（空范围在校验器里已抛），只写非空归一结果
                         if extra_json is not None and has_extra_col:
@@ -687,33 +736,17 @@ class DatasourceService:
                             json.dumps(extra_json, ensure_ascii=False) if extra_json else None)
 
                 params.append(ds_id)
-                try:
-                    cur.execute(
-                        f"UPDATE adh_datasources SET {', '.join(updates)} WHERE id = %s",
-                        params,
-                    )
-                except Exception:
-                    # ssl_mode/site_code 列未迁移时剔除该字段重试
-                    conn.rollback()
-                    dropped = False
-                    for col in ("ssl_mode = %s", "site_code = %s"):
-                        if col in updates:
-                            idx = updates.index(col)
-                            updates.pop(idx)
-                            params.pop(idx + 1)  # 首位是 updated_at, 字段参数同下标+1
-                            dropped = True
-                    if not dropped:
-                        raise
-                    cur.execute(
-                        f"UPDATE adh_datasources SET {', '.join(updates)} WHERE id = %s",
-                        params,
-                    )
+                cur.execute(f"UPDATE adh_datasources SET {', '.join(updates)} WHERE id = %s", params)
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
         # 清除缓存
         datasource_cache.invalidate(f"ds_{ds_id}")
+        datasource_cache.invalidate(f"ds:{ds_id}")
         _invalidate_topology_caches()
         _drop_es_sessions()
         _sync_query_gate(ds_id)
@@ -738,6 +771,7 @@ class DatasourceService:
 
         # 清除缓存
         datasource_cache.invalidate(f"ds_{ds_id}")
+        datasource_cache.invalidate(f"ds:{ds_id}")
         _invalidate_topology_caches()
         _drop_es_sessions()
         # 删了源就丢桶：留着旧桶会在“删除重建同名新源”时把旧上限带到新源上
@@ -773,6 +807,7 @@ class DatasourceService:
                 "SELECT 1 LIMIT 1",
                 datasource_id=int(ds_id),
                 db_type=ds.get("db_type") or "mysql",
+                config=ds,
             )
             return {"success": True, "message": "连接成功（经语义执行引擎）"}
         except Exception as e:
@@ -953,6 +988,7 @@ class DatasourceService:
         """
         from backend.common.db.datasource_db import resolve_timeouts
 
+        require_direct_source(ds, "目录浏览")
         connect_sec, read_sec = resolve_timeouts(ds)
         return self.get_datasource_conn(
             db_type=ds.get("db_type", "mysql"),
@@ -1025,7 +1061,14 @@ class DatasourceService:
             pass  # MySQL 不可用，跳过默认数据源创建
 
     async def _list_db_tables(self, ds: dict) -> list:
-        """列出 MySQL/Doris/Postgres/SLS 数据库的表。"""
+        """列出 MySQL/Doris/Postgres/SLS 数据库的表；remote_http 源走网关 metadata 通道。"""
+        if is_remote_http(ds):
+            from backend.common.partner_query import partner_metadata_request
+
+            payload = partner_metadata_request(ds, "list_tables")
+            return [{"TABLE_NAME": t["name"], "TABLE_COMMENT": t.get("comment") or "",
+                     "TABLE_ROWS": None, "DATA_LENGTH": None}
+                    for t in payload.get("tables") or []]
         conn = self.get_datasource_conn_from_dict(ds)
         db_type = (ds.get("db_type") or "").lower()
         try:
@@ -1065,7 +1108,16 @@ class DatasourceService:
             conn.close()
 
     async def _list_db_columns(self, ds: dict, table_name: str) -> list:
-        """列出 MySQL/Doris/Postgres/SLS 表的列。"""
+        """列出 MySQL/Doris/Postgres/SLS 表的列；remote_http 源走网关 metadata 通道。"""
+        if is_remote_http(ds):
+            from backend.common.partner_query import partner_metadata_request
+
+            payload = partner_metadata_request(ds, "list_columns", table=table_name)
+            return [{"COLUMN_NAME": c["name"], "DATA_TYPE": c["type"],
+                     "COLUMN_COMMENT": c.get("comment") or "",
+                     "COLUMN_KEY": c.get("key") or "",
+                     "IS_NULLABLE": "YES" if c.get("nullable") else "NO"}
+                    for c in payload.get("columns") or []]
         conn = self.get_datasource_conn_from_dict(ds)
         db_type = (ds.get("db_type") or "").lower()
         try:

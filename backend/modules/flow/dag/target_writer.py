@@ -29,10 +29,12 @@ DEFAULT_BATCH_SIZE = 1000
 def _resolve_target(datasource_name: str) -> dict:
     """目标数据源登记行（写闸门的档位配置也从这里取）。"""
     from backend.common.db import get_datasource_by_name
+    from backend.common.db.datasource_db import require_direct_source
 
     source = get_datasource_by_name(datasource_name)
     if not source:
         raise ValueError(f"目标数据源 '{datasource_name}' 不存在")
+    require_direct_source(source, "目标写入")
     return source
 
 

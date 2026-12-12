@@ -173,6 +173,9 @@ def _open_datasource(ds_id: int):
     row = get_datasource_by_id(ds_id)
     if not row:
         raise HTTPException(status_code=404, detail="Datasource not found")
+    from backend.common.db.datasource_db import is_remote_http
+    if is_remote_http(row):
+        raise HTTPException(status_code=422, detail="远程 MySQL 数据源仅支持 SQL 查询")
     db_type = row.get("db_type", "mysql")
     conn = get_datasource_conn(
         db_type, row["host"], row["port"], row.get("username") or "",
@@ -182,9 +185,10 @@ def _open_datasource(ds_id: int):
 
 
 def _fetch_table_columns(ds_id: Optional[int], table: str) -> Optional[list[str]]:
-    """表列清单: 优先实连数据源 information_schema, 兜底元数据库同步快照。
+    """表列清单: 优先实连数据源, 兜底元数据库同步快照。
 
     mysql/doris 与 PG 系(postgres/sls) 均走实连 information_schema.columns;
+    remote_http 源无库凭据，走网关 metadata 通道（partner_metadata_request）;
     SLS 的 PG 协议支持 information_schema(官方文档"查询元数据"), 但只保证
     column_name/data_type 字段, 故不依赖 ordinal_position/table_catalog。
     psycopg2 为客户端参数插值(simple 协议), 参数化 execute 不触发 SLS 不支持的
@@ -192,32 +196,45 @@ def _fetch_table_columns(ds_id: Optional[int], table: str) -> Optional[list[str]
     """
     if ds_id:
         try:
-            conn, db_type = _open_datasource(ds_id)
-            try:
-                if db_type in ("mysql", "doris"):
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
-                            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s "
-                            "ORDER BY ORDINAL_POSITION", (table,),
-                        )
-                        cols = [list(r.values())[0] for r in (cur.fetchall() or [])]
-                    if cols:
-                        return cols
-                elif db_type in ("postgres", "postgresql", "pg", "sls"):
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            "SELECT column_name FROM information_schema.columns "
-                            "WHERE table_name = %s ORDER BY column_name", (table,),
-                        )
-                        cols = [list(r.values())[0] for r in (cur.fetchall() or [])]
-                    if cols:
-                        return cols
-            finally:
+            from backend.common.db import get_datasource_by_id
+            from backend.common.db.datasource_db import is_remote_http
+            row = get_datasource_by_id(ds_id)
+            if row and is_remote_http(row):
+                from backend.common.partner_query import partner_metadata_request
+                payload = partner_metadata_request(row, "list_columns", table=table)
+                cols = [c["name"] for c in payload.get("columns") or []]
+                if cols:
+                    return cols
+            else:
+                conn, db_type = _open_datasource(ds_id)
                 try:
-                    conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                    if db_type in ("mysql", "doris"):
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+                                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s "
+                                "ORDER BY ORDINAL_POSITION", (table,),
+                            )
+                            cols = [list(r.values())[0] for r in (cur.fetchall() or [])]
+                        if cols:
+                            return cols
+                    elif db_type in ("postgres", "postgresql", "pg", "sls"):
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT column_name FROM information_schema.columns "
+                                "WHERE table_name = %s ORDER BY column_name", (table,),
+                            )
+                            cols = [list(r.values())[0] for r in (cur.fetchall() or [])]
+                        if cols:
+                            return cols
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        except HTTPException as e:
+            if e.status_code == 422:
+                raise
         except Exception as e:  # noqa: BLE001
             logger.warning("[playground] schema fetch from ds=%s failed: %s", ds_id, e)
     try:

@@ -13,8 +13,10 @@ dataviz governed_execute 静默丢空。
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
+from decimal import Decimal
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -45,7 +47,7 @@ def df_to_columns_rows(df: Any) -> tuple[list[str], list[dict]]:
     """DataFrame -> (columns, rows[list[dict]]), 对重复列名无损消歧且 JSON 安全。
 
     numpy / datetime / decimal 由 to_json 统一转成 JSON 安全值(NaN -> null)。
-    任何序列化异常都兜底为空行而不抛出, 保证取数出口不会因此 500。
+    远端 MySQL 保留定点数精度和二进制值，并显式报告编码失败。
     """
     if df is None:
         return [], []
@@ -60,10 +62,20 @@ def df_to_columns_rows(df: Any) -> tuple[list[str], list[dict]]:
     try:
         renamed = df.copy()
         renamed.columns = columns
+        for name, fmt in df.attrs.get("mysql_partner_types", {}).items():
+            if name not in renamed:
+                continue  # 治理已隐藏的列
+            if fmt == "base64":
+                renamed[name] = renamed[name].map(
+                    lambda v: base64.b64encode(v).decode("ascii") if isinstance(v, bytes) else v)
+            elif fmt == "decimal":
+                renamed[name] = renamed[name].map(lambda v: str(v) if isinstance(v, Decimal) else v)
         rows = json.loads(
             renamed.to_json(orient="records", force_ascii=False, date_format="iso", date_unit="ms")
         )
     except Exception as e:  # noqa: BLE001
+        if "mysql_partner_types" in df.attrs:
+            raise ValueError("远程 MySQL 查询结果无法转换为 JSON") from e
         logger.warning("[df_to_columns_rows] to_json failed (%d cols): %s", len(columns), e)
         rows = []
     return columns, rows

@@ -595,7 +595,7 @@ class PermissionEnforcer:
         Returns:
             Processed DataFrame with hidden columns removed and masked columns obfuscated.
         """
-        if df is None or df.empty:
+        if df is None:
             return df
 
         hidden = {str(c).lower() for c in result.hidden_columns}

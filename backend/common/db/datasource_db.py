@@ -63,6 +63,25 @@ def source_extra(row: dict) -> dict:
     return dict(extra or {}) if isinstance(extra, dict) else {}
 
 
+def is_remote_http(row: dict) -> bool:
+    mode = source_extra(row).get("connection_mode", "direct")
+    if mode not in ("direct", "remote_http"):
+        raise ValueError("数据源连接方式无效")
+    if mode == "remote_http" and (row.get("db_type") or "mysql").lower() != "mysql":
+        raise ValueError("远程 HTTP 查询仅支持 MySQL 数据源")
+    return mode == "remote_http"
+
+
+def require_direct_source(row: dict, operation: str) -> None:
+    """远程 HTTP 源仅打通单源只读取数与网关 metadata 通道（同步/目录浏览）。
+
+    联邦查询/联邦 EXPLAIN/DAG 目标写入等直连专属操作仍 fail-loud 拒绝——
+    这是网关单源只读契约的设计边界，不是待补功能。
+    """
+    if is_remote_http(row):
+        raise ValueError(f"远程 MySQL 数据源仅支持单源只读查询，无法执行{operation}")
+
+
 def resolve_timeouts(row: dict, *, timeout_sec=None) -> tuple[int, int]:
     """返回 (connect, read) 秒。
 
@@ -179,7 +198,7 @@ def get_datasource_conn(db_type: str, host: str, port: int,
 def get_datasource_by_id(ds_id: int) -> dict:
     """Look up a datasource configuration by ID.
 
-    Queries the adh_datasources table and decrypts the password if encrypted.
+    Decrypts direct database passwords. HTTP tokens stay encrypted until dispatch.
 
     Args:
         ds_id: The datasource ID to look up.
@@ -192,7 +211,7 @@ def get_datasource_by_id(ds_id: int) -> dict:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM adh_datasources WHERE id = %s", (ds_id,))
             row = cur.fetchone()
-            if row and row.get("password"):
+            if row and row.get("password") and not is_remote_http(row):
                 password = row["password"]
                 if is_encrypted(password):
                     try:
@@ -263,7 +282,7 @@ def get_datasource_by_name(name: str) -> dict:
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM adh_datasources WHERE name = %s", (name,))
             row = cur.fetchone()
-            if row and row.get("password"):
+            if row and row.get("password") and not is_remote_http(row):
                 password = row["password"]
                 if is_encrypted(password):
                     try:

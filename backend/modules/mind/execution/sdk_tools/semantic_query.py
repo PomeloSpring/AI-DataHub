@@ -233,6 +233,8 @@ def _sanitize_execute_error(se, db_type: str = "") -> str:
     没它时分类仍会给“重试不会好”，但模型无从判断是选错源还是方言写错。
     """
     reason = getattr(se, "reason", "") or getattr(se, "message", "") or ""
+    if (getattr(se, "detail", None) or {}).get("failure_category") == "mysql_partner":
+        return reason
     return _sanitize_execute_reason(reason, getattr(se, "blocked_at", "") or "", db_type)
 
 

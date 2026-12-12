@@ -207,6 +207,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-DataHub-Error-Source", "X-Request-ID"],
     )
 
     # API 权限校验中间件（权限码驱动，由 adh_perm_registry 统一声明）——只注册一次

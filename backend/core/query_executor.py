@@ -17,7 +17,6 @@ from backend.common.config import (
     METADATA_DB_DATABASE,
 )
 from backend.common.db.metadata_db import get_metadata_conn
-from backend.common.crypto import decrypt_password, is_encrypted
 from backend.common.ttl_cache import datasource_cache
 from backend.common.utils import next_row_id
 
@@ -42,7 +41,7 @@ def _get_ds_conn_params(datasource_id: int = None) -> dict:
     """Get connection parameters for a datasource.
 
     If datasource_id is not provided, uses the default datasource from database.
-    Falls back to env config only if database query fails.
+    Environment defaults apply only when no datasource ID can be resolved.
     结果会缓存 5 分钟，数据源更新时需调用 invalidate_datasource_cache() 清除。
     """
     if not datasource_id:
@@ -69,48 +68,19 @@ def _get_ds_conn_params(datasource_id: int = None) -> dict:
     cache_key = f"ds:{datasource_id}"
 
     def _query_from_db():
-        try:
-            conn = get_metadata_conn()
-            try:
-                with conn.cursor() as cur:
-                    try:
-                        cur.execute(
-                            "SELECT host, port, username, password, database_name, db_type, "
-                            "`ssl`, ssl_mode, extra_config "
-                            "FROM adh_datasources WHERE id = %s",
-                            (datasource_id,),
-                        )
-                    except Exception:
-                        # ssl_mode/extra_config 列为迁移新增(未迁移时不阻断): 回落旧列查询
-                        conn.rollback()
-                        cur.execute(
-                            "SELECT host, port, username, password, database_name, db_type, `ssl` "
-                            "FROM adh_datasources WHERE id = %s",
-                            (datasource_id,),
-                        )
-                    row = cur.fetchone()
-                    if row:
-                        password = row["password"] or ""
-                        if password and is_encrypted(password):
-                            try:
-                                password = decrypt_password(password)
-                            except ValueError as e:
-                                logger.warning("Failed to decrypt password for datasource %s: %s", datasource_id, e)
-                        return {
-                            "host": row["host"], "port": row["port"],
-                            "user": row["username"], "password": password,
-                            "database": row.get("database_name") or DORIS_DATABASE,
-                            "db_type": row.get("db_type", "doris"),
-                            "ssl": bool(row.get("ssl", 0)),
-                            "ssl_mode": row.get("ssl_mode") or None,
-                            # 高级配置（超时）随源下发：不拿写死值覆盖运维在「数据源」页的预算
-                            "extra_config": row.get("extra_config"),
-                        }
-            finally:
-                conn.close()
-        except Exception as e:
-            logger.warning("Failed to get datasource %s config: %s", datasource_id, e)
-        return _DEFAULT_DS_CONFIG
+        from backend.common.db.datasource_db import get_datasource_by_id
+
+        row = get_datasource_by_id(datasource_id)
+        if not row:
+            raise ValueError(f"数据源不存在: datasource_id={datasource_id}")
+        return {
+            "host": row["host"], "port": row["port"],
+            "user": row["username"], "password": row.get("password") or "",
+            "database": row.get("database_name") or DORIS_DATABASE,
+            "db_type": row.get("db_type") or "doris",
+            "ssl": bool(row.get("ssl", 0)), "ssl_mode": row.get("ssl_mode"),
+            "extra_config": row.get("extra_config"),
+        }
 
     return datasource_cache.get_or_set(cache_key, _query_from_db)
 
@@ -137,9 +107,11 @@ def get_connection(datasource_id: int = None):
     from backend.common.db.datasource_db import (
         DEFAULT_CONNECT_TIMEOUT_SEC,
         get_datasource_conn,
+        require_direct_source,
         source_extra,
     )
     params = _get_ds_conn_params(datasource_id)
+    require_direct_source(params, "直接连接")
     extra = source_extra(params)
     conn = get_datasource_conn(
         db_type=params.get("db_type", "doris"),
@@ -396,7 +368,7 @@ def _execute_via_semantic_execution(
     federated（跨源联邦）由 semantics.execution.execute_federated 承载
     （各源下推拉回 Arrow + DataFusion 本地联邦规划）。
     """
-    from backend.common.db.datasource_db import get_datasource_by_id
+    from backend.common.db.datasource_db import get_datasource_by_id, is_remote_http
     from backend.semantics.execution.engine import SemanticEngine
     from backend.semantics.sql_guard import dialect_of_db_type
 
@@ -428,17 +400,18 @@ def _execute_via_semantic_execution(
 
     engine = SemanticEngine()
     start = time.time()
+    remote = not federated and is_remote_http(row)
     if federated:
         # 跨源联邦：主源 + 辅源（federated 条目携连接配置直传，凭据不进 LLM/前端）
         sources = [{
             "name": "", "datasource_id": int(datasource_id or 0),
-            "db_type": db_type, "config": None,
+            "db_type": db_type, "config": row,
             "tables": _extract_table_names(sql),
         }]
         for fed in federated or []:
             cfg = dict(fed.get("config") or {})
             sources.append({
-                "name": str(fed.get("name") or ""), "datasource_id": 0,
+                "name": str(fed.get("name") or ""), "datasource_id": int(cfg.get("id") or 0),
                 "db_type": cfg.get("db_type") or "mysql", "config": cfg,
                 "tables": [],  # 由 execute_federated 从 SQL 限定引用推导
             })
@@ -452,10 +425,37 @@ def _execute_via_semantic_execution(
             guardrail = Guardrail(timeout_sec=int(timeout_sec))
         table = engine.execute_pushdown(
             sql, datasource_id=int(datasource_id or 0), db_type=db_type, dialect=dialect,
-            guardrail=guardrail)
-    df = table.to_pandas()
+            guardrail=guardrail, config=row if remote else None)
+    if remote:
+        import pyarrow.types as types
+        df = table.to_pandas(integer_object_nulls=True)
+        # 保留 DataFrame 的原值供治理/物化。仅在生成 JSON 时按 Arrow 类型无损表示。
+        formats = {}
+        for field in table.schema:
+            if types.is_decimal(field.type):
+                formats[field.name] = "decimal"
+            elif (types.is_binary(field.type) or types.is_large_binary(field.type)
+                  or types.is_fixed_size_binary(field.type)):
+                formats[field.name] = "base64"
+        df.attrs["mysql_partner_types"] = formats
+    else:
+        df = table.to_pandas()
     elapsed_ms = int((time.time() - start) * 1000)
     return df, elapsed_ms, int(table.num_rows)
+
+
+def _resolve_federated_sources(names: list) -> list[dict]:
+    from backend.common.db import get_datasource_by_name
+    from backend.common.db.datasource_db import require_direct_source
+
+    sources = []
+    for name in dict.fromkeys(names):
+        source = get_datasource_by_name(name)
+        if not source:
+            raise PermissionError(f"联邦数据源 '{name}' 无法解析，已拒绝执行")
+        require_direct_source(source, "联邦查询")
+        sources.append({"name": name, "config": source})
+    return sources
 
 
 def execute_query_with_permission(
@@ -502,24 +502,7 @@ def execute_query_with_permission(
     # 跨源联邦源：服务端按 name 解析（含解密凭据），仅在内部通道下发给 dataengine
     federated = None
     if federated_names:
-        from backend.common.db import get_datasource_by_name
-        federated = []
-        for name in dict.fromkeys(federated_names):
-            source = get_datasource_by_name(name)
-            if not source:
-                raise PermissionError(f"联邦数据源 '{name}' 无法解析，已拒绝执行")
-            federated.append({
-                "name": name,
-                "config": {
-                    "db_type": source.get("db_type") or "mysql",
-                    "host": source.get("host") or "",
-                    "port": int(source.get("port") or 3306),
-                    "database": source.get("database_name") or "",
-                    "user": source.get("username") or "",
-                    "password": source.get("password") or "",
-                    "ssl_mode": source.get("ssl_mode") or None,
-                },
-            })
+        federated = _resolve_federated_sources(federated_names)
 
     # 无 user_context 不再整体旁路: 敏感列屏蔽基线对所有调用(含系统/内部)强制生效。
     # enforce_sql 对 user_id=0 走 sensitive_only(仅治理基线, 不做 RBAC/RLS 行级过滤)。
@@ -708,24 +691,7 @@ def explain_query_with_permission(
 
     federated = None
     if federated_names:
-        from backend.common.db import get_datasource_by_name
-        federated = []
-        for name in dict.fromkeys(federated_names):
-            source = get_datasource_by_name(name)
-            if not source:
-                raise PermissionError(f"联邦数据源 '{name}' 无法解析，已拒绝执行")
-            federated.append({
-                "name": name,
-                "config": {
-                    "db_type": source.get("db_type") or "mysql",
-                    "host": source.get("host") or "",
-                    "port": int(source.get("port") or 3306),
-                    "database": source.get("database_name") or "",
-                    "user": source.get("username") or "",
-                    "password": source.get("password") or "",
-                    "ssl_mode": source.get("ssl_mode") or None,
-                },
-            })
+        federated = _resolve_federated_sources(federated_names)
 
     import json as _json
 
@@ -736,9 +702,11 @@ def explain_query_with_permission(
     db_type = (row.get("db_type") or "mysql").lower()
     notes = []
     if federated:
+        from backend.common.db.datasource_db import require_direct_source
+        require_direct_source(row, "联邦 EXPLAIN")
         notes.append("(跨源联邦查询，仅展示主源执行计划)")
     # 远程 EXPLAIN：计划文本行，不返回任何数据行（护栏 §5 限流对 EXPLAIN 不适用）
-    table = get_connector(db_type, datasource_id=int(datasource_id or 0)).execute_pushdown(
+    table = get_connector(db_type, datasource_id=int(datasource_id or 0), config=row).execute_pushdown(
         f"EXPLAIN {modified_sql}", max_rows=200)
     return notes + [_json.dumps(r, ensure_ascii=False, default=str) for r in table.to_pylist()]
 

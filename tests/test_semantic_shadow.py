@@ -52,6 +52,8 @@ def test_shadow_check_disabled_is_noop(monkeypatch):
 
 def test_shadow_check_reports_diffs(monkeypatch):
     monkeypatch.setattr(shadow, "SHADOW_ENABLED", True)
+    monkeypatch.setattr("backend.common.db.datasource_db.get_datasource_by_id",
+                        lambda _: {"db_type": "mysql", "host": "test"})
     monkeypatch.setattr(
         "backend.semantics.execution.engine.SemanticEngine.execute_pushdown",
         lambda self, sql, **kw: pa.table({"a": [1, 2]}),

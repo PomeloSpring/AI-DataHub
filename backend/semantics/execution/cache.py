@@ -30,5 +30,8 @@ def to_ipc(table: pa.Table) -> bytes:
 
 
 def from_ipc(data: bytes) -> pa.Table:
-    with pa.ipc.open_stream(pa.BufferReader(data)) as reader:
-        return reader.read_all()
+    with pa.BufferReader(data) as source, pa.ipc.open_stream(source) as reader:
+        table = reader.read_all()
+        if source.tell() != len(data):
+            raise ValueError("Arrow IPC 流结束后存在多余数据")
+        return table
