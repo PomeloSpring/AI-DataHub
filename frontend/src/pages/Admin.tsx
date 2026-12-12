@@ -1743,50 +1743,48 @@ export function DatasourceTab() {
                 {items.length === 0 ? (
                   <p className="text-sm text-muted-foreground py-4">{t("k_405fcd685c")}</p>
                 ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
             {items.map((ds) => {
               const dbInfo = DB_TYPES.find(d => d.value === ds.db_type);
               const DbIcon = dbInfo?.icon || Database;
               return (
                 <div
                   key={ds.id}
-                  className="border rounded-lg p-4 hover:shadow-md transition-shadow"
+                  className="border rounded-lg p-3 hover:shadow-md transition-shadow"
                 >
-                  <div className="flex items-start justify-between mb-3">
-                    <div className="flex items-center gap-2">
-                      <div className={`w-10 h-10 rounded-lg bg-muted flex items-center justify-center`}>
-                        <DbIcon className={`h-5 w-5 ${dbInfo?.color || 'text-muted-foreground'}`} />
+                  <div className="flex items-start justify-between gap-2 mb-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className={`w-8 h-8 shrink-0 rounded-md bg-muted flex items-center justify-center`}>
+                        <DbIcon className={`h-4 w-4 ${dbInfo?.color || 'text-muted-foreground'}`} />
                       </div>
-                      <div>
-                        <h4 className="font-medium">{ds.name}</h4>
+                      <div className="min-w-0">
+                        <h4 className="text-sm font-medium leading-tight truncate" title={ds.name}>{ds.name}</h4>
                         <div className="flex gap-1 mt-1">
-                          <Badge variant="outline" className="text-xs">
+                          <Badge variant="outline" className="text-[11px] px-1.5 py-0">
                             {dbInfo?.label || ds.db_type}
                           </Badge>
                           {ds.ssl ? (
-                            <Badge variant="secondary" className="text-xs">SSL</Badge>
+                            <Badge variant="secondary" className="text-[11px] px-1.5 py-0">SSL</Badge>
                           ) : null}
                         </div>
                       </div>
                     </div>
                     {ds.is_default ? (
-                      <Badge variant="default" className="text-xs">{t("k_c8d09cf955")}</Badge>
+                      <Badge variant="default" className="shrink-0 text-[11px] px-1.5 py-0">{t("k_c8d09cf955")}</Badge>
                     ) : null}
                   </div>
 
                   {/* 卡片只留站点一行：不列 host:port 与库名（用户拍板 2026-11-28）。
                       列表卡片是“认数据源”的地方，靠名称 + 类型 + 站点就能区分；
                       连接地址属于基础设施细节，要看去「编辑数据源」表单（那里仍是录入口）。 */}
-                  <div className="space-y-1 text-sm text-muted-foreground mb-4">
-                    <div className="flex items-center gap-2">
-                      <Globe className="h-3 w-3" />
-                      {/* 显示站点业务名（不显示裸 code）；未站点化显式标注 */}
-                      <span>{siteNameOf(sites, ds.site_code) || tr('k_71c299c974')}</span>
-                    </div>
+                  <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2">
+                    <Globe className="h-3 w-3 shrink-0" />
+                    {/* 显示站点业务名（不显示裸 code）；未站点化显式标注 */}
+                    <span className="truncate">{siteNameOf(sites, ds.site_code) || tr('k_71c299c974')}</span>
                   </div>
 
                   {testResult && testResult.id === ds.id && (
-                    <div className={`text-xs p-2 rounded mb-3 border ${
+                    <div className={`text-xs p-1.5 rounded mb-2 border ${
                       testResult.success
                         ? 'bg-green-500/10 text-green-400 border-green-500/20'
                         : 'bg-red-500/10 text-red-400 border-red-500/20'
@@ -1795,11 +1793,11 @@ export function DatasourceTab() {
                     </div>
                   )}
 
-                  <div className="flex gap-2">
+                  <div className="flex gap-1.5">
                     <Button
                       size="sm"
                       variant="outline"
-                      className="flex-1"
+                      className="flex-1 h-7 px-2"
                       onClick={() => handleTest(ds.id)}
                       disabled={testing === ds.id}
                     >
@@ -1812,18 +1810,20 @@ export function DatasourceTab() {
                     <Button
                       size="sm"
                       variant="outline"
+                      className="h-7 w-7 p-0"
                       aria-label={tr('k_8ca6b44902', { p0: ds.name })}
                       onClick={() => openEdit(ds)}
                     >
-                      <Edit className="h-3 w-3" />
+                      <Edit className="h-3.5 w-3.5" />
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
+                      className="h-7 w-7 p-0"
                       aria-label={tr('k_22ec92889a', { p0: ds.name })}
                       onClick={() => handleDelete(ds.id)}
                     >
-                      <Trash2 className="h-3 w-3 text-destructive" />
+                      <Trash2 className="h-3.5 w-3.5 text-destructive" />
                     </Button>
                   </div>
                 </div>

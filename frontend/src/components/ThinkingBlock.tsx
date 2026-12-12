@@ -3,6 +3,11 @@
  *
  * Shows the LLM's chain-of-thought inline within assistant messages.
  * 默认折叠(含流式期间),仅显缩略预览与状态;用户可手动展开。
+ *
+ * 配色只用语义令牌(border-border / bg-muted / text-foreground),与相邻的工具调用行
+ * (ToolCallTimeline)同一套语言 —— 不得写死具体色值或依赖 `dark:` 变体:主题切换只改
+ * :root/.light/.studio/.tech 类,`dark` 类从未被挂上,写死浅色底会在 Studio 等暗态下
+ * 变成「浅底浅字」看不清(用户报障,见 __tests__/ThinkingBlockContrast.test.tsx)。
  */
 
 import { useState, useEffect, useRef } from 'react';
@@ -38,18 +43,18 @@ export default function ThinkingBlock({ content, isStreaming = false }: Props) {
     : content.replace(/\n/g, ' ');
 
   return (
-    <div className={`mb-3 rounded-lg border border-purple-200 dark:border-purple-800/40 bg-purple-50/50 dark:bg-purple-950/20 overflow-hidden ${enter}`}>
+    <div className={`mb-3 rounded-lg border border-border bg-muted/40 overflow-hidden ${enter}`}>
       {/* Header */}
       <div
-        className="flex items-center gap-2 px-3 py-2 cursor-pointer select-none hover:bg-purple-100/50 dark:hover:bg-purple-900/20 transition-colors"
+        className="flex items-center gap-2 px-3 py-2 cursor-pointer select-none hover:bg-muted/60 transition-colors"
         onClick={() => setExpanded(v => !v)}
       >
         <Brain className="h-3.5 w-3.5 text-purple-500 shrink-0" />
-        <span className="text-xs font-medium text-purple-600 dark:text-purple-400 shrink-0">
+        <span className="text-xs font-medium text-foreground shrink-0">
           {t('thinking.title')}
         </span>
         {isStreaming && (
-          <span className="flex items-center gap-1 text-xs text-purple-500/80 shrink-0">
+          <span className="flex items-center gap-1 text-xs text-muted-foreground shrink-0">
             <Loader2 className="h-3 w-3 animate-spin" />{t('thinking.streaming')}
           </span>
         )}
@@ -73,7 +78,7 @@ export default function ThinkingBlock({ content, isStreaming = false }: Props) {
           className="px-3 pb-3"
           style={{ maxHeight: 240, overflowY: 'auto' }}
         >
-          <div className="pl-5.5 border-l-2 border-purple-200 dark:border-purple-800/40 text-xs text-muted-foreground leading-relaxed whitespace-pre-wrap break-words">
+          <div className="pl-4 border-l-2 border-border text-xs text-foreground/90 leading-relaxed whitespace-pre-wrap break-words">
             {content}
           </div>
         </div>

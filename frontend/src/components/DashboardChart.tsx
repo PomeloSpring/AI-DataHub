@@ -9,7 +9,7 @@ import {
   Flower2, Target, Cloud, Map, List, ListChecks, Sliders,
   Search, RotateCcw, Download, Trophy, Play, Pause,
 } from 'lucide-react';
-import { useThemeStore, IS_DARK } from '../stores/themeStore';
+import { useEffectiveTheme, IS_DARK } from '../stores/themeStore';
 import { Label } from '@/components/ui/label';
 import { useDashboardStore } from '../stores/dashboardStore';
 import ModalPage from './ModalPage';
@@ -779,6 +779,41 @@ export function kpiNumberLayout(opts: {
   };
 }
 
+// ── 数值列识别不到就显式失败（不把 undefined 塞进 encode）──────────────────────
+// G2 拿到 `encode: { x: undefined, y: undefined }` 只抛英文
+// "Missing encode for x or y channel."，用户读不出是数据问题还是图型问题；更糟的是
+// `Number(r[undefined]) || 0` 这类写法 —— 图「画出来了」但全是 0（静默错数）。
+// 这里按与各分支同一口径（首行取值类型）先判一次，识别不到就抛中文可行动原因
+// （`reasonOf` 取 Error.message，渲染失败卡片原样显示）。
+// 例外：table_value 走 HTML 表格、widget_* 是控件、sankey 自带更具体的「源/目标/数值」校验。
+const NO_VALUE_COLUMN_TYPES = new Set(['table_value', 'sankey']);
+
+function isNumericText(v: unknown): boolean {
+  if (typeof v !== 'string' || !v.trim()) return false;
+  return Number.isFinite(Number(v));
+}
+
+function assertValueColumn(chartType: string, columns: string[], rows: any[], config: Record<string, any>): void {
+  if (!columns?.length || !rows?.length) return;                 // 空数据由外层空态处理
+  if (NO_VALUE_COLUMN_TYPES.has(chartType) || chartType.startsWith('widget_')) return;
+  const head = rows[0] ?? {};
+  if (columns.some(c => typeof head[c] === 'number')) return;    // 有数字列 → 交给各分支自己取
+  // 用户显式绑了数值列（且该列真实存在）：尊重显式选择，不替人改口径
+  const explicit = ['yCol', 'valCol', 'valueCol', 'dataCol']
+    .map(k => config?.[k])
+    .find(c => typeof c === 'string' && columns.includes(c as string));
+  if (explicit) return;
+  const typeName = CHART_TYPES.find(c => c.value === chartType)?.label || chartType;
+  const quoted = columns.filter(c => isNumericText(head[c]));
+  if (quoted.length) {
+    throw new Error(`数值列被写成了字符串：${quoted.slice(0, 4).join('、')}。`
+      + '图表按取值类型识别数值列，字符串形态会被当成维度列 —— '
+      + '请让取数返回数字（不要带引号/千分位），或重新刷新该图让缓存按新口径重算。');
+  }
+  throw new Error(`图型「${typeName}」需要一列数值，但当前结果里没有数字列`
+    + `（列：${columns.slice(0, 6).join('、') || '无'}）。请检查该图的取数口径，或改用表值图/文本展示。`);
+}
+
 // Build G2 spec based on chart type
 export function buildG2Spec(chartType: string, columns: string[], rows: any[], config: Record<string, any>, isDark: boolean, width: number, height: number, visual?: LocalVisual) {
   isDark = visual?.mode ? visual.mode === 'dark' : isDark;
@@ -818,6 +853,8 @@ export function buildG2Spec(chartType: string, columns: string[], rows: any[], c
 
   const xCol = config?.xCol || columns.find(c => typeof rows[0]?.[c] === 'string') || columns[0];
   const yCol = config?.yCol || columns.find(c => typeof rows[0]?.[c] === 'number') || columns[1];
+  // 识别不到数值列 → 抛中文可行动原因（不把 undefined 交给 G2 换回英文报错）
+  assertValueColumn(chartType, columns, rows, config);
 
   // Detect group column
   const groupCol = detectGroupColumn(columns, rows, config);
@@ -1369,19 +1406,25 @@ export function buildG2Spec(chartType: string, columns: string[], rows: any[], c
       const total = rows.reduce((sum, r) => sum + (Number(r[yCol]) || 0), 0);
       const valueText = total.toLocaleString();
 
+      // 趋势线与环比都要一根**与数值列不同**的 x 列（时间/类目）：只有一列数值时不强画折线
+      // —— 单点折线画不出形状，还会把 undefined 塞进 encode 触发 G2 的英文报错；
+      // 没有时间/类目轴时环比也无从谈起（拿行序当周期比 = 编数字），一并不给。
+      const trendX = xCol && xCol !== yCol && columns.includes(xCol) ? xCol : '';
+      const hasTrend = !!trendX && rows.length >= 2;
+
       // ── 环比取桶：末桶是「进行中周期」（当月/今天…）时必须跳过 ──────────────
       // 半截桶 vs 完整桶必然假跳水（2026-11-28 实测 -78%，按天对齐实际 +7%；
       // 月初打开更会算出 -99%）。对「已完成」这类状态滞后指标更失真：新单还没
       // 流转到完成态，当月值怎么等都追不上整月。
       // 键可解析才做判断；解析不出（如 "Jan"）或形状未知 → 维持旧口径，不猜。
       const grain = String(config?.time_grain || config?.grain || '').toLowerCase();
-      const ends = rows.map(r => timeBucketEnd(r[xCol], grain));
-      const resolved = rows.length > 0 && ends.every(e => e !== null);
+      const ends = hasTrend ? rows.map(r => timeBucketEnd(r[trendX], grain)) : [];
+      const resolved = hasTrend && ends.every(e => e !== null);
       // 后端不保证 GROUP BY 输出有序：可解析时按时间升序取桶，否则维持原序
       const order = resolved
         ? rows.map((_, i) => i).sort((a, b) => ends[a]!.getTime() - ends[b]!.getTime() || a - b)
         : rows.map((_, i) => i);
-      const n = order.length;
+      const n = hasTrend ? order.length : 0;
       const now = Date.now();
       const valAt = (i: number) => Number(rows[order[i]][yCol]) || 0;
       const endAt = (i: number) => ends[order[i]]!;
@@ -1390,7 +1433,7 @@ export function buildG2Spec(chartType: string, columns: string[], rows: any[], c
       if (resolved && n >= 1 && endAt(n - 1).getTime() > now) { skipped = true; from = n - 2; to = n - 3; }
       // 可比前提：开关没关 + 两个桶都在 + 都已完结（键解析不出时不查完结性=旧行为）。
       // 跳过后不足两个完整桶 → 不显示环比：宁可不给，不编数字。
-      const comparable = config?.showComparison !== false && n >= 2 && from >= 0 && to >= 0
+      const comparable = hasTrend && config?.showComparison !== false && n >= 2 && from >= 0 && to >= 0
         && (!resolved || (endAt(from).getTime() <= now && endAt(to).getTime() <= now));
 
       let deltaText = '';
@@ -1412,13 +1455,14 @@ export function buildG2Spec(chartType: string, columns: string[], rows: any[], c
         children: [
           // 趋势线先画、文字后画：旧顺序把 line 放在最后，折线会压在数值与涨幅上；
           // 收紧上下留白后折线铺满整卡，遮挡更明显 —— 数值才是这张图的主读信息。
-          {
+          // 没有 x 维度（单列数值）时不画折线：只留数值与（不可比时不出的）涨幅。
+          ...(hasTrend ? [{
             type: 'line',
             data: processedData,
-            encode: { x: xCol, y: yCol },
+            encode: { x: trendX, y: yCol },
             style: { stroke: colors[0], lineWidth: 2 },
             axis: false,
-          },
+          }] : []),
           {
             type: 'text',
             data: { value: null },
@@ -1893,7 +1937,8 @@ function reasonOf(e: unknown): string {
 function DashboardChartInner({ chartType, data, config, style, loading, chartId, dashboardId, chartName, visual, draft = false, onDrill, motionAnimate }: Props) {
   const { t } = useTranslation('ui');
   // 依赖 theme(主题 id)而非 isDark: 同明暗主题切换(dark→tech)也需重建图表以读取新令牌色
-  const theme = useThemeStore(s => s.theme);
+  // 读**生效主题**而非用户保存的主题: Studio 等模式整页临时换肤时，图表明暗/令牌色必须跟页面一致
+  const theme = useEffectiveTheme();
   const isDark = visual?.mode ? visual.mode === 'dark' : IS_DARK[theme];
   const refreshing = useDashboardStore(s => chartId != null && s.refreshingChartIds.has(chartId));
   // 整板服务端刷新（顶栏「刷新数据」）进行中：本板每张图的单独刷新按钮同步转起来。

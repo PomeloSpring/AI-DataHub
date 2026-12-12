@@ -238,10 +238,17 @@ def build_options(adapter, task, backend):
     quick_paths = _pinned + [p for p in _auto_hits if str(p.get("id")) not in _seen_ids]
     # 指定场景的作业行另存一份：它要拼进**回合提示词**而不只靠系统提示词（历史缺陷：
     # 系统提示词里中部命令式 + 尾部复述都到位，模型仍回落到通用反问，见 scene_turn_directive）。
-    from backend.modules.mind.execution.prompt_composer import scene_turn_directive
+    from backend.modules.mind.execution.prompt_composer import (
+        scene_turn_directive, studio_target_turn_directive)
     ctx.extra["_scene_turn_directive"] = scene_turn_directive(
         "、".join(str(p.get("title") or "").strip() for p in _pinned
                   if str(p.get("title") or "").strip()))
+    # Studio `@` 指定的目标资源同口径另存一份：它必须拼进**回合提示词**而不只靠系统提示词。
+    # 历史缺陷（2026-12-12 用户实测，所有 kind 共性）：只在系统提示词里给目标段时，模型仍自行
+    # list_platform_functions / list_ontology_models 去找对象 —— 用户看着目标 chip，模型不知道
+    # 指的是谁，且全程无报错（静默降级）。与上面场景作业行是同一个教训。
+    ctx.extra["_studio_target_turn_directive"] = studio_target_turn_directive(
+        list(ctx.extra.get("studio_targets") or []))
     # 子进程环境隔离的两种实现（意图同一个：宿主环境的变量一律不得流进 CLI）：
     #   qoder SDK : 接受 {name: None} 作为“剥掉该变量”的声明；
     #   claude SDK: 先**继承 os.environ** 再用 options.env 覆盖（见其 subprocess_cli.connect），
@@ -281,6 +288,9 @@ def build_options(adapter, task, backend):
         # 「中文回答」，界面切英文后 LLM 仍回中文 —— 那属于配置面有、消费端没有的空承诺。
         ui_locale=str(ctx.extra.get("ui_locale") or ""),
         skill_state=_skill_state,
+        # Studio `@` 选中的具体目标资源（服务端内部键，已在 API 入口按可见性复验）：
+        # 只写进提示词的「本轮用户指定的目标资源」段，不参与任何权限裁决。
+        studio_targets=list(ctx.extra.get("studio_targets") or []),
     )
     # 本轮常驻了哪几份技能正文回写回合上下文：load_skill_guide 据此把“重复下发”降成
     # 一句“已在上下文”（pinned / 单职责角色 / 无人值守仍走常驻展开，那些不必再拉）。
@@ -924,15 +934,18 @@ def _obs_phase(name: str, elapsed_s: float) -> None:
 
 
 def build_turn_prompt(adapter, task, *, include_history: bool) -> str:
-    """本轮下发给模型的提示词 = 问题(+历史/附件) + 指定分析场景的作业行。
+    """本轮下发给模型的提示词 = 问题(+历史/附件) + 指定分析场景的作业行 + Studio 目标作业行。
 
     作业行必须落在**回合提示词末尾**而不是只写进系统提示词：实测（会话 1783069459277）
     系统提示词里中部命令式 + 尾部复述全部到位，模型仍按通用反问模板回答“想查哪类数据”。
+    Studio `@` 目标是同一类（见 `_studio_target_turn_directive`）：没指定时为空串，不拼空行。
     """
     prompt = adapter._prompt_with_attachments(task, include_history=include_history)
-    directive = str((task.context.extra or {}).get("_scene_turn_directive") or "").strip()
-    if directive:
-        prompt = f"{prompt}\n\n{directive}"
+    extra = task.context.extra or {}
+    for key in ("_scene_turn_directive", "_studio_target_turn_directive"):
+        directive = str(extra.get(key) or "").strip()
+        if directive:
+            prompt = f"{prompt}\n\n{directive}"
     # 回复语言同口径再复述到本轮问题之后（判定仍只有一处：backend/common/i18n）。
     # 只写进系统提示词不够：实测证明常驻段会把前面的指令压过去（与上面场景作业行同一教训）。
     from backend.common import i18n

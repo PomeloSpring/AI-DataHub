@@ -383,6 +383,7 @@
   },
   "profile": {
     "title": "个人设置",
+    "dialogDesc": "管理账号资料、云空间偏好、界面动效与登录密码",
     "backHome": "返回主页",
     "account": {
       "title": "账号信息",
@@ -436,6 +437,7 @@
   },
   "memory": {
     "title": "我的记忆",
+    "dialogDesc": "核对、修改与清理 AI 在对话中记住的内容",
     "clear": "清空记忆",
     "clearing": "清空中...",
     "clearConfirm": "确定清空全部 {{count}} 条记忆？此操作不可撤销。",

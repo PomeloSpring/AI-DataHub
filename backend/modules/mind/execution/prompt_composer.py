@@ -1144,6 +1144,83 @@ def _user_memory_lines(user_id: int) -> str:
     return "\n".join(lines)
 
 
+def _studio_target_rows(studio_targets: list | None) -> list[dict]:
+    """本轮有效目标行（有权威 name 的才算；前端递来的空壳不进提示词）。"""
+    return [t for t in (studio_targets or []) if isinstance(t, dict) and t.get("name")]
+
+
+def _studio_target_labels() -> dict:
+    """`@` 目标类型 → 展示名。`studio_targets.KINDS` 是单一真值源，提示词不另写一份类型名清单。"""
+    try:
+        from backend.modules.mind.execution.studio_targets import KINDS
+
+        return {k: v["label"] for k, v in KINDS.items()}
+    except Exception:  # noqa: BLE001 — 类型名读不到不阻断组装，但不得静默丢目标
+        logger.warning("[prompt] 目标类型名读取失败，回退展示原始 kind", exc_info=True)
+        return {}
+
+
+def _studio_target_items(studio_targets: list | None) -> list[str]:
+    """目标行的人话清单（系统提示词段与回合作业行**共用同一份渲染**，两处不各写一遍）。"""
+    labels = _studio_target_labels()
+    out: list[str] = []
+    for t in _studio_target_rows(studio_targets):
+        kind = str(t.get("kind") or "")
+        out.append(f"{labels.get(kind) or kind}：「{t.get('name')}」（id={t.get('id')}）")
+    return out
+
+
+def _studio_target_lines(studio_targets: list | None) -> list[str]:
+    """Studio `@` 点名的具体目标资源段（无目标返回空列表 = 零膨胀）。
+
+    类型名从 `studio_targets.KINDS` 取（单一真值源，不在提示词里另写一份类型名清单）；
+    名称与 id 均为 API 入口复验后的权威值，前端递来的名字不入提示词。
+
+    注意：本段只是**背景**。模型是否真的照着做，取决于同源渲染的回合作业行
+    （`studio_target_turn_directive`）—— 只写系统提示词会被尾部常驻段压过去。
+    """
+    items = _studio_target_items(studio_targets)
+    if not items:
+        return []
+    lines = ["## 本轮用户指定的目标资源"]
+    lines.extend(f"- {it}" for it in items)
+    lines.append(
+        "要求：\n"
+        "- 以上是用户用 `@` **显式指定的具体对象**，名称与 id 以这里为准：不要改用同名或近名的"
+        "其他资源，也不要凭名字再猜一个；\n"
+        "- 需要它们的详情/内容时用对应能力按上述 id 取；取不到就如实告知「该目标当前取不到」，"
+        "**不得用别的资源顶替**，也不得声称已对它做过操作；\n"
+        "- 用户没有指定的对象不要擅自扩大范围；本段只说明「用户指的是谁」，"
+        "能不能操作仍由工具侧权限裁决（被拒时原样转述原因）。")
+    return lines
+
+
+def studio_target_turn_directive(studio_targets: list | None) -> str:
+    """本轮 Studio `@` 指定目标资源的**作业行**（拼进回合提示词末尾，不是系统提示词）。
+
+    为什么必须进回合提示词：与 `scene_turn_directive` 同一教训 —— 系统提示词对模型是
+    “背景”，回合内的指令才是“当前要求”，后者约束力强得多。
+
+    历史缺陷（2026-12-12 用户实测，**所有 kind 共性，不止数据集**）：目标段只写进系统
+    提示词时，模型仍自行 `list_platform_functions` / `list_ontology_models` 去找对象 ——
+    用户看着输入框上方的目标 chip，模型却不知道指的是谁，也没有任何报错（静默降级）。
+
+    没指定目标时返回空串（调用方不得拼一个空指令进提示词）。
+    """
+    items = _studio_target_items(studio_targets)
+    if not items:
+        return ""
+    return (
+        f"〔本轮用户用 @ 指定的目标资源：{'；'.join(items)}〕\n"
+        "本问题说的就是上面这些对象，名称与 id 以这里为准：不要凭名字另猜一个，"
+        "也不要改用同名或近名的其他资源。\n"
+        "**不要先列全量清单去找对象**（如 list_platform_functions / list_ontology_models / "
+        "list_dashboards 之类）—— 用户已经指定了，直接按上述 id 用对应能力取它的详情。\n"
+        "取不到就如实说「该目标当前取不到」，不得用别的资源顶替，也不得声称已对它做过操作。\n"
+        "用户没指定的对象不要擅自扩大范围；能不能操作仍由工具侧权限裁决（被拒时原样转述原因）。"
+    )
+
+
 def compose_system_prompt(
     default_as_bot: dict | None,
     as_bots: list[dict],
@@ -1167,6 +1244,7 @@ def compose_system_prompt(
     chat_mode: str = "",
     skill_state: dict | None = None,
     ui_locale: str = "",
+    studio_targets: list | None = None,
 ) -> str:
     """组合执行层系统提示词.
 
@@ -1205,6 +1283,9 @@ def compose_system_prompt(
             界面语言兜底、两者都无 → 默认中文**（定时分析/评测等无人值守链路不传本参）。
             旧形态是技能正文与角色 persona 里硬写「中文回答」：界面切英文后 LLM 仍回中文，
             且四处写死无法一处改（2026-11-16 拍板拆除，写死处由用例拦截重现）。
+        studio_targets: Studio `@` 选中的具体目标资源 `[{kind, id, name}]`（已在 API 入口
+            按可见性复验并取权威 name，见 studio_targets.resolve）。只告诉模型“用户指的是
+            哪个对象”，**不改变任何权限裁决** —— 能不能操作它仍由工具侧权限码裁决。
     """
     as_bots = as_bots or []
     skills = skills or []
@@ -1296,6 +1377,12 @@ def compose_system_prompt(
         slash_commands.mode_directive(mode), str(user_directive or "").strip()) if x)
     if directive:
         sections.append("## 本轮用户指定操作\n" + directive)
+
+    # Studio `@` 点名的具体目标资源：把“用户指的是哪个对象”写死成事实，
+    # 否则模型只能拿名字猜（同名/近名资源一多就认错）。名称与 id 均来自服务端复验结果。
+    target_lines = _studio_target_lines(studio_targets)
+    if target_lines:
+        sections.append("\n".join(target_lines))
 
     # 命中的快速路径方案(按用户问题触发词命中,权威指引,先于通用取数规则)
     qp_lines = _quick_path_lines(quick_paths)

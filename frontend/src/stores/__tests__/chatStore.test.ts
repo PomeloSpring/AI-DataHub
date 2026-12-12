@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { useChatStore, deriveTitle, saveMessages, hasModelStats, CONV_PAGE_SIZE, type ChatMessage } from '../chatStore'
 import { ensureUploadName, filesFromClipboard, validateLocalAttachment } from '../chatStore'
 import { useAsBotStore } from '../asBotStore'
+import { useChatModeStore } from '../chatModeStore'
 // spy 句柄取自被 mock 的 'sonner'：业务代码走 @/lib/toast 包装器，它会调到这里的 spy
 import { toast } from 'sonner'
 
@@ -83,6 +84,9 @@ describe('chatStore', () => {
       selectedAsBotKey: null,
       asBots: [],
     })
+    // 模式 store 是模块级单例：前一条用例切到 Studio 后不清零，后面问数用例的
+    // 请求参数会被污染成 Studio 作用域。
+    useChatModeStore.setState({ extraMode: false, asBotKey: '', capability: '' })
     vi.clearAllMocks()
     window.localStorage.clear()
   })
@@ -98,9 +102,9 @@ describe('chatStore', () => {
 
       await useChatStore.getState().loadConversations()
       expect(useChatStore.getState().conversations).toEqual(convs)
-      // 首屏只取一页（默认 20 条），不是一次拉全量
+      // 首屏只取一页（默认 20 条），不是一次拉全量；问数侧排除额外授权（Studio）的会话
       expect(mockClient.get).toHaveBeenCalledWith('/chat/conversations', {
-        params: { workspace_id: 7, limit: CONV_PAGE_SIZE, offset: 0 },
+        params: { workspace_id: 7, exclude_extra_granted: true, limit: CONV_PAGE_SIZE, offset: 0 },
       })
     })
 
@@ -140,6 +144,28 @@ describe('chatStore', () => {
       expect(mockClient.get).not.toHaveBeenCalled()
     })
 
+    it('Studio 模式只列当前额外授权 AS-BOT 的会话（与问数历史分开）', async () => {
+      useChatStore.getState().setSelectedWorkspaceId(7)
+      useChatModeStore.setState({ extraMode: true, asBotKey: 'studio' })
+      mockClient.get.mockResolvedValue({ data: { items: [], total: 0, limit: 20, offset: 0, has_more: false } })
+
+      await useChatStore.getState().loadConversations()
+      expect(mockClient.get).toHaveBeenCalledWith('/chat/conversations', {
+        params: { workspace_id: 7, as_bot_key: 'studio', limit: CONV_PAGE_SIZE, offset: 0 },
+      })
+    })
+
+    it('额外授权模式但 key 为空时不拿空 key 精确过滤（会列全部，等于没分）', async () => {
+      useChatStore.getState().setSelectedWorkspaceId(7)
+      useChatModeStore.setState({ extraMode: true, asBotKey: '' })
+      mockClient.get.mockResolvedValue({ data: { items: [], total: 0, limit: 20, offset: 0, has_more: false } })
+
+      await useChatStore.getState().loadConversations()
+      expect(mockClient.get).toHaveBeenCalledWith('/chat/conversations', {
+        params: { workspace_id: 7, exclude_extra_granted: true, limit: CONV_PAGE_SIZE, offset: 0 },
+      })
+    })
+
     it('切换工作空间后忽略旧列表响应并清理旧消息', async () => {
       useChatStore.getState().setSelectedWorkspaceId(7)
       useChatStore.setState({ messages: [{ role: 'user', content: '旧消息' }] })
@@ -176,7 +202,20 @@ describe('chatStore', () => {
       expect(s.convNextOffset).toBe(4)
       expect(s.convHasMore).toBe(false)
       expect(mockClient.get).toHaveBeenLastCalledWith('/chat/conversations', {
-        params: { workspace_id: 7, limit: CONV_PAGE_SIZE, offset: 2 },
+        params: { workspace_id: 7, exclude_extra_granted: true, limit: CONV_PAGE_SIZE, offset: 2 },
+      })
+    })
+
+    it('续载与首屏同作用域：Studio 模式翻页不会把问数会话接进来', async () => {
+      useChatStore.getState().setSelectedWorkspaceId(7)
+      useChatModeStore.setState({ extraMode: true, asBotKey: 'studio' })
+      mockClient.get.mockResolvedValueOnce(page([1, 2], 0, 4))
+      await useChatStore.getState().loadConversations()
+      mockClient.get.mockResolvedValueOnce(page([3, 4], 2, 4))
+
+      await useChatStore.getState().loadMoreConversations()
+      expect(mockClient.get).toHaveBeenLastCalledWith('/chat/conversations', {
+        params: { workspace_id: 7, as_bot_key: 'studio', limit: CONV_PAGE_SIZE, offset: 2 },
       })
     })
 
@@ -350,6 +389,30 @@ describe('chatStore', () => {
       // 本地列表用服务端回包标题（与入库同一值），不自己拼一份
       expect(useChatStore.getState().conversations[0].title).toBe('本月 GMV 趋势')
     })
+
+    it('上送当前选中的 AS-BOT：会话归属必须与发送时是同一个 key', async () => {
+      mockClient.post.mockResolvedValue({
+        data: { id: 102, title: '新对话', datasource_id: 0, created_at: '2024-01-01' },
+      })
+      useChatStore.setState({ selectedDsId: 0, selectedAsBotKey: 'studio' })
+
+      await useChatStore.getState().createConversation()
+      // 漏传会让会话行落成角色默认（问数）bot，随后 send 上送 Studio key 直接 409
+      // 「切换 AS-BOT 需要新建会话」—— Studio 首条消息必炸。
+      expect(mockClient.post).toHaveBeenCalledWith('/chat/conversations',
+        expect.objectContaining({ as_bot_key: 'studio' }))
+    })
+
+    it('未选中 AS-BOT 时上送空串：服务端按角色默认解析，问数行为不变', async () => {
+      mockClient.post.mockResolvedValue({
+        data: { id: 103, title: '新对话', datasource_id: 0, created_at: '2024-01-01' },
+      })
+      useChatStore.setState({ selectedDsId: 0, selectedAsBotKey: null })
+
+      await useChatStore.getState().createConversation()
+      expect(mockClient.post).toHaveBeenCalledWith('/chat/conversations',
+        expect.objectContaining({ as_bot_key: '' }))
+    })
   })
 
   describe('首轮建会话的标题', () => {
@@ -375,6 +438,46 @@ describe('chatStore', () => {
         await useChatStore.getState().sendMessage('A'.repeat(40))
         expect(mockClient.post).toHaveBeenCalledWith('/chat/conversations',
           expect.objectContaining({ title: clipped }))
+      } finally { vi.unstubAllGlobals() }
+    })
+  })
+
+  describe('retryLastTurn', () => {
+    it('重试本轮必须原样带上 Studio `@` 目标（否则模型不知道这轮指的是哪个对象）', async () => {
+      mockClient.put.mockResolvedValue({})
+      const enc = new TextEncoder()
+      const chunk = enc.encode('event: done\ndata: {"intent":"agent","reply":"ok","handled_by":"agent"}\n\n')
+      let read = 0
+      // 形参必须声明：否则 vi.fn 推断出的 calls 元素是空元组，取 [1] 会在 tsc 下报 TS2493
+      const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({
+        ok: true,
+        body: {
+          getReader: () => ({
+            read: async () => (read++ === 0 ? { done: false, value: chunk } : { done: true, value: undefined }),
+            cancel: async () => {},
+          }),
+        },
+      }))
+      vi.stubGlobal('fetch', fetchMock)
+      useChatStore.setState({
+        currentConvId: 88,
+        loading: false,
+        stopping: false,
+        draftRestore: null,
+        messages: [
+          {
+            role: 'user',
+            content: '把这个看板改成按月汇总',
+            studioTargets: [{ kind: 'dashboard', id: 7, name: '销售看板' }],
+          },
+          { role: 'assistant', content: '', errorKind: 'failed', retryable: true },
+        ],
+      })
+      try {
+        await useChatStore.getState().retryLastTurn()
+        const body = JSON.parse((fetchMock.mock.calls[0][1] as any).body)
+        // 目标与 skills/scenes/command 同口径：不带就是“同样的话走了另一套上下文”
+        expect(body.studio_targets).toEqual([{ kind: 'dashboard', id: 7, name: '销售看板' }])
       } finally { vi.unstubAllGlobals() }
     })
   })

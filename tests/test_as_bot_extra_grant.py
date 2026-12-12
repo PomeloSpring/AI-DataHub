@@ -317,3 +317,28 @@ def test_slash_options_keeps_no_silent_fallback_branch():
     from backend.modules.mind.api import chat as chat_api
     src = inspect.getsource(chat_api.list_chat_slash_options)
     assert "or resolved" not in src, "未授权 key 不得静默回退到默认问数 bot 的候选"
+
+
+# ── 7. 问数历史的作用域清单（extra_only_keys） ────────────────────────
+
+
+def test_extra_only_keys_lists_granted_but_not_role_bound(spy, monkeypatch):
+    """问数历史要排除的 = 授权表命中 − 角色绑定命中（与切换器清单同口径去重）。"""
+    monkeypatch.setattr(as_bots, "_role_ids_of_user", lambda *a, **k: [2])
+    spy(role_bound=[_row(key="analyst", role_id=2)],
+        granted=[_row(id_=99, key="studio", role_id=None),
+                 _row(id_=2, key="analyst", role_id=2)])
+
+    assert as_bots.extra_only_keys(7, 5) == ["studio"]
+
+
+def test_extra_only_keys_empty_without_roles(monkeypatch):
+    """无角色 → 无额外授权可排除（不凭空造 key，也不读授权表）。"""
+    monkeypatch.setattr(as_bots, "_role_ids_of_user", lambda *a, **k: [])
+    assert as_bots.extra_only_keys(7, 5) == []
+
+
+def test_extra_only_keys_is_not_used_by_default_resolution():
+    """源码级护栏：默认解析路径（不传 key）不得长出读授权表的分支。"""
+    import inspect
+    assert "extra_only_keys" not in inspect.getsource(as_bots._resolve_uncached)

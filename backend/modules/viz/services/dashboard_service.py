@@ -484,6 +484,12 @@ def _resolve_chart_page(chart: dict, page_size, page_num) -> tuple["int | None",
 
 def _chart_cache_json(chart: dict, columns, rows, extra: dict | None = None) -> str:
     """取数结果 → 要写进 data_cache 的 JSON（行限 + 字节兜底，单一实现）。"""
+    # 类型归一（Decimal→float、时间→字符串）必须在序列化之前：Decimal 不是 JSON 类型，
+    # 不同通道/依赖版本下它要么让 json.dumps 抛 TypeError、要么被写成字符串 "0.0080" ——
+    # 前端按首行取值类型识别数值列，字符串形态认不出 Y 轴（KPI 卡渲染失败）。
+    # 与 Chat 图表卡 / 数据集取数入口同一实现；归一无损（只改类型不改取值）且幂等。
+    from backend.modules.viz.services.report_document_service import normalize_chart_rows
+    columns, rows = normalize_chart_rows(list(columns or []), list(rows or []))
     cfg = _json_loads_safe(chart.get("config")) or {}
     kept = list(rows or [])
     cap = _cache_row_cap(str(chart.get("chart_type") or ""), cfg)
@@ -1064,6 +1070,19 @@ def visible_dashboard_ids(user_id: int, user_role: str = "", workspace_id: int =
     return set(role_service.get_user_allowed_dashboards(user_id, workspace_id))
 
 
+def operable_dashboard_owner(user_id: int, user_role: str = "") -> Optional[int]:
+    """看板「可看且可操作」清单的属主谓词（清单域唯一裁决，Studio 面板与 `@` 目标共用）。
+
+    与写链路唯一口径 `check_dashboard_editable` 同源：admin = 全部（返回 None，不加属主谓词），
+    其余 = 仅本人属主。角色授权（adh_role_dashboard_access）只授予「可看」不含「可改」，
+    因此不进这份清单 —— 清单列出的每一块，写链路都真能改（不出现「列得出、改不了」的空承诺）。
+    返回 0 = 无可信身份，由调用方 fail-closed 返回空清单。
+    """
+    if _is_admin_user(user_id, user_role):
+        return None
+    return int(user_id or 0)
+
+
 # ── 看板清单唯一口径（全量清单 / 分页清单 / 总数 COUNT / 标签候选共用一份）────────
 #: 排序必须带唯一 tiebreaker：reorder/move 会把一批行写成同一个 updated_at，
 #: LIMIT/OFFSET 在并列行上会翻出重行或漏行（分页清单的隐形错数源）。
@@ -1092,10 +1111,11 @@ def _like_pattern(value: str) -> str:
 
 def _build_dashboard_filters(workspace_id: int = 0, visible: Optional[set] = None, *,
                              search: str = "", status: str = "", tags=(),
-                             favorite_ids=()) -> tuple:
+                             favorite_ids=(), owner_id: Optional[int] = None) -> tuple:
     """把清单的全部筛选/搜索谓词下推成 (WHERE 片段, 参数)。
 
     - visible=None = admin 全可见（不加 id IN）；空集由调用方先行 fail-closed 返回空清单；
+    - owner_id 不为 None = 只列该属主的看板（可操作清单用）；None = 不加属主谓词（admin 全量）；
     - favorite_ids 是浏览器 localStorage 的收藏，只当**过滤条件**（不参与权限），
       调用前必须已与可见集求交，服务端不信任前端递来的 id；
     - tags 多选为 OR（命中任一标签即显示），用 JSON_CONTAINS 精确匹配数组元素，
@@ -1106,6 +1126,9 @@ def _build_dashboard_filters(workspace_id: int = 0, visible: Optional[set] = Non
     if workspace_id:
         conds.append("workspace_id = %s")
         params.append(workspace_id)
+    if owner_id is not None:
+        conds.append("owner_id = %s")
+        params.append(int(owner_id))
     if visible is not None:
         conds.append("id IN (" + ",".join(["%s"] * len(visible)) + ")")
         params.extend(sorted(int(i) for i in visible))
@@ -1529,6 +1552,12 @@ class DashboardService:
                 return empty
         where, params = _build_dashboard_filters(workspace_id, visible, search=search,
                                                  status=status, tags=tags, favorite_ids=favs or ())
+        return self._page_query(where, params, page, page_size, user_id, user_role)
+
+    def _page_query(self, where: str, params: list, page: int, page_size: int,
+                    user_id: int, user_role: str) -> dict:
+        """COUNT → LIMIT/OFFSET 取当前页 → 挂图表瘦列（全量/可操作清单共用同一条分页链）。"""
+        empty = {"items": [], "total": 0, "page": page, "page_size": page_size}
         conn = get_metadata_conn()
         try:
             with conn.cursor() as cur:
@@ -1544,6 +1573,26 @@ class DashboardService:
                         "total": total, "page": page, "page_size": page_size}
         finally:
             conn.close()
+
+    def list_operable_dashboards_page(self, user_id: int, user_role: str = "", *,
+                                      search: str = "", page: int = 1,
+                                      page_size: int = _DASHBOARD_PAGE_SIZE_DEFAULT) -> dict:
+        """「可看且可操作」的看板清单（服务端真分页）—— Studio 能力面板与 `@` 目标搜索共用。
+
+        范围由 `operable_dashboard_owner` 单一裁决：admin = 全部、其余 = 仅本人属主；
+        **不裁工作空间** —— 看板已不按工作空间归属（`role_service.list_dashboard_catalog`
+        口径），遗留的 `workspace_id = %s` 谓词会把 admin 的清单砍成只剩本工作空间那几块
+        （历史缺陷：68 块板只列得出 1 块）。
+        无可信身份 fail-closed 返回空清单，不把 `owner_id = 0` 的行当“自己的看板”。
+        """
+        page = max(1, int(page or 1))
+        page_size = min(_DASHBOARD_PAGE_SIZE_MAX, max(1, int(page_size or _DASHBOARD_PAGE_SIZE_DEFAULT)))
+        empty = {"items": [], "total": 0, "page": page, "page_size": page_size}
+        owner = operable_dashboard_owner(user_id, user_role)
+        if owner is not None and not owner:
+            return empty
+        where, params = _build_dashboard_filters(0, None, search=search, owner_id=owner)
+        return self._page_query(where, params, page, page_size, user_id, user_role)
 
     def list_dashboard_tags(self, user_id: int, workspace_id: int = 0, user_role: str = "") -> list:
         """管理页标签候选 = 可见域内全部看板 tags 的去重并集。

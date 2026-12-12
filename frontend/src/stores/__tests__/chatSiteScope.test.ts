@@ -98,6 +98,9 @@ describe('会话创建/切换携带站点', () => {
     expect(id).toBe(7);
     expect(mockClient.post).toHaveBeenCalledWith('/chat/conversations', {
       datasource_id: 0, workspace_id: 301, site_code: 'jp',
+      // 会话归属的 AS-BOT 随建会话上送（问数侧空串 = 服务端按角色取默认 bot）；
+      // 漏传会让 Studio 首条消息 409「切换 AS-BOT 需要新建会话」。
+      as_bot_key: '',
     });
     expect(useChatStore.getState().conversations[0].site_code).toBe('jp');
   });

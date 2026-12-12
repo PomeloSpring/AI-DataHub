@@ -137,7 +137,7 @@ export default function ReportDraftEditor({ draft, onClose, onSave, onArchive, b
                 title={t('reportDraft.previewAria')}
                 srcDoc={markdown}
                 sandbox="allow-scripts"
-                className="w-full h-[46vh] rounded-md border bg-white"
+                className="w-full h-[46vh] rounded-md border bg-background"
               />
             </div>
           ) : (

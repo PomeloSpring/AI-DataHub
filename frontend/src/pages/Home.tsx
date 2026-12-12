@@ -34,6 +34,8 @@ import type { RailStats } from './home/ActionRail';
 import { stashQuestion } from './home/shared';
 import ThemeMenuItems from '@/components/ThemeMenuItems';
 import LanguageMenu from '@/components/LanguageMenu';
+import ProfileDialog from '@/components/ProfileDialog';
+import MemoryDialog from '@/components/MemoryDialog';
 import { t as tr } from '@/i18n/runtime';
 
 const ROLE_LABELS: Record<string, string> = {
@@ -97,6 +99,10 @@ export default function Home() {
   const [draft, setDraft] = useState('');
   const [tag, setTag] = useState('');
   const [stats, setStats] = useState<RailStats>({ drafts: null, pending: null, expired: null });
+  // 个人设置走弹窗（不 navigate）：整页跳 /profile 会把首页换成设置页
+  const [profileOpen, setProfileOpen] = useState(false);
+  // 我的记忆同口径
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const askRef = useRef<HTMLInputElement>(null);
 
   // 资讯区可见性：菜单码反查（与三套 Layout 侧栏同口径），未就绪时不给区块
@@ -174,14 +180,6 @@ export default function Home() {
     // 与顶栏模块切换器、登录落地同一落点口径
     navigate(workspaceLandingPath(getDefaultWorkspaceId()));
   };
-  const goProfile = () => {
-    const wsId = getDefaultWorkspaceId();
-    navigate(wsId ? `/ws/${wsId}/profile` : '/data/profile');
-  };
-  const goMemory = () => {
-    const wsId = getDefaultWorkspaceId();
-    navigate(wsId ? `/ws/${wsId}/memory` : '/data/memory');
-  };
   const goBoard = useCallback((id: number) => {
     // 看板 id 必须落工作空间详情路由。旧域单段 /dashboards/<id> 的参数语义是**组合 id**
     // （App.tsx 路由名就是 :groupId，WorkspaceEntry 把它重定向成 …/dashboards/group/<id>），
@@ -255,10 +253,10 @@ export default function Home() {
               <DropdownMenuItem onClick={() => startGuide('welcome')}>
                 <Compass className="mr-2 h-4 w-4" />
                 {tr('k_9a32c2ae4d')}</DropdownMenuItem>
-              <DropdownMenuItem onClick={goProfile}>
+              <DropdownMenuItem onClick={() => setProfileOpen(true)}>
                 <UserCircle className="mr-2 h-4 w-4" />
                 {tr('k_6dd45781d5')}</DropdownMenuItem>
-              <DropdownMenuItem onClick={goMemory}>
+              <DropdownMenuItem onClick={() => setMemoryOpen(true)}>
                 <Brain className="mr-2 h-4 w-4" />
                 {tr('k_ce2f3cc8d7')}</DropdownMenuItem>
               <DropdownMenuItem onClick={() => { logout(); navigate('/login'); }}>
@@ -271,11 +269,17 @@ export default function Home() {
     </header>
   );
 
+  // 骨架态也挂弹窗：顶栏账号入口此时已经可点，不能点了没反应
+  const profileDialog = <ProfileDialog open={profileOpen} onOpenChange={setProfileOpen} />;
+  const memoryDialog = <MemoryDialog open={memoryOpen} onOpenChange={setMemoryOpen} />;
+
   if (checking) {
     return (
       <div className="relative h-full overflow-auto">
         {decor}
         {header}
+        {profileDialog}
+        {memoryDialog}
         <div className="relative z-10 mx-auto max-w-[1320px] px-6 py-8">
           <Skeleton className="h-32 w-full rounded-2xl" />
           <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_316px]">
@@ -306,6 +310,8 @@ export default function Home() {
     <div className="relative h-full overflow-auto">
       {decor}
       {header}
+      {profileDialog}
+      {memoryDialog}
       <div className="relative z-10 mx-auto max-w-[1320px] px-6 pb-14 pt-5">
 
         {/* ① Hero：问候 + 提问框 + 企业简介卡

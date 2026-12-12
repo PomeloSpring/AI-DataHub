@@ -54,6 +54,13 @@ COMMANDS = [
 
 _COMMAND_KEYS = {c["key"] for c in COMMANDS}
 
+#: Studio `/` 面板的能力项 key 前缀（key = `capability:<action_key>`）。
+#: 能力清单是**实时策略产物**（角色权限码 × 菜单功能权限 × 权限点 ai_access × 涉密上界），
+#: 不在 COMMANDS 里写死静态清单——写死必然与 `tool_policy.resolve_policy` 漂移，
+#: 表现为「面板上看得见、发送时 check_tool 拒」的空承诺。这里只登记**解析与翻译**，
+#: 「有哪些能力」由 /slash-options 走与运行时同一条裁决线下发。
+CAPABILITY_PREFIX = "capability:"
+
 
 def list_commands() -> list[dict]:
     """`/` 菜单可选的指令清单（不含 directive 内部文案，但带 kind/action 供前端分流）。
@@ -70,13 +77,21 @@ def list_commands() -> list[dict]:
 
 
 def is_known_command(key: str) -> bool:
-    return str(key or "") in _COMMAND_KEYS
+    raw = str(key or "")
+    if raw.startswith(CAPABILITY_PREFIX):
+        # 能力项不在 COMMANDS 里登记（清单由 /slash-options 按实时策略下发），
+        # 但**必须**在这里认得，否则发送时会被当成未知指令拒掉。
+        return capability_spec(raw) is not None
+    return raw in _COMMAND_KEYS
 
 
 def command_kind(key: str) -> str:
     """指令类型：directive（可下发作业要求）/ action（客户端动作，不得下发）。"""
+    raw = str(key or "")
+    if raw.startswith(CAPABILITY_PREFIX):
+        return "directive" if capability_spec(raw) else ""
     for c in COMMANDS:
-        if c["key"] == str(key or ""):
+        if c["key"] == raw:
             return c.get("kind") or "directive"
     return ""
 
@@ -99,7 +114,63 @@ _DIRECTIVES = {
 
 def directive_for(key: str) -> str:
     """把指令 key 翻译成提示词作业要求；未知 key 返回空串（由调用方显式暴露）。"""
-    return _DIRECTIVES.get(str(key or ""), "")
+    raw = str(key or "")
+    if raw.startswith(CAPABILITY_PREFIX):
+        return capability_directive(raw)
+    return _DIRECTIVES.get(raw, "")
+
+
+# ── 能力项（Studio `/` 面板）：key = capability:<action_key> ────────────────────
+
+def is_capability_key(key: str) -> bool:
+    return str(key or "").startswith(CAPABILITY_PREFIX)
+
+
+def capability_action(key: str) -> str:
+    """能力 key → `FUNCTION_ACTION_SPECS` 的 action_key；不是能力 key 返回空串。"""
+    raw = str(key or "")
+    if not raw.startswith(CAPABILITY_PREFIX):
+        return ""
+    return raw[len(CAPABILITY_PREFIX):].strip()
+
+
+def capability_spec(key: str) -> dict | None:
+    """能力 key → 动作 spec；未知 action_key 返回 None（调用方据此显式拒，不猜）。"""
+    action_key = capability_action(key)
+    if not action_key:
+        return None
+    # 惰性 import：function_tools 依赖本模块所在包的执行层，模块级 import 会成环。
+    from backend.modules.mind.execution.function_tools import FUNCTION_ACTION_SPECS
+
+    spec = FUNCTION_ACTION_SPECS.get(action_key)
+    return spec if isinstance(spec, dict) else None
+
+
+def capability_directive(key: str) -> str:
+    """能力 key → 提示词作业要求。
+
+    文案只用 spec 自带的 `label` / `tool_name` / `read_only`，**不复制能力定义**
+    （口径、参数、权限一律以 `list_platform_functions` 实时下发为准）。
+    """
+    spec = capability_spec(key)
+    if not spec:
+        return ""
+    from backend.modules.mind.execution.function_tools import DISCOVER_TOOL, INVOKE_TOOL
+
+    label = spec.get("label") or capability_action(key)
+    tool_name = spec.get("tool_name") or ""
+    lines = [
+        f"用户通过 `/` 显式指定：本轮要执行平台能力「{label}」。",
+        "要求：",
+        f"- 用 {INVOKE_TOOL} 调用 function=\"{tool_name}\"；arguments 只填该功能声明过的参数"
+        f"（未知参数、类型不符、枚举越界一律显式拒收），逐项参数说明用 {DISCOVER_TOOL} 查；",
+        "- 缺必填参数时用 ask_user 向用户确认，不要凭猜测填；",
+    ]
+    if not spec.get("read_only"):
+        lines.append("- 这是写动作：先把要做什么说清并取得用户确认，再调用；")
+    lines.append("- 工具若因权限或配置拒绝，原样把拒绝原因（含原因码）转述给用户，"
+                 "不得改用其他方式冒充已完成。")
+    return "\n".join(lines)
 
 
 # ── 快速入口（问答模式）：与 `/` 同源登记，前端选择框与提示词要求一体两面 ────────────

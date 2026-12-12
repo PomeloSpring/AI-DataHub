@@ -30,8 +30,8 @@ export default function BotAvatar({ size = 32, active = false, className }: Prop
       <span
         className={cn('absolute -inset-1 rounded-full bot-avatar-glow', active && 'bot-avatar-glow-active')}
       />
-      {/* 渐变圆底 + 内描边高光 */}
-      <span className="absolute inset-0 rounded-full bg-gradient-to-br from-primary via-primary/90 to-indigo-500 dark:to-indigo-400 shadow-md ring-1 ring-white/25 flex items-center justify-center">
+      {/* 渐变圆底 + 内描边高光（`dark:` 变体在本项目不生效，不写） */}
+      <span className="absolute inset-0 rounded-full bg-gradient-to-br from-primary via-primary/90 to-indigo-500 shadow-md ring-1 ring-white/25 flex items-center justify-center">
         <Bot className="text-white drop-shadow-sm" style={{ width: iconSize, height: iconSize }} />
       </span>
       {/* 状态点:工作中亮绿点(右下角,ping 扩散) */}

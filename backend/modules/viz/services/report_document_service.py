@@ -513,9 +513,26 @@ def normalize_chart_rows(columns: list, rows: list) -> tuple[list, list]:
     """
     import decimal
     import datetime as _dt
+    try:
+        import numpy as _np
+    except Exception:  # noqa: BLE001 - 无 numpy 的环境不引入新依赖（该分支自然不命中）
+        _np = None
 
     def cell(value: Any) -> Any:
-        if value is None or isinstance(value, (bool, int, float, str)):
+        if value is None:
+            return value
+        if _np is not None and isinstance(value, _np.generic):
+            # numpy 标量必须先转原生类型：`np.int64` / `np.bool_` **不是** `int` / `bool` 的
+            # 子类，会落到下面兜底的 `str()` → 整数指标被写成 `"5"`，前端按首行取值类型
+            # 认不出数值列（与 Decimal 同一类缺陷，只是触发通道不同）。
+            if isinstance(value, _np.bool_):
+                return bool(value)
+            if isinstance(value, _np.integer):
+                return int(value)
+            if isinstance(value, _np.floating):
+                return float(value)
+            return str(value)
+        if isinstance(value, (bool, int, float, str)):
             return value
         if isinstance(value, decimal.Decimal):
             return float(value)

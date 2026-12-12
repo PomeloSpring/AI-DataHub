@@ -278,8 +278,142 @@ def resolve_screen_source(args: dict, ctx, object_key: str) -> int:
     return source
 
 
-def _intent_key(intent: dict) -> str:
-    return json.dumps(intent or {}, sort_keys=True, ensure_ascii=False, default=str)
+# ── 数据集复用（2026-12-12 拍板口径）──────────────────────────────────────
+#
+# 自动复用（服务端判定，不问人）必须**同时**满足七条：
+#   ① 对当前身份可见 —— 唯一裁决是 `dataset_service.list_datasets`（属主 ∪ workspace ∧ 角色授权）；
+#   ② 绑定同一个业务对象（object_key）；
+#   ③ 本次生效源在该数据集的可用范围内（同一裁决按 datasource_id 精判）；
+#   ④ 该数据集的**执行源就是本次源** —— 取数口 `resolve_effective_source` 在未钉源时按
+#      「执行源 ∈ 可用范围」定源，跨源复用会把本次图静默取到**别的站/别的库**（错数）；
+#      要支持「一份定义 × 多站」复用，得同批把本次源业务名钉进图表 config.datasource
+#      （建屏取数与刷新同口径），本轮不做 → 只回候选；
+#   ⑤ 纯语义型（无预制 SQL 正文）—— 口径由本次意图经七闸门编译；带正文的数据集口径写在正文里、
+#      不能按意图改写（ES 更是透传契约），无法判等 → 不自动复用；
+#   ⑥ 未配行级范围 —— 复用会让本次结果被别人的 scope 静默收窄（错数）；
+#   ⑦ 意图用到的指标/维度/过滤/排序/时间列在该数据集字段声明中齐备（指标/维度还要 role 对得上）。
+# 复用别人的数据集**不等于继承别人的口径**：口径存在图表 config（dimensions/measures/filters/
+# time_window），刷新时从 config 取；复用只复用「治理资产身份 + 字段/格式声明」，且**不改写**该数据集。
+# 不满足的一律**只回候选、不自动挂**，并把"为什么没复用"带出去（no-silent-degradation）；
+# 候选由人确认后到看板编辑器换数据集，AI 侧不开旁路。
+_REUSE_CANDIDATE_LIMIT = 5
+
+
+def _intent_required_fields(intent: dict) -> dict:
+    """意图里必须在数据集字段声明中齐备的业务名：`{measure, dimension, any}`。"""
+    def _clean(values) -> list:
+        out: list = []
+        for v in values or []:
+            s = str(v or "").strip()
+            if s and s not in out:
+                out.append(s)
+        return out
+
+    filters = [f.get("dim") or f.get("field") for f in (intent.get("filters") or [])
+               if isinstance(f, dict)]
+    order = [o.get("by") or o.get("field") for o in (intent.get("order") or [])
+             if isinstance(o, dict)]
+    return {
+        "measure": _clean(intent.get("metrics")),
+        "dimension": _clean(intent.get("dimensions")),
+        # 过滤/排序/时间列只要求字段存在（过滤可以打在指标上）
+        "any": _clean(filters + order + [intent.get("time_column")]),
+    }
+
+
+def _field_role_index(fields: list) -> dict:
+    """字段声明 → `{业务名: {role}}`；名变体 = field / label / aliases（只认业务名）。"""
+    index: dict = {}
+    for f in fields or []:
+        if not isinstance(f, dict):
+            continue
+        role = str(f.get("role") or "dimension")
+        names = {str(f.get("field") or "").strip(), str(f.get("label") or "").strip()}
+        names |= {str(a).strip() for a in (f.get("aliases") or [])}
+        for n in names:
+            if n:
+                index.setdefault(n, set()).add(role)
+    return index
+
+
+def _name_variants(name: str, object_key: str) -> list:
+    """业务名候选：原样 + 限定名「对象.业务名」的后半段（仅当前缀就是本对象时才认）。
+
+    只放宽到本对象的前缀：别的对象的同名限定名**不**算命中 —— 宁可判"缺字段"→不复用，
+    也不允许因为重名而错挂别人的口径。
+    """
+    s = str(name or "").strip()
+    if not s:
+        return []
+    out = [s]
+    if "." in s:
+        prefix, rest = s.split(".", 1)
+        if rest.strip() and prefix.strip() == object_key:
+            out.append(rest.strip())
+    return out
+
+
+def _missing_fields(required: dict, index: dict, object_key: str) -> list:
+    missing: list = []
+    for role in ("measure", "dimension"):
+        for name in required.get(role) or []:
+            if not any(role in index.get(v, set()) for v in _name_variants(name, object_key)):
+                missing.append(name)
+    for name in required.get("any") or []:
+        if not any(v in index for v in _name_variants(name, object_key)):
+            missing.append(name)
+    return missing
+
+
+def _has_preset_sql(ds: dict) -> bool:
+    """该数据集是否带**预制 SQL 正文**（口径写在正文里，不能按本次意图改写）。
+
+    `sql_bodies` 是 JSON 列，`create_dataset` 对纯语义集也会写入 `"{}"`（写入兜底），
+    按真值判断会把**所有**数据集都误判成"带正文"→ 复用永不命中。必须解析后判空，
+    与 `dataset_service._dialect_coverage_warnings` 的 `_parse_json(..., {})` 判空口径一致。
+    解析不了按**有正文**处理（fail-closed 往"不复用"一侧倒，绝不因脏值错挂）。
+    """
+    if str(ds.get("sql_query") or "").strip():
+        return True
+    raw = ds.get("sql_bodies")
+    if isinstance(raw, (dict, list)):
+        return bool(raw)
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    try:
+        return bool(json.loads(text))
+    except (ValueError, TypeError):
+        return True
+
+
+def _reuse_blocker(ds: dict, *, required: dict, object_key: str, source: int, memo: dict) -> str:
+    """该数据集为何**不能**自动复用；空串 = 可复用。原因只含业务名，可直接对外。"""
+    from backend.modules.viz.services import dataset_service
+
+    if (ds.get("object_key") or "").strip() != object_key:
+        return f"绑定的业务对象不是「{object_key}」"
+    if int(ds.get("datasource_id") or 0) != int(source):
+        # 取数口未钉源时按「执行源 ∈ 可用范围」定源：跨源复用 = 本次图静默取到别的站/别的库
+        return "执行数据源与本次不同（跨源复用会按它自己的执行源取数，取到别的站/库的数据）"
+    if _has_preset_sql(ds):
+        return "带预制 SQL 正文（口径写在正文里，不能按本次意图改写）"
+    try:
+        scopes = dataset_service.list_scopes(int(ds.get("id") or 0))
+    except Exception as e:  # noqa: BLE001 — 判据拿不到就不能当"没有"（fail-loud）
+        logger.warning("[screen] 复用判定读取行级范围失败 ds=%s: %s", ds.get("id"), e)
+        return "行级范围读取失败，无法确认复用后口径不变"
+    if scopes:
+        return "配了行级范围（复用会把本次结果收窄到别人的范围）"
+    fields = dataset_service.resolve_fields(ds, datasource_id=int(source), memo=memo)
+    if not fields:
+        # 字段声明读不到 ≠ "没有缺字段"：字典不可用/该对象在本源无字典行时 resolve_fields 回空，
+        # 这时不能宣称"字段齐备"，也不得把原因写成"缺字段：X"误导人（no-silent-degradation）
+        return "字段声明为空（本次源上取不到该对象的指标/维度字典行），无法确认字段齐备"
+    missing = _missing_fields(required, _field_role_index(fields), object_key)
+    if missing:
+        return "缺字段：" + "、".join(missing[:5])
+    return ""
 
 
 def _dataset_preset(intent: dict) -> dict:
@@ -357,41 +491,103 @@ def _publish_datasets_of_dashboard(dashboard_id: int, role_ids: list[int]) -> li
     return ids
 
 
-def _find_reusable_dataset(identity: dict, object_key: str, source: int, intent_key: str) -> dict | None:
-    """同用户 + 同对象 + 同源 + 同意图 → 复用既有 ai_session 数据集（改标题不新增资产）。"""
-    from backend.common.db import execute_query
+def _find_reusable_dataset(identity: dict, object_key: str, source: int, intent: dict,
+                           *, title: str = "") -> dict:
+    """按拍板口径找可自动复用的数据集；找不到只回候选（带原因），不自动挂。
 
-    rows = execute_query(
-        "SELECT id, name, chart_preset FROM adh_datasets "
-        "WHERE owner_id=%s AND origin='ai_session' AND object_key=%s AND datasource_id=%s "
-        "AND status='active' ORDER BY id DESC LIMIT 50",
-        (int(identity.get("user_id") or 0), object_key, int(source))) or []
-    for r in rows:
-        preset = r.get("chart_preset")
-        if isinstance(preset, str):
-            try:
-                preset = json.loads(preset)
-            except (json.JSONDecodeError, TypeError):
-                preset = {}
-        if isinstance(preset, dict) and _intent_key(preset.get("intent") or {}) == intent_key:
-            return {"id": int(r["id"]), "name": r.get("name"), "reused": True}
-    return None
+    返回 `{"reused": {...}|None, "candidates": [...], "note": str}`。
+    候选只有两个来源，且都经 `dataset_service.list_datasets`（可见性 ∧ 可用源的唯一裁决，
+    不另造第二套"谁能用哪个数据集"）：
+      ① 同对象 ∧ 本次源在可用范围内，但不满足自动复用条件的（附具体原因）；
+      ② 名称/描述命中本图标题关键词的（跨对象/跨源）—— 仅相似，永不自动挂。
+    """
+    from backend.modules.viz.services import dataset_service
+
+    required = _intent_required_fields(intent)
+    memo: dict = {}
+    uid = int(identity.get("user_id") or 0)
+    reused: dict | None = None
+    blocked: list = []
+    seen: set = set()
+
+    def _candidate(row: dict, reason: str) -> dict:
+        """候选只回业务名（ui-resource-display）：不回 id、不回 SQL、不回数据源内部标识。"""
+        st = dataset_service.normalize_source_type(row.get("source_type"))
+        return {
+            "name": str(row.get("name") or ""),
+            "object": str(row.get("object_key") or ""),
+            "source_type": dataset_service.SOURCE_TYPE_LABELS.get(st, st),
+            "datasource": str(row.get("datasource_name") or ""),
+            "owner": str(row.get("owner_name") or ""),
+            "reason": reason,
+        }
+
+    # datasource_id=source 让服务端按「本次源 ∈ 可用范围 ∩ 角色授权源」精判（唯一裁决，不在此另判）
+    rows = dataset_service.list_datasets(identity, keyword=object_key,
+                                         datasource_id=int(source)) or []
+    # 属主优先（能不动别人的资产就不动）；其余保持服务端排序（updated_at DESC, id DESC），稳定排序
+    rows = sorted(rows, key=lambda r: 0 if int(r.get("owner_id") or 0) == uid else 1)
+    for row in rows:
+        did = int(row.get("id") or 0)
+        if not did or did in seen:
+            continue
+        seen.add(did)
+        if (row.get("object_key") or "").strip() != object_key:
+            continue                       # keyword 是 LIKE：可能带出别的对象行
+        ds = dataset_service.get_dataset(did)
+        if not ds:
+            # 清单行已剥掉 sql_query/sql_bodies（护栏 §7），正文与行级范围只能回详情取；
+            # 取不到就**不得**拿清单行当"无正文/无范围"去复用（fail-closed）
+            blocked.append(_candidate(row, "数据集详情读取失败，无法确认其正文与行级范围"))
+            continue
+        blocker = _reuse_blocker(ds, required=required, object_key=object_key,
+                                 source=int(source), memo=memo)
+        if not blocker:
+            reused = {
+                "id": did,
+                "name": str(ds.get("name") or ""),
+                "reused": True,
+                "is_owner": int(ds.get("owner_id") or 0) == uid,
+                "owner_name": str(row.get("owner_name") or ""),
+                "visibility": dataset_service.normalize_visibility(ds.get("visibility")),
+                "reuse_note": (f"复用既有数据集「{ds.get('name')}」：同对象「{object_key}」+ 字段齐备 + "
+                               "本次数据源就是它的执行源且在其可用范围内；口径仍由本次意图决定"
+                               "（存在本图配置里），未改写该数据集任何内容"),
+            }
+            break
+        blocked.append(_candidate(row, blocker))
+
+    if reused is None and str(title or "").strip():
+        for row in dataset_service.list_datasets(identity, keyword=str(title).strip()) or []:
+            did = int(row.get("id") or 0)
+            if not did or did in seen:
+                continue
+            seen.add(did)
+            blocked.append(_candidate(row, "仅名称/描述与本图标题相似（口径与数据源范围均未核验），不自动挂"))
+
+    if reused is not None:
+        return {"reused": reused, "candidates": [], "note": reused["reuse_note"]}
+    candidates = blocked[:_REUSE_CANDIDATE_LIMIT]
+    note = "未找到可自动复用的数据集（同对象 + 字段齐备 + 本次源在可用范围内）"
+    if candidates:
+        note += f"；另有 {len(candidates)} 个相似候选未自动挂，需人工确认"
+    return {"reused": None, "candidates": candidates, "note": note}
 
 
 def _materialize_dataset(*, identity: dict, screen_name: str, title: str, chart_type: str,
                          object_key: str, source: int, intent: dict) -> dict:
-    """声明式意图 → 数据集资产：等价则复用，否则新建（origin=ai_session）。
+    """声明式意图 → 数据集资产：可复用则复用（带说明），否则新建（origin=ai_session）。
 
     新建的数据集是**个人产物**（默认 private，仅创建者可见）——不在这里补授角色。
-    若最终看板被共享给角色，`_grant_dashboard_to_user_roles` 会级联发布它引用的数据集；
-    这样「只建屏不共享」时数据集与看板都不会被同角色其他人看见。
+    若最终看板被共享给角色，`_publish_datasets_of_dashboard` 会级联发布它引用的数据集。
+    复用他人数据集时**不改写**它的任何字段；看板共享会把它追加授权给本板角色（回执显式说明）。
     """
     from backend.modules.viz.services import dataset_service
 
-    key = _intent_key(intent)
-    reusable = _find_reusable_dataset(identity, object_key, source, key)
-    if reusable:
-        return reusable
+    found = _find_reusable_dataset(identity, object_key, source, intent, title=title)
+    reused = found.get("reused")
+    if reused:
+        return reused
     ds = dataset_service.create_dataset({
         "name": _unique_dataset_name(f"{screen_name}·{title}"),
         "description": f"AI 大屏「{screen_name}」图表「{title}」的数据集（会话直建产物）",
@@ -402,7 +598,27 @@ def _materialize_dataset(*, identity: dict, screen_name: str, title: str, chart_
     }, identity, origin="ai_session")
     return {"id": int(ds["id"]), "name": ds.get("name"),
             "visibility": dataset_service.normalize_visibility(ds.get("visibility")),
-            "reused": False}
+            "reused": False, "reuse_note": found.get("note") or "",
+            "candidates": found.get("candidates") or []}
+
+
+def _dataset_receipt(item: dict) -> dict:
+    """图表 → 数据集回执：复用了谁 / 为什么新建 / 有哪些候选（只回业务名，不回 id）。"""
+    ds = item.get("dataset") or {}
+    out: dict = {"title": item.get("title"), "dataset": ds.get("name")}
+    if not ds:
+        return out
+    out["reused"] = bool(ds.get("reused"))
+    if ds.get("reuse_note"):
+        out["reuse_note"] = ds["reuse_note"]
+    if ds.get("reused") and ds.get("is_owner") is False:
+        out["share_note"] = ("复用的是他人创建的数据集：本看板共享给角色时会把该数据集一并追加授权给这些角色"
+                             "（只追加、不撤回既有授权）")
+    if ds.get("candidates"):
+        out["candidates"] = ds["candidates"]
+        out["candidates_note"] = ("候选**不会自动挂**：口径未核验。需要时请告知用户到看板编辑器把该图的"
+                                  "数据集换成候选里的那个（AI 侧不开旁路挂载）")
+    return out
 
 
 def _fetch_dataset(dataset_id: int, intent: dict, identity: dict) -> dict:
@@ -1928,8 +2144,7 @@ async def create_data_screen(args: dict) -> dict:
         "charts": len(prepared),
         "data_audit": data_audit,
         "empty_charts": empty_charts,
-        "datasets": [{"title": it["title"],
-                      "dataset": (it["dataset"] or {}).get("name")} for it in prepared],
+        "datasets": [_dataset_receipt(it) for it in prepared],
         "style": style or None,
         # 间距的**唯一事实源**（四档生效值）：回显给模型，否则它只能凭像素差宣称间距
         "gap": _board_gap_of(filters),
@@ -2096,6 +2311,7 @@ async def update_data_screen_chart(args: dict) -> dict:
 
     row_count: int | None = None
     dataset_name: str | None = None
+    dataset_receipt: dict | None = None
     cache: str | None = None
     if intent:
         title = str(args.get("title") or existing.get("name") or "图表").strip()
@@ -2125,6 +2341,7 @@ async def update_data_screen_chart(args: dict) -> dict:
                         if item["result"].get("row_count") is not None
                         else len(item["result"].get("rows") or []))
         dataset_name = (item["dataset"] or {}).get("name")
+        dataset_receipt = _dataset_receipt(item)
         cache = item["cache"]
         update_data["config"] = item["config"]
         if item["dataset"]:
@@ -2227,6 +2444,8 @@ async def update_data_screen_chart(args: dict) -> dict:
         "url": f"/screen/{dashboard_id}",
         "updated_fields": updated_fields,
         "dataset_name": dataset_name,
+        # 复用/新建/候选回执：模型必须据此如实说明（不得宣称“新建了数据集”而实际是复用）
+        "dataset_reuse": dataset_receipt,
         "row_count": row_count,
         "layout": reflow,
         "layout_meta": reflow_meta,
@@ -2564,6 +2783,9 @@ async def list_data_screens(args: dict) -> dict:
     """按业务名定位看板（改板/删板前的第一步）。
 
     清单范围 = 角色授权的可看集 ∪ 本人属主的看板（可写面）；admin 为全量。
+    **不按工作空间裁** —— 看板已不按工作空间归属（`role_service.list_dashboard_catalog` 口径），
+    遗留的 `d.workspace_id=%s` 会把 admin 的清单砍成只剩本工作空间那几块，与 Studio 面板
+    列出的清单不一致（历史缺陷：面板 68 块、这里只回 1 块）。
     **这里不裁决权限**：能不能改/删仍由 `check_dashboard_editable` 在写链路上判（唯一裁决点），
     本工具只回 editable 供模型如实告知用户，绝不拿它当第二套判断。
     """
@@ -2577,7 +2799,6 @@ async def list_data_screens(args: dict) -> dict:
     user_id = int((ctx.user_id if ctx else 0) or 0)
     if not user_id:
         return _error("当前执行上下文没有可信用户身份，无法列出看板清单（护栏 §2：身份只信服务端）")
-    workspace_id = int((ctx.workspace_id if ctx else 0) or 0)
     keyword = str(args.get("keyword") or "").strip()
     try:
         limit = int(args.get("limit") or 50)
@@ -2585,13 +2806,12 @@ async def list_data_screens(args: dict) -> dict:
         return _error(f"limit 需要整数，收到 {str(args.get('limit'))[:20]}")
     limit = max(1, min(limit, 100))
 
-    visible = visible_dashboard_ids(user_id, str(getattr(ctx, "user_role", "") or ""), workspace_id)
+    visible = visible_dashboard_ids(user_id, str(getattr(ctx, "user_role", "") or ""))
     note = ""
     scope_ids: set[int] | None = None
     if visible is not None:
         own = {int(r["id"]) for r in (execute_query(
-            "SELECT id FROM adh_dashboards WHERE workspace_id=%s AND owner_id=%s",
-            (workspace_id, user_id)) or [])}
+            "SELECT id FROM adh_dashboards WHERE owner_id=%s", (user_id,)) or [])}
         scope_ids = set(visible) | own
         if not scope_ids:
             # 空授权是 fail-closed 的事实，不是"没有数据"：必须说清来路（建板会自动授权给本人角色）
@@ -2602,8 +2822,8 @@ async def list_data_screens(args: dict) -> dict:
                          "改别人的板需该板属主或管理员操作，或由管理员在角色权限里授予看板可见权。"),
             })
 
-    where = ["d.workspace_id=%s"]
-    params: list = [workspace_id]
+    where: list = []
+    params: list = []
     if scope_ids is not None:
         marks = ",".join(["%s"] * len(scope_ids))
         where.append(f"d.id IN ({marks})")
@@ -2612,11 +2832,12 @@ async def list_data_screens(args: dict) -> dict:
         escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         where.append("(d.name LIKE %s OR d.description LIKE %s)")
         params.extend([f"%{escaped}%", f"%{escaped}%"])
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
     params.append(limit)
     rows = execute_query(
         "SELECT d.id, d.name, d.description, d.`status`, d.updated_at, d.owner_id, "
         "(SELECT COUNT(*) FROM adh_charts c WHERE c.dashboard_id = d.id) AS chart_count "
-        "FROM adh_dashboards d WHERE " + " AND ".join(where) +
+        "FROM adh_dashboards d" + clause +
         " ORDER BY d.updated_at DESC, d.id DESC LIMIT %s", params) or []
 
     structure = _groups_structure()
@@ -2937,6 +3158,7 @@ async def update_data_screen(args: dict) -> dict:
         "url": f"/screen/{dashboard_id}",
         "changed": changed,
         "added_charts": [item["title"] for item in prepared_new],
+        "datasets": [_dataset_receipt(item) for item in prepared_new],
         "removed_charts": removed_titles,
         "relayout": relayout,
         "layout_rows": bool(layout_rows) or None,
@@ -3392,7 +3614,13 @@ TOOL_SPECS = [
             "Returns `url`, `datasets`, `data_audit` (per-chart row_count), `gap` and `empty_charts`: a created chart "
             "with 0 rows is NOT a success — tell the user which charts are empty and why instead of reporting 'created'. "
             "Claim equal spacing ONLY IF `layout_audit.even_spacing` is true; when `spacing.uneven_gaps` is non-empty "
-            "name the card pairs and say the spacing is NOT uniform."
+            "name the card pairs and say the spacing is NOT uniform. "
+            "Dataset reuse is decided SERVER-SIDE per chart: an existing dataset is reused ONLY when it binds the same "
+            "object, declares every metric/dimension/filter field this intent needs, and the effective source is in its "
+            "usable range (pure semantic datasets without row scopes). Reuse does NOT inherit another chart's scope — "
+            "the scope lives in this chart's config. Otherwise a NEW dataset is created and `datasets[].candidates` "
+            "lists similar existing datasets with the reason they were not reused; candidates are NEVER auto-mounted — "
+            "report them and let the user switch the chart's dataset in the board editor."
         ),
         "schema": {
             "type": "object",
@@ -3489,7 +3717,9 @@ TOOL_SPECS = [
             "rectangles are untouched). `size`/`after` and `position` are mutually exclusive. Cross-band moves "
             "belong to update_data_screen(layout_rows=...). Spacing itself is a BOARD field — to change "
             "whitespace between cards use update_data_screen(gap=N), never size. "
-            "Returns `dataset_name` and `row_count` of the re-executed intent (0 = empty chart, must be surfaced)."
+            "Returns `dataset_name`, `dataset_reuse` (reused=true with the reason / reused=false with why a new one was "
+            "created plus non-mounted `candidates`) and `row_count` of the re-executed intent (0 = empty chart, must be "
+            "surfaced)."
         ),
         "schema": {
             "type": "object",

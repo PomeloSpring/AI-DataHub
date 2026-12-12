@@ -312,3 +312,55 @@ def test_move_endpoint_surfaces_reason_as_conflict(monkeypatch):
         api.move_dashboard_endpoint(req=api.MoveRequest(dashboard_id=5, direction=-1),
                                     user={"user_id": 7, "role": "admin"}, workspace_id=3)
     assert err.value.status_code == 409 and "置顶" in err.value.detail
+
+
+# ── 可操作清单（Studio 面板 / `@` 目标共用）：admin 全量、其余仅属主、不裁工作空间 ──
+
+def test_operable_page_admin_lists_all_without_owner_or_workspace_predicate(fake_db):
+    ds, db = fake_db
+    db.rows = [_dash(id=101, owner_id=7), _dash(id=102, owner_id=8)]
+    db.total, db.charts = 2, []
+
+    out = ds.dashboard_service.list_operable_dashboards_page(7, "admin", page=1, page_size=20)
+
+    count_sql, count_params = db.log[0]
+    assert "owner_id" not in count_sql and "workspace_id" not in count_sql
+    assert count_params == []
+    assert out["total"] == 2 and {i["id"] for i in out["items"]} == {101, 102}
+
+
+def test_operable_page_non_admin_only_own_boards(fake_db):
+    """非 admin 只列本人属主（角色授权的只读板不进清单 —— 写链路也改不了）。"""
+    ds, db = fake_db
+    db.rows, db.total, db.charts = [_dash(id=101, owner_id=7)], 1, []
+
+    out = ds.dashboard_service.list_operable_dashboards_page(7, "analyst", page=1, page_size=20)
+
+    count_sql, count_params = db.log[0]
+    assert "owner_id = %s" in count_sql and "workspace_id" not in count_sql
+    assert count_params == [7]
+    assert out["total"] == 1 and out["items"][0]["id"] == 101
+
+
+def test_operable_page_search_pushed_down_with_owner_predicate(fake_db):
+    ds, db = fake_db
+    db.rows, db.total, db.charts = [], 0, []
+
+    out = ds.dashboard_service.list_operable_dashboards_page(
+        7, "analyst", search="订单", page=1, page_size=20)
+
+    count_sql, count_params = db.log[0]
+    assert "(name LIKE %s OR description LIKE %s)" in count_sql
+    assert "owner_id = %s" in count_sql
+    assert count_params == [7, "%订单%", "%订单%"] and out["total"] == 0
+
+
+def test_operable_page_without_identity_is_fail_closed(fake_db):
+    """无可信身份不得把 owner_id=0 的行当“自己的看板”：空清单且不发查询。"""
+    ds, db = fake_db
+    db.rows, db.total = [_dash(id=101, owner_id=0)], 1
+
+    out = ds.dashboard_service.list_operable_dashboards_page(0, "", page=1, page_size=20)
+
+    assert out == {"items": [], "total": 0, "page": 1, "page_size": 20}
+    assert db.log == []

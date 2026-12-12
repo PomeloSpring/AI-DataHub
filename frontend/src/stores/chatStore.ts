@@ -3,6 +3,7 @@ import client from '../api/client';
 import { toast } from '@/lib/toast';
 import i18n, { localeHeaders } from '@/i18n';
 import { useThemeStore } from './themeStore';
+import { useChatModeStore } from './chatModeStore';
 import { listAuthorizedSites, type AuthorizedSite } from '../api/sites';
 import type { DecisionAdvicePayload } from '../api/decisions';
 import { decisionsApi, runToOutcome } from '../api/decisions';
@@ -345,6 +346,13 @@ export interface ChatMessage {
   skills_fetched?: string[];
   scenes?: string[];
   command?: string;
+  /**
+   * 本轮 Studio `@` 指定的目标资源（与 skills/scenes/command 同一口径：随消息记下来）。
+   *
+   * 不记会怎样：发送后输入框上方的 chip 立即清空，消息里又没痕迹 —— 用户看不到“这轮
+   * 指定了谁”，也无从核对模型有没有照做（目标只进提示词，不进答案）。
+   */
+  studioTargets?: { kind: string; id: string | number; name: string }[];
   // 失败分类（服务端归类，前端不猜错误文案）：繁忙/限流/超时/中止/失败
   errorKind?: 'provider_busy' | 'rate_limited' | 'timeout' | 'aborted' | 'capacity' | 'failed';
   // 服务端认为可重试时才给“重试本轮”按钮（避免把重复取数当无害操作）
@@ -526,7 +534,9 @@ interface ChatState {
   renameConversation: (convId: number, title: string) => Promise<void>;
   sendMessage: (question: string, mcpTools?: string[], attachments?: PendingAttachment[],
                 opts?: { forceAgent?: boolean; skills?: string[]; scenes?: string[]; command?: string;
-                         cloudFiles?: CloudFileRef[] }) => Promise<void>;
+                         cloudFiles?: CloudFileRef[];
+                         /** Studio `@` 指定的目标资源；服务端按可见性复验并取权威 name */
+                         studioTargets?: { kind: string; id: string | number; name: string }[] }) => Promise<void>;
   cancelMessage: () => void;
   /** 拉本会话最近一次上下文占用（切换/新建会话与回合结束后重拉）。 */
   loadContextUsage: (conversationId: number | null) => Promise<void>;
@@ -595,6 +605,21 @@ export const MSG_PAGE_SIZE = 60;
  * 旧口径服务端还写死 `LIMIT 50`——第 51 条往后的历史永远看不到（用户以为被删了）。
  */
 export const CONV_PAGE_SIZE = 20;
+
+/**
+ * 会话历史的作用域参数：问数与 Studio 的历史分开看（各自只列自己的）。
+ *
+ * - Studio（额外授权模式）：只列当前那个额外授权 AS-BOT 的会话（既有 `as_bot_key` 精确过滤）。
+ * - 问数：排除「只能靠额外授权用到的」AS-BOT 的会话，key 清单由服务端解析
+ *   （前端不猜：asBots 清单与列表首屏是并发加载的，传 key 会先把 Studio 会话画进问数历史再抽走）。
+ *   未绑定 as_bot_key 的老会话留在问数侧，不会因换过角色而凭空消失。
+ *
+ * 「现在是不是 Studio」只读 chatModeStore（Chat 页是唯一判定处），这里不重算。
+ */
+function convScopeParams(): Record<string, unknown> {
+  const { extraMode, asBotKey } = useChatModeStore.getState();
+  return extraMode && asBotKey ? { as_bot_key: asBotKey } : { exclude_extra_granted: true };
+}
 
 /** 服务端分页信封（`GET /chat/conversations?limit=…`）；不传 limit 时服务端回裸数组。 */
 interface ConvPage {
@@ -876,7 +901,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ conversationError: null, convHasMore: false, convNextOffset: 0, loadingMoreConversations: false });
     try {
       const { data } = await client.get('/chat/conversations', {
-        params: { workspace_id: workspaceId, limit: CONV_PAGE_SIZE, offset: 0 },
+        params: { workspace_id: workspaceId, ...convScopeParams(), limit: CONV_PAGE_SIZE, offset: 0 },
       });
       if (version !== conversationListVersion || context !== chatContextVersion) return;
       const page = parseConvPage(data, 0);
@@ -895,7 +920,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ loadingMoreConversations: true });
     try {
       const { data } = await client.get('/chat/conversations', {
-        params: { workspace_id: workspaceId, limit: CONV_PAGE_SIZE, offset: convNextOffset },
+        params: { workspace_id: workspaceId, ...convScopeParams(), limit: CONV_PAGE_SIZE, offset: convNextOffset },
       });
       if (version !== conversationListVersion || context !== chatContextVersion) return;
       const page = parseConvPage(data, convNextOffset);
@@ -1013,6 +1038,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       datasource_id: dsId,
       workspace_id: workspaceId,
       site_code: siteCode,
+      // 会话归属的 AS-BOT 必须随建会话上送：后端按它在角色绑定/额外授权里 fail-closed 收窄
+      // （不传 = 按角色取默认问数 bot 落库）。漏传会让 Studio 首条消息必炸：会话行落成问数 bot，
+      // 紧接着 send 上送当前选中的 Studio key，validate_conversation 判不一致 → 409
+      // 「切换 AS-BOT 需要新建会话」。取值与 sendMessage 上送的同一份 selectedAsBotKey。
+      as_bot_key: origin.selectedAsBotKey || '',
       // 首条提问当初始标题：建会话与首轮结束之间的列表现刻显示真实标题
       // （旧形态一直写死“新对话”，看起来像“记录没建/新会话没进去”）。
       ...(title ? { title } : {}),
@@ -1286,6 +1316,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ...(opts?.skills?.length ? { skills: opts.skills } : {}),
       ...(opts?.scenes?.length ? { scenes: opts.scenes } : {}),
       ...(opts?.command ? { command: opts.command } : {}),
+      // Studio `@` 目标同口径随消息记下来：否则 chip 一清空就无从核对模型照做没有
+      ...(opts?.studioTargets?.length ? { studioTargets: opts.studioTargets } : {}),
     };
     const currentMessages = state.messages;
 
@@ -1330,6 +1362,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // （归档资产由对象存储取回落盘 uploads/，会话文件沿用工作区校验）
       ...(opts?.cloudFiles?.length
         ? { cloud_files: opts.cloudFiles.map(c => ({ source: c.source, ref: c.ref })) }
+        : {}),
+      // Studio `@` 指定的目标资源（具体看板/数据集/知识库/本体对象）：服务端按各资源自己的
+      // 可见性裁决复验一遍并取权威 name，再写进提示词的「本轮用户指定的目标资源」段
+      ...(opts?.studioTargets?.length
+        ? { studio_targets: opts.studioTargets.map(t => ({ kind: t.kind, id: t.id, name: t.name })) }
         : {}),
       // 问答模式（快速问答/深度分析）入口已撤（用户拍板不区分）：不再上送 chat_mode。
       // 服务端收到空 = 不注入任何模式的作业要求 = 存量单一主路；保留字段只会让人
@@ -1693,10 +1730,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const draft = state.draftRestore;
     const question = (draft?.question || last.question || last.content || '').trim();
     if (!question) return;
-    // 技能/场景/指令随原轮次一起重试：只重发正文会变成“同样句话走了另一套作业细则”的隐形改变
+    // 技能/场景/指令随原轮次一起重试：只重发正文会变成“同样句话走了另一套作业细则”的隐形改变。
+    // Studio `@` 目标同口径：不带上就是重试后模型不知道这轮指的是哪个对象，消息里的 chip 也没了。
     set({ messages: state.messages.slice(0, idx), draftRestore: null });
     await get().sendMessage(question, undefined, draft?.attachments,
-      { skills: last.skills, scenes: last.scenes, command: last.command });
+      { skills: last.skills, scenes: last.scenes, command: last.command,
+        studioTargets: last.studioTargets });
   },
 
   cancelMessage: () => {

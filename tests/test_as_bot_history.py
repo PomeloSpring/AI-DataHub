@@ -48,6 +48,9 @@ def capture(monkeypatch):
     log = []
     monkeypatch.setattr(metadata_db, "get_metadata_conn", lambda: _FakeConn(log))
     monkeypatch.setattr(chat, "authorize_workspace", lambda *a: 0)
+    # 列表缓存是模块级单例：同用户同参数的用例会互相命中缓存（拿不到 SQL），
+    # 每个用例开头清一次，锁的是「本次调用发出的 SQL」而不是缓存内容。
+    chat.conversation_cache.invalidate_prefix("list:")
     return log
 
 
@@ -86,6 +89,63 @@ def test_list_merged_no_sentinel_exclusion(capture):
     assert "as_bot_key <>" not in sql
     assert "as_bot_key =" not in sql.split("WHERE", 1)[1]  # 不按入口/as_bot 过滤 → 互见
     assert "user_id = %s" in sql and 7 in params  # 所有权仍按用户
+
+
+# ── 问数 / Studio 历史分开（作用域） ───────────────────────────────────
+
+
+def _stub_extra_keys(monkeypatch, keys):
+    from backend.modules.mind.execution import as_bots as as_bot_resolver
+
+    monkeypatch.setattr(as_bot_resolver, "extra_only_keys",
+                        lambda user_id, workspace_id: list(keys))
+
+
+def test_query_scope_excludes_extra_granted_conversations(capture, monkeypatch):
+    """问数侧：排除只能靠额外授权用到的 AS-BOT（Studio）的会话；
+    未绑定 as_bot_key 的老会话（NULL）必须留在问数侧，不能因换过角色就凭空消失。"""
+    _stub_extra_keys(monkeypatch, ["studio"])
+
+    chat.list_conversations(workspace_id=3, as_bot_key="", exclude_extra_granted=True,
+                            user={"user_id": 7})
+    sql, params = capture[-1]
+    assert "(as_bot_key IS NULL OR as_bot_key NOT IN (%s))" in sql
+    assert params == (7, 3, "studio")
+
+
+def test_query_scope_without_extra_grants_keeps_sql_unchanged(capture, monkeypatch):
+    """没有任何额外授权 → 不加排除条件（不凭空造一个 NOT IN 假过滤）。"""
+    _stub_extra_keys(monkeypatch, [])
+
+    chat.list_conversations(workspace_id=3, as_bot_key="", exclude_extra_granted=True,
+                            user={"user_id": 7})
+    sql, params = capture[-1]
+    assert "as_bot_key NOT IN" not in sql
+    assert params == (7, 3)
+
+
+def test_explicit_key_wins_over_exclusion(capture, monkeypatch):
+    """两个作用域参数同时传：显式 key 优先（精确过滤），不再叠排除条件。"""
+    _stub_extra_keys(monkeypatch, ["studio"])
+
+    chat.list_conversations(workspace_id=3, as_bot_key="studio", exclude_extra_granted=True,
+                            user={"user_id": 7})
+    sql, params = capture[-1]
+    assert "as_bot_key = %s" in sql and "studio" in params
+    assert "as_bot_key NOT IN" not in sql
+
+
+def test_default_call_never_resolves_extra_grants(capture, monkeypatch):
+    """不传标志（AS-BOT 面板等旧客户端）：SQL 与结果零变化，且绝不读授权表。"""
+    from backend.modules.mind.execution import as_bots as as_bot_resolver
+
+    def _boom(*a, **k):
+        raise AssertionError("默认路径不得解析额外授权")
+
+    monkeypatch.setattr(as_bot_resolver, "extra_only_keys", _boom)
+    chat.list_conversations(workspace_id=0, as_bot_key="", user={"user_id": 7})
+    sql, _ = capture[-1]
+    assert "as_bot_key NOT IN" not in sql
 
 
 def test_create_tags_resolved_as_bot_key(capture, monkeypatch):
@@ -523,4 +583,17 @@ def test_list_cache_key_separates_pages(paged):
     first = len(log)
     chat.list_conversations(workspace_id=3, as_bot_key="", limit=2, offset=2, user={"user_id": 75})
     assert len(log) > first, "第二页命中了第一页的缓存（缓存键漏了 offset）"
+
+
+def test_list_cache_key_separates_history_scopes(paged, monkeypatch):
+    """缓存键也必须带历史作用域：问数与 Studio 不是同一份列表，不能互相命中缓存。"""
+    log, state = paged
+    state["rows"], state["total"] = _rows(2), 2
+    _stub_extra_keys(monkeypatch, ["studio"])
+
+    chat.list_conversations(workspace_id=3, as_bot_key="", limit=2, offset=0,
+                            exclude_extra_granted=True, user={"user_id": 76})
+    first = len(log)
+    chat.list_conversations(workspace_id=3, as_bot_key="", limit=2, offset=0, user={"user_id": 76})
+    assert len(log) > first, "问数作用域命中了 Studio 作用域的缓存（缓存键漏了 exclude_extra_granted）"
 

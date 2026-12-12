@@ -40,13 +40,16 @@ interface Props {
 
 const pctText = (v?: number | null) => (typeof v === 'number' ? `${Math.round(v)}%` : '--%');
 
-/** 占用色阶：<70% 常规、70~85% 提醒、>85% 紧张。 */
+/** 占用色阶：<70% 常规、70~85% 提醒、>85% 紧张。
+ *  文字色一律走语义令牌：`dark:` 变体在本项目是死代码（主题切换只挂 .light/.studio/.tech 等
+ *  类，从不挂 dark），写死的 `text-red-600` / `text-amber-600` 在深色主题下对比度不够。
+ *  色阶语义由**进度条填充色**（barClass）承担，不靠文字色。 */
 const barClass = (pct: number) => (pct > 85
   ? 'bg-red-500'
   : (pct >= 70 ? 'bg-amber-500' : 'bg-primary/70'));
 const textClass = (pct: number) => (pct > 85
-  ? 'text-red-600 dark:text-red-400'
-  : (pct >= 70 ? 'text-amber-600 dark:text-amber-400' : 'text-muted-foreground'));
+  ? 'text-destructive'
+  : (pct >= 70 ? 'text-foreground' : 'text-muted-foreground'));
 /** 只有"采集失败"才会以空槽形态出现：虚线 + 红色，与 0% 的实心轨道可区分，也与"没测过不渲染"不同。 */
 const trackClass = (measured: boolean) => (measured
   ? 'bg-muted-foreground/15'
@@ -136,7 +139,7 @@ export function ContextUsageChip({
             : (failText || t('contextUsage.titleFailed')))}
         className={cn(
           'flex h-6 w-[68px] items-center rounded-md px-2 transition-colors hover:bg-muted/70',
-          busy ? 'text-muted-foreground' : (measured ? textClass(pct!) : 'text-red-600 dark:text-red-400'),
+          busy ? 'text-muted-foreground' : (measured ? textClass(pct!) : 'text-destructive'),
         )}
       >
         {/* 收起态：一整条微进度条（宽即余量），不展示百分比数字；采集失败时是红色虚线空槽，不画成 0% 的实心轨道 */}
@@ -190,7 +193,7 @@ export function ContextUsageChip({
             {measured
               ? (failed
                 // 有旧值 + 本次采集失败：不能只当没事发生，也不能拿旧值冒充当前值
-                ? <span className="text-red-600 dark:text-red-400">{t('contextUsage.lastFailed', { reason: failText })}</span>
+                ? <span className="text-destructive">{t('contextUsage.lastFailed', { reason: failText })}</span>
                 : t('contextUsage.hint'))
               : (failText || t('contextUsage.notMeasuredHint'))}
           </p>

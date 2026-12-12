@@ -5314,7 +5314,7 @@
   "k_49831f4b10": "Role-bound AS-BOT",
   "k_d883caf412": "Auto-created with a role and bound 1:1; used by default when a user enters Chat (Quest mode).",
   "k_336b4029e0": "Mode AS-BOT",
-  "k_47b03bf5f8": "Not bound to a role; grant it to specific roles on demand (e.g. Studio dev mode). Users of a granted role can switch to it at the top of Chat.",
+  "k_47b03bf5f8": "Not bound to a role; grant it to specific roles on demand (e.g. Studio). Users of a granted role can switch to it at the top of Chat.",
   "k_0ef492657d": "Granted to roles: {{p0}}",
   "k_bcc298afaa": "Not granted to any role yet. Grant it in Role Management → Extra AS-BOT grants.",
   "k_afb959a869": "No role-bound AS-BOT yet",

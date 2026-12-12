@@ -93,7 +93,9 @@ def _src(sid, title, is_dir=False, parent="", status="ready", **over):
 
 KB_ROWS = {
     "云端库": {"name": "云端库", "description": "", "kb_type": "qmind", "status": "active",
-               "qmind_notebook_id": "nb-1", "source_config": json.dumps({"notebook_id": "nb-1"})},
+               "qmind_notebook_id": "nb-1", "source_config": json.dumps({"notebook_id": "nb-1"}),
+               # 内容知识库标记（迁移 content_kb_managed_migration.sql 加的列）
+               "is_content_kb": 1},
     "本地库": {"name": "本地库", "description": "", "kb_type": "local", "status": "active",
                "qmind_notebook_id": None, "source_config": json.dumps({"path": "/data/kb"})},
     "没绑库": {"name": "没绑库", "description": "", "kb_type": "qmind", "status": "active",
@@ -114,9 +116,12 @@ class FakeDB:
                           "FROM adh_knowledge_bases WHERE name="):
             row = KB_ROWS.get(str(params[0]))
             return [dict(row)] if row else []
-        if sql.startswith("SELECT name, description, kb_type, status, source_config, qmind_notebook_id "
-                          "FROM adh_knowledge_bases ORDER BY name"):
+        if sql.startswith("SELECT name, description, kb_type, status, source_config, qmind_notebook_id"):
+            # list_bases()：列尾多了 is_content_kb（内容知识库标记），前缀不变。
+            # 只按前缀匹配、不写死整串：以后再加列不必再改这处替身。
             return [dict(r) for r in KB_ROWS.values()]
+        if sql.startswith("SELECT name FROM adh_knowledge_bases WHERE is_content_kb=1"):
+            return [{"name": n} for n, r in KB_ROWS.items() if r.get("is_content_kb")]
         if sql.startswith("SELECT name FROM adh_knowledge_bases ORDER BY name"):
             return [{"name": n} for n in KB_ROWS]
         raise AssertionError(f"FakeDB 未覆盖的 SQL: {sql[:120]}")
