@@ -5025,6 +5025,7 @@
   "k_13543aab4d": "Big number trend settings",
   "k_93b61be385": "Show period-over-period change",
   "k_60816f2fb6": " (current period incomplete)",
+  "k_259e2859ba": "Data arrived as strings and was parsed as numbers; refresh to fetch numeric types",
   "k_afb550494e": "Semantic inbox",
   "k_7a1cc1f6a6": "Knowledge to fill",
   "k_4f6584aa7a": "Dictionary gaps",

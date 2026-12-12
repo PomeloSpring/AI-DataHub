@@ -167,8 +167,12 @@ describe('渲染面真的消费了格式（防"下发了但没人读"）', () =>
   it('DashboardChart 在进 G2 spec 与表值图之前归一一次', () => {
     const chart = src('components/DashboardChart.tsx');
     expect(chart).toContain('applyFieldFormats');
-    // spec 与表值图必须读归一后的那份，不得再拿原始 data.rows 渲染
-    expect(chart).toContain('chartType, view.columns, view.rows, cfg');
+    // spec 与表值图必须读归一后的那份，不得再拿原始 data.rows 渲染。
+    // 数值列类型归一（字符串数字 → number）是在 view 之上再派生一层 `renderRows`，
+    // 护栏跟着收口走：读的是 renderRows，且 renderRows 必须由 view.rows 派生。
+    expect(chart).toContain('chartType, view.columns, renderRows, cfg');
+    expect(chart).toContain('coerceNumericColumns(view?.columns || [], view?.rows || [])');
+    expect(chart).toContain('const allRows = renderRows;');
     expect(chart).not.toContain('chartType, data.columns, data.rows, cfg');
   });
 

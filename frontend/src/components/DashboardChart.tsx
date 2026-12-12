@@ -814,6 +814,53 @@ function assertValueColumn(chartType: string, columns: string[], rows: any[], co
     + `（列：${columns.slice(0, 6).join('、') || '无'}）。请检查该图的取数口径，或改用表值图/文本展示。`);
 }
 
+// ── 数值列类型归一（字符串数字 → number）+ 归一事实回传 ────────────────────
+// 服务端已收口归一（`normalize_chart_rows`：Decimal→float），但存量 `data_cache`、旧后端进程、
+// 以及不经数据集入口的通道仍可能下发字符串形态的数字（线上实测 `"0.0080"`）。列角色推断只看
+// `typeof === 'number'`，认不出就把图判成「没有数值列」—— 用户看到的是渲染失败。
+// 这里把「整列都是严格数字字面量」的列按数值归一，并**把归一事实回传给渲染面显式提示**
+// （no-silent-degradation §2：可诊断 + 行为可区分，不做静默兜底）。
+// 两条硬边界：
+// 1. 只在「一个 number 列都没有」时启用 —— 形态正常的数据零变化，影响面收到最小；
+// 2. 只认严格数字字面量（不容忍千分位/百分号/货币符号）—— 把 "1,234" 当 1234 是编数字。
+const STRICT_NUMERIC_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+export function coerceNumericColumns(
+  columns: string[], rows: any[],
+): { rows: any[]; coerced: string[] } {
+  const list = Array.isArray(rows) ? rows : [];
+  const cols = Array.isArray(columns) ? columns : [];
+  if (!cols.length || !list.length) return { rows: list, coerced: [] };
+  // 已有数字列 → 形态正常，不碰（避免把本该是维度的数字串改掉口径）
+  if (cols.some(c => typeof list[0]?.[c] === 'number')) return { rows: list, coerced: [] };
+  const targets: string[] = [];
+  for (const col of cols) {
+    let ok = true, seen = false;
+    for (const row of list) {
+      // 数组行（```chart 块归一前形态）按列名寻址不了，保守不动
+      if (!row || typeof row !== 'object' || Array.isArray(row)) { ok = false; break; }
+      const v = row[col];
+      if (v === null || v === undefined || v === '') continue;
+      if (typeof v === 'number') { seen = true; continue; }
+      if (typeof v === 'string' && STRICT_NUMERIC_RE.test(v.trim())) { seen = true; continue; }
+      ok = false; break;
+    }
+    if (ok && seen) targets.push(col);
+  }
+  if (!targets.length) return { rows: list, coerced: [] };
+  const next = list.map((row: any) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
+    const copy = { ...row };
+    for (const col of targets) {
+      const v = copy[col];
+      if (v === null || v === undefined || v === '') continue;
+      copy[col] = typeof v === 'number' ? v : Number(String(v).trim());
+    }
+    return copy;
+  });
+  return { rows: next, coerced: targets };
+}
+
 // Build G2 spec based on chart type
 export function buildG2Spec(chartType: string, columns: string[], rows: any[], config: Record<string, any>, isDark: boolean, width: number, height: number, visual?: LocalVisual) {
   isDark = visual?.mode ? visual.mode === 'dark' : isDark;
@@ -1974,6 +2021,13 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
   // 同一类缺陷）。只按 dataKey 重算，内容没变不重复扫行。
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const view = useMemo(() => applyFieldFormats(data), [dataKey]);
+  // 数值列类型归一（字符串数字 → number）：只在「一个 number 列都没有」时启用；
+  // 归一事实必须显式告知用户（见渲染区提示条），不得静默兜底。
+  const numeric = useMemo(
+    () => coerceNumericColumns(view?.columns || [], view?.rows || []),
+    [view],
+  );
+  const renderRows = numeric.rows;
 
   // Initialize date/date range default values before chart refresh
   useEffect(() => {
@@ -2100,19 +2154,19 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
       try {
         // 动效只在显式给了预设时写进 spec（undefined 时原样返回），保证默认档零变化
         const spec = applyG2Animate(buildG2Spec(
-          chartType, view.columns, view.rows, cfg, isDark,
+          chartType, view.columns, renderRows, cfg, isDark,
           dimensions.width, dimensions.height, visual
         ), motionAnimate);
         setRenderError('');
 
         // Handle map charts
         if (chartType === 'china_map' || chartType === 'world_map') {
-          const nameCol = cfg?.nameCol || view.columns.find(c => typeof view.rows[0]?.[c] === 'string') || view.columns[0];
-          const valueCol = cfg?.valueCol || view.columns.find(c => typeof view.rows[0]?.[c] === 'number') || view.columns[1];
+          const nameCol = cfg?.nameCol || view.columns.find(c => typeof renderRows[0]?.[c] === 'string') || view.columns[0];
+          const valueCol = cfg?.valueCol || view.columns.find(c => typeof renderRows[0]?.[c] === 'number') || view.columns[1];
 
           // Prepare data as a map for quick lookup
           const dataMap: Record<string, number> = {};
-          view.rows.forEach(r => {
+          renderRows.forEach(r => {
             const name = String(r[nameCol]);
             const value = Number(r[valueCol]) || 0;
             dataMap[name] = value;
@@ -2670,7 +2724,7 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
     // 页大小以服务端回显为准（它可能把越界请求收到 100），前端只看配置算会错位
     const pageSize = paging?.page_size || pageSizeOf(cfg);
     const serverPaged = !!paging;
-    const allRows = view.rows;
+    const allRows = renderRows;
 
     // Drill-through link config
     const links: Array<{
@@ -3002,6 +3056,16 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
             <circle cx="12" cy="12" r="10" stroke={isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.1)'} strokeWidth="3" />
             <path d="M12 2a10 10 0 0 1 10 10" stroke="hsl(var(--primary))" strokeWidth="3" strokeLinecap="round" />
           </svg>
+        </div>
+      )}
+      {/* 数值列是字符串形态被解析出来的：显式告知 + 给可行动下一步（no-silent-degradation） */}
+      {numeric.coerced.length > 0 && !renderError && (
+        <div style={{
+          position: 'absolute', left: 8, right: 8, bottom: 4, zIndex: 12,
+          fontSize: 10, lineHeight: 1.4, textAlign: 'center', pointerEvents: 'none',
+          color: 'hsl(var(--muted-foreground))',
+        }}>
+          {t('k_259e2859ba')}
         </div>
       )}
       {/* 渲染失败：说清是哪张图、为什么不成，并给可行动下一步（不静默留一片空白） */}
