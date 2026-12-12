@@ -34,6 +34,7 @@ import { workspaceLandingPath } from './WorkspaceRoute';
 import ThemeMenuItems from './ThemeMenuItems';
 import LanguageMenu from './LanguageMenu';
 import ProfileDialog from './ProfileDialog';
+import MemoryDialog from './MemoryDialog';
 import { useChatModeStore } from '../stores/chatModeStore';
 
 /** 将路由 key 转换为 menu_key: '/ws/3/chat' → 'workspace:chat' */
@@ -269,6 +270,8 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   // 个人设置走弹窗（不 navigate）：整页跳 /profile 会把手头的问数会话/看板换掉
   const [profileOpen, setProfileOpen] = useState(false);
+  // 我的记忆同口径
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const { workspaceId } = useParams();
@@ -569,8 +572,8 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
                   {t('shell.user.profile')}
                 </DropdownMenuItem>
                 {/* 记忆入口: AI 在对话里说"已记住"后, 用户必须能在**同一场景**核对/删除,
-                    而不是只能去系统配置页或手输 URL */}
-                <DropdownMenuItem onClick={() => navigate(module === 'workspace' ? `/ws/${workspaceId}/memory` : `/${module}/${workspaceId}/memory`)}>
+                    而不是只能去系统配置页或手输 URL —— 开弹窗，当前页面不被换掉 */}
+                <DropdownMenuItem onClick={() => setMemoryOpen(true)}>
                   <Brain className="h-4 w-4 mr-2" />
                   {t('shell.user.memory')}
                 </DropdownMenuItem>
@@ -590,6 +593,7 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
         </main>
       </div>
       <ProfileDialog open={profileOpen} onOpenChange={setProfileOpen} />
+      <MemoryDialog open={memoryOpen} onOpenChange={setMemoryOpen} />
     </div>
   );
 }

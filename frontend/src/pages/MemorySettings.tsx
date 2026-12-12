@@ -45,18 +45,14 @@ const slotLabel = (def: { key: string; label: string }): string => {
   return i18n.exists(k) ? i18n.t(k as 'workspace:memory.fixed.slot.business_domain') : def.label;
 };
 
-export default function MemorySettings() {
+/**
+ * 我的记忆的正文（清空入口 + 说明条 + 固定槽位 + 浮动条目）。
+ *
+ * 抽成独立导出是为了让「路由页」与「顶栏弹窗」共用同一份实现：
+ * 入口改成弹窗后（见 components/MemoryDialog），内容仍只有这一处。
+ */
+export function MemoryContent() {
   const { t } = useTranslation(['workspace', 'common']);
-  const navigate = useNavigate();
-  const location = useLocation();
-  const homePath = (() => {
-    const p = location.pathname;
-    if (p.startsWith('/system')) return '/system';
-    const m = p.match(/^\/(ws|ask)\/([^/]+)/);
-    if (m) return m[1] === 'ws' ? `/${m[1]}/${m[2]}/chat` : `/${m[1]}/${m[2]}`;
-    return '/data';
-  })();
-
   const [data, setData] = useState<MemoryData | null>(null);
   const [loading, setLoading] = useState(true);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -127,7 +123,7 @@ export default function MemorySettings() {
   };
 
   if (loading) {
-    return <div className="flex items-center justify-center h-full"><Spinner size={32} /></div>;
+    return <div className="flex items-center justify-center py-16"><Spinner size={32} /></div>;
   }
 
   const fixedMap = new Map((data?.fixed_slots || []).map(i => [i.slot_key, i]));
@@ -137,124 +133,51 @@ export default function MemorySettings() {
   const totalCount = (data?.fixed_slots?.length || 0) + floatingCount;
 
   return (
-    <div className="p-6">
-      <div className="flex items-center justify-between mb-6">
-        <h1 className="text-2xl font-bold flex items-center gap-2">
-          <Brain className="h-6 w-6" />
-          {t('memory.title')}
-        </h1>
-        <div className="flex items-center gap-2">
-          {totalCount > 0 && (
-            <Button variant="outline" size="sm" className="text-destructive hover:text-destructive"
-              onClick={handleClearAll} disabled={clearing}>
-              <Eraser className="h-4 w-4 mr-1" />
-              {clearing ? t('memory.clearing') : t('memory.clear')}
-            </Button>
-          )}
-          <Button variant="outline" size="sm" onClick={() => navigate(homePath)}>
-            <ArrowLeft className="h-4 w-4 mr-1" />
-            {t('profile.backHome')}
+    <div className="space-y-6">
+      {/* 清空入口跟着内容走（原先在页头）：弹窗没有页头可放，路由页与弹窗共用同一处 */}
+      {totalCount > 0 && (
+        <div className="flex justify-end">
+          <Button variant="outline" size="sm" className="text-destructive hover:text-destructive"
+            onClick={handleClearAll} disabled={clearing}>
+            <Eraser className="h-4 w-4 mr-1" />
+            {clearing ? t('memory.clearing') : t('memory.clear')}
           </Button>
         </div>
+      )}
+      <div className="rounded-lg border bg-muted/30 p-4 text-sm text-muted-foreground">
+        <p className="font-medium text-foreground mb-1">{t('memory.introTitle')}</p>
+        <p>{t('memory.introBody')}</p>
+        <p className="mt-1">{t('memory.introNote')}</p>
       </div>
 
-      <div className="max-w-[640px] space-y-6">
-        <div className="rounded-lg border bg-muted/30 p-4 text-sm text-muted-foreground">
-          <p className="font-medium text-foreground mb-1">{t('memory.introTitle')}</p>
-          <p>{t('memory.introBody')}</p>
-          <p className="mt-1">{t('memory.introNote')}</p>
-        </div>
-
-        {/* 固定槽位 */}
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Brain className="h-5 w-5" />
-              {t('memory.fixed.title')}
-            </CardTitle>
-            <CardDescription>{t('memory.fixed.desc')}</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            {(data?.fixed_slot_defs || FIXED_SLOT_DEFS).map(def => {
-              const item = fixedMap.get(def.key);
-              const isEditing = editingId === (item?.id ?? -1000);
-              return (
-                <div key={def.key} className="flex items-center gap-3">
-                  <div className="w-24 text-sm font-medium shrink-0">{slotLabel(def)}</div>
-                  {isEditing ? (
-                    <div className="flex-1 flex items-center gap-2">
-                      <Input
-                        value={editContent}
-                        onChange={e => setEditContent(e.target.value)}
-                        placeholder={t('memory.fixed.setPlaceholder', { label: slotLabel(def) })}
-                        maxLength={contentMax}
-                        className="flex-1"
-                        autoFocus
-                        onKeyDown={e => { if (e.key === 'Enter') handleSaveSlot(def.key, editContent); }}
-                      />
-                      <Button size="sm" variant="ghost" onClick={() => handleSaveSlot(def.key, editContent)}>
-                        <Check className="h-4 w-4" />
-                      </Button>
-                      <Button size="sm" variant="ghost" onClick={() => setEditingId(null)}>
-                        <X className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  ) : (
-                    <div className="flex-1 flex items-center gap-2">
-                      <span className="text-sm text-muted-foreground flex-1">
-                        {item?.content || <span className="italic">{t('memory.fixed.unset')}</span>}
-                      </span>
-                      {item?.source === 'auto' && <Badge variant="secondary" className="text-[10px]">{t('memory.aiLearned')}</Badge>}
-                      <Button size="sm" variant="ghost"
-                        onClick={() => {
-                          setEditingId(item?.id ?? -1000);
-                          setEditContent(item?.content || '');
-                        }}>
-                        <Pencil className="h-3 w-3" />
-                      </Button>
-                      {item && (
-                        <Button size="sm" variant="ghost" onClick={() => handleDelete(item.id)}>
-                          <Trash2 className="h-3 w-3" />
-                        </Button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </CardContent>
-        </Card>
-
-        {/* 浮动条目 */}
-        <Card>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <Brain className="h-5 w-5" />
-              {t('memory.floating.title')}
-              <Badge variant="outline" className="ml-2">{floatingCount}/{floatingLimit}</Badge>
-            </CardTitle>
-            <CardDescription>{t('memory.floating.desc', { limit: floatingLimit })}</CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            {floatingCount === 0 && (
-              <p className="text-sm text-muted-foreground italic">
-                {t('memory.floating.empty')}
-              </p>
-            )}
-            {(data?.floating_entries || []).map(item => (
-              <div key={item.id} className="flex items-start gap-3 p-3 rounded-lg border bg-muted/30">
-                <Badge variant="secondary" className="mt-0.5 shrink-0 text-[10px]">{item.label}</Badge>
-                {editingId === item.id ? (
+      {/* 固定槽位 */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Brain className="h-5 w-5" />
+            {t('memory.fixed.title')}
+          </CardTitle>
+          <CardDescription>{t('memory.fixed.desc')}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          {(data?.fixed_slot_defs || FIXED_SLOT_DEFS).map(def => {
+            const item = fixedMap.get(def.key);
+            const isEditing = editingId === (item?.id ?? -1000);
+            return (
+              <div key={def.key} className="flex items-center gap-3">
+                <div className="w-24 text-sm font-medium shrink-0">{slotLabel(def)}</div>
+                {isEditing ? (
                   <div className="flex-1 flex items-center gap-2">
                     <Input
                       value={editContent}
                       onChange={e => setEditContent(e.target.value)}
+                      placeholder={t('memory.fixed.setPlaceholder', { label: slotLabel(def) })}
                       maxLength={contentMax}
                       className="flex-1"
                       autoFocus
-                      onKeyDown={e => { if (e.key === 'Enter') handleUpdate(item.id); }}
+                      onKeyDown={e => { if (e.key === 'Enter') handleSaveSlot(def.key, editContent); }}
                     />
-                    <Button size="sm" variant="ghost" onClick={() => handleUpdate(item.id)}>
+                    <Button size="sm" variant="ghost" onClick={() => handleSaveSlot(def.key, editContent)}>
                       <Check className="h-4 w-4" />
                     </Button>
                     <Button size="sm" variant="ghost" onClick={() => setEditingId(null)}>
@@ -262,22 +185,121 @@ export default function MemorySettings() {
                     </Button>
                   </div>
                 ) : (
-                  <>
-                    <span className="flex-1 text-sm">{item.content}</span>
-                    {item.source === 'auto' && <Badge variant="secondary" className="text-[10px] mt-0.5">{t('memory.aiLearned')}</Badge>}
+                  <div className="flex-1 flex items-center gap-2">
+                    <span className="text-sm text-muted-foreground flex-1">
+                      {item?.content || <span className="italic">{t('memory.fixed.unset')}</span>}
+                    </span>
+                    {item?.source === 'auto' && <Badge variant="secondary" className="text-[10px]">{t('memory.aiLearned')}</Badge>}
                     <Button size="sm" variant="ghost"
-                      onClick={() => { setEditingId(item.id); setEditContent(item.content); }}>
+                      onClick={() => {
+                        setEditingId(item?.id ?? -1000);
+                        setEditContent(item?.content || '');
+                      }}>
                       <Pencil className="h-3 w-3" />
                     </Button>
-                    <Button size="sm" variant="ghost" onClick={() => handleDelete(item.id)}>
-                      <Trash2 className="h-3 w-3" />
-                    </Button>
-                  </>
+                    {item && (
+                      <Button size="sm" variant="ghost" onClick={() => handleDelete(item.id)}>
+                        <Trash2 className="h-3 w-3" />
+                      </Button>
+                    )}
+                  </div>
                 )}
               </div>
-            ))}
-          </CardContent>
-        </Card>
+            );
+          })}
+        </CardContent>
+      </Card>
+
+      {/* 浮动条目 */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Brain className="h-5 w-5" />
+            {t('memory.floating.title')}
+            <Badge variant="outline" className="ml-2">{floatingCount}/{floatingLimit}</Badge>
+          </CardTitle>
+          <CardDescription>{t('memory.floating.desc', { limit: floatingLimit })}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {floatingCount === 0 && (
+            <p className="text-sm text-muted-foreground italic">
+              {t('memory.floating.empty')}
+            </p>
+          )}
+          {(data?.floating_entries || []).map(item => (
+            <div key={item.id} className="flex items-start gap-3 p-3 rounded-lg border bg-muted/30">
+              <Badge variant="secondary" className="mt-0.5 shrink-0 text-[10px]">{item.label}</Badge>
+              {editingId === item.id ? (
+                <div className="flex-1 flex items-center gap-2">
+                  <Input
+                    value={editContent}
+                    onChange={e => setEditContent(e.target.value)}
+                    maxLength={contentMax}
+                    className="flex-1"
+                    autoFocus
+                    onKeyDown={e => { if (e.key === 'Enter') handleUpdate(item.id); }}
+                  />
+                  <Button size="sm" variant="ghost" onClick={() => handleUpdate(item.id)}>
+                    <Check className="h-4 w-4" />
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setEditingId(null)}>
+                    <X className="h-4 w-4" />
+                  </Button>
+                </div>
+              ) : (
+                <>
+                  <span className="flex-1 text-sm">{item.content}</span>
+                  {item.source === 'auto' && <Badge variant="secondary" className="text-[10px] mt-0.5">{t('memory.aiLearned')}</Badge>}
+                  <Button size="sm" variant="ghost"
+                    onClick={() => { setEditingId(item.id); setEditContent(item.content); }}>
+                    <Pencil className="h-3 w-3" />
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => handleDelete(item.id)}>
+                    <Trash2 className="h-3 w-3" />
+                  </Button>
+                </>
+              )}
+            </div>
+          ))}
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
+/**
+ * 我的记忆路由页（/memory）。
+ *
+ * 顶栏用户下拉与首页账号入口已改为弹窗（MemoryDialog），不再走这条路由 ——
+ * 整页跳转会把手头的问数会话/看板/建模页整个替换掉。路由保留只为兼容书签与旧链接。
+ */
+export default function MemorySettings() {
+  const { t } = useTranslation(['workspace', 'common']);
+  const navigate = useNavigate();
+  const location = useLocation();
+  const homePath = (() => {
+    const p = location.pathname;
+    if (p.startsWith('/system')) return '/system';
+    const m = p.match(/^\/(ws|ask)\/([^/]+)/);
+    if (m) return m[1] === 'ws' ? `/${m[1]}/${m[2]}/chat` : `/${m[1]}/${m[2]}`;
+    return '/data';
+  })();
+
+  return (
+    <div className="p-6">
+      <div className="flex items-center justify-between mb-6">
+        <h1 className="text-2xl font-bold flex items-center gap-2">
+          <Brain className="h-6 w-6" />
+          {t('memory.title')}
+        </h1>
+        <Button variant="outline" size="sm" onClick={() => navigate(homePath)}>
+          <ArrowLeft className="h-4 w-4 mr-1" />
+          {t('profile.backHome')}
+        </Button>
+      </div>
+
+      <div className="max-w-[640px]">
+        <MemoryContent />
       </div>
     </div>
   );

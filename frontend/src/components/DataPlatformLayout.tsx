@@ -30,6 +30,7 @@ import { pruneEmptySections } from '@/lib/menuUtils';
 import ThemeMenuItems from './ThemeMenuItems';
 import LanguageMenu from './LanguageMenu';
 import ProfileDialog from './ProfileDialog';
+import MemoryDialog from './MemoryDialog';
 import { useTranslation } from 'react-i18next';
 
 /** 将路由 key 转换为 menu_key: '/data/ontology' → 'data:ontology' */
@@ -99,6 +100,8 @@ export default function DataPlatformLayout() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   // 个人设置走弹窗（不 navigate）：整页跳 /data/profile 会把当前页换掉
   const [profileOpen, setProfileOpen] = useState(false);
+  // 我的记忆同口径
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const { user, logout } = useAuthStore();
@@ -286,7 +289,7 @@ export default function DataPlatformLayout() {
                   <UserCircle className="h-4 w-4 mr-2" />
                   {tMenu('userMenu.profile')}
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => navigate('/data/memory')}>
+                <DropdownMenuItem onClick={() => setMemoryOpen(true)}>
                   <Brain className="h-4 w-4 mr-2" />
                   {tMenu('userMenu.memory')}
                 </DropdownMenuItem>
@@ -306,6 +309,7 @@ export default function DataPlatformLayout() {
         </main>
       </div>
       <ProfileDialog open={profileOpen} onOpenChange={setProfileOpen} />
+      <MemoryDialog open={memoryOpen} onOpenChange={setMemoryOpen} />
       <AsBotPanel />
     </div>
   );

@@ -439,6 +439,7 @@
   },
   "memory": {
     "title": "My memory",
+    "dialogDesc": "Review, edit and clean up what the AI remembered from conversations",
     "clear": "Clear memory",
     "clearing": "Clearing...",
     "clearConfirm": "Clear all {{count}} memory entries? This cannot be undone.",
