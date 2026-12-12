@@ -2726,6 +2726,13 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
     const tableZebraBg = cfg?.zebraBg || (isDark ? '#ffffff0a' : '#00000005');
     const tableFontSize = Number(cfg?.tableFontSize) || 12;
     const tableRowHeight = Number(cfg?.rowHeight) || 0;
+    // 列级对齐口径：数值列整列右对齐，表头与单元格同侧（null/'-' 也跟随列口径）。
+    // 以前表头恒左、单元格逐格判型 —— 数值贴右、表头居左视觉错位，null 行还会破坏同列数轴。
+    const numCols = new Set<string>();
+    view.columns.forEach((col: string) => {
+      if (allRows.some((row: any) => row && typeof row[col] === 'number')) numCols.add(col);
+    });
+    const alignOf = (col: string): 'left' | 'right' => (numCols.has(col) ? 'right' : 'left');
 
     return (
       <div className="chart-cell" style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', position: 'relative', color: tableText, ...style }}>
@@ -2769,7 +2776,7 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
               <tr style={{ borderBottom: `2px solid ${tableBorder}`, position: 'sticky', top: 0, background: tableHeaderBg || visual?.viewBg || (isDark ? '#0f172a' : '#ffffff'), zIndex: 1, height: tableRowHeight || undefined }}>
                 {showIndex && <th style={{ padding: '6px 8px', textAlign: 'left', fontWeight: 500, color: tableHeaderColor, width: 40 }}>#</th>}
                 {view.columns.map(col => (
-                  <th key={col} style={{ padding: '6px 8px', textAlign: 'left', fontWeight: 500, color: tableHeaderColor, whiteSpace: 'nowrap' }}>{col}</th>
+                  <th key={col} style={{ padding: '6px 8px', textAlign: alignOf(col), fontWeight: 500, color: tableHeaderColor, whiteSpace: 'nowrap' }}>{col}</th>
                 ))}
               </tr>
             </thead>
@@ -2783,13 +2790,13 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
                   {showIndex && <td style={{ padding: '4px 8px', color: 'hsl(var(--muted-foreground))', fontSize: 11 }}>{startIndex + i + 1}</td>}
                   {view.columns.map(col => {
                     const val = row[col];
-                    const isNum = typeof val === 'number';
+                    const isNum = numCols.has(col);
                     const linkDef = links.find(l => l.column === col);
                     const isLink = !!linkDef;
                     return (
                       <td key={col} style={{
                         padding: '4px 8px',
-                        textAlign: isNum ? 'right' : 'left',
+                        textAlign: alignOf(col),
                         fontFamily: isNum ? 'var(--font-mono, monospace)' : undefined,
                         whiteSpace: 'nowrap',
                       }}>

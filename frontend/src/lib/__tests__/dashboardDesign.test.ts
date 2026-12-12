@@ -556,7 +556,9 @@ describe('字模迁移与白名单对齐（表值图 + 控件样式）', () => {
     .filter(l => l.includes("'{\"config\"") || l.includes("'{\"widgetStyle\""))
     .map(l => JSON.parse(/'(\{.*\})'/.exec(l)![1]));
   // 迁移行里的 (code, name, category, chart_type, ...) 元组：chart_type 必须真实存在
-  const declared = () => fs.readFileSync(SQL, 'utf8').split('\n')
+  // split(/\r?\n/)：Windows 检出（core.autocrlf=true）是 CRLF，split('\n') 会残留 \r
+  // 让 ",$ 锚点永不命中，解析出 0 行 —— 护栏静默失效
+  const declared = () => fs.readFileSync(SQL, 'utf8').split(/\r?\n/)
     .map(l => /^\s*\('(\w+)',\s*'[^']*',\s*'(\w+)',\s*(?:NULL|'([^']*)'),$/.exec(l))
     .filter(Boolean)
     .map(m => ({ code: m![1]!, category: m![2]!, chartType: m![3] || '' }));

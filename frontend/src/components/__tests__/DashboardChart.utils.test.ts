@@ -842,6 +842,27 @@ describe('表值图渲染消费字模', () => {
     const body = container.querySelectorAll<HTMLElement>('tbody tr')
     expect(body[1].style.background).not.toContain('rgb(250, 251, 252)')
   })
+
+  // 历史缺陷：表头恒左、单元格逐格判型 —— 数值贴右、表头居左视觉错位，
+  // 同列出现 null（渲染 '-'）时还会左对齐破坏数轴。现在按列级口径：数值列整列右对齐。
+  it('数值列整列右对齐：表头同侧、null 单元格跟随列口径', () => {
+    const { container } = render(createElement(DashboardChart, {
+      chartType: 'table_value',
+      data: {
+        columns: ['site', 'users', 'rate'],
+        rows: [{ site: 'cn', users: 9956, rate: 36.92 }, { site: 'eu', users: null, rate: 22.42 }],
+      },
+      config: {},
+    }))
+    const head = container.querySelectorAll<HTMLElement>('thead th')
+    expect(head[1].style.textAlign).toBe('left')   // 文本列表头居左
+    expect(head[2].style.textAlign).toBe('right')  // 数值列表头与数值同侧
+    expect(head[3].style.textAlign).toBe('right')
+    const cells = container.querySelectorAll<HTMLElement>('tbody tr')[1].querySelectorAll<HTMLElement>('td')
+    expect(cells[1].style.textAlign).toBe('left')
+    expect(cells[2].style.textAlign).toBe('right') // null（渲染 '-'）不再单独左对齐破坏数轴
+    expect(cells[3].style.textAlign).toBe('right')
+  })
 })
 
 // 历史缺陷（2026-11-11 收口）：表值图把全量拉进前端再 slice，
