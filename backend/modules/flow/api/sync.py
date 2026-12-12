@@ -7,6 +7,7 @@ Tables: adh_sync_tasks, adh_sync_logs
 执行走 sync_task_runner 真实数据搬运（治理读取 + 目标端批量写）。
 """
 
+from backend.common.role_names import is_admin_role
 import logging
 from typing import Optional
 
@@ -38,7 +39,7 @@ async def _sync_access(request: Request):
             raise HTTPException(status_code=404, detail="同步任务不存在或无权访问")
     if resource:
         authorize_resource_scope(user, resource.get("workspace_id"))
-        if user.get("role") != "admin" and int(resource.get("owner_id") or 0) != int(user["user_id"]):
+        if not is_admin_role(user.get("role")) and int(resource.get("owner_id") or 0) != int(user["user_id"]):
             raise HTTPException(status_code=404, detail="同步任务不存在或无权访问")
     else:
         ws = request.query_params.get("workspace_id") or request.headers.get("X-Workspace-Id")

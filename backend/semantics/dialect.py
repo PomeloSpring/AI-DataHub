@@ -187,6 +187,23 @@ def quote_ident(name: Any, family: str = "mysql") -> str:
     return quote_alias(s, family)
 
 
+# 函数调用形态（维度表达式判定的单一口径）：`json_extract_scalar(osInfo,'$.cpu')` 这类。
+# 必须与“带点物理列”区分开——`view.url` / `osInfo.cpu` 也含点但**不是调用**，
+# 只靠“含 `.`”或“含表达式字符”都会误判（`_EXPR_CHAR_RE` 含点，不能用作此判定）。
+_FUNC_CALL_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*\(")
+
+
+def function_call_name(s: Any) -> str:
+    """形如 `func(...)` 的函数调用 → 返回小写函数名；否则返回空串。
+
+    消费方：字典写入门禁（metrics_service 表达式维度校验）与 planner `_col`
+    （表达式在 SLS/ES 点号分支前先判透传，避免被 quote_alias 整体包引号打坏）。
+    两处必须同口径，否则“写得进、编译不出”。
+    """
+    m = _FUNC_CALL_RE.match(str(s or ""))
+    return m.group(1).lower() if m else ""
+
+
 # ANSI 双引号族：postgres 家族 + es（ES SQL 用双引号标识符，反引号直接 400）。
 # es 既是引擎名也是它的编译骨架族名（COMPILE_FAMILY_OF_DBTYPE），故一并处理。
 _ANSI_QUOTE_FAMILIES = frozenset({"postgres", "es"})

@@ -202,14 +202,14 @@ def test_named_site_narrows_to_that_site(scheduled_as_bot):
 
 
 def test_scope_guidance_tells_agent_to_split_by_site(scheduled_as_bot):
-    """逐站不相加合计这条口径必须写进提示词（无人值守没人在现场纠偏）。"""
+    """逐站分报 + 用户明确要求时才合计的口径必须写进提示词（无人值守没人在现场纠偏）。"""
     from backend.modules.mind.execution import scheduled_analysis as sa
     scheduled_as_bot["sources"] = [8, 9]
     scheduled_as_bot["sites"] = [_site("cn", "中国", datasource_ids=[8]),
                                  _site("us", "美国", datasource_ids=[9]),
                                  _site("global", "全球", aggregate=1)]
     text = sa._scope_guidance(sa.load_profile({}, IDENTITY))
-    assert "分站呈现" in text and "不得把各站数字相加" in text
+    assert "分站呈现" in text and "用户明确要合计" in text and "各站之和" in text
     single = sa.load_profile({}, IDENTITY)          # 收窄到一站
     single["site_labels"] = ["中国"]
     assert "唯一可查站点" in sa._scope_guidance(single)
@@ -539,6 +539,13 @@ def test_oneshot_options_are_built_for_the_layer_backend(monkeypatch, tmp_path, 
     options = sa._build_oneshot_options(run)
     assert isinstance(options, claude_agent_sdk.ClaudeAgentOptions)
     assert options.mcp_servers.get("datahub_scheduled") is not None
+    # 系统提示词以**文件形态**下发（--system-prompt-file）：整份塞进 argv 会撞 Linux 单参数
+    # 上限 131072 字节 → execve E2BIG、CLI 进程根本起不来（2026-12-07 报表重跑整轮失败真因）。
+    from pathlib import Path as _Path
+    assert options.system_prompt["type"] == "file"
+    _prompt_path = _Path(options.system_prompt["path"])
+    assert _prompt_path.parent == tmp_path.resolve()      # 落运行目录根，不进模型可见的 workspace/
+    assert "SYS" in _prompt_path.read_text(encoding="utf-8")
 
 
 def test_unattended_theme_tokens_follow_the_run_config(monkeypatch, tmp_path, scheduled_as_bot):
@@ -572,6 +579,38 @@ def test_unattended_theme_tokens_follow_the_run_config(monkeypatch, tmp_path, sc
     monkeypatch.setattr(anthropic_direct, "resolve_claude_cli_path", lambda *a: "/usr/bin/true")
     sa._build_oneshot_options(run)
     assert seen["theme"] == "finance"
+
+
+def test_prompt_delivery_failure_has_its_own_code(monkeypatch, scheduled_as_bot):
+    """提示词交付不出去（超平台上限/写不进运行目录）= 分析模型根本没启动。
+
+    不得坠进通用兜底说成“模型没跑完、可重试”：这类失败重试必然复现（no-silent-degradation §1）。
+    """
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    from backend.modules.mind.execution.system_prompt_file import SystemPromptTooLargeError
+
+    def boom(run):
+        raise SystemPromptTooLargeError(180_943, 131_072)
+
+    monkeypatch.setattr(sa, "_build_oneshot_options", boom)
+    out = asyncio.run(sa.analyze_question("统计", {}, IDENTITY))
+    assert out["status"] == "failed" and out["error_code"] == "PROMPT_TOO_LARGE"
+    assert out["needs_attention"] is True
+
+
+def test_argv_overflow_is_not_reported_as_llm_unavailable(monkeypatch, scheduled_as_bot):
+    """CLI 子进程因 E2BIG 起不来：确定性失败，不能归成“模型没跑完本轮”。"""
+    import errno
+    from backend.modules.mind.execution import scheduled_analysis as sa
+
+    def boom(self, prompt, options):
+        raise OSError(errno.E2BIG, "Argument list too long")
+
+    monkeypatch.setattr(sa, "_build_oneshot_options", lambda run: None)
+    monkeypatch.setattr(sa._ScheduledRun, "oneshot", boom)
+    out = asyncio.run(sa.analyze_question("统计", {}, IDENTITY))
+    assert out["status"] == "failed" and out["error_code"] == "HARNESS_ARGV_OVERFLOW"
+    assert out["needs_attention"] is True
 
 
 def test_stream_without_final_result_is_retryable_failure(monkeypatch, scheduled_as_bot):
@@ -1038,3 +1077,130 @@ def test_cancelled_run_discards_late_result(runtime, monkeypatch):
     out = executor.execute_scheduled_task_sync(1, run_key="run-1")
     assert out["status"] == log["status"] == "cancelled"
     assert log.get("questions_succeeded", 0) == 0
+
+
+# ── 既定执行过程（固化自属主上一次真实跑通的分析）───────────────────────
+#
+# 固化内容唯一真值源在 `backend/core/analysis_process.py`（字段白名单/派生/渲染/校验），
+# 这里锁无人值守这一侧的接线：profile 带上过程、失效显式失败、过程真进提示词、固化技能必达、
+# 不与平台通用分析场景（quick_path）叠加。
+
+_FIXED_PROCESS = {
+    "version": 1,
+    "skills": ["数据分析"],
+    "steps": [{"tool": "run_semantic_query",
+               "intent": {"object": "订单", "metrics": ["订单数"], "time_window": "7d"}}],
+    "sql_steps": 0, "incomplete": False, "steps_omitted": 0,
+}
+
+
+def _oneshot_deps(monkeypatch, seen=None):
+    """options 构造所需的外部事实打桩（与上面 claude options 用例同一组 seam）。"""
+    from backend.modules.mind.execution import (anthropic_direct, as_bots, prompt_composer,
+                                                quick_paths, secure_sdk)
+    from backend.core import scenario_access
+    monkeypatch.setattr(secure_sdk, "resolve_access_token", lambda *a: "tok")
+    monkeypatch.setattr(prompt_composer, "compose_system_prompt", lambda *a, **kw: "SYS")
+    monkeypatch.setattr(scenario_access, "visible_subject_keys", lambda *a, **kw: set())
+    monkeypatch.setattr(quick_paths, "match_quick_paths",
+                        lambda *a, **kw: (seen.append("quick_paths") if seen is not None else None) or [])
+    monkeypatch.setattr(as_bots, "load_knowledge_bases", lambda *a, **kw: [])
+    monkeypatch.setattr(as_bots, "load_skills", lambda *a, **kw: [])
+    monkeypatch.setattr(anthropic_direct, "apply_direct_channel",
+                        lambda env, home, model, sid: {"model": model or "claude-x",
+                                                       "strict_mcp_config": True})
+    monkeypatch.setattr(anthropic_direct, "resolve_claude_cli_path", lambda *a: "/usr/bin/true")
+
+
+def _fixed_run(scheduled_as_bot, tmp_path, config):
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    scheduled_as_bot["layer"]["config"]["cli_name"] = "claude"
+    profile = sa.load_profile(config, IDENTITY)
+    run = sa._ScheduledRun("统计", config, IDENTITY, None, profile)
+    run.run_dir = tmp_path
+    return run
+
+
+def test_fixed_process_is_validated_and_carried(scheduled_as_bot):
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    scheduled_as_bot["as_bot"]["skills"] = ["数据分析"]
+    profile = sa.load_profile({"process": _FIXED_PROCESS}, IDENTITY)
+    assert profile["process"]["skills"] == ["数据分析"]
+    assert profile["process"]["steps"][0]["intent"]["object"] == "订单"
+    assert profile["process"]["steps"][0]["intent"]["time_window"] == "7d"
+
+
+def test_task_without_fixed_process_stays_on_chat_disclosure(scheduled_as_bot):
+    """未固化（手工新建的任务）不塞空标题：照旧走 chat 口径的渐进披露。"""
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    assert sa.load_profile({}, IDENTITY)["process"] == {}
+
+
+def test_invalid_fixed_process_fails_loud(scheduled_as_bot):
+    """带 SQL 的 process 不做“删掉那个键继续用”：整轮中止并给可操作错码。"""
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    scheduled_as_bot["as_bot"]["skills"] = ["数据分析"]
+    with pytest.raises(sa.ScheduledScopeError) as exc:
+        sa.load_profile({"process": {"skills": ["数据分析"],
+                                     "steps": [{"tool": "run_semantic_query",
+                                                "intent": {"object": "订单",
+                                                           "sql": "SELECT 1"}}]}}, IDENTITY)
+    assert exc.value.code == "PROCESS_INVALID"
+
+
+def test_unbound_fixed_skill_fails_loud(scheduled_as_bot):
+    """固化技能被解绑 = 作业细则本轮送不到；静默按通用口径出报告就是一份假报告。"""
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    scheduled_as_bot["as_bot"]["skills"] = []          # 管理员把技能从 AS-BOT 上解绑了
+    with pytest.raises(sa.ScheduledScopeError) as exc:
+        sa.load_profile({"process": _FIXED_PROCESS}, IDENTITY)
+    assert exc.value.code == "SKILL_NOT_BOUND"
+    assert "数据分析" in str(exc.value)
+
+
+def test_fixed_process_reaches_prompt_and_pins_skills(monkeypatch, tmp_path, scheduled_as_bot):
+    from pathlib import Path as _Path
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    from backend.modules.mind.execution.sdk_tools import skill_tools
+
+    scheduled_as_bot["as_bot"]["skills"] = ["数据分析"]
+    run = _fixed_run(scheduled_as_bot, tmp_path, {"process": _FIXED_PROCESS})
+    _oneshot_deps(monkeypatch)
+
+    options = sa._build_oneshot_options(run)
+    prompt = _Path(options.system_prompt["path"]).read_text(encoding="utf-8")
+    assert "本任务既定执行过程" in prompt
+    assert "对象「订单」" in prompt and "时间窗 7d" in prompt
+    # 固化内容只有业务名（护栏 §7）：只看这一段本身，不误伤指导语里的“只读 SELECT”
+    from backend.core.analysis_process import render_process_block
+    block = render_process_block(run.profile["process"])
+    assert block and block in prompt
+    assert "SELECT" not in block and "datasource_id" not in block
+    # 固化技能必达：绕“本轮问题不在该技能作用域”的闸
+    assert run.ctx.extra[skill_tools.PINNED_KEY] == ["数据分析"]
+
+
+def test_fixed_process_does_not_stack_quick_paths(monkeypatch, tmp_path, scheduled_as_bot):
+    """固化过程与平台通用分析场景是两套口径，同时进提示词就是让答案取决于模型先读到哪条。"""
+    from backend.modules.mind.execution import scheduled_analysis as sa
+
+    scheduled_as_bot["as_bot"]["skills"] = ["数据分析"]
+    run = _fixed_run(scheduled_as_bot, tmp_path, {"process": _FIXED_PROCESS})
+    seen: list[str] = []
+    _oneshot_deps(monkeypatch, seen=seen)
+
+    sa._build_oneshot_options(run)
+    assert seen == []
+
+
+def test_unfixed_task_still_matches_quick_paths(monkeypatch, tmp_path, scheduled_as_bot):
+    """回归：未固化的任务照旧按属主可见主体匹配通用分析场景。"""
+    from backend.modules.mind.execution import scheduled_analysis as sa
+
+    run = _fixed_run(scheduled_as_bot, tmp_path, {})
+    seen: list[str] = []
+    _oneshot_deps(monkeypatch, seen=seen)
+
+    sa._build_oneshot_options(run)
+    assert seen == ["quick_paths"]
+    assert run.ctx.extra.get("pinned_skill_names") in (None, [])

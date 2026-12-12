@@ -16,6 +16,7 @@ import DashboardAutoRefresh from '@/components/DashboardAutoRefresh';
 import { useVisLibrary } from '@/hooks/useVisLibrary';
 import { useDashboardStore } from '@/stores/dashboardStore';
 import { useAuthStore } from '@/stores/authStore';
+import { useHasPerm } from '@/stores/permissionStore';
 import { fetchVisibleGroups, collectBoardTags, filterBoards, isBoardFilterActive,
   EMPTY_BOARD_FILTER, type BoardFilter, type GroupView } from '@/lib/dashboardCatalog';
 import { BoardFilterControl } from '@/components/DashboardBoardFilter';
@@ -38,6 +39,8 @@ export default function Analysis() {
   const navigate = useNavigate();
   const library = useVisLibrary();
   const user = useAuthStore(s => s.user);
+  // 整板刷新（手动/配置）归 `dashboard:manage` 权限码：谁能刷由角色配置决定，不看角色名。
+  const canRefreshBoard = useHasPerm('dashboard:manage');
   const root = useRef<HTMLDivElement>(null);
   const { fullscreen, toggleFullscreen } = useDashboardFullscreen(root);
   const managementPreview = location.pathname.startsWith('/system/dashboards/');
@@ -168,7 +171,7 @@ export default function Analysis() {
                 <Button size="sm" onClick={() => navigate('/system/dashboards')}>{t('browse.goConfigure')}</Button>
               )}
               {!!listPath && <Button size="sm" variant="outline" onClick={() => navigate(listPath)}>{t('browse.backToList')}</Button>}
-              <Button size="sm" variant="ghost" onClick={() => navigate('/')}>{t('browse.backHome')}</Button>
+              <Button size="sm" variant="ghost" onClick={() => navigate('/home')}>{t('browse.backHome')}</Button>
             </div>
           </>
         ) : (
@@ -177,7 +180,7 @@ export default function Analysis() {
             <div className="flex items-center gap-2">
               {error && <Button size="sm" variant="outline" onClick={() => (managementPreview ? void loadDetail(dashboardId) : void loadGroups())}>{t('common:action.retry')}</Button>}
               {!!listPath && <Button size="sm" variant="link" onClick={() => navigate(listPath)}>{managementPreview ? t('browse.backToManageList') : t('browse.backToList')}</Button>}
-              {!managementPreview && <Button size="sm" variant="link" onClick={() => navigate('/')}>{t('browse.backHome')}</Button>}
+              {!managementPreview && <Button size="sm" variant="link" onClick={() => navigate('/home')}>{t('browse.backHome')}</Button>}
             </div>
           </>
         )}
@@ -185,6 +188,7 @@ export default function Analysis() {
     );
   }
   const board = (liveBoard ?? detail) as any;
+  const canManageRefresh = !!board.refresh_manageable || canRefreshBoard;
   const wantedId = managementPreview ? dashboardId : current?.id ?? 0;
   const play = () => navigate(`/screen/${board.id}?group=${currentGroup?.id ?? 0}&from=${encodeURIComponent(location.pathname)}`, { state: { from: location.pathname } });
   const edit = () => navigate(`/dashboard/editor/${board.id}`, { state: { from: location.pathname } });
@@ -206,8 +210,12 @@ export default function Analysis() {
       </DropdownMenuItem>)}
     </DropdownMenuContent>
   </DropdownMenu>;
-  // 页头右侧的更新时间：贴操作凹槽（用户拍板：不显示图表数，时间靠右挨着刷新按钮）
-  const updatedText = (board as any).updated_at ? new Date((board as any).updated_at).toLocaleString(i18n.language) : '';
+  // 页头右侧的更新时间：贴操作凹槽（用户拍板：不显示图表数，时间靠右挨着刷新按钮）。
+  // 「更新于」= **数据新鲜度**（各图 data_cache_at 最新值），不是看板配置的 updated_at：
+  // 刷新只重查数据、不改配置行，拿 updated_at 会让用户点刷新后看不到任何变化（2026-12-07 修）。
+  // 无任何数据缓存（新看板/全占位图）时回退配置时间，至少给出可读时间。
+  const dataUpdatedAt = (board as any).data_updated_at || (board as any).updated_at;
+  const updatedText = dataUpdatedAt ? new Date(dataUpdatedAt).toLocaleString(i18n.language) : '';
   return <div ref={root} className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background">
     {/* 页头不再是一片白底加一条线：card→background 的浅渐变把“工具栏”与“内容”拉开层次；
         色值一律走主题变量，9 套主题下都成立（不在组件里写裸 hex）。
@@ -239,10 +247,10 @@ export default function Analysis() {
       {/* 右侧簇：更新时间跟操作凹槽走（整簇 ml-auto 靠右，两者不会在行中间分家） */}
       <div className="ml-auto flex shrink-0 items-center gap-2">
         {!!updatedText && <span className="hidden whitespace-nowrap text-xs text-muted-foreground sm:block"
-          title={t('browse.updatedTitle', { time: updatedText })}>{t('browse.updatedAt', { time: updatedText })}</span>}
-        {board.cache_stale && !board.refresh_manageable && <span role="status" className="whitespace-nowrap text-xs text-amber-600 dark:text-amber-400">{t('autoRefresh.staleBadge')}</span>}
+          title={t((board as any).data_updated_at ? 'browse.dataUpdatedTitle' : 'browse.updatedTitle', { time: updatedText })}>{t('browse.updatedAt', { time: updatedText })}</span>}
         <div role="toolbar" aria-label={t('browse.toolbarAria')} className="flex shrink-0 items-center gap-1 rounded-full bg-muted/60 p-1 ring-1 ring-border/60">
-          <DashboardAutoRefresh key={board.id} dashboardId={board.id} refreshManageable={!!board.refresh_manageable}
+          <DashboardAutoRefresh key={board.id} dashboardId={board.id} refreshManageable={canManageRefresh}
+            canManualRefresh={canRefreshBoard}
             config={board.refresh_config} cacheStale={!!board.cache_stale} loading={detailLoading}
             onCompleted={() => loadDetail(board.id)} menuItems={<>
             <DropdownMenuItem disabled={board.status !== 'enabled'} onClick={play}><Play className="mr-2 h-4 w-4" />{t('browse.playScreen')}</DropdownMenuItem>

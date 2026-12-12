@@ -50,7 +50,7 @@ function renderRead(slug = 'scan-accuracy-metric', routes: Record<string, unknow
   }) as never);
   return render(<TooltipProvider><MemoryRouter initialEntries={[`/read/${slug}${search}`]}><Path /><Routes>
     <Route path="/read/:slug" element={<ReadArticle />} />
-    <Route path="/" element={<div>首页</div>} />
+    <Route path="/home" element={<div>首页</div>} />
     <Route path="/ws/:wsId/chat" element={<div>问数</div>} />
     <Route path="/workspace" element={<div>空间入口</div>} />
   </Routes></MemoryRouter></TooltipProvider>);

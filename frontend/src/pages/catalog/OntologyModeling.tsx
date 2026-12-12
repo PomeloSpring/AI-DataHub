@@ -14,7 +14,6 @@ import {
   type DraftObjectDiff,
 } from '@/api/ontology';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import {
   Dialog,
@@ -38,11 +37,14 @@ import {
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { toast } from '@/lib/toast';
 import {
-  Activity, Archive, BookMarked, BookOpen, CheckCircle2, Dna, FileText, GitCompare, History,
-  Layers, LayoutGrid, Loader2, MapPin, Pencil, Plus, RefreshCw, ScrollText, Share2, Sparkles,
+  Activity, AlertTriangle, Archive, BookMarked, BookOpen, CheckCircle2, Dna, FileText, GitCompare, History,
+  Layers, LayoutGrid, Loader2, MapPin, Pencil, Plus, RefreshCw, RotateCcw, ScrollText, Share2, Sparkles,
   Tags, Trash2, Undo2, Upload, Workflow, Zap,
 } from 'lucide-react';
 import CapabilityFlowsTab from './CapabilityFlowsTab';
+import OntologyImportDialog from './OntologyImportDialog';
+import ChangePointDialog from './ChangePointDialog';
+import ModelSnapshotsPanel from './ModelSnapshotsPanel';
 import OntologyWorkbench, { type WbRailSection, type WbTray } from './OntologyWorkbench';
 import CanonicalDocPanel from './CanonicalDocPanel';
 import ObjectHubTab, { type HubObject, type InspTab } from './ObjectHubTab';
@@ -53,7 +55,7 @@ import ModelDraftReview from './ModelDraftReview';
 import GraphRebuildButton from './GraphRebuildButton';
 import KbSyncButton from './KbSyncButton';
 import Glossary from './Glossary';
-import { ModelActionsTab, ModelGraphTab, ModelRulesTab, ModelScenariosTab, ModelSitesTab, ObjectTagsTab, SyncBadges } from './ModelAssetTabs';
+import { ModelActionsTab, ModelEdgeCasesTab, ModelGraphTab, ModelRulesTab, ModelScenariosTab, ModelSitesTab, ModelStateMachinesTab, ObjectTagsTab, SyncBadges } from './ModelAssetTabs';
 import { metricsApi } from '@/api/metrics';
 import { useAsBotStore } from '@/stores/asBotStore';
 import { hasPerm } from '@/stores/permissionStore';
@@ -112,35 +114,14 @@ export default function OntologyModeling() {
   const [activateOpen, setActivateOpen] = useState(false);
   const [activating, setActivating] = useState(false);
 
-  // ── 导入 YAML ──
+  // ── 导入 YAML（三入口 + 预览两段式，默认只落草案） ──
   const [yamlOpen, setYamlOpen] = useState(false);
-  const [yamlDir, setYamlDir] = useState('ontology');
-  const [importing, setImporting] = useState(false);
+
+  // ── 变更点（对象级/文档级局部合并，只落草案；带对象级乐观锁）──
+  const [changePointOpen, setChangePointOpen] = useState(false);
 
   // ── 归档可见（手动同步知识库就在本页工具栏，与图谱/知识库状态徽章同屏）──
   const [showArchived, setShowArchived] = useState(false);
-
-  const handleImportYaml = async () => {
-    if (model?.kind === 'system') return;
-    if (!datasourceId) {
-      toast.warning(t('k_acac930033'));
-      return;
-    }
-    setImporting(true);
-    try {
-      const { data } = await client.post('/catalog/ontology/import-yaml', {
-        datasource_id: datasourceId, dir: yamlDir, rebuild_graph: true,
-      });
-      toast.success(t('k_ef1c89aa30', { p0: data.object_count ?? '?', p1: data.links ?? '?' }));
-      setYamlOpen(false);
-      await loadModels();
-      if (data.model_id) loadModel(data.model_id);
-    } catch (e: any) {
-      toast.error(e?.response?.data?.detail || t('k_fddcd7c6e4'));
-    } finally {
-      setImporting(false);
-    }
-  };
 
   // 写动作直执行：审批通道已退役，保存即生效（后端 ontology:save 权限码 fail-closed 把关），
   // 无直接写权限时保存会 403 并给出可解释原因，不再走「提交变更(AS-BOT)」审批单。
@@ -394,7 +375,7 @@ export default function OntologyModeling() {
     }
     setSaving(true);
     try {
-      await ontologyApi.saveDraft(model.id, nextJson);
+      const { data } = await ontologyApi.saveDraft(model.id, nextJson);
       setDraftJson(nextJson);
       setJsonDraft((prev) => prev);   // 生效版不变（saveDraft 不碰线上内容）
       await loadDraftStatus(model.id);
@@ -403,7 +384,15 @@ export default function OntologyModeling() {
       if (viewMode !== 'draft') setViewMode('draft');
       // 就地新建（opts.stay）不跳走：建完继续在对象画布上补属性/路由；编辑仍去「变更对比」核对
       if (!opts?.stay) setTab('changes');
-      toast.success(t('k_58272cf7ae'));
+      // 服务端回执里的告警必须上屏：草案是沙箱（可写坏、可丢弃），但“发布会被阻断 / 哪些定义会丢”
+      // 不能只留在服务端日志里——只报「保存成功」会把缺陷拖到发布那一步才暴露
+      // （no-silent-degradation §1；历史缺陷：工具回 success、发布才被护栏打回）。
+      const warns = Array.isArray(data?.validation_warnings) ? data.validation_warnings : [];
+      if (warns.length) {
+        toast.warning(t('k_d76ac57510', { p0: warns.length, p1: String(warns[0]).slice(0, 180) }));
+      } else {
+        toast.success(t('k_58272cf7ae'));
+      }
     } catch (e: any) {
       toast.error(e.response?.data?.detail || t('k_2281d5a551'));
     } finally {
@@ -613,9 +602,17 @@ export default function OntologyModeling() {
         actions: objs.reduce((n: number, o: any) => n + (Array.isArray(o?.actions) ? o.actions.length : 0), 0),
         rules: Array.isArray(d.rules) ? d.rules.length : 0,
         scenarios: Array.isArray(d.scenarios) ? d.scenarios.length : 0,
+        // 状态维度数与 ModelStateMachinesTab 的行数同口径：规范形态 state_machines[] 逐项计，
+        // 存量单数 state_machine 另计一项（后端 _iter_state_machines 两者都读）。
+        stateMachines: objs.reduce((n: number, o: any) => n
+          + (Array.isArray(o?.state_machines) ? o.state_machines.length : 0)
+          + (o?.state_machine && typeof o.state_machine === 'object' && !Array.isArray(o.state_machine) ? 1 : 0), 0),
+        // 长尾边界与 ModelEdgeCasesTab 的行数同口径：逐对象累加 edge_cases 条数
+        // （非数组的 edge_cases 不计——它由页签显式报错，不是“0 条”）
+        edgeCases: objs.reduce((n: number, o: any) => n + (Array.isArray(o?.edge_cases) ? o.edge_cases.length : 0), 0),
       };
     } catch {
-      return { actions: 0, rules: 0, scenarios: 0 };
+      return { actions: 0, rules: 0, scenarios: 0, stateMachines: 0, edgeCases: 0 };
     }
   }, [activeJson]);
 
@@ -634,7 +631,7 @@ export default function OntologyModeling() {
       return;
     }
     if (k === 'evolution') {
-      // 进化中心（原「建模待办」位置，2026-11-21 拍板）：候选分诊 + 知识更新 + 字典待办
+      // 进化中心（原「建模待办」位置，2026-11-21 拍板）：语义待办 / 知识待补 / 字典缺口 / 处理记录
       setTab('evolution');
       return;
     }
@@ -685,6 +682,8 @@ export default function OntologyModeling() {
           { key: 'm234', label: t('k_c09395949f'), icon: <Zap className="h-3.5 w-3.5" />, count: docCounts.actions },
           { key: 'rules', label: t('k_ed904c685a'), icon: <ScrollText className="h-3.5 w-3.5" />, count: docCounts.rules },
           { key: 'scenarios', label: t('k_625b392c7b'), icon: <Sparkles className="h-3.5 w-3.5" />, count: docCounts.scenarios },
+          { key: 'states', label: t('k_1fb4fcf44e'), icon: <GitCompare className="h-3.5 w-3.5" />, count: docCounts.stateMachines },
+          { key: 'edgecases', label: t('k_9ec8dcadf3'), icon: <AlertTriangle className="h-3.5 w-3.5" />, count: docCounts.edgeCases },
         ] : []),
         // 能力流程（运行台账）：只在系统能力本体视图 + 有 capability:run 时出现
         ...(systemReadOnly && canRunFlows ? [
@@ -792,6 +791,8 @@ export default function OntologyModeling() {
           : activeTab === 'm234' ? headTitle(t('k_c09395949f'), docCounts.actions)
             : activeTab === 'rules' ? headTitle(t('k_ed904c685a'), docCounts.rules)
               : activeTab === 'scenarios' ? headTitle(t('k_625b392c7b'), docCounts.scenarios)
+                : activeTab === 'states' ? headTitle(t('k_1fb4fcf44e'), docCounts.stateMachines)
+                  : activeTab === 'edgecases' ? headTitle(t('k_9ec8dcadf3'), docCounts.edgeCases)
                 : activeTab === 'flows' ? headTitle(t('k_5d1e9a7c50'))
                 : activeTab === 'sites' ? headTitle(t('k_c308156eae'))
                   : activeTab === 'models' ? headTitle(t('k_688facc5f5'), models.length, t('k_bd92232894'))
@@ -847,7 +848,7 @@ export default function OntologyModeling() {
         onLocate={locateFromHealth} onSummary={setHealthCount} />
     </div>
   ) : activeTab === 'evolution' ? (
-    // 进化中心（含字典待办）：候选分诊 / 知识更新 / 历史大盘就地处理，不跳独立页（2026-11-21 拍板并入）
+    // 进化中心（含字典缺口）：语义待办 / 知识待补 / 处理记录就地处理，不跳独立页（2026-11-21 拍板并入）
     <div className="h-full overflow-auto p-2">
       <EvolutionCenter embedded onOpenModel={() => setTab('hub')} />
     </div>
@@ -903,6 +904,14 @@ export default function OntologyModeling() {
   ) : activeTab === 'scenarios' ? (
     <div className="h-full overflow-hidden p-2">
       <ModelScenariosTab jsonContent={activeJson} onSave={saveDocFromTab} readonly={systemReadOnly} />
+    </div>
+  ) : activeTab === 'states' ? (
+    <div className="h-full overflow-hidden p-2">
+      <ModelStateMachinesTab jsonContent={activeJson} onSave={saveDocFromTab} readonly={systemReadOnly} />
+    </div>
+  ) : activeTab === 'edgecases' ? (
+    <div className="h-full overflow-hidden p-2">
+      <ModelEdgeCasesTab jsonContent={activeJson} onSave={saveDocFromTab} readonly={systemReadOnly} />
     </div>
   ) : activeTab === 'flows' ? (
     <div className="h-full overflow-hidden">
@@ -985,6 +994,14 @@ export default function OntologyModeling() {
                 </div>
               </PopoverContent>
             </Popover>
+            {/* 重置只清空本栏的两项选择（给哪个源生成 + 参考哪些知识库），不动任何已生成模型、
+                草案与后台在跑的任务（模型列表本就不按数据源过滤，见 loadModels 注释）。
+                无可清内容时禁用——不渲染点了没反应的死按钮。 */}
+            <Button size="sm" variant="ghost" className="h-8"
+              disabled={!datasourceId && !kbIds.length}
+              onClick={() => { setDatasourceId(0); setKbIds([]); }}>
+              <RotateCcw className="h-3.5 w-3.5 mr-1" />{t('k_3d81345303')}
+            </Button>
             </>}
             {/* 生成/进度/取消都按 ontology:generate 裁决（无码不渲染点了必 403 的按钮） */}
             {!systemReadOnly && hasPerm('ontology:generate') && (
@@ -1011,6 +1028,13 @@ export default function OntologyModeling() {
                 <Upload className="h-3.5 w-3.5 mr-1" />{t('k_2916bd30b8')}
               </Button>
             )}
+            {/* 变更点：服务端按业务名局部合并 + 对象级乐观锁，因此**不受 liveLocked 限制**——
+                整份提交（对象编辑面板）在生效版视图下会顶掉已有草案，局部合并不会。 */}
+            {model && editable && hasPerm('ontology:save') && (
+              <Button size="sm" variant="outline" className="h-8" onClick={() => setChangePointOpen(true)}>
+                <Pencil className="h-3.5 w-3.5 mr-1" />{t('k_faad079aa1')}
+              </Button>
+            )}
             <Button size="sm" variant="outline" className="h-8" onClick={() => loadModels()}>
               <RefreshCw className="h-3.5 w-3.5" />
             </Button>
@@ -1023,13 +1047,17 @@ export default function OntologyModeling() {
                 <SyncBadges modelId={model.id} kind={model.kind} refreshKey={graphTick} />
               </span>
             )}
-            {/* 图谱重建入口就放在「图谱 未生成 · 需重建」旁边：徽章说缺，按钮给处置（同看同建一处） */}
-            {!systemReadOnly && model && (
+            {/* 图谱重建入口就放在「图谱 未生成 · 需重建」旁边：徽章说缺，按钮给处置（同看同建一处）。
+                系统本体也必须给：systemReadOnly 只挡 canonical doc 编辑（生成/导入/保存/发布），
+                重建只重写派生命名图不写 doc（graph:manage 把关），藏掉它会让系统本体的
+                「滞后·需重建」徽章变成无人可处置的死提示（历史缺陷 4712ae9 过度收口）。 */}
+            {model && (
               <GraphRebuildButton kind={model.kind} datasourceId={model.datasource_id ?? undefined}
                 className="h-8" onRebuilt={() => setGraphTick((v) => v + 1)} />
             )}
-            {/* 同步知识库与图谱生成同屏：徽章说「待同步」，这里给处置（kb:manage 把关、仅生效模型可点） */}
-            {!systemReadOnly && model && (
+            {/* 同步知识库与图谱生成同屏：徽章说「待同步」，这里给处置（kb:manage 把关、仅生效模型可点）。
+                同上，系统本体的库同步是派生推送（后端按 kind 路由到系统知识库），不写 doc，不随只读隐藏 */}
+            {model && (
               <KbSyncButton modelId={model.id} active={model.status === 'active'}
                 onSynced={() => setGraphTick((v) => v + 1)} />
             )}
@@ -1056,8 +1084,9 @@ export default function OntologyModeling() {
                 <Archive className="h-3.5 w-3.5 mr-1" />{t('k_2f51c18f49')}
               </Button>
             )}
-            {/* 删除模型在服务端只由 catalog 写域把关（本体码无 DELETE 落点），按同码显隐 */}
-            {model.status !== 'active' && hasPerm('catalog:manage') && (
+            {/* 删除模型归 ontology:save（api_method 已含 DELETE，与保存/撤销草案同码；
+                此前由 catalog:manage 宽模式兜住，收窄后已拆出），按同码显隐 */}
+            {model.status !== 'active' && hasPerm('ontology:save') && (
               <Button size="sm" variant="ghost" className="h-8 text-red-500 hover:text-red-600" onClick={handleDelete}
                 title={t('k_2f51c18f49')}>
                 <Trash2 className="h-3.5 w-3.5" />
@@ -1108,30 +1137,33 @@ export default function OntologyModeling() {
         </DialogContent>
       </Dialog>
 
-      {/* 导入 YAML 弹窗 */}
-      <Dialog open={yamlOpen} onOpenChange={setYamlOpen}>
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{t("k_30c443af4b")}</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3 text-sm">
-            <div>
-              <label className="text-sm font-medium block mb-1">{t("k_d3ba8eca71")}</label>
-              <Input value={yamlDir} onChange={(e) => setYamlDir(e.target.value)}
-                placeholder={t('k_7eedd66ca4')} />
-              <p className="text-xs text-muted-foreground mt-1">
-                {t('k_8a178518df', { p0: datasources.find((d) => d.id === datasourceId)?.name || '-' })}</p>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setYamlOpen(false)}>{t("k_4d0b4688c7")}</Button>
-            <Button onClick={handleImportYaml} disabled={importing}>
-              {importing ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Upload className="h-4 w-4 mr-1" />}
-              {importing ? t('k_9b1a865cd8') : t('k_7d2ff42cf9')}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* 导入 YAML 弹窗：三入口（上传/粘贴/服务器目录）+ 预览两段式 */}
+      <OntologyImportDialog
+        open={yamlOpen}
+        onOpenChange={setYamlOpen}
+        datasourceId={datasourceId}
+        models={models}
+        onImported={async (modelId) => {
+          await loadModels();
+          loadModel(modelId);
+        }}
+      />
+
+      {/* 变更点提交：对象级 / 文档级局部合并，只落草案；提交后必须重拉草案状态（服务端事实） */}
+      {model && (
+        <ChangePointDialog
+          open={changePointOpen}
+          onOpenChange={setChangePointOpen}
+          modelId={model.id}
+          modelKind={model.kind}
+          canEdit={editable && hasPerm('ontology:save')}
+          objects={hubObjects}
+          onSubmitted={async () => {
+            await loadDraftStatus(model.id);
+            loadModels();
+          }}
+        />
+      )}
 
       {/* 激活确认弹窗 */}
       <Dialog open={activateOpen} onOpenChange={setActivateOpen}>
@@ -1217,6 +1249,20 @@ export default function OntologyModeling() {
               </div>
             )}
           </ScrollArea>
+          {/* 发布前快照：每次发布前自动留底；回滚只写入草案（需再发布），有损动作二次确认 */}
+          {model && (
+            <ModelSnapshotsPanel
+              modelId={model.id}
+              canEdit={editable && hasPerm('ontology:save')}
+              onRolledBack={async () => {
+                setVersionsOpen(false);
+                await loadDraftStatus(model.id);
+                loadModels();
+                setTab('changes');
+                if (viewMode !== 'draft') void switchView('draft');
+              }}
+            />
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setVersionsOpen(false)}>{t("k_6c14bd7f6f")}</Button>
           </DialogFooter>

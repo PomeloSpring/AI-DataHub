@@ -269,8 +269,8 @@ async def get_metrics(args):
                         "relations 列出对象间关联(跨对象字段用 '对象名.业务名' 限定引用); "
                         "**全部站点/多站点问题：按 deployments 对每个可查站点分别调用 run_semantic_query（site 参数）逐站查询，"
                         "站点不是维度；会话默认站点与可查站点清单见上下文「数据源拓扑」段**; "
-                        "跨站去重合计口径不在取数目录提供：默认分站呈现、不得把各站数字相加当合计值；"
-                        "如需一个合计数字，其口径需由知识库文档定义后向用户说明；"
+                        "跨站去重合计口径不在取数目录提供：默认分站呈现；用户明确要合计时对已回的各站数字相加"
+                        "并标注“各站之和（非跨站去重值）”，不重跑取数；统一台账/跨站重复登记的主体（设备/用户/企业）不得相加，如实说明原因；"
                         "若报错'无法解析', 从返回的可用清单改名重试。"}
         if relations_note:
             out["relations_degraded"] = relations_note
@@ -766,6 +766,52 @@ def _attach_paths(result: dict, keywords: list | None = None) -> dict:
     return result
 
 
+def _attach_state_machines(result: dict, keywords: list | None = None) -> dict:
+    """把命中对象解析为状态流转口径并附到结果（与 routes/paths 同机制）。
+
+    状态机回答「状态怎么变、哪一步卡住」：AI 只读它做分析，**不因此获得执行能力**
+    （`by_action_nature=static` 的动作是业务过程描述，AI 不可执行）。
+    解析失败时 state_machines 置空并显式标注 state_machine_resolution=failed（与 routes/paths 同口径）。
+
+    另附 `state_machine_coverage`（实际扫过的模型/对象数）：`state_machines=[]` 既可能是
+    「确实没建模」也可能是「没扫到/读取失败」，只有带上覆盖量，模型才能如实说
+    「已扫描 N 个模型 M 个对象，均未声明状态流转」而不是笼统说"平台没有"（no-silent-degradation）。
+    """
+    try:
+        from backend.modules.mind.rag.state_machine import resolve_state_machines
+        sms, coverage = resolve_state_machines(
+            object_keys=result.get("hit_object_keys") or [], keywords=keywords or [],
+            with_coverage=True)
+        result["state_machines"] = sms
+        result["state_machine_coverage"] = coverage
+        result["state_machine_resolution"] = "ok"
+    except Exception as e:  # noqa: BLE001 — 状态机是增强信息，不毁掉检索主结果，但必须可诊断
+        logger.warning("[knowledge_search] 状态流转解析失败: %s", e)
+        result["state_machines"] = []
+        # 失败时不得给 coverage：给一个数字会被读成"扫过了，确实没建"。
+        result["state_machine_coverage"] = None
+        result["state_machine_resolution"] = f"failed: {e}"
+    return result
+
+
+def _attach_edge_cases(result: dict, keywords: list | None = None) -> dict:
+    """把命中对象解析为长尾边界口径（异常/例外情况业务怎么处置）并附到结果。
+
+    与 routes/paths/state_machines 同机制：canonical 确定性读取，失败显式标注
+    `edge_case_resolution=failed`（**不等于**未建模），不得让模型自行推测例外处置口径。
+    """
+    try:
+        from backend.modules.mind.rag.edge_case import resolve_edge_cases
+        result["edge_cases"] = resolve_edge_cases(
+            object_keys=result.get("hit_object_keys") or [], keywords=keywords or [])
+        result["edge_case_resolution"] = "ok"
+    except Exception as e:  # noqa: BLE001 — 长尾边界是增强信息，不毁掉检索主结果，但必须可诊断
+        logger.warning("[knowledge_search] 长尾边界解析失败: %s", e)
+        result["edge_cases"] = []
+        result["edge_case_resolution"] = f"failed: {e}"
+    return result
+
+
 def _attach_graph_relations(result: dict) -> dict:
     """C3: 检索命中对象的 Oxigraph 关系展开（1 跳邻接）；图不可用显式降级标注。"""
     keys = result.get("hit_object_keys") or []
@@ -873,6 +919,8 @@ def _limit_knowledge_lists(result: dict) -> dict:
                      ("dict_candidates", _MAX_KNOWLEDGE_ENRICH_ITEMS),
                      ("routes", _MAX_KNOWLEDGE_ENRICH_ITEMS),
                      ("paths", _MAX_KNOWLEDGE_ENRICH_ITEMS),
+                     ("state_machines", _MAX_KNOWLEDGE_ENRICH_ITEMS),
+                     ("edge_cases", _MAX_KNOWLEDGE_ENRICH_ITEMS),
                      ("graph_relations", _MAX_KNOWLEDGE_ENRICH_ITEMS)):
         rows = out.get(key)
         if isinstance(rows, list) and len(rows) > cap:
@@ -936,8 +984,10 @@ def fit_knowledge_result(result: dict, question: str,
     minimal.update({
         "chunks_total": len(chunks_all), "chunks_shown": len(minimal["chunks"]),
         "truncated": True, "budget_limited": True,
-        "omitted_fields": [k for k in ("routes", "paths", "graph_relations") if k in out],
-        "truncated_note": "检索输出已压缩到最小证据集；增强路由/路径/关系未下发。",
+        "omitted_fields": [k for k in ("routes", "paths", "state_machines", "edge_cases",
+                                       "graph_relations")
+                           if k in out],
+        "truncated_note": "检索输出已压缩到最小证据集；增强路由/路径/状态流转/长尾边界/关系未下发。",
     })
     return enforce_payload_budget(minimal, budget, "knowledge_search")
 
@@ -961,9 +1011,14 @@ def _retrieve_and_enrich(question: str, ds_id: int, bound_kb_ids, system_scope_f
     result = knowledge_retrieve(question, ds_id, bound_kb_ids, system_scope=system_scope_flag)
     retrieval_ms = int((time.perf_counter() - t0) * 1000)
     source = _classify_retrieval_source(result.get("rag_source"), result.get("count") or 0)
-    return _attach_paths(
-        _attach_graph_relations(_attach_dict_candidates(_attach_routes(
-            {**result, "retrieval_source": source, "retrieval_ms": retrieval_ms}), question, ds_id)),
+    return _attach_edge_cases(
+        _attach_state_machines(
+            _attach_paths(
+                _attach_graph_relations(_attach_dict_candidates(_attach_routes(
+                    {**result, "retrieval_source": source, "retrieval_ms": retrieval_ms}),
+                    question, ds_id)),
+                keywords=_split_multi(question)),
+            keywords=_split_multi(question)),
         keywords=_split_multi(question))
 
 
@@ -1051,6 +1106,246 @@ async def knowledge_search(args):
     except Exception:
         logger.exception("知识检索失败")
         return _text({"error": "知识检索未完成，请检查 AS-BOT 知识库绑定或联系管理员"}, is_error=True)
+
+
+# ── 多跳业务网络（结构理解通道；与 knowledge_search / run_semantic_query 同组）──────
+# 为什么需要独立工具：知识库文档按对象分段，只给 1 跳关系语义且刻意剥掉了物理 join
+# （护栏 §7），回答不了「案例和订单怎么串成一条流程」这类跨对象问题。本工具给三样
+# KB 给不了的东西：① 多跳路径视图与起点间最短路径；② 每条关系是否登记了可编译的
+# 物理关联（join_registered 布尔，表达式本身留在服务端）；③ 按对象聚合的流程口径
+# （状态流转 + 跨对象有序路径）。**只读结构，不返回数据行** —— 取数仍走 run_semantic_query。
+
+#: 起点上限：一次给太多对象会让网络快照与流程旁路同时撑爆预算，模型也读不完。
+_MAX_NETWORK_OBJECTS = 6
+#: 流程旁路条数上限（与知识检索增强链 _MAX_KNOWLEDGE_ENRICH_ITEMS 同档）。
+_MAX_NETWORK_FLOW_ITEMS = 6
+#: 跳数上限与 planner._JOIN_MAX_HOPS 同档：超过 3 跳的链路语义层也编译不出来，
+#: 给更深的网络只会诱导模型承诺一条取不到的链。
+_MAX_NETWORK_HOPS = 3
+
+
+def _business_graph_uris(system_scope_flag: bool) -> list[str]:
+    """业务网络的命名图域。
+
+    业务本体统一建在跨源聚合图 ``ds:0``（``oxigraph_store.graph_target_for_model``），
+    系统能力本体在 ``ds:-1`` —— 全命名图扫描会把系统本体的关系混进业务网络
+    （as-bot-system-waker 域边界）。系统图仅在策略授权 system 工具组时叠加
+    （能力叠加，不屏蔽业务）。
+    """
+    from backend.common.rdf.namespaces import ADH_NS
+    from backend.semantics.graph_rag.oxigraph_store import SYSTEM_DATASOURCE_ID
+
+    uris = [f"{ADH_NS}ds:0"]
+    if system_scope_flag:
+        uris.append(f"{ADH_NS}ds:{SYSTEM_DATASOURCE_ID}")
+    return uris
+
+
+def _path_view(path: dict) -> dict:
+    """行为路径的业务视图：只保留串联所需字段（数据集提示等取数细节不重复下发）。"""
+    details = [s for s in (path.get("step_details") or []) if isinstance(s, dict)]
+    details.sort(key=lambda s: s.get("order") or 0)
+    steps = [{
+        "order": s.get("order"),
+        "name": str(s.get("name") or ""),
+        "object_key": str(s.get("object_key") or ""),
+        "event": str(s.get("event") or ""),
+    } for s in details]
+    return {
+        "path_key": str(path.get("path_key") or ""),
+        "title": str(path.get("title") or ""),
+        "ontology": str(path.get("ontology") or ""),
+        "entity": str(path.get("entity") or ""),
+        "event_time": str(path.get("event_time") or ""),
+        "steps": steps,
+        "objects": sorted({s["object_key"] for s in steps if s["object_key"]}),
+    }
+
+
+def _resolve_network(objects: list[str], max_hops: int, system_scope_flag: bool) -> dict:
+    """同步执行：图谱多跳遍历 + 按对象聚合的状态流转/行为路径口径。
+
+    必须是同步函数并由调用方丢进线程：图查询与 canonical 读取都是阻塞 IO，
+    留在事件循环上会把并发退化成串行（与 _retrieve_and_enrich 同理）。
+
+    图不可达时**不再**叠加流程旁路：拿半份结果充数会让模型以为网络已经看过
+    （no-silent-degradation）。旁路解析失败只标注 ``*_resolution=failed``，
+    该值**不等于**「未建模」，调用方必须能区分。
+    """
+    from backend.semantics.graph_rag.link_graph import traverse_network
+
+    out: dict = {"network_resolution": "ok"}
+    try:
+        out.update(traverse_network(objects, max_hops=max_hops,
+                                    graph_uris=_business_graph_uris(system_scope_flag)))
+    except Exception as e:  # noqa: BLE001 — 图不可达是本工具的主功能失败
+        logger.exception("[traverse_business_network] 关系网络遍历失败（fail-loud）")
+        out.update({
+            "network_resolution": f"failed: {type(e).__name__}",
+            "resolved": [], "unresolved": [], "nodes": [], "edges": [], "paths": [],
+            "coverage": None,
+        })
+        return out
+
+    # 建模时常把 primary_table 写进 aliases，它本身就是物理表名，不得随节点下发（护栏 §7）。
+    for node in out.get("nodes") or []:
+        if isinstance(node, dict):
+            node["aliases"] = _public_aliases(node.get("aliases"))
+
+    keys = [str(r.get("object_key") or "") for r in out.get("resolved") or []]
+    degraded: list[str] = []
+
+    try:
+        from backend.modules.mind.rag.state_machine import resolve_state_machines
+        sms, coverage = resolve_state_machines(object_keys=keys, keywords=objects,
+                                               with_coverage=True)
+        out["state_machines"] = sms
+        out["state_machine_coverage"] = coverage
+        out["state_machine_resolution"] = "ok"
+    except Exception as e:  # noqa: BLE001 — 增强信息不毁主结果，但必须可诊断
+        logger.warning("[traverse_business_network] 状态流转解析失败: %s", e)
+        out["state_machines"] = []
+        # 失败时不得给 coverage：给一个数字会被读成「扫过了，确实没建」。
+        out["state_machine_coverage"] = None
+        out["state_machine_resolution"] = f"failed: {type(e).__name__}"
+        degraded.append("state_machines")
+
+    try:
+        from backend.modules.mind.rag.behavior_path import resolve_behavior_paths
+        views = [_path_view(p) for p in resolve_behavior_paths(object_keys=keys, keywords=objects)]
+        out["behavior_paths"] = views
+        out["path_resolution"] = "ok"
+        # 跨对象流程顺序的**唯一**事实源：步骤带 object_key 且涉及 ≥2 个对象。
+        # 不同对象的状态机不得被拼成一条迁移（那是猜），这里只做筛选不做推断。
+        out["cross_object_paths"] = [
+            {"path_key": v["path_key"], "title": v["title"], "objects": v["objects"]}
+            for v in views if len(v["objects"]) >= 2
+        ]
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[traverse_business_network] 行为路径解析失败: %s", e)
+        out["behavior_paths"] = []
+        out["cross_object_paths"] = []
+        out["path_resolution"] = f"failed: {type(e).__name__}"
+        degraded.append("behavior_paths")
+
+    # 只回语义域标签，不回命名图 IRI（IRI 里带 ds 哨兵，属内部标识）。
+    out["scope"] = {"graphs": ["business", "system"] if system_scope_flag else ["business"]}
+    if degraded:
+        out["degraded"] = True
+        out["degraded_reason"] = degraded
+    return out
+
+
+def fit_network_result(result: dict, budget: int = MAX_TOOL_PAYLOAD_CHARS) -> dict:
+    """把网络快照压进预算：先封顶流程旁路，再砍别名与远端节点，最后硬闸。
+
+    每一刀都显式标注（``*_truncated`` / ``truncated_note``），不静默丢字段；
+    砍掉的关系**不得**被读成「对象之间没关系」（note 里写明）。
+    """
+    if not isinstance(result, dict):
+        return enforce_payload_budget(result, budget, "traverse_business_network")
+    out = dict(result)
+    for key in ("state_machines", "behavior_paths", "cross_object_paths"):
+        rows = out.get(key)
+        if isinstance(rows, list) and len(rows) > _MAX_NETWORK_FLOW_ITEMS:
+            out[key] = rows[:_MAX_NETWORK_FLOW_ITEMS]
+            out[f"{key}_truncated"] = True
+    if payload_chars(out) <= budget:
+        return out
+
+    # 第二刀：节点别名是冗余信息（业务名已在 name），先清空
+    for node in out.get("nodes") or []:
+        if isinstance(node, dict):
+            node["aliases"] = []
+    out["aliases_omitted"] = True
+    if payload_chars(out) <= budget:
+        out["truncated"] = True
+        out["truncated_note"] = (
+            f"业务网络已按 {budget} 字符预算裁剪：节点别名未下发（业务名见 name），关系与路径完整。"
+            "需要别名时减少 objects 或降低 max_hops 重查。")
+        return out
+
+    # 第三刀：按 hop 由远及近砍节点（起点邻域优先保留），edges/paths 同步收敛
+    for keep in (40, 24, 12, 6):
+        nodes = list(out.get("nodes") or [])
+        if len(nodes) <= keep:
+            continue
+        kept = nodes[:keep]
+        kept_keys = {n.get("object_key") for n in kept}
+        candidate = dict(out)
+        candidate["nodes"] = kept
+        candidate["edges"] = [e for e in (out.get("edges") or [])
+                              if e.get("source") in kept_keys and e.get("target") in kept_keys]
+        candidate["paths"] = [p for p in (out.get("paths") or [])
+                              if p.get("from") in kept_keys and p.get("to") in kept_keys]
+        candidate["nodes_shown"] = len(kept)
+        candidate["nodes_total"] = len(nodes)
+        if payload_chars(candidate) <= budget:
+            candidate["truncated"] = True
+            candidate["truncated_note"] = (
+                f"业务网络超出 {budget} 字符预算：仅保留离起点最近的 {len(kept)}/{len(nodes)} 个对象，"
+                "其外的对象、关系与路径未下发（**不得**据此断言它们之间无关系）。"
+                "需要更大范围时减少 objects 或分批查询。")
+            return candidate
+    return enforce_payload_budget(out, budget, "traverse_business_network")
+
+
+async def traverse_business_network(args):
+    """多跳业务网络：从对象出发看关系网络、起点间路径与按对象聚合的流程口径（只读，不取数）。"""
+    from backend.modules.mind.execution.sdk_tools.context import get_execution_context
+    from backend.observability import record_span
+
+    ctx = get_execution_context()
+    t0 = time.perf_counter()
+    try:
+        objects = _dedupe(_split_multi(args.get("objects")) or _split_multi(args.get("object")))
+        if not objects:
+            return _text({"error": "请传 object 或 objects（业务对象名/别名，多个用逗号分隔或 JSON 数组）"},
+                         is_error=True)
+        inputs_truncated = len(objects) > _MAX_NETWORK_OBJECTS
+        objects = objects[:_MAX_NETWORK_OBJECTS]
+        try:
+            max_hops = int(args.get("max_hops") or 2)
+        except (TypeError, ValueError):
+            max_hops = 2
+        max_hops = max(1, min(_MAX_NETWORK_HOPS, max_hops))
+
+        from backend.modules.mind.execution.sdk_tools.scoped_metadata import system_scope
+        system_scope_flag = system_scope(ctx)
+
+        result = await asyncio.to_thread(_resolve_network, objects, max_hops, system_scope_flag)
+        if result.get("network_resolution") != "ok":
+            # 图不可达 = 主功能失败：显式报错，不得把空网络说成「对象之间没关系」。
+            return _text({
+                "error": ("业务关系网络未解析完成（知识图谱不可用），本次未获得任何关系结论；"
+                          "**不得**据此断言对象之间无关系。可改用 knowledge_search 查已同步的本体文档。"),
+                "network_resolution": result.get("network_resolution"),
+            }, is_error=True)
+
+        if not result.get("resolved"):
+            return _text({
+                "error": ("传入的对象名在业务本体中一个都对不上；不得改写或自造名称，"
+                          "请从 candidates 里选真实存在的对象重查，或用 get_metrics 确认名称。"),
+                "unresolved": result.get("unresolved") or [],
+                "objects_scanned": (result.get("coverage") or {}).get("objects_scanned"),
+            }, is_error=True)
+
+        if inputs_truncated:
+            result["inputs_truncated"] = True
+            result["inputs_shown"] = objects
+        result["max_hops"] = max_hops
+        fitted = fit_network_result(result)
+        # 归因不写敏感 SQL/PII，仅规模 + 耗时（护栏 §9）
+        record_span(kind="retrieval", name="traverse_business_network", status="success",
+                    duration_ms=int((time.perf_counter() - t0) * 1000),
+                    input_text=",".join(objects)[:200],
+                    output_text=f"nodes={len(fitted.get('nodes') or [])} "
+                                f"edges={len(fitted.get('edges') or [])} "
+                                f"paths={len(fitted.get('paths') or [])}")
+        return _text(fitted, compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS)
+    except Exception:
+        logger.exception("业务关系网络遍历失败")
+        return _text({"error": "业务关系网络未完成，请稍后重试或联系管理员"}, is_error=True)
 
 
 async def list_datasets(args):
@@ -1209,6 +1504,22 @@ TOOL_SPECS = [
             "`dict_warning` 出现时表示文档落后于本体，名称以 dict_candidates/get_metrics 为准。 "
             "无命中时回退本地元数据检索（BM25 + graph），并在 `sources`/`degraded` 里如实标注；"
             "部分库未能检索时会带原因返回，不得把“没问到”当成“库里没有”。 "
+            "`state_machines[]` 是命中对象的**状态流转口径**：`property` 是流转的属性业务名，`states` 是该属性"
+            "全部状态业务名，`transitions[]` 的 `from`/`to`/`trigger`/`condition`/`reversible` 说明状态怎么变；"
+            "回答“状态流转/卡在哪一步”用它，分析卡点时把 `property` 当维度分组。"
+            "同一对象有多个相互独立的状态维度时逐条下发并带 `dimension`（如「可用状态」与「认证状态」），"
+            "**不得**把不同维度的状态名当成同一个状态列。"
+            "`state_details[]` 给出每个状态的业务含义与 `is_initial`（初始态可能没有任何迁移边）。"
+            "`states_unverified=true` 表示该属性没声明枚举，状态名未经值域校验，不得当权威枚举用。"
+            "`by_action_nature=static` 的动作是**业务过程描述，AI 不可执行**，不得声称能做或已做；"
+            "`state_machine_resolution=failed` 表示解析不可用（**不等于**未建模），无命中才说「状态流转尚未建模」，"
+            "两种情况都不得自行推测迁移规则。"
+            "`state_machine_coverage` 给出本次实际扫描的模型/对象数：`state_machines=[]` 时先看它——"
+            "有覆盖量才能说「已扫描 N 个模型 M 个对象，均未声明状态流转」，否则只能说本次未命中。"
+            "`edge_cases[]` 是命中对象的**长尾边界口径**：异常/例外情况下业务怎么处置（`situation`/`handling`），"
+            "`related_states`/`related_rules`（含规则人话 `statement`）指向约束它的状态与规则；"
+            "回答“这种情况怎么办/例外怎么处理”用它，**不得**自行推测未登记的例外处置口径；"
+            "`edge_case_resolution=failed` 表示解析不可用（**不等于**未建模）。 "
             "仅用于业务本体/口径建模上下文；系统运营/用量/活跃类问题（如“近N天有多少人用 chat”）"
             "请用 system_usage / system_overview，不要用本工具。"
         ),
@@ -1217,6 +1528,40 @@ TOOL_SPECS = [
             "questions": Annotated[Optional[str], "Prefer 1~3 focused questions; max 8 in one concurrent call — results aligned by order and capped by total char budget"],
         },
         "handler": knowledge_search,
+    },
+    {
+        "name": "traverse_business_network",
+        "description": (
+            "业务关系网络（**只读结构，不返回数据行**）：从对象出发看多跳关系网络、起点之间的最短路径，"
+            "以及按对象聚合的流程口径（状态流转 + 跨对象有序路径）。回答「这两个对象怎么串起来」"
+            "「案例和订单组合起来的业务流程是什么」「A 到 B 经过哪些对象」这类**跨对象/多跳**问题时用它；"
+            "取数仍然只用 run_semantic_query。 "
+            "与 knowledge_search 的分工：知识库文档按对象分段，只给 1 跳关系语义且不含物理关联信息；"
+            "本工具补三样它给不了的——① 多跳路径视图（`paths[]`，按跳数从少到多）；"
+            "② 每条关系是否登记了可编译的物理关联（`join_registered`）；③ 按对象聚合的流程口径。"
+            "知识库已能回答的就不必调本工具。 "
+            "`object`/`objects` 只能传业务名、别名或 object key，**不得改写、不得自造**；"
+            "对不上的名称会进 `unresolved` 并回抛 `candidates` 真实候选，全部对不上时整体报错（宁缺勿错）。 "
+            "`nodes[].hop` 是离最近起点的跳数（0=起点）；`edges[]` 只给声明方向，"
+            "`join_registered=false` 表示该关系是语义/路由型关系、**没有可编译的物理关联**，"
+            "不得把它当成 run_semantic_query 的跨对象取数链（那会取不到数）。 "
+            "`state_machines[]` 是**各对象自己的**状态流转口径：不同对象的状态机不得拼成一条迁移；"
+            "跨对象的先后顺序只认 `behavior_paths[].steps`（每步带 `order` 与 `object_key`），"
+            "`cross_object_paths[]` 列出其中真正跨 ≥2 个对象的路径（其 steps 见 behavior_paths）。"
+            "`cross_object_paths=[]` 且 `path_resolution=ok` 才是「尚未建模跨对象流程」；"
+            "`path_resolution` / `state_machine_resolution` 为 `failed: ...` 表示解析不可用（**不等于**未建模），"
+            "此时 `degraded=true` 且 `degraded_reason` 列出失败项，不得自行推测流程顺序。 "
+            "图不可达时本工具整体报错（`network_resolution=failed: ...`），"
+            "**不得**把报错当成「对象之间没关系」。"
+            "`truncated`/`truncated_note` 出现时，未下发的对象与关系**不得**断言为无关系。 "
+            "多个对象一次带齐（最多 6 个），不要拆成多轮；`max_hops` 1~3（默认 2）。"
+        ),
+        "schema": {
+            "object": Annotated[Optional[str], "单个业务对象名/别名/object key，如「案例」"],
+            "objects": Annotated[Optional[str], "多个对象一次带齐（最多 6 个）：逗号分隔或 JSON 数组，如「案例,订单」"],
+            "max_hops": Annotated[Optional[int], "展开跳数 1~3，默认 2；超过 3 跳语义层也编译不出取数链"],
+        },
+        "handler": traverse_business_network,
     },
     {
         "name": "list_datasets",

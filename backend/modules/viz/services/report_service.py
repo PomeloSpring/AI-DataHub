@@ -4,6 +4,7 @@ Handles LLM-powered report generation from templates and query data.
 Tables: adh_reports, adh_saved_queries（报告模板不在库里：唯一事实源 = 字模库 report_template）
 """
 
+from backend.common.role_names import is_admin_role
 import asyncio
 import json
 import logging
@@ -14,6 +15,7 @@ import time
 from typing import Optional
 
 from backend.common.db import DBConnection
+from backend.core import analysis_process
 from backend.core.governed_query import governed_execute
 from backend.common.auth import authorize_resource_scope, authorize_workspace, resolve_execution_owner
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -117,8 +119,8 @@ def drop_report_content(row: dict) -> None:
 
 def body_missing_reason(row: dict) -> str:
     """key 为空时的可读原因 —— 详情与代理端点共用一句，不在两处各写一遍。"""
-    return ("该报告正文尚未迁移到对象存储，请运行 "
-            "backend/scripts/migrate_report_content_to_oss.py"
+    return ("该报告正文尚未迁移到对象存储，请由运维执行正文迁移脚本"
+            "（ops/migrate_report_content_to_oss.py，本地运维脚本、不随仓库分发）"
             if str((row or {}).get("content") or "").strip()
             else "报告正文为空，请重新生成或重新保存")
 
@@ -145,9 +147,20 @@ _STAGE_ERROR_HINTS = {
     "LAYER_UNAVAILABLE": "执行层（Harness）未启用或不可用",
     "LAYER_UNSUPPORTED": "执行层适配器不支持当前配置",
     "EMPTY_QUESTION": "报告未登记可复跑的原始问题",
+    # 分析模型**根本没启动**的三类（与「跑完但没交稿」必须分开：重试不会改变结果）：
+    "PROMPT_TOO_LARGE": "本轮系统提示词超出平台上限，分析模型未启动（需管理员收敛该角色绑定的技能/场景正文）",
+    "PROMPT_WRITE_FAILED": "系统提示词写入本轮运行目录失败，分析模型未启动（需检查运行目录可写与磁盘余量）",
+    "HARNESS_ARGV_OVERFLOW": "分析模型（Harness）进程因启动参数超长未能启动（确定性失败，重试不会改变结果）",
+    # 既定执行过程（个人 AI 分析过程的固化）不可用：确定性失败，重试不会改变结果
+    "PROCESS_INVALID": "本报告固化的执行过程不可用（含不应下发的字段或版本不符），本轮未启动取数",
+    "SKILL_NOT_BOUND": "本报告固化的技能已不在属主角色 AS-BOT 的绑定里，作业细则无法送达，本轮已中止",
     # 版式不达标不再改产平台事实表格（用户拍板：“不行就不行”），所以这是一个真的失败终态
     "LAYOUT_DEVIATION": "本轮产出未符合上一版报告的版式，已按失败处理（不会改用通用事实表格冒充新报表）",
 }
+
+# 确定性失败：重跑一次结果完全一样，文案里不能说“可点重新生成重试”（会把排查方向带偏）。
+_NON_RETRYABLE_CODES = {"PROMPT_TOO_LARGE", "PROMPT_WRITE_FAILED", "HARNESS_ARGV_OVERFLOW",
+                        "PROCESS_INVALID", "SKILL_NOT_BOUND"}
 
 
 def generation_failure_reason(row: dict) -> str:
@@ -166,6 +179,10 @@ def generation_failure_reason(row: dict) -> str:
         reasons = [str(r).strip() for r in reasons if str(r).strip()]
         if reasons:
             detail = "（" + "；".join(reasons[:3]) + "）"
+    if code in _NON_RETRYABLE_CODES:
+        return (f"本次生成未完成：{hint}{detail}。这类失败重试不会改变结果，"
+                "请让管理员按上面的原因处理后再重新生成；"
+                "切换历史版本仍可查看之前生成的正文")
     return (f"本次生成未完成：{hint}{detail}。可点「用最新数据重新生成」重试；"
             "切换历史版本仍可查看之前生成的正文")
 
@@ -312,7 +329,8 @@ def get_report(report_id: int, access_token: str = None, user: dict = None) -> O
             result["content_url"] = ""
             result["access_warning"] = (
                 # 搬迁没跑完是最需要被看见的一种"读不到"：原因和出路都别的文案给不出
-                "报告正文尚未迁移到对象存储，请运行 backend/scripts/migrate_report_content_to_oss.py"
+                "报告正文尚未迁移到对象存储，请由运维执行 ops/migrate_report_content_to_oss.py"
+                "（本地运维脚本，不随仓库分发）"
                 if body_pending_migration(row) else
                 "报告正文为空，请重新保存" if is_content_report(row)
                 else data_report_block_reason(row))
@@ -483,6 +501,43 @@ def update_content_report(report_id: int, user: dict, *, title: str = None,
     return {"report_id": report_id, "updated": True}
 
 
+def update_report_question(report_id: int, user: dict, *, question: str) -> dict:
+    """属主就地改这份报告的**任务描述**（存报告时登记的可复跑问题原文）。
+
+    为什么需要：报告正文之外还有一件事决定「用最新数据重新生成 / 创建为定时任务」时 LLM
+    到底去查什么 —— 就是这句登记值。它按会话事实归位，可能口语化、可能归位不准
+    （真机：「再帮我生成一个html版式的报告吧」）。以前只能改正文改不了它，
+    于是重跑永远按一句与数据无关的话去跑。
+
+    边界（每条都是“不静默”）：
+    * **定时任务产出的报告不在此改**：它下次重跑走的是所属任务，任务描述在任务调度里，
+      改这里的登记值不会生效 —— 给一句指路，不让人以为改好了。
+    * **既定执行过程不随描述改动**：它是按原描述固化的步骤。这里既不清空（清空会让重跑
+      从零猜口径）也不假装它跟着变了，回 ``process_kept`` 由界面如实告知。
+    * 描述会进 LLM 提示词：命中基础设施信息即拒写（护栏 §7），不静默截删。
+    * 幂等：与登记值相同时不写库；改写后原句留在 ``question_original``（可追溯）。
+    """
+    from backend.modules.mind.execution import outbound_guard
+
+    row = _load_owned_report(report_id, user)
+    if row.get("task_id"):
+        raise ValueError("这份报告由定时任务产出，下次重新生成走的是所属任务；"
+                         "请到「任务调度」里改那个任务的问题，报告侧改了不会生效")
+    asked = str(question or "").strip()
+    if not asked:
+        raise ValueError("任务描述不能为空（它决定重新生成时去查什么）")
+    asked = asked[:_MAX_QUESTION_CHARS]
+    hits = outbound_guard.find_sensitive_hits(asked)
+    if hits:
+        raise ValueError("任务描述包含不应写进分析口径的基础设施信息（命中: "
+                         + ", ".join(hits) + "）；请改用业务名称表述，不要写 SQL、表名或连接信息")
+    origin = report_origin(row)
+    process_kept = bool(analysis_process.sanitize_process(origin.get("process")))
+    updated = _persist_report_caliber(row, origin, question=asked)
+    return {"report_id": int(report_id), "question": asked, "updated": bool(updated),
+            "process_kept": process_kept}
+
+
 def _series_member_rows(row: dict, user: dict) -> list:
     """同一份报表（同归集键）的全部版本行。
 
@@ -510,19 +565,27 @@ def delete_report(report_id: int, user: dict, scope: str = "version") -> dict:
      （用户实拍：点删除后连同历史版本全没了，而卡片上那个垃圾桶看上去只删当前选的这一版）；
     * ``series``：显式删整份报告（按归集键带走全部历史版本），重跑追加的版本不残留孤儿卡片。
 
-    两档都不接定时任务产出的报表：它与执行记录一一对应，只能在任务调度的执行记录里管理。
+    两档都接定时任务产出的报告（2026-12-07 用户拍板：任务调度只删任务与执行日志、从不删报告，
+    报告侧不给入口就等于全站删不掉）。删定时任务报告**只带走报告行与正文对象**，
+    对应的执行记录（``adh_scheduled_logs``）原样保留在任务调度里。
     内容型（会话保存/手写）一条即一份，所以 ``version`` 删它就是整份消失（``remaining=0``），
     调用方得把这句话说到确认文案里，而不是删完才发现卡片没了。
+
+    生成中（排队/执行中）的版本一律拒删：正文还没落对象，删掉行会让在跑的那一轮写进已删的行
+    （``finish_report`` 命中 0 行）并留下孤儿对象 —— 显式拒并给出路，不做半截删除。
     """
     if scope not in ("version", "series"):
         raise ValueError("删除范围只能是单个版本（version）或整份报告（series）")
     row = _load_owned_report(report_id, user)
     if not report_access.deletable(row):
-        raise ValueError("定时任务产出的报告与其执行记录一一对应，"
-                         "请在任务调度的执行记录中管理")
+        raise ValueError("该报告未登记来源分型（迁移前的存量数据），无法在报告中心删除")
     from backend.common.db import execute_write
     members = _series_member_rows(row, user)
     targets = [row] if scope == "version" else members
+    inflight = [m for m in targets if (m.get("generation_status") or "") in ("queued", "running")]
+    if inflight:
+        raise ValueError("该报告正在生成中（排队或执行中），不能删除："
+                         "请先在「任务监控」停止这次生成，或等它跑完再删")
     deleted = 0
     for member in targets:
         if execute_write("DELETE FROM adh_reports WHERE id=%s AND owner_id=%s",
@@ -731,7 +794,8 @@ def data_work_evidence(turn: dict) -> str:
     只看证据（结果集 / SQL / 图表 / 取数类工具调用），不看正文写了什么：
     「帮我输出成html形式的报告」这类续问只是把上一轮已取到的数据换个交付形态
     （工具只有 write/edit），它自己并不构成一次分析——判据用它，不靠措辞猜。
-    本函数是这套证据的唯一实现（``turn_reportability`` 与可复跑问题归位都消费它）。
+    本函数是这套证据的唯一实现（``turn_reportability`` 消费它；可复跑问题归位用更严的
+    ``fetched_data_evidence`` —— 两者职责不同，见那份的 docstring）。
     """
     if not isinstance(turn, dict):
         return ""
@@ -752,6 +816,100 @@ def data_work_evidence(turn: dict) -> str:
         if name in DATA_BEARING_TOOLS:
             return "本轮已完成取数/分析"
     return ""
+
+
+def fetched_data_evidence(turn: dict) -> str:
+    """本轮**自己真取过数**的证据（比 ``data_work_evidence`` 严）；没有回空串。
+
+    两个判据职责不同，不是两套真相：
+    - ``data_work_evidence`` 答“这一轮有没有**可归档的产物**”——渲染出的报告、带图表的正文
+      也算，所以存报表入口用它（否则一份 HTML 报告的回合连归档入口都不给）；
+    - 本函数答“这一轮有没有**自己取过数**”——**可复跑问题归位**用它。
+
+    混用会把「再帮我生成一个 html 版式的报告吧」这种只改交付形态的续问当成分析主体：
+    本轮没有取数类工具调用，但重渲染出的正文里带 ```chart 块，宽松判据会认为“本轮取过数”，
+    于是不归位，可复跑问题就停在那句续问上。真机后果：报告 1796641152202596 的可复跑问题
+    是「再帮我生成一个html版式的报告吧」，重跑时模型手里没有任何取数口径，只能照抄上一版
+    正文里的「区间 2026-01-01 至 2026-11-17」，于是永远停在 11 月 17 日。
+    """
+    if not isinstance(turn, dict):
+        return ""
+    result = turn.get("result") or {}
+    if isinstance(result, dict) and (result.get("columns") or []) and (result.get("rows") or []):
+        return "含查询结果表"
+    if turn.get("sql"):
+        return "含已执行的查询"
+    for call in turn.get("tool_calls") or []:
+        if not isinstance(call, dict) or call.get("error"):
+            continue
+        name = str(call.get("tool") or "").rsplit("__", 1)[-1]
+        if name in DATA_BEARING_TOOLS:
+            return "本轮已完成取数/分析"
+    return ""
+
+
+class VariablesNeedConfirm(ValueError):
+    """重跑/建任务前还有必须由人确认的可变量（API 层转 409 并**原样**回确认清单）。
+
+    为什么不直接抛 ValueError：前端弹窗要拿结构化清单（每项的 label/current/options）才能
+    渲染选择框；压成一句错文就退化成“请重试”式的不透明失败。
+    """
+
+    def __init__(self, variables: list[dict]):
+        self.variables = list(variables or [])
+        super().__init__("还有参数需要确认后才能继续")
+
+
+def report_variables(report_id: int, user: dict) -> dict:
+    """报告登记的可复跑口径里有哪些可变量（**只读**；确认弹窗的数据源）。
+
+    与重跑/建任务走**同一份** `analysis_process.detect_variables`，不在这里另写判据；
+    本函数只做属主校验与 origin 解析。站点候选由 API 层按授权站点补（viz 不直连站点服务）。
+    """
+    row = _load_owned_report(report_id, user)
+    origin = report_origin(row)
+    question = str(origin.get("question") or "").strip()
+    process = analysis_process.sanitize_process(origin.get("process"))
+    detected = analysis_process.detect_variables(process, question)
+    return {
+        "report_id": int(report_id),
+        "workspace_id": int(row.get("workspace_id") or 0),
+        "question": question,
+        "process_fixed": bool(process),
+        "variables": detected["variables"],
+        "must_confirm": detected["must_confirm"],
+    }
+
+
+def normalize_report_variables(report_id: int, user: dict, *, apply: bool = False) -> dict:
+    """存量报告的可变量口径换算（**服务层入口**；运维脚本只编排调用，不自己拼 SQL 写库）。
+
+    为什么需要：改造前固化的报告把绝对区间原样写死，重跑永远停在同一天
+    （真机：报告连续两版都写着「截至 11 月 17 日」）。属主已拍板存量「自动换成等长相对窗口」。
+
+    边界（不猜）：只动**起止齐全**的区间（等长天数算得出来）；只有一端的（「截至某天」）
+    长度未知，不动 —— 它们仍留在 `must_confirm` 里，由重跑/固化时的确认环节问人。
+
+    ``apply=False``（默认）只报告将要发生什么；``apply=True`` 才写回 origin（幂等）。
+    """
+    row = _load_owned_report(report_id, user)
+    origin = report_origin(row)
+    question = str(origin.get("question") or "").strip()
+    process = analysis_process.sanitize_process(origin.get("process"))
+    new_process, new_question, notes = analysis_process.auto_normalize(process, question)
+    after = analysis_process.detect_variables(new_process, new_question)
+    result = {
+        "report_id": int(report_id),
+        "changed": bool(notes),
+        "applied": False,
+        "notes": notes,
+        # 换算后仍然必须由人确认的项：交出去，运维看得到还剩什么（不假装“全部搞定”）
+        "still_must_confirm": after["must_confirm"],
+    }
+    if apply and notes:
+        result["applied"] = _persist_report_caliber(row, origin, question=new_question,
+                                                    process=new_process, notes=notes)
+    return result
 
 
 def turn_reportability(turn: dict) -> tuple[bool, str]:
@@ -797,6 +955,41 @@ def _turn_question(items: list, idx: int) -> str:
     return ""
 
 
+def reproducible_turn(messages: list, answer: dict) -> tuple[dict, str, str]:
+    """这一轮可复跑问题的**事实来源回合** + ``(问题正文, 归位说明)``。
+
+    与 ``reproducible_question`` 同一套判据（只认 ``fetched_data_evidence`` 事实，不猜措辞），
+    额外把「问题是从哪个回合来的」交出去：存报表时**既定执行过程必须与可复跑问题同源**
+    —— 拿续问回合（只有 write/edit）的过程去配归位后的问题，等于给定时任务固化了一段
+    没取过数的过程。
+    """
+    items = [m for m in (messages or []) if isinstance(m, dict)]
+    own_turn = answer if isinstance(answer, dict) else {}
+    if not items:
+        return own_turn, str(own_turn.get("question") or "").strip(), ""
+    uuid = str(own_turn.get("message_uuid") or "")
+    idx = next((i for i, m in enumerate(items)
+                if m is answer or (uuid and str(m.get("message_uuid") or "") == uuid)), None)
+    if idx is None:
+        # 这一轮不在消息清单里（定位键对不上）：不猜它是哪一轮，照登记的问题回
+        return own_turn, str(own_turn.get("question") or "").strip(), ""
+    own = _turn_question(items, idx)
+    # 归位判据用 fetched_data_evidence（只认“本轮自己取过数”），不用 data_work_evidence：
+    # 后者把重渲染出的报告/图表正文也算作证据，会让“只改交付形态”的续问占住可复跑问题。
+    if not own or fetched_data_evidence(own_turn):
+        return items[idx], own, ""
+    for prev in range(idx - 1, -1, -1):
+        if items[prev].get("role") != "assistant" or not fetched_data_evidence(items[prev]):
+            continue
+        base = _turn_question(items, prev)
+        if not base:
+            break
+        if base == own:
+            return items[idx], own, ""
+        return items[prev], f"{base}\n后续要求：{own}"[:_MAX_QUESTION_CHARS], QUESTION_CARRIED_NOTE
+    return items[idx], own, ""
+
+
 def reproducible_question(messages: list, answer: dict) -> tuple[str, str]:
     """这一轮**可复跑**的分析问题，回 ``(问题正文, 归位说明)``（说明为空=本轮自己的问题）。
 
@@ -805,32 +998,12 @@ def reproducible_question(messages: list, answer: dict) -> tuple[str, str]:
     「用最新数据重新生成」就等于去问一句没有分析对象的话（真机：会话 1783069459277，
     报表「direct-ip 页面访问 IP 归属地分布报告」复用问题只剩"帮我输出成html形式的报告"）。
 
-    判据用**事实**（``data_work_evidence``）而不是措辞猜测：本轮没取数 → 往前找最近一个
-    真取过数的回合，用它的问题当分析主体，本轮诉求作为「后续要求」一并带走
+    判据用**事实**（``fetched_data_evidence``：本轮自己真取过数）而不是措辞猜测：本轮没取数
+    → 往前找最近一个真取过数的回合，用它的问题当分析主体，本轮诉求作为「后续要求」一并带走
     （交付形态也是用户要的东西，丢了就等于定时任务产出不一致的版式）。
     """
-    items = [m for m in (messages or []) if isinstance(m, dict)]
-    if not items:
-        return str((answer or {}).get("question") or "").strip(), ""
-    uuid = str((answer or {}).get("message_uuid") or "")
-    idx = next((i for i, m in enumerate(items)
-                if m is answer or (uuid and str(m.get("message_uuid") or "") == uuid)), None)
-    if idx is None:
-        # 这一轮不在消息清单里（定位键对不上）：不猜它是哪一轮，照登记的问题回
-        return str((answer or {}).get("question") or "").strip(), ""
-    own = _turn_question(items, idx)
-    if not own or data_work_evidence(answer or {}):
-        return own, ""
-    for prev in range(idx - 1, -1, -1):
-        if items[prev].get("role") != "assistant" or not data_work_evidence(items[prev]):
-            continue
-        base = _turn_question(items, prev)
-        if not base:
-            break
-        if base == own:
-            return own, ""
-        return f"{base}\n后续要求：{own}"[:_MAX_QUESTION_CHARS], QUESTION_CARRIED_NOTE
-    return own, ""
+    _turn, question, note = reproducible_turn(messages, answer)
+    return question, note
 
 
 def with_reportability(payload: dict) -> dict:
@@ -1084,7 +1257,11 @@ def save_conversation_report(*, user: dict, conversation_id: int, title: str = "
         # 与前端按钮展示同一口径：不展示的东西也不允许绕过前端存进来（原因可解释）
         raise ValueError(reason)
     # 可复跑问题按会话事实归位（本轮只换交付形态时往前取实际取数那一轮）
-    question, question_note = reproducible_question(messages, answer)
+    process_turn, question, question_note = reproducible_turn(messages, answer)
+    # 既定执行过程与可复跑问题**同源**：都取自实际取数那一轮的会话事实（本轮真送达过的
+    # 技能 + 成功的语义取数意图序列，业务名、不含 SQL）。不信模型自述，也不拿平台通用
+    # 分析场景（quick_path）顶数 —— 那是另一回事，叠加会让两套口径打架。
+    process = analysis_process.build_process(process_turn)
     answer_text = str(answer.get("content") or answer.get("reply") or "").strip()
     if not answer_text:
         raise ValueError("该回合没有可保存的正文（可能执行失败或被中断）")
@@ -1140,6 +1317,9 @@ def save_conversation_report(*, user: dict, conversation_id: int, title: str = "
                 "question": question,
                 # 归位说明：非空 = 这句不是本轮原话，弹窗/排查都要能看到是按事实归位来的
                 "question_note": question_note,
+                # 既定执行过程：定时任务与「用最新数据重新生成」按它执行，不从零猜口径
+                # （空 = 这一轮没有可固化的取数过程，消费侧走 chat 口径的渐进披露）
+                "process": process,
                 "as_bot_key": str(conv.get("as_bot_key") or ""),
                 "datasource_id": int(conv.get("datasource_id") or 0),
                 "site_code": str(conv.get("site_code") or ""),
@@ -1342,6 +1522,13 @@ def report_layout_contract(layout: dict, theme: str = "", reference: str = "",
     # 留着会让模型凭空补出契约没要求的章节，反倒把版式改宽了。
     if headings:
         lines.append("- 章节下的结论文字按最新数据重写，数据里没有依据的结论不要写；")
+    # 口径文字与图表标题同理：版式从真报表沉淀时，正文常自带「区间 2026-01-01 至 2026-11-17」
+    # 这类写死的时间说明，逐字保留会让重跑永远停在那一天（真机：报告 1796641152202596 连续
+    # 两版都写“截至 11 月 17 日”）。事后校验（layout_deviation）只比章节与图表结构、不比口径
+    # 文字，所以改写它零达标成本；反过来不改就是每期都把旧口径端给读者。
+    lines.append("- 正文里写死的时间区间/统计口径说明按本轮实际窗口改写"
+                 "（如「区间 X 至 Y」改成「近 N 天，终点为本次执行时刻」），其余表述沿用；"
+                 "若本轮已注入「属主确认的参数口径」段，以它为准，不得写回旧区间。")
     lines.append("- 只输出报表正文：不要开场白、不要说明你做了什么、不要输出 ```artifact 块。")
     if str(layout.get("format") or "") == "html":
         lines.append("- 正文是整份自包含 HTML 文档（含 <style> 与内联图表），"
@@ -1452,7 +1639,7 @@ def layout_deviation(body: str, layout: dict) -> list:
     return reasons
 
 
-def prepare_report_refresh(report_id: int, user: dict) -> dict:
+def prepare_report_refresh(report_id: int, user: dict, variables: dict | None = None) -> dict:
     """按报表登记的原始问题重新取数：先在本报表下建好**新报表版本**，回一份可执行的重跑计划。
 
     只消费服务端存报表时写下的 origin（问题正文 + 当时的会话站点）与**当前这份报表的正文版式**：
@@ -1496,6 +1683,20 @@ def prepare_report_refresh(report_id: int, user: dict) -> dict:
                          "本版式重跑不会退回通用事实表格冒充新报表。"
                          "可在智能问数里重新提问，再把那一轮另存为报告")
     theme = str(origin.get("theme") or "")
+    # 既定执行过程：沿用存报表时固化的那一份（只换数据、不换过程）。形状非法就在点击时
+    # 显式拒，不把它带进提示词（护栏 §7：禁固化字段不得进 LLM 视野）。
+    process = analysis_process.sanitize_process(origin.get("process"))
+    # 可变量闸：写死的时间区间/站点/条数/过滤取值在变成“可重复执行”之前必须与人对齐。
+    # 起止齐全的区间能确定性换等长窗口，只有一端的（「截至某天」）算不出长度 → 拦下问人，
+    # 不替用户猜一个（no-silent-degradation：猜出来的窗口会把错数当正确口径端出去）。
+    question_original = question
+    try:
+        process, question, notes = analysis_process.require_variables_confirmed(
+            process, question, variables)
+    except analysis_process.VariablesUnconfirmed as exc:
+        raise VariablesNeedConfirm(exc.variables) from None
+    # 确认过的口径写回原报告：下次不必为同一件事再问一遍，任务与报告也不各跑各的口径
+    _persist_report_caliber(row, origin, question=question, process=process, notes=notes)
     source = {"kind": "agent_question", "question": question,
               "site_code": site_code,
               "refreshed_from": int(report_id),
@@ -1516,6 +1717,11 @@ def prepare_report_refresh(report_id: int, user: dict) -> dict:
               "origin": {"channel": "report_refresh", "question": question,
                          "site_code": site_code,
                          "question_edited": bool(origin.get("question_edited")),
+                         # 问题被改写过时保留原句：口径变过必须可追溯（不留原文就只剩新口径）
+                         **({"question_original": question_original}
+                            if question != question_original else {}),
+                         # 新版本自己也要可再次重跑 / 可建任务：既定过程随 origin 继承
+                         "process": process,
                          "conversation_id": int(origin.get("conversation_id") or 0),
                          "conversation_title": str(origin.get("conversation_title") or "")}}
     report = create_report(
@@ -1535,6 +1741,8 @@ def prepare_report_refresh(report_id: int, user: dict) -> dict:
         "source": source,
         # 无人值守配置：与定时任务同一形状（版式契约由报表域算好整段带走，含原版正文参照）
         "config": {"site_code": site_code, "report_theme": theme,
+                   # 空过程不落键（同建任务）：消费侧靠“有无这个键”走既定过程或 chat 口径
+                   **({"process": process} if process else {}),
                    "layout_contract": report_layout_contract(layout, theme, body_text)},
         # 执行身份按报表属主的**当前**角色重解（能力与可查范围实时继承，不信报表里存的配置）
         "identity": resolve_execution_owner(int(user["user_id"]),
@@ -1645,6 +1853,7 @@ class _RefreshRun:
         """
         from backend.core.task_runtime import RunInterrupted
         from backend.modules.mind.execution import capacity
+        from backend.modules.mind.execution.system_prompt_file import argv_overflow_code
         grace_deadline = None
         while True:
             done, _pending = await asyncio.wait({target}, timeout=REFRESH_TICK_S)
@@ -1677,9 +1886,10 @@ class _RefreshRun:
         except (PermissionError, ValueError) as exc:
             self.failure_code = str(getattr(exc, "code", "") or "ASBOT_SCOPE_DENIED")
             return "failed"
-        except Exception:
+        except Exception as exc:
             logger.exception("报表 %s 在线重跑未完成", self.plan["report_id"])
-            self.failure_code = "LLM_UNAVAILABLE"
+            # CLI 子进程因 argv/env 超上限没起来：确定性失败，不能归成“模型没跑完、可重试”。
+            self.failure_code = argv_overflow_code(exc) or "LLM_UNAVAILABLE"
             return "failed"
         return "ok"
 
@@ -1766,26 +1976,62 @@ async def stream_report_refresh(plan: dict, disconnected=None):
         run.abort()
 
 
+def _persist_report_caliber(row: dict, origin: dict, *, question: str = "",
+                            process: dict | None = None, notes: list | None = None) -> bool:
+    """把属主确认过的口径写回 ``analysis_source.origin``（服务端唯一事实源），回是否真的写了。
+
+    与 `_persist_report_question` 同一条纪律（一份报告一个口径），额外覆盖**既定执行过程**
+    与**变更说明**：确认过的可变量不写回，下次重跑/建任务还要把同一件事再问一遍，
+    且任务与报告各跑各的口径（任务按新窗口、报告重跑又弹回旧区间）。
+
+    口径变过必须看得见（no-silent-degradation）：
+    - ``variables_note``：变更说明（前端照原样显示，不压成一句“已更新”）；
+    - ``question_original``：问题被改写时留原句（只剩新口径就没法追溯）。
+
+    幂等：无任何变更时不写库（存量换算二次执行 0 处变更）。
+    """
+    from backend.common.db import execute_write
+    current = dict(origin or {})
+    new = dict(current)
+    asked = str(question or "").strip()
+    if asked and asked != str(current.get("question") or ""):
+        new["question"] = asked
+        new["question_note"] = ""
+        new["question_edited"] = True
+        # 最早那句登记值不反复覆盖（多次确认后仍能回到最初的口径）；strip 与新值同一口径，
+        # 否则留档句会带着库里的前导空白，界面上显示成缩进
+        new.setdefault("question_original", str(current.get("question") or "").strip())
+    if process is not None:
+        new["process"] = process
+    note_text = "；".join(str(n).strip() for n in (notes or []) if str(n).strip())
+    if note_text:
+        prev = str(current.get("variables_note") or "").strip()
+        new["variables_note"] = ("；".join([prev, note_text]) if prev else note_text)[:_MAX_QUESTION_CHARS]
+    if new == current:
+        return False
+    source = dict(json_object(row.get("analysis_source")) or {})
+    source["origin"] = new
+    dumped = json.dumps(source, ensure_ascii=False, default=str)
+    execute_write("UPDATE adh_reports SET analysis_source=%s, updated_at=%s WHERE id=%s",
+                  (dumped, _now(), int(row["id"])))
+    row["analysis_source"] = dumped
+    return True
+
+
 def _persist_report_question(row: dict, origin: dict, question: str) -> None:
     """把校正后的可复跑问题写回 ``analysis_source.origin``（服务端唯一事实源）。
 
     不写回的后果是同一份报表两个口径：建任务按新那句跑，「用最新数据重新生成」还按旧那句跑。
     打 ``question_edited`` 标记 = 这句是属主亲手改的，归位/回填不得再按会话事实覆盖它。
     """
-    from backend.common.db import execute_write
-    source = dict(json_object(row.get("analysis_source")) or {})
-    source["origin"] = {**(origin or {}), "question": question,
-                        "question_note": "", "question_edited": True}
-    dumped = json.dumps(source, ensure_ascii=False, default=str)
-    execute_write("UPDATE adh_reports SET analysis_source=%s, updated_at=%s WHERE id=%s",
-                  (dumped, _now(), int(row["id"])))
-    row["analysis_source"] = dumped
+    _persist_report_caliber(row, origin, question=question)
 
 
 def create_task_from_report(report_id: int, user: dict, *, name: str = "",
                             cron_expression: str = "", notify_on_success: bool = True,
                             notify_on_failure: bool = True,
-                            report_template_key: str = "", question: str = "") -> dict:
+                            report_template_key: str = "", question: str = "",
+                            variables: dict | None = None) -> dict:
     """从已有报表快捷创建同款 Agent 定时任务（同一问题正文）。
 
     任务不携带 AS-BOT 与数据源：每次执行按任务属主（=报表属主）的角色实时继承能力与
@@ -1830,6 +2076,19 @@ def create_task_from_report(report_id: int, user: dict, *, name: str = "",
     # 校验全过才写回：周期/模板不合法时不得留下"报表问题已被改、任务却没建成"的半截状态
     if edited and edited != registered:
         _persist_report_question(row, origin, edited)
+    # 既定执行过程：与报表重跑共用同一份固化内容（存报表时由会话事实派生）。
+    # 形状非法就在建任务时显式拒，不留“任务里带了一份读不了的过程”到运行时才失败。
+    process = analysis_process.sanitize_process(origin.get("process"))
+    # 可变量闸：与重跑同一份判据（`analysis_process.require_variables_confirmed`），
+    # 定时任务是会反复跑的东西，写死的时间区间不问清就是每期都错。
+    try:
+        process, question, notes = analysis_process.require_variables_confirmed(
+            process, question, variables)
+    except analysis_process.VariablesUnconfirmed as exc:
+        raise VariablesNeedConfirm(exc.variables) from None
+    # 确认过的口径（问题原文的时间说法 + 既定过程 + 变更说明）写回报表：
+    # 让重跑与后续建任务共用同一份口径；幂等（无变更不写库）。
+    _persist_report_caliber(row, origin, question=question, process=process, notes=notes)
     data = {
         "name": task_name,
         "description": f"由报告「{row.get('title') or ''}」快捷创建",
@@ -1839,6 +2098,9 @@ def create_task_from_report(report_id: int, user: dict, *, name: str = "",
             # 不带 as_bot_key/datasource_id：能力与可查范围每次执行按属主角色重解；
             # 报表当时的站点作为默认范围带走（旧报表无站点时为空，走自动/逐站）。
             "site_code": str(origin.get("site_code") or ""),
+            # 空过程不落键：历史报告“未固化”与“固化为空”必须可区分，也不能给任务配置
+            # 塞一个无意义的空结构（消费侧靠“有无这个键”决定是否走既定过程口径）。
+            **({"process": process} if process else {}),
         },
         "cron_expression": cron,
         "timezone": "Asia/Shanghai",
@@ -2354,7 +2616,7 @@ def save_report_as_template(report_id: int, user: dict, *, name: str = "",
                           "content": template_skeleton_from_layout(layout)},
          "description": str(description or "").strip() or f"由报告「{title}」沉淀",
          "is_builtin": False},
-        int(user["user_id"]), bool(user.get("role") == "admin"))
+        int(user["user_id"]), is_admin_role(user.get("role")))
     return {"component_id": cid, "name": tpl_name, "format": fmt, "theme": theme, "layout": layout}
 
 
@@ -2446,7 +2708,7 @@ def save_report_template(payload: dict, user: dict, template_id: int = 0) -> dic
             "style_config": {"format": fmt, "theme": theme, "layout": layout, "content": content},
             "is_builtin": bool(payload.get("is_builtin"))}
     uid = int((user or {}).get("user_id") or 0)
-    is_admin = bool((user or {}).get("role") == "admin")
+    is_admin = is_admin_role((user or {}).get("role"))
     if template_id:
         vis_library_service.update_component(int(template_id), data, uid, is_admin)
         return {"id": int(template_id), "layout": layout}
@@ -2466,7 +2728,7 @@ def delete_report_template(template_id: int, user: dict) -> dict:
                          "再删除 —— 直接删会让任务跑到执行时才失败")
     vis_library_service.delete_component(int(template_id),
                                          int((user or {}).get("user_id") or 0),
-                                         bool((user or {}).get("role") == "admin"))
+                                         is_admin_role((user or {}).get("role")))
     return {"success": True}
 
 

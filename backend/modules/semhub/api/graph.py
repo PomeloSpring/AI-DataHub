@@ -110,7 +110,10 @@ async def get_graph_visualization(
     max_depth: int = Query(2, ge=1, le=5),
     center_node: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
-    limit: int = Query(200, ge=1, le=1500, description="节点预算上限；统一大图打开「显示属性」时前端传 1200（属性可达数百条，500 会把属性截没）"),
+    # le 必须 ≥ 前端模型聚焦视图传的 2000：实测联耀业务本体按模型聚焦全图 1640 节点，
+    # 沿用旧上限 1500 会直接 422（图整张空），不是「被截断」而是「拿不到数据」。
+    # 上限仍保留，防前端传超大值把 Oxigraph 逐类型 LIMIT 打爆。
+    limit: int = Query(200, ge=1, le=2000, description="节点预算上限；模型聚焦视图前端传 2000（本模型全图可达 1640 节点，沿用 1200 会把任务流/流程步骤整类砍掉）"),
     include_properties: bool = Query(False, description="统一大图是否平铺属性(Property)明细; 默认否"),
     model_id: Optional[int] = Query(None, ge=1, description="按选中本体模型聚焦: 只回该模型对象+一跳邻居; 留空=全图"),
 ):

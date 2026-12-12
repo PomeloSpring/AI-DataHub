@@ -83,6 +83,9 @@ TOOL_SERVER_TOOLS = {
         "get_metrics", "get_glossary", "query_by_tags", "knowledge_search",
         # Phase 3: 声明式语义查询工具（与 retrieval 同层，LLM 主路）
         "run_semantic_query",
+        # 多跳业务网络（结构理解，与知识检索/语义查询同卡）：知识库只给 1 跳关系语义，
+        # 跨对象/多跳问题靠它；只读结构、不返回数据行。
+        "traverse_business_network",
     ]),
     "ontology": ("datahub_ontology", [
         "search_ontology", "get_ontology_model", "list_ontology_models",

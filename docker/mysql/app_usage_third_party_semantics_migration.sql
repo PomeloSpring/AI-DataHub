@@ -14,7 +14,7 @@
 --
 -- 本文件的职责（ES 侧的对象别名/分组维度/三方集成指标由构建器收敛，不在本文件重复）：
 --   * ES 域（对象别名 + 「应用分组」维度 + 「三方集成App访问量/使用用户数」指标）
---     走 `backend/scripts/build_es_platform_logs_ontology.py --apply`（本体规范 §1：
+--     走 `ops/build_es_platform_logs_ontology.py --apply`（本体规范 §1：
 --     对象别名属 canonical doc，禁止直改派生表 adh_ontology_objects）；
 --   * 本文件只做**字典行**（adh_metrics / adh_dimensions）的别名与边界说明收敛，
 --     以及补一条 quick_path 分析场景（按标题判重，已存在不覆盖）。
@@ -111,7 +111,7 @@ CircleOneIntegration / RapidShapeIntegration / HeyGearsIntegration / DentbirdInt
   用的是**16 码**清单（不含 Dentbird）：Dentbird 实测全历史仅 5 次打开、2025-08-27 后为 0（已停用），
   所以两种口径的差异只落在历史尾巴上——汇报时说明用的是哪一档，不要把两个数混着讲。
 - 新增集成应用码必须同批更新「应用分组」分桶与「三方集成App访问量」公式（脚本
-  `backend/scripts/build_es_platform_logs_ontology.py` 的 SW_TP_APP_LIST），否则新码原样出现、不计入三方口径。
+  `ops/build_es_platform_logs_ontology.py` 的 SW_TP_APP_LIST），否则新码原样出现、不计入三方口径。
 
 ## 第 4 步 输出与回显
 

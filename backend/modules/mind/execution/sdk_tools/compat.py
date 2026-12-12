@@ -17,9 +17,9 @@ SDK_BACKENDS = ("qoder", "claude")
 #   claude : Anthropic 协议直连模型供应商（凭据来自模型中心），不依赖 Qoder 账号。
 SDK_BACKEND_CHANNELS = {"qoder": "qoder-gateway", "claude": "anthropic-direct"}
 
-# 可写 SQL 的 AS-BOT（授权了 execute_sql）需要真实表/列元数据来拼 SQL；
-# 其 search_metadata / get_table_schema 走原始 handler（物理元数据，已剥除 datasource_id），
-# 不走本体业务投影。语义层 AS-BOT（无 execute_sql）仍只回业务本体视图。
+# 语义是「查物理表/列结构」的工具：走业务本体投影等于答非所问
+# （get_table_schema 会回 {"objects":[], "view":"business_ontology"}）。
+# 这两个工具是否走原始 handler 由 _as_bot_can_read_physical_metadata 判定。
 PHYSICAL_METADATA_TOOLS = {"search_metadata", "get_table_schema"}
 
 
@@ -27,6 +27,36 @@ def _as_bot_can_write_sql(runtime) -> bool:
     policy = getattr(runtime, "policy", None)
     allowed = getattr(policy, "allowed", None) or ()
     return any(str(t).endswith("__execute_sql") for t in allowed)
+
+
+def _as_bot_can_read_physical_metadata(runtime) -> bool:
+    """本 AS-BOT 能否读**物理元数据**（表名/列名/类型/注释）—— 与能否执行 SQL 是两件事。
+
+    历史缺陷（会话 1783069459411）：判据只看「能不能写 SQL」，于是系统能力面 AS-BOT
+    （admin：system 组已授权、query 组为空）被归成语义层 BOT，search_metadata /
+    get_table_schema 全部被换成业务本体投影 —— 查物理表名 ``t_design`` 在业务投影里
+    当然查不到，模型看到空目录，元数据能力「凭空消失」。
+
+    为什么系统能力面必须能读物理元数据：
+      - 读 catalog 元数据（adh_table_info / adh_column_metadata 的表名/列名/类型/注释）
+        **不返回数据行**，不经取数治理入口，与 execute_sql 无关；
+      - 本体建模的必需输入就是物理形状（primary_table / column_map / 属性业务名对齐），
+        「元数据更新了、本体要补什么」这类需求没有物理元数据根本做不了；
+      - 系统能力面 AS-BOT 的 query 组为空 → 调不到 execute_sql → 给物理元数据不构成取数旁路。
+
+    语义层 AS-BOT（既无 execute_sql 也无 system 组）仍走业务投影 —— 护栏 §6
+    「nl2sql 不得绕过本体去查已治理建模对象」的防线不变。判据统一读工具授权（policy），
+    不另写第二套（waker-datasource-domain §3）。
+    """
+    if _as_bot_can_write_sql(runtime):
+        return True
+    policy = getattr(runtime, "policy", None)
+    if policy is None or not hasattr(policy, "selection"):
+        # 判据仍统一在 is_system_scope（读 policy.selection）；测试替身等无该属性时
+        # 按「无系统能力」处理 —— fail-closed 方向，宁可窄不可宽。
+        return False
+    from backend.modules.mind.execution.tool_policy import is_system_scope
+    return bool(is_system_scope(policy))
 
 
 def load_sdk(backend: str):
@@ -183,7 +213,8 @@ def make_tool(backend: str, name: str, description: str, input_schema: dict,
             args = await run_owned_sync(validate_tool_resources, ctx, qualified_name, args)
             from backend.modules.mind.execution.sdk_tools import scoped_metadata
             use_projection = (name in scoped_metadata.NAMES
-                              and not (name in PHYSICAL_METADATA_TOOLS and _as_bot_can_write_sql(runtime)))
+                              and not (name in PHYSICAL_METADATA_TOOLS
+                                       and _as_bot_can_read_physical_metadata(runtime)))
             if qualified_name.startswith(("mcp__datahub_catalog__", "mcp__datahub_ontology__", "mcp__datahub_semantic__")) and use_projection:
                 from backend.modules.mind.execution.sdk_tools.catalog_tools import (
                     MAX_TOOL_PAYLOAD_CHARS, compact_json, enforce_payload_budget,
@@ -222,8 +253,12 @@ def make_tool(backend: str, name: str, description: str, input_schema: dict,
             # 与"常驻系统提示词"二选一：正文只在真正用到该域动作的回合到达，未用到零开销。
             from backend.modules.mind.execution.sdk_tools.skill_tools import attach_to_result
             from backend.modules.mind.execution.sdk_tools.catalog_tools import MAX_TOOL_RESULT_CHARS
+            # 两个壳工具也在内：content-writer / process-freeze 的 requires_any 含壳名，
+            # 首次调用会把正文挂在结果尾部；不给总预算就是「业务结果 + 细则」一起撞上限。
+            # （壳自己的动作结果另有 function_tools._enforce_result_budget 把关，这里管总和。）
             budgeted = name in {"knowledge_search", "get_metrics", "search_metadata",
-                                "search_ontology", "get_ontology_model", "list_ontology_models"}
+                                "search_ontology", "get_ontology_model", "list_ontology_models",
+                                "list_platform_functions", "run_platform_function"}
             return attach_to_result(ctx, name, result,
                                     max_chars=MAX_TOOL_RESULT_CHARS if budgeted else None)
         except ResourceScopeError as exc:

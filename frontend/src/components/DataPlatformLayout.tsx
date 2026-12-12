@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Outlet, useNavigate, useLocation } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import {
   Database, FileText, Settings, LogOut, Menu, Palette, UserCircle, X, ChevronLeft, ChevronRight,
   GitBranch, RefreshCw, Activity, Shield, ShieldCheck, Ruler, Brain, Boxes, Terminal, Layers,
@@ -23,6 +23,8 @@ import { useGuideStore } from '@/stores/guideStore';
 import AsBotButton from './AsBotButton';
 import AsBotPanel from './asbot/AsBotPanel';
 import { useMenuAccess } from '../hooks/useMenuAccess';
+import { useModuleMenuGuard } from '../hooks/useModuleMenuGuard';
+import ModuleMenuOutlet from './ModuleMenuOutlet';
 import { SidebarMenuSkeleton } from './SidebarMenuSkeleton';
 import { pruneEmptySections } from '@/lib/menuUtils';
 import ThemeMenuItems from './ThemeMenuItems';
@@ -30,15 +32,17 @@ import LanguageMenu from './LanguageMenu';
 import { useTranslation } from 'react-i18next';
 
 /** 将路由 key 转换为 menu_key: '/data/ontology' → 'data:ontology' */
-function toMenuKey(routeKey: string): string {
+export function toMenuKey(routeKey: string): string {
   return routeKey.replace('/data/', 'data:').replace(/^\//, '');
 }
 
 /**
  * 侧栏菜单：`labelKey` / `section` 都是 menu 语言包的 key（渲染期解析，切语言即时重渲染）。
  * key 与 adh_menu_registry.menu_key 逐字对应；显隐反查仍用 menu_key（权限码口径不动）。
+ *
+ * 导出供 `lib/menuRegistry` 的漂移用例锁定：顺序 / 路由 / menu_key 必须与全局落点清单逐项一致。
  */
-const DATA_PLATFORM_MENU_ITEMS = [
+export const DATA_PLATFORM_MENU_ITEMS = [
   { section: 'section.dataSources' },
   { key: '/data/datasources', icon: Database, labelKey: 'data.datasources' },
   { key: '/data/tables', icon: FileText, labelKey: 'data.tables' },
@@ -110,6 +114,8 @@ export default function DataPlatformLayout() {
   const visibleMenu = menuAccess.ready ? pruneEmptySections(
     DATA_PLATFORM_MENU_ITEMS.filter(item => !('key' in item) || menuAccess.allowed(toMenuKey((item as any).key)))
   ) : [];
+  // 模块根(/data)与无权限菜单页统一落到侧栏顺序里第一个可进项（不再写死跳数据源）
+  const guard = useModuleMenuGuard({ items: DATA_PLATFORM_MENU_ITEMS, toMenuKey, rootPath: '/data' });
 
   return (
     <div className="flex h-screen overflow-hidden">
@@ -293,7 +299,7 @@ export default function DataPlatformLayout() {
             relative 是兜底护栏：页面内 position:absolute 且祖先链无定位元素的后代（如 sr-only 标签）
             以 ICB 为包含块，会越过本口的裁剪把文档撑高 —— 表现为整个系统页面被滚动。 */}
         <main className="relative min-h-0 flex-1 overflow-auto bg-background p-6">
-          <Outlet />
+          <ModuleMenuOutlet verdict={guard} />
         </main>
       </div>
       <AsBotPanel />

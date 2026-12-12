@@ -396,6 +396,57 @@ def _skill_key(skill):
     return pc._skill_key(skill)
 
 
+# ── 5.1 名字写法：提示词给 display_name，模型照着写不能被判成“未绑定” ─────────────
+def test_handler_accepts_display_name_without_parenthetical(guide_ctx, monkeypatch):
+    """实测缺陷（会话里真发生过）：模型传 name=数据分析 → 被报「未绑定到当前助手」，
+    而 data-analysis 的 display_name 是「数据分析（语义层）」—— 逐字相等判定把**写法差异**
+    误报成绑定问题，把排查方向引到 AS-BOT 配置。同一个名字的写法必须命中。"""
+    monkeypatch.setattr("backend.modules.mind.execution.as_bots.load_skills",
+                        lambda names: [{"name": names[0], "display_name": "数据分析（语义层）",
+                                        "description": "", "system_prompt": "细则正文",
+                                        "requires_any": ["run_semantic_query"]}])
+    out = _call({"name": "数据分析"})
+    assert out["guide"] == "细则正文" and out["name"] == "data-analysis", \
+        "display_name 去掉尾部括号补充说明后仍须命中同一份技能"
+
+
+def test_handler_accepts_intent_label(guide_ctx, monkeypatch):
+    """分诊表左侧的 intent 标签也是模型看得见的名字写法，同样必须命中。"""
+    monkeypatch.setattr("backend.modules.mind.execution.as_bots.load_skills",
+                        lambda names: [{"name": names[0], "display_name": "数据分析（语义层）",
+                                        "description": "", "system_prompt": "细则正文",
+                                        "requires_any": ["run_semantic_query"]}])
+    out = _call({"name": "查数分析（语义层）"})
+    assert out["guide"] == "细则正文" and out["name"] == "data-analysis"
+
+
+def test_handler_does_not_bind_a_half_word(guide_ctx, monkeypatch):
+    """归一只覆盖“同一个名字”：包含式模糊会把模型随手写的半截词绑到某份剧本上（宁缺勿错）。"""
+    monkeypatch.setattr("backend.modules.mind.execution.as_bots.load_skills",
+                        lambda names: [{"name": names[0], "display_name": "数据分析（语义层）",
+                                        "description": "", "system_prompt": "细则正文",
+                                        "requires_any": []}])
+    out = _call({"name": "数据"})
+    assert "guide" not in out and "可加载" in out["error"]
+
+
+def test_handler_refuses_ambiguous_name_instead_of_guessing(guide_ctx, monkeypatch):
+    """一个名字写法对应多份绑定技能时：显式列候选，不得随机挑一份剧本下发。"""
+    guide_ctx.extra["secure_runtime"].policy.as_bot["skills"] = ["alpha", "beta"]
+    monkeypatch.setattr("backend.modules.mind.config.skill_loader.load_skill",
+                        lambda n: {"name": n, "display_name": "同名技能（示例）",
+                                   "skill_config": {"intent": "同名意图"}})
+    out = _call({"name": "同名技能"})
+    assert "guide" not in out, "多候选时不得下发任何一份正文"
+    assert "对应多份" in out["error"] and "alpha" in out["error"] and "beta" in out["error"]
+
+
+def test_unbound_error_lists_key_and_display_name_pairs(guide_ctx):
+    """未绑定的可加载清单写成「技术名（显示名）」：模型照抄任一侧都能自纠，不必再猜中文简称。"""
+    out = _call({"name": "screen-builder"})
+    assert "data-analysis（数据分析（语义层））" in out["error"]
+
+
 # ── 出厂正文（screen-builder）：尺寸线 + 版面语义送达 ─────────────────
 def _shipped_screen_skill():
     from backend.modules.mind.config import skill_loader

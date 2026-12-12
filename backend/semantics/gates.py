@@ -15,6 +15,7 @@ RLS 单一事实源见 rls.py; 本模块只负责编排与"所见即所执行"�
 """
 
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import logging
 import re
@@ -68,7 +69,7 @@ def _is_admin(user_id: int, workspace_id: int) -> bool:
     try:
         from backend.core.role_service import role_service
         roles = role_service.get_user_roles(user_id, workspace_id) or []
-        return any((r.get("name") == "admin") for r in roles)
+        return any(is_admin_role(r.get("name")) for r in roles)
     except Exception as e:  # pragma: no cover — role 服务异常时按非 admin 处理
         logger.debug("[gates] role lookup failed (treat non-admin): %s", e)
         return False

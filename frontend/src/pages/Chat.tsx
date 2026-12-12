@@ -2,18 +2,16 @@ import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { useParams, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
-  Send, Zap, Download, Bot, User, Lightbulb,
-  CheckCircle, BarChart3, Table, Code, Clock,
-  Plus, MessageSquare, Trash, TrendingUp, X, RefreshCw,
+  Send, Bot, User,
+  Plus, MessageSquare, Trash, X,
   MoreHorizontal, Pencil, Check, Cpu,
-  Loader2, Maximize2, Minimize2, Paperclip, FileText, Box, FolderOpen, Save, ClipboardList,
+  Loader2, Maximize2, Minimize2, Paperclip, FileText, Box, FolderOpen,
   Globe, AlertTriangle, Sparkles, Terminal, ListChecks, Archive, Square, Workflow,
 } from 'lucide-react';
 import { toast } from '@/lib/toast';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 
@@ -23,22 +21,16 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { TOUR } from '@/lib/onboarding/guides';
 import { useChatStore } from '../stores/chatStore';
 import type { AttachmentInfo, PendingAttachment, CloudFileRef, ChatReportDraft } from '../stores/chatStore';
-import { ATTACH_MAX_FILES, validateLocalAttachment, filesFromClipboard, hasModelStats } from '../stores/chatStore';
-import ChartPicker from '../components/ChartPicker';
-import { chartTypeLabel } from '../components/DashboardChart';
-import MarkdownWithCharts from '../components/MarkdownWithCharts';
-import ExecutionProcess from '../components/ExecutionProcess';
-import { TurnScreenPreview } from '../components/ScreenPreviewEntry';
-import InlineDetails from '../components/InlineDetails';
+import { ATTACH_MAX_FILES, validateLocalAttachment, filesFromClipboard } from '../stores/chatStore';
 import Model3DViewer from '../components/chat/Model3DViewer';
 import ConversationSidePanel from '../components/chat/ConversationSidePanel';
 import ReportDraftEditor from '../components/chat/ReportDraftEditor';
 import { ContextUsageChip } from '../components/chat/ContextUsageChip';
 import { CapacityNotice } from '../components/chat/CapacityNotice';
-import StageCard from '../components/chat/StageCard';
 import { useMotion } from '../hooks/useMotion';
 import { enterClass } from '../lib/motion';
 import BotAvatar from '../components/chat/BotAvatar';
+import ChatMessageItem, { attUrl } from '../components/chat/ChatMessageItem';
 import WaitingIndicator from '../components/chat/WaitingIndicator';
 import SlashCommandMenu, {
   slashQueryOf, stripSlashToken, useSlashMenu, recordSlashUsage,
@@ -50,22 +42,20 @@ import TurnNavigator, { jumpToTurnAnchor } from '../components/chat/TurnNavigato
 import type { TurnNavItem } from '../components/chat/TurnNavigator';
 import BackToBottomButton from '../components/chat/BackToBottomButton';
 import { useStickToBottom } from '../hooks/useStickToBottom';
-import DocCard from '../components/chat/DocCard';
 import DocEditorPanel from '../components/chat/DocEditorPanel';
 import CloudFileMenu, {
   mentionQueryOf, stripMentionToken, useCloudFileMenu, formatSize,
   mentionTriggerHint,
   type CloudFileItem,
 } from '../components/chat/CloudFileMenu';
-import { IntentGateBadge } from '../components/chat/IntentGateBadge';
-import DataGrid from '../components/DataGrid';
-import DataProfileCard from '../components/DataProfileCard';
-import SqlCard from '../components/SqlCard';
-import { toCsv } from '../lib/dataGrid';
 import client from '../api/client';
 // 首页/阅读页带问题跳入问数页的一次性契约（与首页共用同一份实现，不各写一套 sessionStorage 键）
 import { consumeStashedQuestion, type StashedQuestion } from './home/shared';
 import { saveConversationAsReport, createReportDraft } from '../api/report';
+import { createSceneDraft } from '../api/scenario';
+import ScenarioEditorDialog, {
+  useScenarioFormOptions, type ScenarioPrefill,
+} from '../components/ScenarioEditorDialog';
 import { t as tr } from '@/i18n/runtime';
 
 // 附件类别文案只存 key，渲染期经 t() 取（模块顶层常量会冻结语言）
@@ -93,20 +83,6 @@ function answerMarkdownOf(msg: any): string {
   return reply ? String(msg.reply) : String(msg?.content || '');
 }
 
-// 错误卡按服务端分类给下一步（分类码与 capacity.classify_failure 同源）：
-// 繁忙/限流是“平台过载”（稍后再试/换模型），超时是“本轮太大”，failed 才是查配置。
-// 文案只存 key，渲染期经 t() 取。
-type ErrorKindKey = 'page.errorHint.provider_busy' | 'page.errorHint.rate_limited' | 'page.errorHint.capacity'
-  | 'page.errorHint.timeout' | 'page.errorHint.aborted' | 'page.errorHint.failed';
-const ERROR_KIND_HINT_KEYS: Record<string, ErrorKindKey> = {
-  provider_busy: 'page.errorHint.provider_busy',
-  rate_limited: 'page.errorHint.rate_limited',
-  capacity: 'page.errorHint.capacity',
-  timeout: 'page.errorHint.timeout',
-  aborted: 'page.errorHint.aborted',
-  failed: 'page.errorHint.failed',
-};
-
 // 单轮最多指定几个技能：与后端 prompt_composer.MAX_SKILL_BODIES 同口径，
 // 超出部分正文不会展开，选了等于没选，所以在选择环节就提醒而不是静默丢弃。
 const MAX_PINNED_SKILLS = 2;
@@ -119,39 +95,8 @@ const MAX_PINNED_SCENES = 2;
 // 被整批 400 拒回（那会连带已勾选项也删不了）。
 const MAX_BATCH_DELETE = 50;
 
-// 附件 URL:待发/刚发送的本轮附件用本地 blob 预览;
-// 历史消息附件按工作区相对路径走 session-file 伺服(带 token,供 <img>/three.js 加载)
-function attUrl(att: AttachmentInfo, conversationId?: number | null): string {
-  if (att.blobUrl) return att.blobUrl;
-  if (!att.path || !conversationId) return '';
-  const token = localStorage.getItem('token');
-  const base = `/api/chat/session-file?conversation_id=${conversationId}&path=${encodeURIComponent(att.path)}`;
-  return token ? `${base}&token=${encodeURIComponent(token)}` : base;
-}
-
-// 图表类型标签与看板共用同一套 CHART_TYPES（经 chartTypeLabel 渲染期解析）；
-// 前置为历史消息的旧类型别名（仅用于旧消息回放），文案只存 key。
-const LEGACY_CHART_LABEL_KEYS: Record<string, 'page.chartLegacy.timeseries_table' | 'page.chartLegacy.timeseries_percent'
-  | 'page.chartLegacy.timeseries_pivot' | 'page.chartLegacy.chord' | 'page.chartLegacy.map_heat'> = {
-  timeseries_table: 'page.chartLegacy.timeseries_table',
-  timeseries_percent: 'page.chartLegacy.timeseries_percent',
-  timeseries_pivot: 'page.chartLegacy.timeseries_pivot',
-  chord: 'page.chartLegacy.chord',
-  // 地图热力(chat 图表卡专属,字模库地图瓦片 + 热力层)及其 LLM 常用别名
-  map_heat: 'page.chartLegacy.map_heat', map: 'page.chartLegacy.map_heat', heatmap_map: 'page.chartLegacy.map_heat',
-  geo_heatmap: 'page.chartLegacy.map_heat', map_heatmap: 'page.chartLegacy.map_heat',
-};
-
 export default function Chat() {
   const { t } = useTranslation(['chat', 'common', 'menu']);
-  // 旧类型别名 → 历史文案 key；column/table 归一到看板同名类型，其余走 chartTypeLabel
-  const chartLabelOf = (type: string): string => {
-    const legacyKey = LEGACY_CHART_LABEL_KEYS[type];
-    if (legacyKey) return t(legacyKey);
-    if (type === 'column') return chartTypeLabel('bar');
-    if (type === 'table') return t('page.category.table');
-    return chartTypeLabel(type);
-  };
   const { workspaceId: urlWorkspaceId } = useParams<{ workspaceId: string }>();
   const navigate = useNavigate();
   const independent = useLocation().pathname.startsWith('/ask/');
@@ -211,8 +156,10 @@ export default function Chat() {
     selectedDsId,
     selectedWorkspaceId, setSelectedWorkspaceId, loadWorkspaceConfig,
     executionLayer, selectedModelRef, loadExecutionLayer, setSelectedModelRef,
-    asBots, loadAsBots, asBotsLoaded,
+    asBots, loadAsBots, asBotsLoaded, selectedAsBotKey, setSelectedAsBotKey,
     loadConversations, loadDatasources, loadLLMModels, loadSystemConfig,
+    // 会话历史滚动加载：首屏只取最近 20 条，滚到底再续一页
+    convTotal, convHasMore, loadingMoreConversations, loadMoreConversations,
     loadAuthorizedSites, authorizedSites, selectedSiteCode, setSelectedSiteCode, siteError, sitesLoaded,
     setSelectedDsId, setSelectedModelId,
     startNewConversation, switchConversation, deleteConversation, renameConversation,
@@ -228,6 +175,37 @@ export default function Chat() {
     loadContextUsage, compactContext, consumeDraftRestore, retryLastTurn,
   } = useChatStore();
   const modelPickerRef = useRef<HTMLDivElement>(null);
+  const convListRef = useRef<HTMLDivElement>(null);
+  // 「已加载 / 共 N 个会话」沉在列表底边，但只在滚动时浮现、停手 1.5s 后隐去：
+  // 静止时它不该在清单里占一行（列表不满屏时更像悬在半空），只在用户翻的时候告诉人到底没有、还差多少。
+  const [convScrolling, setConvScrolling] = useState(false);
+  const convScrollIdleTimer = useRef<number | null>(null);
+  useEffect(() => {
+    const viewport = convListRef.current?.querySelector('[data-radix-scroll-area-viewport]') as HTMLElement | null;
+    if (!viewport) return;
+    const onScroll = () => {
+      setConvScrolling(true);
+      if (convScrollIdleTimer.current) window.clearTimeout(convScrollIdleTimer.current);
+      convScrollIdleTimer.current = window.setTimeout(() => setConvScrolling(false), 1500);
+    };
+    viewport.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      viewport.removeEventListener('scroll', onScroll);
+      if (convScrollIdleTimer.current) window.clearTimeout(convScrollIdleTimer.current);
+    };
+  }, []);
+  // 会话历史滚动加载：滚到离底 40px 内就续下一页。
+  // 不用 IntersectionObserver 自动续载：一屏放得下 20 条时哨兵立即可见，会把“默认 20 条”
+  // 悄悄变成“能装多少装多少”。没滚动条时靠列表末尾的「加载更多」按钮兜底。
+  useEffect(() => {
+    const viewport = convListRef.current?.querySelector('[data-radix-scroll-area-viewport]') as HTMLElement | null;
+    if (!viewport || !convHasMore) return;
+    const onScroll = () => {
+      if (viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 40) void loadMoreConversations();
+    };
+    viewport.addEventListener('scroll', onScroll, { passive: true });
+    return () => viewport.removeEventListener('scroll', onScroll);
+  }, [convHasMore, loadMoreConversations, conversations.length]);
   // “切换模型”不新造第二套模型入口：引导到页头已有的选择器（打不开就明说去哪找）
   const openModelPicker = () => {
     const trigger = modelPickerRef.current?.querySelector('button');
@@ -269,7 +247,14 @@ export default function Chat() {
   useEffect(() => {
     let cancelled = false;
     setSlashError('');
-    client.get('/chat/slash-options', { params: { workspace_id: selectedWorkspaceId || 0 } })
+    client.get('/chat/slash-options', { params: {
+      workspace_id: selectedWorkspaceId || 0,
+      datasource_id: selectedSiteCode ? 0 : (selectedDsId || 0),
+      site_code: selectedSiteCode || '',
+      // 候选必须跟着**会话已选 AS-BOT** 走：切到 Studio 后技能/场景要是 Studio 口径，
+      // 否则 `/` 面板会列出「选了也不会展开」的假技能（服务端按 key fail-closed 解析）。
+      as_bot_key: selectedAsBotKey || '',
+    } })
       .then(({ data }) => {
         if (cancelled) return;
         setSlashOptions({
@@ -288,7 +273,7 @@ export default function Chat() {
         setSlashError(e?.response?.data?.detail || t('slash.searchFailed', { hint: slashTriggerHint() }));
       });
     return () => { cancelled = true; };
-  }, [selectedWorkspaceId]);
+  }, [selectedWorkspaceId, selectedDsId, selectedSiteCode, selectedAsBotKey]);
 
   const slashMenu = useSlashMenu(slashOptions, slashQuery);
   const slashOpen = slashQuery !== null;
@@ -427,6 +412,16 @@ export default function Chat() {
   const [refOptions, setRefOptions] = useState<{ name: string; kind: string }[]>([]);
   const [refLoading, setRefLoading] = useState(false);
 
+  // 反馈的本地瞬时态按下标存：切会话必须清空，否则旧会话的“已反馈/待填面板”
+  // 会错标到新会话同下标的另一条消息上（跨会话真值在 msg.feedback 里）。
+  useEffect(() => {
+    setFeedbackMap({});
+    setShowExpectedInput({});
+    setFeedbackReason({});
+    setFeedbackRef({});
+    setExpectedNoteInput({});
+  }, [currentConvId]);
+
   const DISSATISFACTION_REASONS: { key: string; labelKey: 'page.feedback.missing_metric' | 'page.feedback.missing_dimension'
     | 'page.feedback.wrong_answer' | 'page.feedback.not_understood' | 'page.feedback.data_incomplete' }[] = [
     { key: 'missing_metric', labelKey: 'page.feedback.missing_metric' },
@@ -476,7 +471,7 @@ export default function Chat() {
     const tablesWarning = msg.warnings?.find((w: string) => w.startsWith(tr('k_6b5a74a8d2')));
     const tablesUsed = tablesWarning ? tablesWarning.replace(tr('k_6b5a74a8d2'), '') : '';
     try {
-      await client.post('/chat/feedback', {
+      const { data } = await client.post('/chat/feedback', {
         question: msg.question || msg.content || '',
         tables_used: tablesUsed,
         datasource_id: selectedDsId,
@@ -484,7 +479,7 @@ export default function Chat() {
         // 期望值一律用**业务名**（来自字典清单选择框），不再收集物理表名
         expected_ref: opts?.ref || '',
         dissatisfaction_reason: opts?.reason || '',
-        // Agent/对话输出的自由补充说明
+        // 点踩必填的具体内容：服务端按类别分流成「语义待办」或「知识待补」
         reason: opts?.note || '',
         // 可观测关联键:有 trace 时反馈能在 Trace 列表/详情回显
         trace_id: msg.trace_id || '',
@@ -492,15 +487,63 @@ export default function Chat() {
         conversation_id: currentConvId || 0,
         workspace_id: selectedWorkspaceId || 0,
       });
-      // Persist feedback in message
-      updateMessageFeedback(idx, satisfied ? 'up' : 'down', opts?.ref || opts?.note);
+      // Persist feedback in message（message_uuid 一并写回：服务端对旧消息会新生成主键，
+      // 不回写的话这次提交的反馈之后无法定位撤回）
+      updateMessageFeedback(idx, satisfied ? 'up' : 'down', opts?.ref || opts?.note, data?.message_uuid);
       setFeedbackMap(prev => ({ ...prev, [idx]: satisfied ? 'up' : 'down' }));
       setShowExpectedInput(prev => ({ ...prev, [idx]: false }));
-      toast.success(satisfied
-        ? t('page.feedback.thanksUp')
-        : t('page.feedback.recordedDown'));
+      // 本次输入已提交，清空避免在另一条消息上误提交同一段内容
+      setFeedbackReason(prev => ({ ...prev, [idx]: '' }));
+      setFeedbackRef(prev => ({ ...prev, [idx]: '' }));
+      setExpectedNoteInput(prev => ({ ...prev, [idx]: '' }));
+      if (data?.warning) {
+        // 反馈已保存但待办未生成：必须让人看到（不静默成“已受理”）
+        toast.warning(String(data.warning));
+        return;
+      }
+      const ticket = data?.ticket || {};
+      if (satisfied) { toast.success(t('page.feedback.thanksUp')); return; }
+      if (ticket.action === 'candidate') toast.success(t('page.feedback.ticketCandidate', { label: ticket.label || '' }));
+      else if (ticket.action === 'proposal') toast.success(t('page.feedback.ticketProposal', { label: ticket.label || '' }));
+      else if (ticket.action === 'duplicate') toast.info(t('page.feedback.ticketDuplicate'));
+      else toast.success(t('page.feedback.ticketNone'));
     } catch (e: any) {
       toast.error(e?.response?.data?.detail || t('page.feedback.submitFailed'));
+    }
+  };
+
+  /**
+   * 撤回已提交的反馈：服务端删行并作废仍待处理的派生待办（已处置的不回滚，会带 warning）。
+   * 旧消息可能没有 message_uuid（本次改动前的提交，服务端当时的随机主键前端不知道）——
+   * 那种情况只能清本地标记，且必须说清楚服务端那条无法定位，不假装撤回了。
+   */
+  const clearFeedbackLocal = (idx: number) => {
+    updateMessageFeedback(idx, undefined);
+    setFeedbackMap(prev => { const next = { ...prev }; delete next[idx]; return next; });
+    setShowExpectedInput(prev => ({ ...prev, [idx]: false }));
+  };
+
+  const handleWithdrawFeedback = async (idx: number) => {
+    const msg = messages[idx];
+    if (!msg) return;
+    if (!msg.message_uuid) {
+      clearFeedbackLocal(idx);
+      toast.warning(t('page.feedback.withdrawNoKey'));
+      return;
+    }
+    try {
+      const { data } = await client.delete('/chat/feedback', {
+        params: { message_uuid: msg.message_uuid },
+      });
+      clearFeedbackLocal(idx);
+      if (data?.warning) {
+        // 部分派生待办已被处理：撤回成功但不如实告知就变成了“全撤了”的假承诺
+        toast.warning(String(data.warning));
+        return;
+      }
+      toast.success(t('page.feedback.withdrawn'));
+    } catch (e: any) {
+      toast.error(e?.response?.data?.detail || t('page.feedback.withdrawFailed'));
     }
   };
 
@@ -804,12 +847,21 @@ export default function Chat() {
     setMentionQuery(null);
   };
 
-  // 点踩后的归因区：展开在操作行下方（不属于操作行本身）。原因走固定清单、
-  // 期望业务名走字典清单选择，不让人手输表名/字段名。
-  const renderFeedbackPanel = (idx: number, fb?: string) => (
+  // 点踩后的提单区：类别必选、内容必填（否则审核人无法行动，也会让垃圾反馈占待办位）；
+  // 期望业务名可选（缺指标/缺维度时更精确），一律从字典清单选，不让人手输表名/字段名。
+  const renderFeedbackPanel = (idx: number, fb?: string) => {
+    const pickedReason = feedbackReason[idx] || '';
+    const note = (expectedNoteInput[idx] || '').trim();
+    const canSubmit = !!pickedReason && !!note;
+    return (
     <>
-        {showExpectedInput[idx] && !fb && (
+        {showExpectedInput[idx] && (
           <div className="mt-2 w-full space-y-2 border border-border/60 rounded-md p-2 bg-muted/20">
+            {fb && (
+              <div className="text-[10px] text-muted-foreground">
+                {t('page.feedback.resubmitHint')}
+              </div>
+            )}
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-xs text-muted-foreground shrink-0">{t('page.feedback.whatWrong')}</span>
               {DISSATISFACTION_REASONS.map(r => (
@@ -848,29 +900,40 @@ export default function Chat() {
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-2">
-              <Input
+            <div className="space-y-1">
+              <span className="text-xs text-muted-foreground">{t('page.feedback.noteLabel')}</span>
+              <textarea
+                rows={2}
                 value={expectedNoteInput[idx] || ''}
                 onChange={(e) => setExpectedNoteInput(prev => ({ ...prev, [idx]: e.target.value }))}
                 placeholder={t('page.feedback.notePlaceholder')}
-                className="h-7 text-xs flex-1"
+                className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-xs resize-y focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] text-amber-600">
+                {!pickedReason ? t('page.feedback.reasonRequired') : (!note ? t('page.feedback.noteRequired') : '')}
+              </span>
+              <div className="flex-1" />
               <Button size="sm" variant="default" className="h-7 text-xs"
-                disabled={!feedbackReason[idx] && !feedbackRef[idx] && !expectedNoteInput[idx]}
+                disabled={!canSubmit}
                 onClick={() => handleFeedback(idx, false, {
-                  reason: feedbackReason[idx], ref: feedbackRef[idx], note: expectedNoteInput[idx],
+                  reason: pickedReason, ref: feedbackRef[idx], note,
                 })}>
-                {t('common:action.submit')}
+                {fb ? t('page.feedback.resubmit') : t('common:action.submit')}
               </Button>
+              {/* 取消 = 不提交，只收起面板（旧实现用空归因调接口，必被服务端 400）；
+                  已反馈时取消修改、不动原反馈 */}
               <Button size="sm" variant="ghost" className="h-7 text-xs"
-                onClick={() => { handleFeedback(idx, false); setShowExpectedInput(prev => ({ ...prev, [idx]: false })); }}>
-                {t('page.feedback.skip')}
+                onClick={() => setShowExpectedInput(prev => ({ ...prev, [idx]: false }))}>
+                {t('common:action.cancel')}
               </Button>
             </div>
           </div>
         )}
     </>
-  );
+    );
+  };
 
   /**
    * 会话内「存为报告草稿」动作（消息操作行与交付文档卡共用一份）：
@@ -881,6 +944,49 @@ export default function Chat() {
     // 两段式第一段：先在会话里生成草稿（可反复改），侧栏里点「归档」才进报告中心
     label: msg.reportDraft ? t('messageActions.continueReportDraft') : t('messageActions.saveReportDraft'),
     onSave: () => { void createReportDraftFromTurn(idx, msg); },
+  } : undefined);
+
+  // ── 总结为分析场景 ────────────────────────────────────────────────
+  // 草稿**不写库**：服务端跑一轮无工具的总结回合，只预填编辑器；
+  // 存不存、可见范围选哪档，都由用户自己拍板（AI 不替用户把口径公开出去）。
+  const [sceneBusyIdx, setSceneBusyIdx] = useState<number | null>(null);
+  const [scenePrefill, setScenePrefill] = useState<ScenarioPrefill | null>(null);
+  // 候选清单只在弹窗开着时拉：问数页每进一次都多打两个请求是无谓开销
+  const sceneOptions = useScenarioFormOptions('user', scenePrefill !== null);
+
+  const createSceneDraftFromTurn = async (idx: number, msg: any) => {
+    if (!currentConvId) {
+      toast.error(t('page.sceneNotPersisted'));
+      return;
+    }
+    setSceneBusyIdx(idx);
+    try {
+      const draft = await createSceneDraft({
+        conversation_id: currentConvId, message_index: idx, message_uuid: msg?.message_uuid || '',
+      });
+      setScenePrefill({
+        origin: 'chat',
+        title: draft.title, scenario: draft.scenario, content: draft.content,
+        triggers: draft.triggers || [], subjects: draft.subjects || [],
+        notes: draft.notes || [],
+        subjectsAmbiguous: draft.subjects_ambiguous || [],
+        subjectsDropped: draft.subjects_dropped || [],
+      });
+    } catch (e: any) {
+      // 服务端给的是可解释原因（会话未落库 / 越权 / 模型没给出合规 JSON），必须原样告知
+      toast.error(e?.response?.data?.detail || t('page.sceneDraftFailed'));
+    } finally {
+      setSceneBusyIdx(null);
+    }
+  };
+
+  /**
+   * 「总结为分析场景」入口：只要这一轮有答案就给。
+   * 能不能总结由服务端判（它在服务端读这一轮的提问与回答），前端不预先猜。
+   */
+  const sceneAction = (idx: number, msg: any) => (answerMarkdownOf(msg).trim() ? {
+    busy: sceneBusyIdx === idx || loading,
+    onSave: () => { void createSceneDraftFromTurn(idx, msg); },
   } : undefined);
 
   /**
@@ -908,13 +1014,17 @@ export default function Chat() {
           onCreateDoc={() => { void createDocFromMessage(idx, msg); }}
           onOpenDoc={() => setDocEditorIdx(idx)}
           report={reportSaveAction(idx, msg)}
+          scene={sceneAction(idx, msg)}
           feedback={giveFeedback ? {
             value: fb,
             onUp: () => { void handleFeedback(idx, true); },
             onDown: () => {
-              setShowExpectedInput(prev => ({ ...prev, [idx]: !prev[idx] }));
-              if (!showExpectedInput[idx]) void loadRefOptions();
+              // 点踩必填归因：只开面板，不直接提交（直接提交必被服务端 400）。
+              // 已反馈时“改判”也走这里，面板带上会话内上次填写的内容。
+              setShowExpectedInput(prev => ({ ...prev, [idx]: true }));
+              if (!refOptions.length && !refLoading) void loadRefOptions();
             },
+            onWithdraw: fb ? () => { void handleWithdrawFeedback(idx); } : undefined,
           } : undefined}
         />
         {renderFeedbackPanel(idx, fb)}
@@ -1168,7 +1278,37 @@ export default function Chat() {
   // 输入卡片（参考千问起始页）：不横贯全屏，而是收窄居中（与消息列同量级）；
   // 附件/会话文件/发送都收进卡片底行，卡片自身是唯一边框（focus 时高亮）。
   // 新对话空态下这张卡片跟着欢迎语一起居中，有消息后落回底部。
-  const assistantName = asBots[0]?.display_name || asBots[0]?.name || t('page.defaultAssistantName');
+  // 当前会话归属的 AS-BOT（模式切换器 / 助手名 / 模型候选都读这一个，不各取 asBots[0]）。
+  const currentAsBot = useMemo(
+    () => asBots.find(w => w.as_bot_key === selectedAsBotKey) || null,
+    [asBots, selectedAsBotKey],
+  );
+
+  // 模式切换器（Quest 问数 / Studio 系统能力）：
+  // 只有存在**额外授权**（grant_source === 'extra'）的可用 AS-BOT 时才渲染 —— 没有 Studio
+  // 授权的角色看不到任何切换器，单模式用户无感知。
+  // Quest 固定指向角色 1:1 绑定的那个 AS-BOT；每个额外授权项一个 Tab（标签用它的 name）。
+  const modeTabs = useMemo(() => {
+    const usable = asBots.filter(w => w.available !== false);
+    const extras = usable.filter(w => w.grant_source === 'extra');
+    if (!extras.length) return null;
+    const roleBound = usable.filter(w => (w.grant_source || 'role') === 'role');
+    const tabs: Array<{ key: string; label: string; hint: string }> = [];
+    if (roleBound.length) {
+      const quest = roleBound.find(w => w.is_default) || roleBound[0];
+      tabs.push({ key: quest.as_bot_key, label: t('page.modeQuest'), hint: quest.description || '' });
+    }
+    extras.forEach((w) => {
+      tabs.push({
+        key: w.as_bot_key,
+        label: w.display_name || w.name || w.as_bot_key,
+        hint: w.description || '',
+      });
+    });
+    return tabs.length > 1 ? tabs : null;
+  }, [asBots, t]);
+
+  const assistantName = currentAsBot?.display_name || currentAsBot?.name || t('page.defaultAssistantName');
   const urlWsNum = Number(urlWorkspaceId);
   const pendingAskStage = pendingAsk?.sent
     ? t('page.stageSending')
@@ -1204,10 +1344,6 @@ export default function Chat() {
   // 用户调过时长/错峰才换 CSS 变量 —— globals.css 不写死数值，改字模即时生效。
   const { motion, cssVars: motionCss } = useMotion();
   const CHAT_ENTER = enterClass(motion.enter);
-  // 卡片出场只播在「内容首次就绪」那一刻：msg.sql 在流式阶段就到了、结果集还要等几秒，
-  // 外壳若在容器挂载时就播，用户看到图时入场早已结束 —— 剩下的只有图表自己在动。
-  // class 由空变非空只发生一次：后续刷新数据不重播，空结果也算内容（它确实出现了）。
-  const cardEnterOf = (msg: any) => (msg.result || msg.viewMode === 'sql' ? CHAT_ENTER : '');
   const chatComposer = (
     <div className="w-full min-w-0">
       {/* 排队/重试提示：挂在卡片上方（与 `/` 面板同一锚位），不遮住正在输入的正文 */}
@@ -1454,7 +1590,8 @@ export default function Chat() {
             <span className="text-muted-foreground">{t('page.selectedCount', { selected: selectedIds.length, total: conversations.length })}</span>
           </div>
         )}
-        <ScrollArea className="flex-1 min-h-0 p-2">
+        <div className="relative flex-1 min-h-0">
+        <ScrollArea ref={convListRef} className="h-full p-2">
           {conversationError && <p role="alert" className="p-2 text-xs text-destructive">{conversationError}<Button variant="link" size="sm" onClick={() => void loadConversations()}>{t('common:action.retry')}</Button></p>}
           {!conversationError && conversations.length === 0 && (
             <div className="text-center py-12 text-muted-foreground">{t('page.noConversations')}</div>
@@ -1554,7 +1691,30 @@ export default function Chat() {
               )}
             </div>
           ))}
+          {/* 底部加载区：有下一页给按钮（无滚动条时也点得到），加载中转圈，到底了报实数 */}
+          {convHasMore && (
+            <div className="px-1 py-1">
+              <Button variant="ghost" size="sm" className="h-7 w-full text-xs"
+                disabled={loadingMoreConversations}
+                onClick={() => void loadMoreConversations()}>
+                {loadingMoreConversations
+                  ? (<><Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />{t('page.loadingMoreConversations')}</>)
+                  : t('page.loadMoreConversations')}
+              </Button>
+            </div>
+          )}
         </ScrollArea>
+        {/* 到底计数沉在列表底边（不随会话一起滚动）：滚动时浮现，停手 1.5s 后隐去；
+            静止时不占位也不挡点击（pointer-events-none），不盖住最后一条会话的删除入口 */}
+        {!convHasMore && conversations.length > 0 && (
+          <div
+            aria-hidden={!convScrolling}
+            className={`pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-background/90 px-3 py-2 text-center text-xs text-muted-foreground backdrop-blur-sm transition-opacity duration-200 ${convScrolling ? 'opacity-100' : 'opacity-0'}`}
+          >
+            {t('page.convLoadedCount', { loaded: conversations.length, total: Math.max(convTotal, conversations.length) })}
+          </div>
+        )}
+        </div>
         {batchMode && (
           <div className="flex items-center gap-2 p-2 border-t bg-background">
             <Button variant="outline" size="sm" className="h-8 text-xs" onClick={exitBatch} disabled={batchDeleting}>{t('common:action.cancel')}</Button>
@@ -1577,14 +1737,45 @@ export default function Chat() {
             <h1 className="text-lg font-bold">{independent ? t('page.workspaceTitle') : t('menu:workspace.chat')}</h1>
           </div>
           <div ref={modelPickerRef} className="flex items-center gap-2" data-tour={TOUR.chatModel}>
+            {/* 模式切换器（Quest 问数 / Studio 系统能力）：无额外授权时不渲染。
+                切换即新开会话（会话与 AS-BOT 一一绑定，后端对中途换 bot 恒 409）。 */}
+            {modeTabs && (
+              <div
+                className="inline-flex h-8 items-center rounded-md border bg-muted/40 p-0.5"
+                role="tablist"
+                aria-label={t('page.modeSwitchAria')}
+              >
+                {modeTabs.map((tab) => {
+                  const active = (selectedAsBotKey || modeTabs[0].key) === tab.key;
+                  return (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      title={tab.hint || undefined}
+                      onClick={() => setSelectedAsBotKey(tab.key)}
+                      className={`h-7 rounded px-3 text-xs font-medium transition-colors ${
+                        active
+                          ? 'bg-primary text-primary-foreground'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             {/* 模型选择器:
                 - AS-BOT 清单未拉取完成前**什么都不渲染**：旧写法把「还没加载」当成「确实没配
                   AS-BOT」，先走执行层兜底分支弹出选择框，清单回来又因只 1 个模型而返回 null
                   → 先弹后失（闪烁）。「只有一个模型」本来就不需要选择框，应一上来就不出现。
-                - 有 AS-BOT 时: 候选 = AS-BOT 的可用模型; >1 才展示 (=1 自动选中 / 留空用执行层默认)
+                - 有 AS-BOT 时: 候选 = **当前选中** AS-BOT 的可用模型; >1 才展示
+                  (=1 自动选中 / 留空用执行层默认)
                 - 无 AS-BOT 时: 回退执行层模型候选(原行为) */}
             {asBotsLoaded && (() => {
-              const asBot = asBots.length > 0 ? asBots[0] : null;
+              const asBot = currentAsBot || (asBots.length > 0 ? asBots[0] : null);
               if (asBots.length > 0 && asBot) {
                 const wm = asBot.models || [];
                 if (wm.length <= 1) return null;
@@ -1712,479 +1903,42 @@ export default function Chat() {
           )}
           <div className={CHAT_COLUMN} data-chat-column style={motionCss}>
           {messages.map((msg, idx) => (
-            <div
+            <ChatMessageItem
               key={idx}
-              ref={el => { msgRefs.current[idx] = el; }}
-              className={`flex gap-3 mb-5 ${msg.role === 'user' ? 'flex-row-reverse' : ''}`}
-            >
-              {msg.role === 'user' ? (
-                <div className="w-9 h-9 rounded-full flex-shrink-0 flex items-center justify-center bg-primary text-primary-foreground">
-                  <User className="h-4 w-4" />
-                </div>
-              ) : (
-                <BotAvatar size={36} active={loading && idx === messages.length - 1} />
-              )}
-
-              {/* 卡片宽度固定为容器的固定比例(不随内容变化)：流式思考与最终答案等宽，
-                  避免流式期被内容撑到全屏、答案出来又缩窄的宽度跳变。AI 回复占满内容列
-                  （头像栏之外），与底部输入卡片左右对齐；用户气泡限宽并右靠同一列边。 */}
-              <div className={`min-w-0 overflow-hidden ${msg.role === 'user' ? 'max-w-[78%]' : 'flex-1'}`}>
-                {msg.role === 'user' && (
-                  <>
-                  <div className="bg-primary text-primary-foreground rounded-2xl rounded-tr-sm px-4 py-3">
-                    {msg.attachments && msg.attachments.length > 0 && (
-                      <div className="flex flex-wrap gap-2 mb-2">
-                        {msg.attachments.map((att, ai) => {
-                          const key = `${currentConvId}:${idx}:${ai}`;
-                          const url = attUrl(att, currentConvId);
-                          const gone = brokenAtts[key] || !url;
-                          if (gone && att.origin === 'cloud' && !att.path) {
-                            // 本轮刚 @ 引用、服务端还没回带落盘路径：标"云空间引用"，
-                            // 不能套下面那句"附件已随会话清理"（那是另一回事，会误导排查）
-                            return (
-                              <div key={key} className="flex items-center gap-1.5 bg-white/15 rounded-md px-2 py-1 text-xs opacity-90" title={att.filename}>
-                                <FileText className="h-3.5 w-3.5" />
-                                <span className="max-w-[140px] truncate">{att.filename}</span>
-                                <span className="opacity-70">{t('page.cloudRefBadge')}</span>
-                              </div>
-                            );
-                          }
-                          if (gone) {
-                            // 文件已随会话清理(或旧记录无工作区路径):显式标注,不回退裸 ID
-                            return (
-                              <div key={key} className="flex items-center gap-1.5 bg-white/15 rounded-md px-2 py-1 text-xs opacity-80" title={att.filename}>
-                                <FileText className="h-3.5 w-3.5" />
-                                <span className="max-w-[140px] truncate">{att.filename}</span>
-                                <span className="opacity-70">{t('page.attCleaned')}</span>
-                              </div>
-                            );
-                          }
-                          return att.category === 'image' ? (
-                            <img
-                              key={key}
-                              src={url}
-                              alt={att.filename}
-                              className="max-h-40 max-w-[200px] rounded-md object-contain bg-white/10 cursor-pointer"
-                              onClick={() => window.open(url, '_blank')}
-                              onError={() => setBrokenAtts(prev => ({ ...prev, [key]: true }))}
-                            />
-                          ) : (
-                            <div
-                              key={key}
-                              className={`flex items-center gap-1.5 bg-white/15 rounded-md px-2 py-1 text-xs ${att.category === 'model3d' ? 'cursor-pointer hover:bg-white/25' : ''}`}
-                              onClick={att.category === 'model3d' ? () => setPreview3d(att) : undefined}
-                              title={att.category === 'model3d' ? t('page.preview3dTitle') : att.filename}
-                            >
-                              {att.category === 'model3d' ? <Box className="h-3.5 w-3.5" /> : <FileText className="h-3.5 w-3.5" />}
-                              <span className="max-w-[140px] truncate">{att.filename}</span>
-                              {att.category === 'model3d' && <span className="opacity-70">{t('common:action.preview')}</span>}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                    {/* 本轮用 `/` 显式选中的场景/技能/指令：回放时仍能看到“这题是按哪个场景/技能答的”，
-                        否则“选了场景”在服务端注入了方案却从答案里看不出来，用户只能猜生效没有 */}
-                    {((msg.scenes?.length || 0) > 0 || (msg.skills?.length || 0) > 0 || !!msg.command) && (
-                      <div className="flex flex-wrap gap-1.5 mb-1.5">
-                        {(msg.scenes || []).map(id => (
-                          <span key={id} className="inline-flex items-center gap-1 rounded bg-white/20 px-1.5 py-0.5 text-[11px]">
-                            <Workflow className="h-3 w-3" />
-                            {slashOptions?.scenes?.find(s => s.key === id)?.name || t('page.sceneFallback')}
-                          </span>
-                        ))}
-                        {(msg.skills || []).map(s => (
-                          <span key={s} className="inline-flex items-center gap-1 rounded bg-white/20 px-1.5 py-0.5 text-[11px]">
-                            <Sparkles className="h-3 w-3" />
-                            {slashOptions?.skills.find(o => o.name === s)?.display_name || s}
-                          </span>
-                        ))}
-                        {msg.command && (
-                          <span className="inline-flex items-center gap-1 rounded bg-white/20 px-1.5 py-0.5 text-[11px]">
-                            <Terminal className="h-3 w-3" />
-                            {slashOptions?.commands.find(c => c.key === msg.command)?.label || msg.command}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                    {msg.content}
-                  </div>
-                  {/* 提问可复制（重问同款问题、存档都用得上），也可删除这一轮。
-                      删除是 destructive：走确认框且说清“模型已读过的内容不会回退”，
-                      不让人以为了“删了就当没发生过”。 */}
-                  {!!msg.content && (
-                    <div className="mt-1 flex items-center justify-end gap-1">
-                      <MessageActions markdown={msg.content} />
-                      <Button variant="ghost" size="icon" className="h-7 w-7 text-muted-foreground"
-                        disabled={loading || stopping}
-                        title={loading || stopping
-                          ? t('page.deleteTurnBlocked')
-                          : t('page.deleteTurnTitle')}
-                        onClick={() => setDeleteTurnIdx(idx)}>
-                        <Trash className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  )}
-                  </>
-                )}
-                {msg.role === 'assistant' && (
-                  <div className="bg-muted rounded-2xl rounded-tl-sm px-4 py-3 overflow-hidden">
-                    {/* 等待模型响应:气泡还没有任何可见输出时给明确提示(而非空白) */}
-                    {/* 仅对当前正在流式的最后一条生效;否则历史里被取消/清空的空 assistant 气泡会随任意新请求的 loading 再次转圈 */}
-                    {loading && idx === messages.length - 1 && !msg.content && !msg.reply && !msg.intent && !msg.error && !msg.thinking && !(msg.tool_calls && msg.tool_calls.length > 0) && (
-                      <WaitingIndicator />
-                    )}
-
-                    {/* 执行过程:思考与工具调用收敛进限高窗口, 执行中自动跟随、结束自动折叠。
-                        运行中状态只跟随 done(loading) —— agent loop 中模型会先输出中间文本
-                        再续调工具, “出现文本”不等于回合结束(旧口径用 !msg.content 兜底,
-                        把运行中误渲成“已完成”、看不出在跑)。思考块转圈另用 thinkingActive:
-                        开始出正文即停(done 要等后端收尾核验才发, 否则“结果已输出还在转圈”)。 */}
-                    <ExecutionProcess
-                      conversationId={currentConvId}
-                      process={msg.process}
-                      toolCalls={msg.tool_calls}
-                      progressStages={msg.progressStages}
-                      thinking={msg.thinking}
-                      isStreaming={loading && idx === messages.length - 1 && !msg.sql}
-                      thinkingActive={loading && idx === messages.length - 1 && !msg.sql && !msg.content}
-                    />
-
-                    {/* 工具已全部结束但模型还在组织最终回答 → 同样给等待提示 */}
-                    {loading && idx === messages.length - 1 && !msg.content && !msg.reply && (msg.tool_calls?.length ?? 0) > 0 && msg.tool_calls!.every(t => t.result || t.error) && (
-                      <WaitingIndicator size="sm" stage="composing" className="mt-1" />
-                    )}
-
-                    {/* 执行层统计摘要条(轮次/工具调用/耗时)。hasModelStats 显式转布尔：
-                        全 0 时写 `a || b || c` 会把数字 0 当文本渲染到气泡上方。 */}
-                    {msg.executionStats && hasModelStats(msg.executionStats) && (
-                      <div className="flex items-center gap-2 mb-2 text-[10px] text-muted-foreground">
-                        {msg.executionStats.num_turns != null && (
-                          <span className="px-1.5 py-0.5 rounded bg-muted">{t('page.statsTurns', { count: msg.executionStats.num_turns })}</span>
-                        )}
-                        {msg.executionStats.tool_call_count != null && msg.executionStats.tool_call_count > 0 && (
-                          <span className="px-1.5 py-0.5 rounded bg-muted">{t('page.statsToolCalls', { count: msg.executionStats.tool_call_count })}</span>
-                        )}
-                        {msg.executionStats.duration_ms != null && (
-                          <span className="px-1.5 py-0.5 rounded bg-muted">
-                            {t('page.statsDuration', { value: (msg.executionStats.duration_ms / 1000).toFixed(1) })}
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Inline: RAG/timings/workflow details */}
-                    {(msg.timings || msg.rag || msg.workflow_info) && (
-                      <InlineDetails
-                        rag={msg.rag}
-                        timings={msg.timings}
-                        elapsedMs={msg.elapsed_ms}
-                        workflowInfo={msg.workflow_info}
-                      />
-                    )}
-
-                    {/* 流式 token 输出(intent 未确定前,如执行层 CLI 的流式回复,含内嵌图表/设计卡片块)。
-                        回答内容按章节切成阶段卡片(卡头滑动展开/收起,逐段滑入)。
-                        出错/超时中断的回合同样走这里：已输出的正文是用户读到的内容，
-                        不能因为结尾报错就整段丢弃只剩错误卡（下方错误卡说明中断原因）。 */}
-                    {(!msg.intent || msg.error) && msg.content && (
-                      <>
-                        <MarkdownWithCharts
-                          text={msg.content}
-                          sections
-                          streaming={loading && idx === messages.length - 1}
-                          conversationId={currentConvId}
-                          onSaveReport={reportSaveAction(idx, msg)}
-                        />
-                        {msg.error && (
-                          <p className="mt-1 text-xs text-muted-foreground">{t('page.interruptedNote')}</p>
-                        )}
-                      </>
-                    )}
-
-                    {msg.intent && ['chat', 'explain'].includes(msg.intent) && msg.reply && (
-                      <MarkdownWithCharts text={msg.reply} sections conversationId={currentConvId} />
-                    )}
-                    {msg.reply && !msg.sql && !msg.error && msg.intent === 'query' && (
-                      <MarkdownWithCharts text={msg.reply} sections conversationId={currentConvId} />
-                    )}
-
-                    {/* Agent/执行层最终回复(无 SQL 结果,如 qoder 执行层,含内嵌图表/设计卡片块)+ 赞踩打标 */}
-                    {msg.reply && !msg.sql && !msg.error && msg.intent === 'agent' && (
-                      <MarkdownWithCharts text={msg.reply} sections streaming={loading && idx === messages.length - 1} conversationId={currentConvId} onDrill={handleDrill} onSaveReport={reportSaveAction(idx, msg)} />
-                    )}
-
-                    {/* 前置意图漏斗本地直答：界面上只留「转深度分析」这个逃生门，
-                        不打“未调用模型”类内部术语标记（归属看 handled_by，管理侧可审计）。
-                        出错回合的正文由上面的中断分支渲染，此处排除避免双份。 */}
-                    {msg.intent === 'intent_gate' && !msg.error && (msg.reply || msg.content) && (
-                      <>
-                        <MarkdownWithCharts
-                          text={(msg.reply || msg.content) as string}
-                          sections
-                          streaming={loading && idx === messages.length - 1}
-                          conversationId={currentConvId}
-                        />
-                        <IntentGateBadge
-                          gate={msg.gate}
-                          deepAnalysisDisabled={loading}
-                          onDeepAnalysis={() => {
-                            const q = msg.question
-                              || messages.slice(0, idx).filter(m => m.role === 'user').pop()?.content
-                              || '';
-                            if (q) void sendMessage(q, undefined, undefined, { forceAgent: true });
-                          }}
-                        />
-                      </>
-                    )}
-
-                    {/* Agent mode: show analysis text above chart when both reply and sql exist */}
-                    {msg.reply && msg.sql && !msg.error && (
-                      <div className="mb-3">
-                        <MarkdownWithCharts text={msg.reply} sections conversationId={currentConvId} />
-                      </div>
-                    )}
-
-                    {/* Agent ask_user 交互卡 */}
-                    {msg.pendingAsk && (
-                      <div className={`mt-3 p-3 rounded-xl border bg-card shadow-sm space-y-2 ${CHAT_ENTER}`}>
-                        <div className="flex items-start gap-2">
-                          <span className="text-sm">🤔</span>
-                          <p className="text-sm">{msg.pendingAsk.question}</p>
-                        </div>
-                        {msg.pendingAsk.options.length > 0 && (
-                          <div className="flex flex-wrap gap-2 pl-6">
-                            {msg.pendingAsk.options.map((opt, i) => (
-                              <Button
-                                key={i}
-                                variant="outline"
-                                size="sm"
-                                onClick={() => respondToAsk(msg.pendingAsk!.request_id, opt)}
-                              >
-                                {opt}
-                              </Button>
-                            ))}
-                          </div>
-                        )}
-                        <div className="flex gap-2 pl-6">
-                          <Input
-                            placeholder={t('page.askPlaceholder')}
-                            data-ask-reply
-                            className="text-sm"
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && e.currentTarget.value.trim()) {
-                                respondToAsk(msg.pendingAsk!.request_id, e.currentTarget.value.trim());
-                                e.currentTarget.value = '';
-                              }
-                            }}
-                          />
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => {
-                              // 按稳定 data 属性定位（placeholder 已 i18n 化，不能当选择器用）
-                              const input = document.querySelector('input[data-ask-reply]') as HTMLInputElement;
-                              if (input?.value.trim()) {
-                                respondToAsk(msg.pendingAsk!.request_id, input.value.trim());
-                                input.value = '';
-                              }
-                            }}
-                          >
-                            {t('page.send')}
-                          </Button>
-                          <Button
-                            variant="destructive"
-                            size="sm"
-                            onClick={() => cancelAsk(msg.pendingAsk!.request_id)}
-                          >
-                            {t('common:action.cancel')}
-                          </Button>
-                        </div>
-                      </div>
-                    )}
-                    {msg.error && (
-                      <div className={`rounded-xl border border-destructive/40 bg-destructive/5 px-4 py-3 shadow-sm ${CHAT_ENTER}`}>
-                        <div className="flex items-center gap-2">
-                          <span className="w-6 h-6 rounded-md flex items-center justify-center shrink-0 bg-destructive/10">
-                            <X className="h-3.5 w-3.5 text-destructive" />
-                          </span>
-                          <span className="text-sm font-medium text-destructive">{msg.error}</span>
-                        </div>
-                        {/* 分类文案：过去的“一句通用错误”同时背“模型过载”与“配置坏了”，
-                            用户只能反复重发。这里把“不是你的问题”与下一步说清楚。 */}
-                        {msg.errorKind && ERROR_KIND_HINT_KEYS[msg.errorKind] && (
-                          <p className="mt-1.5 pl-8 text-xs text-muted-foreground">
-                            {t(ERROR_KIND_HINT_KEYS[msg.errorKind])}
-                          </p>
-                        )}
-                        {msg.errorKind && (
-                          <div className="mt-2 flex flex-wrap gap-2 pl-8">
-                            <Button variant="outline" size="sm" disabled={loading}
-                              onClick={() => (idx === messages.length - 1
-                                ? retryTurn()
-                                : void sendMessage(msg.question || msg.content))}>
-                              <RefreshCw className="mr-1 h-3.5 w-3.5" />{t('page.retryTurn')}
-                            </Button>
-                            {(msg.errorKind === 'provider_busy' || msg.errorKind === 'rate_limited') && (
-                              <Button variant="outline" size="sm" onClick={openModelPicker}>{t('page.switchModel')}</Button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* 数据结果卡:查询结果集(图表/明细/画像/SQL 多视图) */}
-                    {msg.sql && msg.intent !== 'chat' && !msg.error && (
-                      <div className={`rounded-xl border bg-card shadow-sm overflow-hidden ${cardEnterOf(msg)}`}>
-                        {/* 卡头:结果摘要徽标 + 视图切换 */}
-                        <div className="flex items-center justify-between gap-2 px-3 py-2 border-b bg-muted/30 flex-wrap">
-                          <div className="flex gap-1.5 flex-wrap items-center">
-                            {msg.brief && <Badge variant="default">{msg.brief}</Badge>}
-                            {msg.intent === 'correction' && <Badge variant="secondary">{t('page.correctedBadge')}</Badge>}
-                            {msg.chart_type && msg.chart_type !== 'table' && (
-                              <Badge variant="outline">{chartLabelOf(msg.chart_type)}</Badge>
-                            )}
-                            {msg.warnings?.map((w: string, i: number) => (
-                              <Badge key={i} variant="outline" className="text-yellow-500">{w}</Badge>
-                            ))}
-                          </div>
-
-                          {msg.result && !msg.result.error && (
-                            <Tabs value={msg.viewMode || 'chart'} onValueChange={(v) => setViewMode(idx, v as any)}>
-                              <TabsList>
-                                <TabsTrigger value="chart"><BarChart3 className="h-4 w-4 mr-1" />{t('page.viewChart')}</TabsTrigger>
-                                <TabsTrigger value="table"><Table className="h-4 w-4 mr-1" />{t('page.viewTable')}</TabsTrigger>
-                                <TabsTrigger value="profile"><ClipboardList className="h-4 w-4 mr-1" />{t('page.viewProfile')}</TabsTrigger>
-                                <TabsTrigger value="sql"><Code className="h-4 w-4 mr-1" />SQL</TabsTrigger>
-                              </TabsList>
-                            </Tabs>
-                          )}
-                        </div>
-
-                        {/* 卡体:视图内容(切换视图滑入；与外壳同一份「内容就绪才播」口径) */}
-                        <div key={msg.viewMode || 'chart'} className={`p-3 ${cardEnterOf(msg)}`}>
-                          {msg.viewMode === 'chart' && msg.result && !msg.result.error && (
-                            <ChartPicker data={msg.result} defaultType={msg.chart_type} onDrill={handleDrill} />
-                          )}
-                          {msg.viewMode === 'table' && msg.result && !msg.result.error && (
-                            <DataGrid
-                              columns={msg.result.columns || []}
-                              rows={msg.result.rows || []}
-                              field_formats={msg.result.field_formats}
-                              height={400}
-                              filename={`chatbi_${idx + 1}`}
-                            />
-                          )}
-                          {msg.viewMode === 'profile' && msg.result && !msg.result.error && (
-                            <DataProfileCard columns={msg.result.columns || []} rows={msg.result.rows || []} />
-                          )}
-                          {msg.viewMode === 'sql' && (
-                            <SqlCard code={msg.sql || ''} maxHeight={400} />
-                          )}
-
-                          {!msg.result && !msg.error && (
-                            <div className="flex items-center gap-2 py-3">
-                              <Spinner size={16} />
-                              <span className="text-sm text-muted-foreground">{t('page.executingQuery')}</span>
-                            </div>
-                          )}
-
-                          {/* 预测结果子卡 */}
-                          {msg.prediction && (
-                            <StageCard
-                              icon={TrendingUp}
-                              title={t('page.predictionTitle')}
-                              tone="green"
-                              className="mt-3"
-                              extra={
-                                <Button variant="ghost" size="sm" disabled={msg.predicting}
-                                  onClick={() => predictData(idx, msg.brief || t('page.predictBrief'))}>
-                                  <RefreshCw className="h-3 w-3 mr-1" />{t('page.repredict')}
-                                </Button>
-                              }
-                            >
-                              <div className="text-sm leading-relaxed whitespace-pre-wrap">{msg.prediction}</div>
-                            </StageCard>
-                          )}
-
-                          {/* 结果分析子卡 */}
-                          {msg.analysis && typeof msg.analysis === 'string' && msg.analysis.trim() && (
-                            <StageCard icon={Lightbulb} title={t('page.analysisTitle')} className="mt-3">
-                              <div className="text-sm leading-relaxed whitespace-pre-wrap">{msg.analysis}</div>
-                            </StageCard>
-                          )}
-                        </div>
-
-                        {/* 卡脚:结果操作 */}
-                        {msg.result && !msg.result.error && (
-                          <div className="flex gap-2 px-3 py-2 border-t bg-muted/20 flex-wrap items-center">
-                            <Button variant="outline" size="sm" onClick={() => {
-                              const { columns, rows } = msg.result;
-                              if (!columns || !rows) return;
-                              const blob = new Blob([toCsv(columns, rows)], { type: 'text/csv;charset=utf-8;' });
-                              const url = URL.createObjectURL(blob);
-                              const a = document.createElement('a');
-                              a.href = url;
-                              a.download = `chatbi_export_${new Date().toISOString().slice(0,10)}.csv`;
-                              a.click();
-                              URL.revokeObjectURL(url);
-                            }}>
-                              <Download className="h-4 w-4 mr-1" />{t('common:action.export')}
-                            </Button>
-                            <Button variant="outline" size="sm" disabled={savingResult || !currentConvId}
-                              title={currentConvId ? t('page.saveWorkspaceTitle') : t('page.saveWorkspaceDisabled')}
-                              onClick={() => saveResultToWorkspace(msg.result, idx + 1)}>
-                              <Save className="h-4 w-4 mr-1" />{t('page.saveToWorkspace')}
-                            </Button>
-                            <Button variant="outline" size="sm" disabled={msg.analyzing}
-                              onClick={() => analyzeData(idx, msg.brief || t('page.analyzeBrief'))}>
-                              <Lightbulb className="h-4 w-4 mr-1" />{t('page.analyzeData')}
-                            </Button>
-                            <Button variant="outline" size="sm" disabled={msg.predicting}
-                              onClick={() => predictData(idx, msg.brief || t('page.predictBrief'))}>
-                              <TrendingUp className="h-4 w-4 mr-1" />{t('page.predictData')}
-                            </Button>
-                            <Button variant="outline" size="sm" onClick={() => sendMessage(msg.question || msg.content)}>
-                              <RefreshCw className="h-4 w-4 mr-1" />{t('page.rerun')}
-                            </Button>
-                          </div>
-                        )}
-
-                        {/* 卡底:耗时/行数/Token */}
-                        <div className="flex gap-4 px-3 py-2 border-t text-xs text-muted-foreground flex-wrap">
-                          {msg.elapsed_ms && <span><Clock className="h-3 w-3 inline mr-1" />{t('page.totalDuration', { value: (msg.elapsed_ms / 1000).toFixed(1) })}</span>}
-                          {msg.result?.elapsed_ms && <span><Zap className="h-3 w-3 inline mr-1" />{t('page.queryMs', { value: msg.result.elapsed_ms })}</span>}
-                          {msg.result?.row_count !== undefined && <span><CheckCircle className="h-3 w-3 inline mr-1" />{t('page.rowCount', { count: msg.result.row_count })}</span>}
-                          {msg.tokens && <span><Code className="h-3 w-3 inline mr-1" />Token: {msg.tokens.input}+{msg.tokens.output}={msg.tokens.total}</span>}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* 已转出的文档卡片：点进去继续编辑/复制或下载 */}
-                    {msg.doc && (
-                      <div className="mt-3 space-y-1.5">
-                        <p className="text-xs text-muted-foreground">{t('page.docConvertedNote')}</p>
-                        <DocCard
-                          title={msg.doc.title}
-                          createdAt={msg.doc.created_at}
-                          onOpen={() => setDocEditorIdx(idx)}
-                        />
-                      </div>
-                    )}
-
-                    {/* 整回合的产物入口：建/改大屏任务完成后**只给一次**「预览大屏」。
-                        不挂在每条 MCP 工具结果下（逐图 update 会冒出好几个，看着像每步各交付一屏）。 */}
-                    <TurnScreenPreview
-                      toolCalls={msg.tool_calls}
-                      streaming={loading && idx === messages.length - 1}
-                    />
-
-                    {/* 消息操作行（复制 / 赞踩 / 更多）：整条回答只有这一行，不分两端也不分两行 */}
-                    {renderMessageActions(idx, msg)}
-                  </div>
-                )}
-              </div>
-            </div>
+              msg={msg}
+              idx={idx}
+              isLast={idx === messages.length - 1}
+              loading={loading}
+              stopping={stopping}
+              conversationId={currentConvId}
+              containerRef={el => { msgRefs.current[idx] = el; }}
+              enterClass={CHAT_ENTER}
+              brokenAtts={brokenAtts}
+              onAttBroken={key => setBrokenAtts(prev => ({ ...prev, [key]: true }))}
+              slashOptions={slashOptions}
+              onPreview3d={setPreview3d}
+              onDeleteTurn={setDeleteTurnIdx}
+              onDrill={handleDrill}
+              saveReportOf={reportSaveAction}
+              onDeepAnalysis={(i, m) => {
+                const q = m.question
+                  || messages.slice(0, i).filter(mm => mm.role === 'user').pop()?.content
+                  || '';
+                if (q) void sendMessage(q, undefined, undefined, { forceAgent: true });
+              }}
+              onAskRespond={respondToAsk}
+              onAskCancel={cancelAsk}
+              onRetryTurn={retryTurn}
+              onResend={q => { void sendMessage(q); }}
+              onSwitchModel={openModelPicker}
+              onViewModeChange={setViewMode}
+              savingResult={savingResult}
+              onSaveResult={saveResultToWorkspace}
+              onAnalyze={analyzeData}
+              onPredict={predictData}
+              onOpenDoc={setDocEditorIdx}
+              renderActions={renderMessageActions}
+            />
           ))}
 
           {/* 待自动发送的那一句：与真实用户气泡同款（右靠、主色底），下面接一条“在准备什么”的状态。
@@ -2359,6 +2113,23 @@ export default function Chat() {
           onSave={patch => saveMessageReportDraft(draftEditorIdx, patch)}
           onArchive={() => { setDraftEditorIdx(null); void archiveReportDraft(draftEditorIdx); }}
           onClose={() => setDraftEditorIdx(null)}
+        />
+      )}
+
+      {/* 总结为分析场景：草稿只预填，保存与可见范围由用户确认（AI 不写库） */}
+      {scenePrefill !== null && (
+        <ScenarioEditorDialog
+          open
+          onOpenChange={open => { if (!open) setScenePrefill(null); }}
+          options={sceneOptions}
+          surface="user"
+          prefill={scenePrefill}
+          onSaved={() => {
+            setScenePrefill(null);
+            toast.success(t('page.sceneSaved'), {
+              action: { label: t('page.sceneViewList'), onClick: () => navigate('/data/scenario') },
+            });
+          }}
         />
       )}
 

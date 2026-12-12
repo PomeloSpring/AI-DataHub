@@ -15,6 +15,7 @@ secured_sql；Phase 6.2 将切至 `backend.semantics.execution`（datafusion-pyt
 import asyncio
 import json
 import logging
+import time
 from typing import Annotated, Optional
 
 from backend.modules.mind.execution.sdk_tools.catalog_tools import _text, record_execute_error
@@ -28,18 +29,6 @@ from backend.semantics.contract import (
 logger = logging.getLogger(__name__)
 
 
-def _origin_message_uuid() -> str:
-    """本回合消息标识，仅用于候选回链定位（与兜底落库同一口径）。
-
-    观测未开启时为空串——回链列允许为空（空=未知/非对话），不参与任何唯一性判定，
-    也绝不因拿不到它而影响本轮取数。
-    """
-    try:
-        from backend import observability
-        return str(observability.message_uuid() or "")[:64]
-    except Exception:  # noqa: BLE001 — 定位信息拿不到不影响取数
-        return ""
-
 _MAX_ROWS = 200
 # 单次工具调用的**行载荷字符预算**（含批量：各条均分，见 run_semantic_query）。
 # 为什么行数上限不够：_MAX_ROWS 只管条数，200 行高基数维度（如「页面URL」）序列化后仍是
@@ -48,6 +37,21 @@ _MAX_ROWS = 200
 # 预算咬住的行必须显式标注（truncated / rows_shown / truncated_note），不得静默少给。
 _MAX_PAYLOAD_CHARS = 16000
 _MIN_PAYLOAD_CHARS = 2000  # 批量均分下限；_MAX_BATCH=8 ⇒ 16000//8=2000，整次调用仍不超预算
+
+
+def _record_semantic_phase(name: str, started_at: float, *, status: str,
+                           output_text: str = "", error_text: str = "") -> None:
+    """记录语义查询子阶段耗时；只写阶段、计数和安全错误，不写 SQL 或结果值。"""
+    try:
+        from backend import observability
+        observability.record_span(
+            kind="phase", name=name, status=status,
+            duration_ms=max(0, int(round((time.perf_counter() - started_at) * 1000))),
+            output_text=(output_text or "")[:500],
+            error_text=(error_text or "")[:300],
+        )
+    except Exception as exc:  # noqa: BLE001 — 观测旁路不得影响查询
+        logger.debug("[run_semantic_query] phase span ignored: %s", type(exc).__name__)
 
 
 def _peek_intent_object(payload: dict) -> str:
@@ -95,7 +99,8 @@ def unresolved_source_payload(ctx, object_key: str = "") -> dict:
                       "这不代表数据未建模，也不可据此宣称该站点没有数据。"),
             "hint": ("请带 datasource（源业务名）或 site（站点业务名）指定其一后重试："
                      "跨站/未归站的数据源（如云平台聚合仓）只能带 datasource（它们不属任何站点）；"
-                     "按站分布的业务对象带 site 逐站各调一次、分站呈现，不得把各站数字相加当作全局值。"
+                     "按站分布的业务对象带 site 逐站各调一次、分站呈现；用户明确要合计时再对已回的各站数字相加"
+                     "（标注“各站之和，各站独立统计、非跨站去重值”），统一台账/跨站重复登记的主体不得相加。"
                      "可查站点与源业务名见「数据源拓扑」段；不确定就问用户，不要猜名称；"
                      "不得据未命中绑定向用户回答“该站点暂无数据”。"),
             "retry_with": "datasource 或 site",
@@ -198,7 +203,7 @@ def ambiguous_source_payload(object_key: str, candidates: list[dict]) -> dict:
         "error": (f"对象「{object_key}」在多个已授权数据源上都有部署（{listing}），"
                   "当前会话未选定单一数据源，无法确定本次取哪个源（跨站同名对象不得混算）。"),
         "hint": ("请带 datasource（源业务名，即上方括号内名称）或 site（站点业务名）指定其一后重试；"
-                 "不确定就问用户，不要猜名称，也不要把多个源的结果相加。"),
+                 "不确定就问用户，不要猜名称；用户明确要合计时按站点逐站取数后再相加（不得把不同源的同一对象混成一次查询）。"),
         "retry_with": "datasource 或 site",
         "candidate_sources": names[:8],
         # 歧义不是缺失：reason=no_source 且**不进候选队列**（D4），
@@ -374,25 +379,26 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
                  "unresolved": _safe_unresolved(reason="forbidden", term=q.object, type="object")},
                 True)
 
-    p = await asyncio.to_thread(plan, q, binding)
+    plan_started = time.perf_counter()
+    try:
+        p = await asyncio.to_thread(plan, q, binding)
+    except Exception as exc:  # noqa: BLE001 — 记录后保持既有失败语义
+        _record_semantic_phase("semantic_plan", plan_started, status="error",
+                               error_text=type(exc).__name__)
+        raise
+    plan_unresolved = (p.provenance or {}).get("unresolved_terms") or []
+    _record_semantic_phase(
+        "semantic_plan", plan_started,
+        status="success" if p.sql else "blocked",
+        output_text=(f"sql_ready={bool(p.sql)}; warnings={len(p.warnings or [])}; "
+                     f"unresolved={len(plan_unresolved)}"),
+    )
 
-    # 进化候选入口（自进化闭环）：被拒近似词/未解析词自动落入待审队列。
-    # 写入失败不得影响取数主链（FDE §4 旁路约束），但也不能静默：按 warning 带
-    # 可诊断信息落日志，且落库失败会让“信号没收到”在服务端可查（不假成功）。
-    _terms = (p.provenance or {}).get("unresolved_terms")
-    if _terms:
-        try:
-            from backend.modules.catalog.services.evolution_service import record_parse_fail_terms
-            # 回链只做定位：conversation_id 取服务端会话上下文（0=无会话），
-            # message_uuid 与兜底落库同源。两者都不进幂等键，不会因缺失而多建行。
-            await asyncio.to_thread(record_parse_fail_terms,
-                                    int(q.datasource_id or 0), _terms, q.object,
-                                    int(((ctx.extra if ctx else None) or {})
-                                        .get("conversation_id") or 0),
-                                    _origin_message_uuid())
-        except Exception as e:  # noqa: BLE001 — 旁路不阻断，但必须留可诊断痕迹
-            logger.warning("[run_semantic_query] 未解析词未能落入进化候选队列（取数不受影响，"
-                           "但本轮自进化信号已丢）: %s: %s", type(e).__name__, e)
+    # 自进化入口（2026-12-04 用户拍板：**不再自动收集**）：解析失败/近似被拒的词
+    # 过去会直接落入进化候选队列，结果是聊天里任何黑话/错字都会变成待办，
+    # "垃圾话"淹没真信号。现在只认用户主动提单（Chat 点踩必填类别+内容），
+    # 工具层只把缺口回给模型（`unresolved`），由模型如实告知用户并可点踩提单。
+    # 保留 `evolution_service.record_parse_fail_terms` 供脚本/人工补录，但不在主链路调用。
 
     # 本次的缺口（planner 产出，只做白名单裁剪）：三个下游分支共用同一份，
     # 保证“失败也能说清是哪个词”在护栏拒绝/ 闸门拒绝/ 部分成功三条路上口径一致。
@@ -436,12 +442,19 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
         "redact": [binding.physical_table, binding.dataset_ref],
     }
 
+    execution_started = time.perf_counter()
     try:
         result = await asyncio.to_thread(execute_plan, q, binding, p, policy_ctx, "")
     except SemanticError as e:
         # 执行阶段原始引擎错因写进管理端 trace(对外仍只回脱敏文案), 供区分
         # 编译缺陷/连接故障/权限拦截 —— 否则日志滚后无法回溯本轮问答。
         record_execute_error("run_semantic_query", e)
+        safe_error = _sanitize_execute_error(e, _effective_db_type(q.datasource_id))
+        _record_semantic_phase(
+            "semantic_execute", execution_started, status="error",
+            output_text=f"blocked_at={str(e.blocked_at or '')[:80]}",
+            error_text=safe_error,
+        )
         payload_out = {
             "object": binding.object_key,
             "intent": intent_echo,
@@ -457,13 +470,23 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
             # 同样是“缺口”，不得只在成功分支下发。
             **({"unresolved": _gap} if _gap else {}),
             "columns": [], "rows": [], "row_count": 0, "execution_ms": None,
-            "error": _sanitize_execute_error(e, _effective_db_type(q.datasource_id)),
+            "error": safe_error,
             "blocked_at": e.blocked_at,
             "needs_approval": bool((e.detail or {}).get("needs_approval")),
         }
         if (e.detail or {}).get("proposed_edit"):
             payload_out["proposed_edit"] = e.detail["proposed_edit"]
         return payload_out, True
+    except Exception as exc:  # noqa: BLE001 — 观测后仍交给现有上层异常处理
+        _record_semantic_phase("semantic_execute", execution_started, status="error",
+                               error_text=f"执行异常（{type(exc).__name__}）")
+        raise
+
+    _record_semantic_phase(
+        "semantic_execute", execution_started, status="success",
+        output_text=(f"row_count={int(result.row_count)}; "
+                     f"engine_elapsed_ms={int(result.elapsed_ms or 0)}"),
+    )
 
     names = [c.name for c in result.columns]
     rows_records = [dict(zip(names, row)) for row in result.rows]  # LLM 契约为 records
@@ -653,7 +676,7 @@ TOOL_SPECS = [
             '"time_window": "7d", "time_range": "last_week", "time_column": "<dim_name>", "params": {"<tpl_var>": ...}}. '
             "For multi-site/global questions: call this tool once per site with \"site\" "
             "(business name from the session '数据源拓扑' context; the server resolves it to that site's "
-            "datasource within your authorized sources) and merge results yourself — sites are NOT a "
+            "datasource within your authorized sources) and combine results yourself — sites are NOT a "
             "dimension and \"站点\" in dimensions is rejected. Never guess a site or source name. "
             "Extract all three elements (metrics / dimensions / time) from the question; NEVER drop a "
             "time expression. Relative rolling windows (e.g. last 7 days) MUST use time_window "
@@ -676,9 +699,10 @@ TOOL_SPECS = [
             "projection: leave top-level metrics/dimensions/having/computed_metrics/window empty when using it. "
             "For multi-site/global questions: call this tool once per site with \"site\" "
             "(business name shown in the session '数据源拓扑' context) and present one row per site; sites are NOT a "
-            "dimension — '站点' in dimensions is rejected with guidance. Do NOT sum per-site numbers into a single "
-            "'global' figure — always present each site separately; if a cross-site deduplicated total is needed, "
-            "explain that its caliber must be defined in the knowledge-base documentation rather than produced by summing sites. "
+            "dimension — '站点' in dimensions is rejected with guidance. Default is per-site presentation; when the user "
+            "explicitly asks for a total, SUM the per-site numbers already returned (do NOT re-query) and label it "
+            "'各站之和（各站独立统计，非跨站去重值）'. Do NOT sum when the object is a shared global ledger (the same rows "
+            "visible from every site) or when entities repeat across sites (users/companies) — give the reason and the per-site numbers. "
             "If the object is bound to a governed dataset (bind_kind=dataset), pass its declared "
             "variables via params — run knowledge_search first to see the dataset's parameter list. "
             "Rows are returned within a per-call character budget (`rows_shown` / `truncated` / "

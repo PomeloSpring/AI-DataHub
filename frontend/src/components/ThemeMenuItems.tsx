@@ -23,8 +23,9 @@ import { toast } from '@/lib/toast';
  * 还能救，且把管理员的停用决定当成界面噪声）；库里没有这个包（只存在于 CSS 的主题）→ 照常可选。
  */
 export const THEMES: { id: ThemeId; label: string; icon: LucideIcon; desc: string }[] = [
-  { id: 'dark', label: '暗色', icon: Moon, desc: '深色背景，适合长时间使用' },
+  // 亮色排首位：与 themeStore 的默认主题（亮色）一致，菜单首项即默认观感
   { id: 'light', label: '亮色', icon: Sun, desc: '浅色背景，清晰明亮' },
+  { id: 'dark', label: '暗色', icon: Moon, desc: '深色背景，适合长时间使用' },
   { id: 'datafoundry', label: 'DataFoundry', icon: Gem, desc: '克制优雅，近黑主色 + 宝石色调' },
   { id: 'tech', label: '科技风', icon: Zap, desc: '深蓝底色，霓虹高亮' },
   { id: 'finance', label: '金融风', icon: TrendingUp, desc: '深色海军蓝，金色主调' },

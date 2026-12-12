@@ -25,6 +25,8 @@ interface SectionData {
   columns: string[];
   rows: Record<string, any>[];
   row_count?: number;
+  /** 字段角色提示（服务端判定的时间列）：图位字段推断优先采用，与 render_chart 同口径 */
+  field_hints?: { time_col?: string };
 }
 
 interface SpecSection {
@@ -101,7 +103,12 @@ function SectionBlock({ section, onDrill }: { section: SpecSection; onDrill?: (q
           // 空数据章同样要说出来：渲染成空白 = 用户以为报告坏了，而不是"这章没取到数"
           ? <p className="text-xs text-muted-foreground">{t('reportDoc.noRows')}</p>
           : section.kind === 'chart'
-            ? <ChartPicker data={{ columns, rows }} defaultType={section.chart_type} onDrill={onDrill} />
+            ? <ChartPicker
+                data={{ columns, rows }}
+                defaultType={section.chart_type}
+                fieldHints={data?.field_hints?.time_col ? { timeCol: data.field_hints.time_col } : undefined}
+                onDrill={onDrill}
+              />
             : <DataGrid columns={columns} rows={rows} height={Math.min(360, 40 + rows.length * 32)}
                 filename={section.title || 'report-section'} />
       )}

@@ -48,7 +48,18 @@ export type DraftObjectState = 'added' | 'changed' | 'removed' | 'unchanged';
 export interface DraftObjectDelta {
   properties_added: { key: string; name: string }[];
   properties_removed: { key: string; name: string }[];
-  properties_modified: { key: string; name: string; from: string; to: string }[];
+  properties_modified: {
+    key: string;
+    name: string;
+    from: string;
+    to: string;
+    /** 枚举码值级明细：只给计数等于让人自己猜改了哪个码 */
+    enum_added?: { code: string; label: string }[];
+    enum_removed?: { code: string; label: string }[];
+    enum_changed?: { code: string; from: string; to: string }[];
+    /** 属性标量字段级变化（属性名/类型/描述/是否主键） */
+    field_changes?: { field: string; from: string; to: string }[];
+  }[];
   links_added: { key: string; label: string }[];
   links_removed: { key: string; label: string }[];
   aliases_added: string[];
@@ -171,6 +182,97 @@ export interface GenerateTask {
   finished_at?: string | number;
 }
 
+/** 对象片段（变更点提交的读侧）：canonical 片段 + 指纹 + 计数。
+ *  `fingerprint` 必须原样回传给 patchObject 的 base_object_fingerprint（对象级乐观锁）。 */
+export interface ObjectFragment {
+  model_id: number;
+  object_key: string;
+  /** 读的是哪一份：有草案优先草案（与提交侧 base 同源），否则生效版 */
+  source: 'draft' | 'active';
+  has_draft: boolean;
+  object: {
+    key: string;
+    display_name?: string;
+    description?: string;
+    primary_table?: string;
+    aliases?: string[];
+    properties?: {
+      name?: string; column?: string; type?: string; is_key?: boolean;
+      description?: string; enum?: Record<string, string> | string[];
+    }[];
+    links?: {
+      type?: string; target?: string; join?: string; cardinality?: string; description?: string;
+    }[];
+  };
+  fingerprint: string;
+  counts: { properties: number; links: number; metrics: number };
+  /** 请求的投影档位（json|yaml|md），与 text 对应 */
+  as?: 'json' | 'yaml' | 'md';
+  /** 按 as 投影好的正文；json/yaml 是对象定义原文，md 是 hydrate 后的单对象段 */
+  text?: string;
+  /** md 档为 true（先 hydrate 字典口径再渲染）；json/yaml 为 false（与指纹同源的原文） */
+  hydrated?: boolean;
+  /** 图谱里该对象的类 IRI（前缀形式 adh:obj:{key}，与写入侧同源） */
+  class_iri?: string;
+  /** 同上的绝对 IRI：单对象档生成固定 SPARQL 用，前端直接包 <>，不自己声明 PREFIX */
+  class_iri_full?: string;
+}
+
+/** 对象级变更点提交回执：变更明细 + 草案风险（写入口即告知“发布会不会被阻断”） */
+export interface ObjectPatchResult {
+  mode: 'created' | 'updated' | 'unchanged';
+  key: string;
+  model_id: number;
+  changed_fields: string[];
+  properties_added: string[];
+  properties_column_resolved: string[];
+  properties_modified: string[];
+  properties_removed: string[];
+  links_added: string[];
+  links_updated: string[];
+  links_removed: string[];
+  links_join_derived: string[];
+  kept_properties: number;
+  kept_links: number;
+  draft_pending: boolean;
+  warnings?: string[];
+  destructive?: boolean;
+  note?: string;
+}
+
+/** doc 顶层标量变更点提交回执（不支持 name：草案改名会绕过撞名检查） */
+export interface ModelScalarsPatchResult {
+  mode: 'updated' | 'unchanged';
+  model_id: number;
+  changed_fields: string[];
+  draft_pending: boolean;
+  warnings?: string[];
+  destructive?: boolean;
+  note?: string;
+}
+
+/** 发布前快照行（**不含正文**：正文可达百 KB，列表只给人判“该回哪一份”） */
+export interface OntologySnapshotRow {
+  id: number;
+  base_fingerprint: string;
+  object_count: number;
+  size_bytes: number;
+  created_by: string;
+  created_at: string;
+}
+
+export interface SnapshotRollbackResult {
+  mode: string;
+  model_id: number;
+  snapshot_id: number;
+  snapshot_base_fingerprint: string;
+  snapshot_created_at: string;
+  draft_pending: boolean;
+  warnings: string[];
+  destructive: boolean;
+  note: string;
+}
+
 export const GENERATE_TASK_DONE_STATUSES = ['done', 'error', 'cancelled', 'interrupted'];
 
 /** 派发『生成本体模型』后台任务（立即返回，不随页面/面板关闭而中止）。
@@ -250,9 +352,15 @@ export const ontologyApi = {
       json_content: jsonContent,
       name,
     }),
-  /** 两段式：只存草案，不碰生效内容、不级联（等 publish 才生效） */
+  /** 两段式：只存草案，不碰生效内容、不级联（等 publish 才生效）。
+   *  回执带 `validation_warnings`（草案是沙箱但不能静默：哪些定义会丢 / 发布会被阻断）——
+   *  页面必须上屏，不能只报「保存成功」（no-silent-degradation）。 */
   saveDraft: (id: number, jsonContent: string, name?: string) =>
-    client.put<OntologyModel & { draft_pending?: boolean; note?: string }>(
+    client.put<OntologyModel & {
+      draft_pending?: boolean; note?: string;
+      /** 服务端告警（含「发布会被阻断：…」）；`destructive` = 存在阻断项 */
+      validation_warnings?: string[]; destructive?: boolean;
+    }>(
       `/catalog/ontology/models/${id}/draft`, { json_content: jsonContent, name }),
   /** 发布草案：生效 + 级联（重展开对象/登记部署绑定/收编口径字典/重建图谱），需 ontology:publish；
    *  知识库不在本请求内同步，由后台对账重推（本体建模工具栏可手动「同步知识库」） */
@@ -263,7 +371,43 @@ export const ontologyApi = {
       semantic_assets?: SemanticAssetSummary;
       /** 级联告警（属性列漂移等），不致命但用户要知道 */
       warnings?: string[];
+      /** 发布前已自动留底（回滚入口在版本管理里）；deduped=true = 生效版未变、未新增行 */
+      snapshot?: {
+        snapshot_id?: number; deduped?: boolean; base_fingerprint?: string;
+        object_count?: number; kept?: number;
+      };
     }>(`/catalog/ontology/models/${id}/publish`, {}),
+  /** 对象片段 + 指纹（变更点提交前必读：指纹原样回传，服务端据此判冲突） */
+  /** `as`（json|yaml|md）只影响 text 投影；object 永远是原文 dict（变更点提交的 base） */
+  objectFragment: (id: number, objectKey: string, as: 'json' | 'yaml' | 'md' = 'json') =>
+    client.get<ObjectFragment>(
+      `/catalog/ontology/models/${id}/objects/${encodeURIComponent(objectKey)}`,
+      { params: { as } }),
+  /** 对象级变更点：服务端按业务名局部合并，**只落草案**；指纹不一致回 409（只拒该对象） */
+  patchObject: (
+    id: number,
+    objectKey: string,
+    body: {
+      patch: Record<string, unknown>;
+      remove_properties?: string[];
+      /** 关系身份：服务端按 `type→target` 归一，字符串或 {type,target} 都收（传对象免得自己拼分隔符） */
+      remove_links?: (string | { type?: string; target?: string })[];
+      base_object_fingerprint?: string;
+    },
+  ) =>
+    client.patch<ObjectPatchResult>(
+      `/catalog/ontology/models/${id}/objects/${encodeURIComponent(objectKey)}`, body),
+  /** doc 顶层标量变更点（domain/description/sources），只落草案；不支持 name */
+  patchScalars: (id: number, patch: { domain?: string; description?: string; sources?: string[] }) =>
+    client.patch<ModelScalarsPatchResult>(`/catalog/ontology/models/${id}`, patch),
+  /** 发布前快照清单（不含正文） */
+  snapshots: (id: number) =>
+    client.get<{ model_id: number; keep: number; items: OntologySnapshotRow[] }>(
+      `/catalog/ontology/models/${id}/snapshots`),
+  /** 回滚到某份快照：以快照内容落新草案（不直写生效内容），需再独立 publish */
+  rollbackSnapshot: (id: number, snapshotId: number) =>
+    client.post<SnapshotRollbackResult>(
+      `/catalog/ontology/models/${id}/snapshots/${snapshotId}/rollback`, {}),
   /** 草案状态 + 对象级差异（服务端真值，不信本地布尔）；不含草案正文 */
   getDraft: (id: number) =>
     client.get<DraftStatus>(`/catalog/ontology/models/${id}/draft`),

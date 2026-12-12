@@ -1,33 +1,26 @@
 /**
- * EvolutionCenter — 自进化闭环的人工审核台。
+ * EvolutionCenter — 语义资产的待办与审批台（2026-12-04 重设计）。
  *
- * 归属（2026-11-21 拍板）：**「本体建模」页的 evolution 页签**（替换原「建模待办」位置），
- * 侧栏不再单列入口（/data/evolution 仅保留重定向）。它是语义资产的**生产与验收面**
- * （候选 → 别名/指标/维度/术语 → verified/stale），与本体建模、指标与维度同族；
- * 系统配置只放 AI 模板/凭据/运维，不放资产生产。候选分诊只在本页一处，
- * 字典缺口（未归属/孤儿指标维度、未绑定术语）收进第 5 个页签「字典待办」。
+ * 归属：「本体建模」页的 evolution 页签（/data/evolution 仅重定向），与本体建模、
+ * 指标与维度同族；系统配置不放这里。
  *
- * 一页看完五件事，缺一样这个闭环就不成立：
- *  1. 反馈大盘：赞/踩与待归纳负反馈有多少（采集不上来，后面全是空谈）；
- *  2. 候选队列：按处置方向分列（待开发指标/维度、待收编别名、待核绑定、术语），
- *     每条都显示**分类依据**与证据问句 —— 不显示依据的候选等于让人猜；
- *  3. **知识更新**：Chat 里由 LLM 或人工提出的"应该改什么"，落到知识库文档 /
- *     分析场景 / 本体对象说明三处。它只是备忘录，写入一律由人在这里用**目标域权限**
- *     执行（文档 kbdoc:write、场景 knowledge:manage、本体 ontology:save，发布另需
- *     ontology:publish）—— 提议本身永远不会自己改资产；
- *  4. 闭环成效：已转出的用例是真过了（verified）还是仍失败（stale）。
- *     "转出去了"不等于"修好了"，stale 必须红着显示，否则闭环自欺；
- *  5. **字典待办**：`bound_object_key` 为空/指向已归档对象的指标与维度、未绑定术语 ——
- *     出口回字典（归属/删除）与术语表，与候选分诊分属两个面（候选只在上面的待建/核绑定）。
+ * 设计口径（用户反馈“看不懂、不会用”后收敛）：
+ *  1. **只分四个入口**，按“这东西归谁处理”而不是按内部数据结构分：
+ *     语义待办（inbox）/ 知识待补（knowledge）/ 字典缺口（dict）/ 处理记录（history）。
+ *     旧六页签（待建/核绑定/字典待办/知识更新/闭环成效/处置历史）合并——
+ *     核绑定并入语义待办的一个分组，闭环成效并入处理记录的状态筛选。
+ *  2. **先给出口再给解释**：每张卡第一行是“这个业务词/问题是什么”，
+ *     第二行是“用户原话/反馈说明”，主操作按钮只有一个；分类依据、建议理由等
+ *     内部术语折叠进「为什么在这里？」——默认不拿术语堆在眼前。
+ *  3. **提单只从 Chat 进**（2026-12-04 用户拍板）：不再自动收集聊天里的词；
+ *     点踩必须选类别并写内容，缺指标/缺维度进语义待办，回答质量类进知识待补。
+ *     升级前的旧负反馈仍可一键补录（顶部提示，只有存在未归类旧行时出现）。
+ *  4. 判定与建议的**唯一真源在服务端**（evolution_service.suggest_action /
+ *     classify_term）；前端只渲染 suggestion.queue/tier/basis，不在本地另算一套。
  *
- * P2（2026-11-21）：候选进**按处置成本分档的队列**（D7），并带一条可审计的处置建议。
- * 判定与门槛的**唯一真源在服务端**（`evolution_service.suggest_action`，内部复用
- * `classify_term`）。前端只按 `suggestion.queue/tier` 渲染，不在本地另算一套
- * （R7：审核面不得长为第二套分类器，两处口径必然漂移）。
- *
- * 评测出口已下线（用户 2026-11-21 拍板"先不要管评测用例"）：后端的 `to-eval-case`
- * 端点保留，界面不再给入口 —— 「核绑定」页签现在指向「本体建模」核对绑定，
- * 而不是把绑定问题固化成一条注定还会失败的用例。
+ * 硬约束（与既有规则一致）：服务端真分页；URL query 保存筛选；搜索防抖下推；
+ * 写出口按权限码显隐（不渲染点了必 403 的按钮）；409 刷新不覆盖他人结论；
+ * 驳回理由必填；物理表/列名绝不渲染。
  */
 import { useState, useEffect, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
@@ -58,6 +51,13 @@ import DictTodoTab from './DictTodoTab';
 import KnowledgeUpdateDialog, { type KnowledgeProposal } from './evolution/KnowledgeUpdateDialog';
 
 type Kind = 'new_metric' | 'new_dimension' | 'alias' | 'binding_gap' | 'term';
+
+/** 4 个页签：语义待办 / 知识待补 / 字典缺口 / 处理记录（2026-12-04 重设计）。 */
+type TabKey = 'inbox' | 'knowledge' | 'dict' | 'history';
+/** 旧链接兼容：build/binding 并入语义待办，outcome 并入处理记录。 */
+const LEGACY_TABS: Record<string, TabKey> = {
+  build: 'inbox', binding: 'inbox', outcome: 'history',
+};
 
 /** D7 队列：build=待建（收编/术语/新建）· binding=核绑定（已建档但取数不可达）。 */
 type Queue = 'build' | 'binding';
@@ -206,7 +206,8 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
   // ── 筛选状态全部入 URL query（P1-1）：刷新/返回/分享不丢现场；
   //    任一筛选变化回第 1 页；搜索防抖后下推服务端（不在前端 filter/slice 全量）。
   const [searchParams, setSearchParams] = useSearchParams();
-  const tab = searchParams.get('tab') || 'build';
+  const rawTab = searchParams.get('tab') || 'inbox';
+  const tab: TabKey = LEGACY_TABS[rawTab] || (rawTab as TabKey);
   const historyStatus = searchParams.get('hstatus') || 'converted';
   const kindFilter = searchParams.get('kind') || '';
   const proposalStatus = searchParams.get('pstatus') || 'pending';
@@ -274,8 +275,8 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
   const scenarioOptions = useScenarioFormOptions();
 
   const load = useCallback(async () => {
-    if (tab === 'dict' || tab === 'knowledge' || tab === 'outcome') {
-      // 字典待办自带服务端分页，知识更新单独查；候选队列只在相关页签拉取
+    if (tab !== 'inbox' && tab !== 'history') {
+      // 字典缺口自带服务端分页，知识待补单独查；候选队列只在相关页签拉取
       return;
     }
     setLoading(true);
@@ -285,8 +286,8 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
       const { data } = await client.get('/evolution/candidates', {
         params: {
           status: isHistory ? historyStatus : 'pending',
-          // 队列分流由服务端完成（queue 由 kind 的服务端映射生成，不在前端二次计算）
-          ...(isHistory ? {} : { queue: tab === 'binding' ? 'binding' : 'build' }),
+          // 语义待办 = 全部待处理（含 binding_gap 分组）；服务端 queue 只用于旧链接定位
+          ...(isHistory ? {} : { queue: '' }),
           ...(kindFilter ? { kind: kindFilter } : {}),
           ...(q ? { q } : {}),
           page, page_size: pageSize,
@@ -316,7 +317,7 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
   }, []);
 
   const loadProposals = useCallback(async () => {
-    if (tab !== 'knowledge' && tab !== 'outcome') return;
+    if (tab !== 'knowledge') return;
     setProposalsLoading(true);
     setProposalsError('');
     try {
@@ -575,6 +576,10 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
 
   // 队列分流由服务端 queue 参数完成（P1-2）；跨页签计数取服务端 counts，不随当前页抖动
   const pendingProposalCount = propCounts?.pending ?? ov?.proposal_counts?.pending ?? 0;
+  // 语义待办总数 = 服务端待处理分布之和（不是当前页长度）
+  const pendingCandidates = Object.values(ov?.pending_by_kind || {})
+    .reduce((sum, n) => sum + Number(n || 0), 0);
+  const legacyFeedback = Number(ov?.feedback?.pending_negative || 0);
 
   // 无权限时显示缺失权限码与原因（P1-1）：按钮不渲染（点了必 403），但要说清缺什么
   const missingActionPerms = [
@@ -597,119 +602,120 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
   };
 
   /**
-   * 按 kind 分组渲染队列：组间按 KIND_ORDER（= 处置成本），组内顺序直接沿用服务端排序。
-   * 「建议」badge 的文案、门槛与预填全部来自服务端 suggestion，前端不重算。
+   * 按 kind 分组渲染语义待办：组头只说“这类是什么、要做什么”，
+   * 卡片第一行给业务词与出口，第二行给用户原话/反馈说明；分类依据等内部术语
+   * 收进「为什么在这里？」折叠区——默认不拿术语堆在审核人眼前。
+   * 「建议」badge 的文案/门槛/预填全部来自服务端 suggestion，前端不重算。
    */
-  const renderGroups = (list: Candidate[], respectFilter = true) => (
+  const renderGroups = (list: Candidate[]) => (
     <>
       {KIND_ORDER
-        .filter(k => (!respectFilter || !kindFilter || k === kindFilter) && list.some(i => i.kind === k))
+        .filter(k => (!kindFilter || k === kindFilter) && list.some(i => i.kind === k))
         .map(kind => {
           const rows = list.filter(i => i.kind === kind);
           return (
-            <div key={kind} className="border rounded-lg">
-              <div className="px-3 py-2 border-b text-sm font-medium flex items-center gap-2">
-                {KIND_LABEL[kind]}
-                <Badge variant="outline" className="text-[11px]">{rows.length}</Badge>
-                <span className="text-[11px] text-muted-foreground font-normal">{KIND_HINT[kind]}</span>
+            <div key={kind} className="border rounded-lg overflow-hidden">
+              <div className="px-3 py-2 bg-muted/40 border-b">
+                <div className="text-sm font-medium flex items-center gap-2">
+                  {KIND_LABEL[kind]}
+                  <Badge variant="outline" className="text-[11px]">{rows.length}</Badge>
+                </div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground">{KIND_HINT[kind]}</div>
               </div>
               <div>
-                {rows.map(c => (
-                  <div key={c.id} className="px-3 py-2.5 border-b last:border-0 text-sm space-y-1.5">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-medium">{c.term}</span>
-                      {c.suggestion && (
-                        <Badge variant={TIER_BADGE[c.suggestion.tier]} className="text-[10px]"
-                          title={`${tr('k_0e795f869b')}${c.suggestion.basis}`}>
-                          {TIER_LABEL[c.suggestion.tier]}
-                        </Badge>
-                      )}
-                      {c.suggestion?.drift && (
-                        <Badge variant="destructive" className="text-[10px]"
-                          title={c.suggestion.basis}>
-                          {tr('k_93d5a92447')}
-                        </Badge>
-                      )}
-                      <Badge variant="outline" className="text-[10px]">
-                        {c.datasource_name || t('k_d881edb46e')}
-                      </Badge>
-                      <Badge variant="secondary" className="text-[10px]">{t('k_029b4888a0', { p0: c.hit_count })}</Badge>
-                      <Badge variant="outline" className="text-[10px]">
-                        {SOURCE_LABEL[c.source] || c.source}
-                      </Badge>
-                      {c.target_ref && (
-                        <span className="text-[11px] text-muted-foreground">≈ {c.target_ref}</span>
-                      )}
-                      <div className="flex-1" />
-                      {/* 详情抽屉入口：证据/建议/权限/历史决策与处置在同一上下文（P1-1） */}
-                      <Button size="sm" variant="ghost" className="h-6 text-[11px]"
-                        onClick={() => openExit(c, '')}>
-                        {t('k_4f55ee1e68')}
-                      </Button>
-                      {/* 写出口按各自权限码显隐：没权限就不渲染（点了必 403 的 按钮是空承诺） */}
-                      {kind === 'alias' && canSaveOntology && (
-                        <Button size="sm" variant="outline" className="h-6 text-[11px]"
-                          onClick={() => openExit(c, 'alias')}>
-                          {c.suggestion ? tr('k_79fe0e4a52') : t('k_4d7b245f64')}
-                        </Button>
-                      )}
-                      {kind === 'new_metric' && canManageMetrics && (
-                        <Button size="sm" variant="outline" className="h-6 text-[11px]"
-                          onClick={() => openExit(c, 'metric')}>
-                          <Check className="h-3 w-3 mr-1" />{t('k_7b3561a815')}
-                        </Button>
-                      )}
-                      {kind === 'new_dimension' && canManageMetrics && (
-                        <Button size="sm" variant="outline" className="h-6 text-[11px]"
-                          onClick={() => openExit(c, 'dimension')}>
-                          <Check className="h-3 w-3 mr-1" />{t('k_ce353b2d85')}
-                        </Button>
-                      )}
-                      {kind === 'term' && canSaveOntology && (
-                        <Button size="sm" variant="outline" className="h-6 text-[11px]"
-                          onClick={() => openExit(c, 'term')}>
-                          {t('k_0e67e0c015')}
-                        </Button>
-                      )}
-                      {kind === 'binding_gap' && (
-                        // 绑定问题不是"要不要建"，是绑没绑对：去本体建模核对，
-                        // 而不是把它固化成一条注定还会失败的用例
-                        <Button size="sm" variant="outline" className="h-6 text-[11px]"
-                          onClick={() => (onOpenModel ? onOpenModel() : navigate('/data/ontology'))}>
-                          <ExternalLink className="h-3 w-3 mr-1" />{t('k_7254c7b001')}
-                        </Button>
-                      )}
-                      {canSaveOntology && (
+                {rows.map(c => {
+                  const ev = (c.evidence || {}) as any;
+                  const refs = (c.suggestion?.suggested_refs || []).join('、');
+                  return (
+                    <div key={c.id} className="px-3 py-3 border-b last:border-0 space-y-1.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-semibold">{c.term}</span>
+                        {c.suggestion && (
+                          <Badge variant={TIER_BADGE[c.suggestion.tier]} className="text-[10px]"
+                            title={c.suggestion.basis}>
+                            {TIER_LABEL[c.suggestion.tier]}
+                          </Badge>
+                        )}
+                        {c.suggestion?.drift && (
+                          <Badge variant="destructive" className="text-[10px]" title={c.suggestion.basis}>
+                            {tr('k_93d5a92447')}
+                          </Badge>
+                        )}
+                        <span className="text-[11px] text-muted-foreground">
+                          {c.datasource_name || t('k_d881edb46e')} · {SOURCE_LABEL[c.source] || c.source}
+                          {' · '}{t('k_ddf2b77283', { p0: c.hit_count })}
+                        </span>
+                        <div className="flex-1" />
+                        {/* 详情抽屉：证据/建议/历史决策与处置在同一上下文 */}
                         <Button size="sm" variant="ghost" className="h-6 text-[11px]"
-                          onClick={() => { setRejectCandidate(c); setRejectNote(''); }}>
-                          <X className="h-3 w-3 mr-1"/>{t('k_32525478cd')}
+                          onClick={() => openExit(c, '')}>
+                          {t('k_4f55ee1e68')}
                         </Button>
+                        {/* 主出口只给一个，按权限码显隐（点了必 403 的按钮是空承诺） */}
+                        {kind === 'alias' && canSaveOntology && (
+                          <Button size="sm" variant="outline" className="h-6 text-[11px]"
+                            onClick={() => openExit(c, 'alias')}>
+                            {c.suggestion ? tr('k_79fe0e4a52') : t('k_4d7b245f64')}
+                          </Button>
+                        )}
+                        {kind === 'new_metric' && canManageMetrics && (
+                          <Button size="sm" variant="outline" className="h-6 text-[11px]"
+                            onClick={() => openExit(c, 'metric')}>
+                            <Check className="h-3 w-3 mr-1" />{t('k_7b3561a815')}
+                          </Button>
+                        )}
+                        {kind === 'new_dimension' && canManageMetrics && (
+                          <Button size="sm" variant="outline" className="h-6 text-[11px]"
+                            onClick={() => openExit(c, 'dimension')}>
+                            <Check className="h-3 w-3 mr-1" />{t('k_ce353b2d85')}
+                          </Button>
+                        )}
+                        {kind === 'term' && canSaveOntology && (
+                          <Button size="sm" variant="outline" className="h-6 text-[11px]"
+                            onClick={() => openExit(c, 'term')}>
+                            {t('k_0e67e0c015')}
+                          </Button>
+                        )}
+                        {kind === 'binding_gap' && (
+                          // 绑定问题不是“要不要建”，是绑没绑对：去本体建模核对
+                          <Button size="sm" variant="outline" className="h-6 text-[11px]"
+                            onClick={() => (onOpenModel ? onOpenModel() : navigate('/data/ontology'))}>
+                            <ExternalLink className="h-3 w-3 mr-1" />{t('k_7254c7b001')}
+                          </Button>
+                        )}
+                        {canSaveOntology && (
+                          <Button size="sm" variant="ghost" className="h-6 text-[11px]"
+                            onClick={() => { setRejectCandidate(c); setRejectNote(''); }}>
+                            <X className="h-3 w-3 mr-1"/>{t('k_32525478cd')}
+                          </Button>
+                        )}
+                      </div>
+                      {!!ev.question && (
+                        <div className="text-[12px] leading-5">
+                          <span className="text-muted-foreground">{tr('k_94a346fa2c')}：</span>{String(ev.question)}
+                        </div>
                       )}
+                      {!!ev.user_note && String(ev.user_note) !== String(ev.question || '') && (
+                        <div className="text-[12px] leading-5">
+                          <span className="text-muted-foreground">{tr('k_da78014351')}：</span>{String(ev.user_note)}
+                        </div>
+                      )}
+                      <details className="text-[11px] text-muted-foreground">
+                        <summary className="cursor-pointer select-none">{tr('k_2870d06faa')}</summary>
+                        <div className="mt-1 space-y-0.5 border-l pl-2">
+                          <div>{t('k_d7d6020732')}{c.classify_reason}</div>
+                          {!!c.suggestion?.basis && <div>{tr('k_0e795f869b')}{c.suggestion.basis}</div>}
+                          {!!refs && <div>{tr('k_cb3c082bb4')}{refs}</div>}
+                          {c.suggestion?.ambiguous && <div className="text-amber-700">{tr('k_32badc1bb5')}</div>}
+                          {!!c.target_ref && <div>≈ {c.target_ref}</div>}
+                          {Array.isArray(ev.candidates) && ev.candidates.length > 0 && (
+                            <div>{t('k_e556670542', { p0: (ev.candidates as string[]).slice(0, 5).join('、') })}</div>
+                          )}
+                        </div>
+                      </details>
                     </div>
-                    {c.suggestion?.ambiguous && (
-                      <div className="text-[11px] text-amber-700">{tr('k_32badc1bb5')}</div>
-                    )}
-                    {(c.suggestion?.suggested_refs || []).length > 0 && (
-                      <div className="text-[11px] text-muted-foreground">
-                        {tr('k_cb3c082bb4')}{(c.suggestion?.suggested_refs || []).join('、')}
-                      </div>
-                    )}
-                    <div className="text-[11px] text-muted-foreground">
-                      <b>{t("k_d7d6020732")}</b>{c.classify_reason}
-                    </div>
-                    {Boolean((c.evidence as any)?.question) && (
-                      <div className="text-[11px] text-muted-foreground">
-                        {t('k_2361a0d37b', { p0: String((c.evidence as any).question) })}
-                      </div>
-                    )}
-                    {Array.isArray((c.evidence as any)?.candidates) &&
-                      ((c.evidence as any).candidates as string[]).length > 0 && (
-                      <div className="text-[11px] text-muted-foreground">
-                        {t('k_e556670542', { p0: ((c.evidence as any).candidates as string[]).slice(0, 5).join('、') })}
-                      </div>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           );
@@ -725,7 +731,6 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
           <>
             <Dna className="h-5 w-5" />
             <h1 className="text-lg font-semibold">{t("k_849e449611")}</h1>
-            <Badge variant="outline" className="text-[10px]">{t('k_46d94e86ab')}</Badge>
           </>
         )}
         <div className="flex-1" />
@@ -735,71 +740,67 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
         <Button variant="outline" size="sm" onClick={() => { load(); loadOverview(); loadProposals(); }}>
           <RefreshCw className="h-3.5 w-3.5 mr-1" />{t('k_38108eaa1d')}
         </Button>
-        <Button size="sm" onClick={runDigest} disabled={digesting || !canDigest}>
-          <Play className="h-3.5 w-3.5 mr-1" />{digesting ? t('k_4f2449291a') : t('k_e87e2177ca')}
-        </Button>
       </div>
 
-      <p className="text-xs text-muted-foreground">
-        {tr('k_1325d59b1c')}{' '}<code>evolution_digest</code>{tr('k_da74f8b5fc')}<b>{t("k_ccabc70a21")}</b>{tr('k_d816bfdaa6')}{' '}<b>{t("k_ab33ea20aa")}</b>{t('k_4271b04c1a')}
-      </p>
+      {/* 一句话说清入口：提单只从 Chat 来，这里只负责处理 */}
+      <p className="text-xs text-muted-foreground">{tr('k_fcfac42caa')}</p>
 
-      {ov && (
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
-          <div className="border rounded-md p-2.5">
-            <div className="text-muted-foreground">{t("k_fcc974676e")}</div>
-            <div className="mt-1 font-medium">
-              👍 {ov.feedback.up} · 👎 {ov.feedback.down}
-            </div>
-            <div className={ov.feedback.pending_negative ? 'text-amber-600' : 'text-muted-foreground'}>
-              {t('k_307eca81e4', { p0: ov.feedback.pending_negative })}</div>
+      {/* 4 个入口先说清“放什么、有多少”，点一下直达；旧负反馈补录也在这里 */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+        {([
+          { key: 'inbox' as TabKey, label: tr('k_543f29d8c3'), count: pendingCandidates,
+            hint: tr('k_5451891f44') },
+          { key: 'knowledge' as TabKey, label: tr('k_62ea21977b'), count: pendingProposalCount,
+            hint: tr('k_6827ad901e') },
+          { key: 'dict' as TabKey, label: tr('k_572e2f5cc2'), count: null,
+            hint: tr('k_67b96e819f') },
+        ]).map(card => (
+          <button key={card.key} type="button"
+            className={`rounded-md border p-2.5 text-left transition-colors hover:bg-muted/40 ${tab === card.key ? 'border-primary ring-1 ring-primary/40' : ''}`}
+            onClick={() => setParams({ tab: card.key })}>
+            <div className="text-muted-foreground">{card.label}</div>
+            <div className="mt-1 text-lg font-medium">{card.count === null ? '—' : card.count}</div>
+            <div className="mt-1 text-[10px] leading-4 text-muted-foreground">{card.hint}</div>
+          </button>
+        ))}
+        <div className="rounded-md border p-2.5">
+          <div className="text-muted-foreground">{tr('k_421a3dadc6')}</div>
+          <div className={`mt-1 text-lg font-medium ${legacyFeedback > 0 ? 'text-amber-600' : ''}`}>
+            {legacyFeedback}
           </div>
-          <div className="border rounded-md p-2.5">
-            <div className="text-muted-foreground">{t("k_9ab9b98fe5")}</div>
-            {Object.keys(ov.pending_by_source).length === 0 && (
-              <div className="text-muted-foreground mt-1">{t("k_0f61703c58")}</div>
-            )}
-            {Object.entries(ov.pending_by_source).map(([k, n]) => (
-              <div key={k} className="mt-0.5">{SOURCE_LABEL[k] || k}：{n}</div>
-            ))}
-          </div>
-          <div className="border rounded-md p-2.5">
-            <div className="text-muted-foreground">{t("k_0ce8c74cda")}</div>
-            {ov.kinds.map(k => (
-              <div key={k} className="mt-0.5 flex items-center justify-between">
-                <span>{KIND_LABEL[k as Kind]}</span>
-                <span className="font-medium">{ov.pending_by_kind[k] ?? 0}</span>
+          {legacyFeedback > 0 && (
+            <div className="mt-1 space-y-1">
+              <div className="text-[10px] leading-4 text-muted-foreground">
+                {t('k_9919efd083', { p0: legacyFeedback })}
               </div>
-            ))}
-          </div>
-          <div className="border rounded-md p-2.5">
-            <div className="text-muted-foreground">{t("k_a35dbe4317")}</div>
-            <div className="mt-1 text-green-700">{t('k_25c0f09d35', { p0: ov.outcome.verified ?? 0 })}</div>
-            <div className={ov.outcome.stale ? 'text-destructive font-medium' : 'text-muted-foreground'}>
-              {t('k_0af6c4a530', { p0: ov.outcome.stale ?? 0 })}
+              {canDigest && (
+                <Button size="sm" variant="outline" className="h-6 text-[11px]"
+                  onClick={runDigest} disabled={digesting}>
+                  <Play className="h-3 w-3 mr-1" />
+                  {digesting ? t('k_4f2449291a') : tr('k_27cfa4973a')}
+                </Button>
+              )}
             </div>
-            <div className="text-muted-foreground">{t('k_5932b93d07', { p0: ov.outcome.converted ?? 0, p1: ov.outcome.rejected ?? 0 })}</div>
-          </div>
+          )}
         </div>
-      )}
+      </div>
 
       <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="grid grid-cols-6 w-full max-w-3xl">
-          <TabsTrigger value="build">{tr('k_5563318aac')}</TabsTrigger>
-          <TabsTrigger value="binding">{tr('k_e0730d5ac1')}</TabsTrigger>
-          <TabsTrigger value="dict">{t('k_1361bb4b8d')}</TabsTrigger>
+        <TabsList className="grid grid-cols-4 w-full max-w-2xl">
+          <TabsTrigger value="inbox">{tr('k_afb550494e')}</TabsTrigger>
           <TabsTrigger value="knowledge">
-            {t('k_59b655627c')}
+            {tr('k_7a1cc1f6a6')}
             {pendingProposalCount > 0 && (
               <Badge variant="secondary" className="ml-1 h-4 px-1 text-[10px]">{pendingProposalCount}</Badge>
             )}
           </TabsTrigger>
-          <TabsTrigger value="outcome">{tr('k_5d1e9a7c44')}</TabsTrigger>
-          <TabsTrigger value="history">{t("k_8416c62f82")}</TabsTrigger>
+          <TabsTrigger value="dict">{tr('k_4f6584aa7a')}</TabsTrigger>
+          <TabsTrigger value="history">{tr('k_afd74a8529')}</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="build" className="space-y-3">
-          <p className="text-[11px] text-muted-foreground">{tr('k_413bdb2a10')}</p>
+        {/* ── 语义待办：用户点踩缺指标/缺维度、未认识的业务词；binding_gap 也是一个分组 ── */}
+        <TabsContent value="inbox" className="space-y-3">
+          <p className="text-[11px] text-muted-foreground">{tr('k_5451891f44')}</p>
           <div className="flex items-center gap-2">
             <Label className="text-xs">{t("k_6bf1c6de44")}</Label>
             <Select value={kindFilter || 'all'} onValueChange={v => setKindFilter(v === 'all' ? '' : v)}>
@@ -821,7 +822,7 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
           )}
           {!loading && !error && items.length === 0 && (
             <div className="text-xs text-muted-foreground p-4 border rounded text-center">
-              {tr('k_5967365baf')}
+              {tr('k_92185e4583')}
             </div>
           )}
 
@@ -835,34 +836,15 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
             onChange={setPage} onPageSizeChange={setPageSize} pageSizeOptions={[20, 50]} />
         </TabsContent>
 
-        <TabsContent value="binding" className="space-y-3">
-          <p className="text-[11px] text-muted-foreground">{tr('k_a3b43cad28')}</p>
-
-          {loading && <div className="text-xs text-muted-foreground p-4">{t("k_300ee3dee4")}</div>}
-          {!loading && error && (
-            <div className="text-xs text-destructive p-4 border border-destructive/40 rounded">
-              {t('k_fc3f31a5be', { p0: error })}
-            </div>
-          )}
-          {!loading && !error && items.length === 0 && (
-            <div className="text-xs text-muted-foreground p-4 border rounded text-center">
-              {tr('k_eeafc9afbb')}
-            </div>
-          )}
-
-          {renderGroups(items, false)}
-          <PaginationBar page={page} pageSize={pageSize} total={total} busy={loading}
-            onChange={setPage} onPageSizeChange={setPageSize} pageSizeOptions={[20, 50]} />
-        </TabsContent>
-
-        {/* ── 字典待办：未归属/孤儿指标维度 + 未绑定术语（原「建模待办」工作台）── */}
+        {/* ── 字典缺口：未归属/孤儿指标维度 + 未绑定术语（原「建模待办」工作台）── */}
         <TabsContent value="dict" className="space-y-3">
+          <p className="text-[11px] text-muted-foreground">{tr('k_b9c781433e')}</p>
           <DictTodoTab />
         </TabsContent>
 
-        {/* ── 知识更新：提议只是一份待确认的备忘录 ─────────────────── */}
+        {/* ── 知识待补：提议只是一份待确认的备忘录 ─────────────────── */}
         <TabsContent value="knowledge" className="space-y-3">
-          <p className="text-[11px] text-muted-foreground">{t('k_6eb840a1b9')}</p>
+          <p className="text-[11px] text-muted-foreground">{tr('k_6827ad901e')}</p>
           <div className="flex items-center gap-2">
             <Label className="text-xs">{t("k_62e951a692")}</Label>
             <Select value={proposalStatus} onValueChange={setProposalStatus}>
@@ -976,9 +958,10 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
             onChange={setPage} onPageSizeChange={setPageSize} pageSizeOptions={[20, 50]} />
         </TabsContent>
 
-        {/* ── 闭环成效：只回答“转出去的东西到底生效了没”（与处置历史分开）── */}
-        <TabsContent value="outcome" className="space-y-3">
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
+        {/* ── 处理记录：已处理过的语义问题 + 处置结果是否真生效（原「闭环成效」合并进来）── */}
+        <TabsContent value="history" className="space-y-3">
+          <p className="text-[11px] text-muted-foreground">{tr('k_dcf6489ec3')}</p>
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-xs">
             {([
               { key: 'converted', label: STATUS_LABEL.converted, desc: tr('k_5d1e9a7c45'), tone: 'text-amber-600' },
               { key: 'verified', label: STATUS_LABEL.verified, desc: tr('k_5d1e9a7c46'), tone: 'text-green-700' },
@@ -987,34 +970,17 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
               { key: 'expired', label: STATUS_LABEL.expired, desc: tr('k_5d1e9a7c49'), tone: 'text-muted-foreground' },
             ]).map(s => (
               <button key={s.key} type="button"
-                className="border rounded-md p-2.5 text-left transition-colors hover:bg-muted/40"
-                onClick={() => setParams({ tab: 'history', hstatus: s.key })}>
+                className={`border rounded-md p-2 text-left transition-colors hover:bg-muted/40 ${historyStatus === s.key ? 'border-primary ring-1 ring-primary/40' : ''}`}
+                onClick={() => setHistoryStatus(s.key)}>
                 <div className="text-muted-foreground">{s.label}</div>
-                <div className={`mt-1 text-lg font-medium ${s.tone}`}>
+                <div className={`mt-0.5 text-base font-medium ${s.tone}`}>
                   {(ov?.outcome || {})[s.key] ?? 0}
                 </div>
-                <div className="mt-1 text-[10px] leading-4 text-muted-foreground">{s.desc}</div>
+                <div className="mt-0.5 text-[10px] leading-4 text-muted-foreground">{s.desc}</div>
               </button>
             ))}
           </div>
-          {!ov && <div className="text-xs text-muted-foreground p-4">{t('k_300ee3dee4')}</div>}
-        </TabsContent>
-
-        <TabsContent value="history" className="space-y-3">
-          <div className="flex items-center gap-2">
-            <Label className="text-xs">{t("k_62e951a692")}</Label>
-            <Select value={historyStatus} onValueChange={setHistoryStatus}>
-              <SelectTrigger className="w-[180px] h-8 text-xs"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                {Object.entries(STATUS_LABEL).map(([k, label]) => (
-                  <SelectItem key={k} value={k}>{label}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <span className="text-[11px] text-muted-foreground">
-              {t('k_7ea4f64c3e')}
-            </span>
-          </div>
+          <div className="text-[11px] text-amber-700">{t('k_7ea4f64c3e')}</div>
           <div className="border rounded">
             <table className="w-full text-xs">
               <thead>

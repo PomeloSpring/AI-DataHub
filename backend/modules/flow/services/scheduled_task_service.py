@@ -30,10 +30,11 @@ TASK_CONFIG_INTERNAL_KEYS = ("as_bot_key", "waker_key", "datasource_id", "dataso
 
 
 def sanitize_task_config(config) -> dict:
-    """任务配置只保留无人值守真正消费的字段：questions / context / site_code。
+    """任务配置只保留无人值守真正消费的字段：questions / context / site_code / process。
 
     剥掉的键记 info 日志（可诊断，不静默改数据语义）；`site_code` 是唯一保留的
     范围提示，因为它取的是业务站点名（用户可理解、可点名），不是数据源标识（护栏 §7）。
+    `process` 是个人 AI 分析过程的固化内容，形状由 `core.analysis_process` 唯一裁决。
     """
     if not isinstance(config, dict):
         raise ValueError("task_config 必须是对象")
@@ -43,6 +44,19 @@ def sanitize_task_config(config) -> dict:
     clean = {k: v for k, v in config.items() if k not in TASK_CONFIG_INTERNAL_KEYS}
     if not (clean.get("questions") or []):
         raise ValueError("任务至少要有一个分析问题")
+    # 既定执行过程（个人 AI 分析过程的固化）：形状必须过唯一真值源校验 —— 白名单字段、
+    # 禁键即拒（护栏 §7：SQL / 内部标识 / 物理结构不得进提示词）。空过程直接不带，
+    # 消费侧走 chat 口径的渐进披露，不往提示词里塞一个空标题。
+    if "process" in clean:
+        from backend.core.analysis_process import sanitize_process
+        try:
+            process = sanitize_process(clean.get("process"))
+        except ValueError as exc:
+            raise ValueError(f"任务固化的执行过程不可用：{exc}") from exc
+        if process:
+            clean["process"] = process
+        else:
+            clean.pop("process", None)
     return clean
 
 

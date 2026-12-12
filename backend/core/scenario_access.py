@@ -22,12 +22,20 @@
 系统本体（kind='system'，如 dataset/dashboard/role 这些平台自身对象）不在数据源授权里，
 按 AS-BOT 是否持有 `system` 工具组裁决（`system_scope` 参数）；调用方拿不到策略时按 False
 处理（宁缺勿滥）。
+
+2026-12-07 起在主体门之上**再叠一层归属可见性**（用户拍板）：
+  private = 仅创建者可见；role = 与创建者同角色的用户可见；public = 全部可见。
+两道门是 **AND**：公开只放开"谁能看见/选用这条场景"，命中与取数仍受主体授权约束
+（否则公开就成了越权取数通道）。所有读/写口必须走 `scenario_visible_to` /
+`visibility_sql_predicate` 这两个裁决点，只过滤列表等于假私有。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import json
 import logging
 import time
+from dataclasses import dataclass, field
 
 from backend.common.db import execute_query
 
@@ -37,12 +45,14 @@ _TTL_SECONDS = 60.0          # 配置类事实短 TTL：改本体/改角色授�
 _catalog_cache: tuple[float, list[dict]] | None = None
 _models_cache: tuple[float, dict] | None = None
 _ds_name_cache: tuple[float, dict] | None = None
+_role_ids_cache: dict[int, tuple[float, frozenset]] = {}
 
 
 def clear_cache() -> None:
-    """主体清单 / 模型映射 / 数据源名缓存失效（本体发布或角色授权变更后调用）。"""
+    """主体清单 / 模型映射 / 数据源名 / 用户角色缓存失效（本体发布或角色授权变更后调用）。"""
     global _catalog_cache, _models_cache, _ds_name_cache
     _catalog_cache = _models_cache = _ds_name_cache = None
+    _role_ids_cache.clear()
 
 
 def _cached(cache: tuple | None, builder):
@@ -148,7 +158,7 @@ def visible_subject_keys(user_id: int, workspace_id: int = 0, *, role: str = "",
     catalog = subject_catalog()
     if not catalog:
         return set()
-    if (role or "").strip().lower() == "admin":
+    if is_admin_role(role):
         return {c["key"] for c in catalog if c.get("key")}
 
     ids = allowed_datasource_ids
@@ -225,3 +235,122 @@ def subject_display_names(keys: list[str]) -> list[str]:
         return []
     by_key = {c.get("key"): (c.get("display_name") or c.get("key")) for c in subject_catalog()}
     return [by_key.get(k) or k for k in keys]
+
+
+# ── 归属可见性（private / role / public），与主体门 AND 叠加 ─────────────────
+
+VISIBILITIES = ("private", "role", "public")
+VISIBILITY_LABELS = {"private": "仅创建者", "role": "同角色", "public": "全部可见"}
+
+
+def normalize_visibility(value) -> str:
+    """未知/空值一律落最严档 private（fail-closed）。
+
+    写错枚举值的后果必须是"少让人看见"而不是"把私有当公开"；因此不在 SQL 侧用宽松匹配，
+    也不把未知值当 public。
+    """
+    v = str(value or "").strip().lower()
+    return v if v in VISIBILITIES else "private"
+
+
+def user_role_ids(user_id: int) -> frozenset:
+    """用户所属角色 id 集合（真值源 adh_user_roles，短 TTL 缓存）。
+
+    读不到时回空集：同角色档因此不放行（fail-closed），不猜"应该同角色"。
+    """
+    uid = int(user_id or 0)
+    if uid <= 0:
+        return frozenset()
+    hit = _role_ids_cache.get(uid)
+    if hit is not None and time.time() - hit[0] <= _TTL_SECONDS:
+        return hit[1]
+    ids: frozenset = frozenset()
+    try:
+        ids = frozenset(int(r["role_id"]) for r in (execute_query(
+            "SELECT role_id FROM adh_user_roles WHERE user_id = %s", (uid,)) or []))
+    except Exception as e:  # noqa: BLE001 — 读不到角色不得当"无限制"
+        logger.warning("[ScenarioAccess] 用户角色读取失败（同角色档本次不放行）: %s", e)
+    _role_ids_cache[uid] = (time.time(), ids)
+    return ids
+
+
+@dataclass(frozen=True)
+class ScenarioViewer:
+    """归属可见性的判定主体。
+
+    `manage_all` 只给**管理面**用（持 knowledge:manage / admin 看全部）；用户面与
+    AI 命中链路不得传 True，否则归属可见性形同虚设。
+    """
+
+    user_id: int = 0
+    role_ids: frozenset = field(default_factory=frozenset)
+    is_admin: bool = False
+    manage_all: bool = False
+
+    @property
+    def sees_all(self) -> bool:
+        return bool(self.is_admin or self.manage_all)
+
+
+def viewer_from_user(user_id, role: str = "", *, manage_all: bool = False) -> ScenarioViewer:
+    """从可信身份构造 viewer（身份只信服务端传入，不从请求体取）。"""
+    uid = int(user_id or 0)
+    return ScenarioViewer(user_id=uid, role_ids=user_role_ids(uid),
+                          is_admin=is_admin_role(role),
+                          manage_all=bool(manage_all))
+
+
+def visibility_ok(owner_id, visibility, viewer: ScenarioViewer | None) -> tuple[bool, str]:
+    """归属可见性单门判定，返回 ``(是否可见, 不可见原因)``。
+
+    `viewer=None` = 调用方显式声明不做归属裁决（只允许内部/管理面路径使用）。
+    """
+    if viewer is None or viewer.sees_all:
+        return True, ""
+    owner = int(owner_id or 0)
+    if owner and owner == int(viewer.user_id or 0):
+        return True, ""
+    vis = normalize_visibility(visibility)
+    if vis == "public":
+        return True, ""
+    if vis == "role":
+        if owner <= 0:
+            return False, "该场景声明为「同角色可见」，但没有创建者，无法判定同角色"
+        if viewer.role_ids and (user_role_ids(owner) & viewer.role_ids):
+            return True, ""
+        return False, "该场景仅对创建者同角色的用户可见"
+    return False, "该场景为私有（仅创建者可见）"
+
+
+def scenario_visible_to(row_or_meta, viewer: ScenarioViewer | None,
+                        allowed_subjects: set[str] | None = None) -> tuple[bool, str]:
+    """**唯一裁决点**：归属可见性 AND 主体授权，两道门都过才算可见。
+
+    `row_or_meta` 可以是 DB 行（带 owner_id/visibility/metadata）或 quick_paths 归一化后的
+    路径字典（subjects/subject_all 在顶层）。`allowed_subjects=None` = 调用方显式不做主体裁决。
+    """
+    row = row_or_meta if isinstance(row_or_meta, dict) else {}
+    ok, reason = visibility_ok(row.get("owner_id"), row.get("visibility"), viewer)
+    if not ok:
+        return False, reason
+    if allowed_subjects is None:
+        return True, ""
+    meta = row.get("metadata", row)
+    return is_scenario_visible(meta, allowed_subjects)
+
+
+def visibility_sql_predicate(viewer: ScenarioViewer | None, *, alias: str = "") -> tuple[str, list]:
+    """列表 / COUNT 用的归属可见性 SQL 条件（与 `visibility_ok` 同一口径）。
+
+    列表过滤必须下推到 SQL：Python 侧二次过滤会让 total 与渲染行数错配，用户以为只有一页。
+    未知 visibility 值不匹配任何分支 = 按 private 处理（与 normalize_visibility 一致）。
+    """
+    if viewer is None or viewer.sees_all:
+        return "1=1", []
+    p = f"{alias}." if alias else ""
+    uid = int(viewer.user_id or 0)
+    sql = (f"({p}visibility = 'public' OR {p}owner_id = %s "
+           f"OR ({p}visibility = 'role' AND {p}owner_id IN ("
+           f"SELECT ur2.user_id FROM adh_user_roles ur2 WHERE ur2.role_id IN ("
+           f"SELECT ur.role_id FROM adh_user_roles ur WHERE ur.user_id = %s))))")
+    return sql, [uid, uid]

@@ -11,7 +11,7 @@ partial 与结果侧 `permission_enforcer._partial_mask` 同口径：保首尾�
 
 engine 维度（同族不同实现的函数差异）：SLS 的 PG 协议端点是 **Presto 系函数子集**，
 原生 PG/MySQL 写法在那儿不是报错就是静默错数，故按 engine 单开一支。
-函数可用性由实机探针取证：`backend/scripts/probe_sls_mask_functions.py`。
+函数可用性由实机探针取证：`ops/probe_sls_mask_functions.py`。
 **探针必须带真实 FROM**（2026-11-25 教训）：早期探针用无 FROM 的常量 SELECT
 （`SELECT REPEAT('*', 3)`）走的是常量折叠路径，`LEFT`/`RIGHT`/`REPEAT`/`MD5(varchar)`
 全部“OK”，但真实查询里逐个失效——任何查询投影到 partial 列就整条失败

@@ -371,12 +371,27 @@ class TestDraftEndpointGuard:
         calls: list = []
         out, seen = self._publish(monkeypatch, calls)
         # 响应契约：级联里“不致命但用户必须知道”的两件事（草案校验提醒、语义资产收编）
-        # 必须一起透出 —— 只回 success 等于发完就丢，属于假完成信号
-        assert out == {"success": True, "object_count": 3, "semantic_assets": {}, "warnings": []}
+        # 必须一起透出 —— 只回 success 等于发完就丢，属于假完成信号；
+        # snapshot：本次发布前已留底（回滚入口在版本管理里），不含正文。
+        assert out == {"success": True, "object_count": 3, "semantic_assets": {},
+                       "snapshot": {}, "warnings": []}
         # arity 锁：必须是 (user_id, workspace_id, perm_code, label) 四参，不得再顶旧缺陷
         assert calls == [(1791022918038, 0, "ontology:publish", "发布本体草案")]
         # 身份只从服务端解析（护栏 §2）：published_by 取 username，不来自请求体
         assert seen == {"mid": MID, "by": "admin"}
+
+    def test_publish_passes_through_snapshot_info(self, monkeypatch):
+        """留底信息必须到用户脸上（“本次发布可回滚到哪一份”），不得在端点层被剔掉。"""
+        from backend.core import perm_link
+        from backend.modules.catalog.api import ontology as api
+
+        monkeypatch.setattr(perm_link, "require_write_perm", lambda *a, **k: None)
+        monkeypatch.setattr(api.ontology_service, "publish_draft", lambda mid, published_by="": {
+            "object_count": 2,
+            "snapshot": {"snapshot_id": 9, "deduped": False, "base_fingerprint": "abc",
+                         "object_count": 2, "kept": 1}})
+        out = api.publish_model_draft(MID, user=USER)
+        assert out["snapshot"]["snapshot_id"] == 9, out
 
     def test_publish_passes_through_warnings_and_semantic_assets(self, monkeypatch):
         """服务层给了提醒就必须到用户脸上，不得在端点层被剔掉（no-silent-degradation）。"""
@@ -447,3 +462,34 @@ class TestDraftEndpointGuard:
             assert False, "无草案不得假报成功"
         except HTTPException as e:
             assert e.status_code == 400 and "没有待发布的草案" in str(e.detail)
+
+
+def test_obj_delta_reports_enum_code_level_changes():
+    """变更对比必须给枚举**码值级**明细（不只是“枚举 3 → 枚举 4”的计数）。
+
+    用户看到「订单状态 string · 枚举 7 → string · 枚举 10」时无法判断改了哪几个码，
+    只能自己去比 JSON —— 这是审阅面板的功能缺陷，不是展示偏好。
+    """
+    old = {"key": "order", "display_name": "订单", "properties": [
+        {"name": "订单状态", "type": "string",
+         "enum": {"1": "待确认", "2": "已确认", "3": "加工中"}}], "links": []}
+    new = json.loads(json.dumps(old))
+    new["properties"][0]["enum"] = {"2": "已发送", "3": "已接受", "4": "已拒绝", "9": "处理中"}
+    new["properties"][0]["description"] = "订单流转状态"
+
+    item = svc._obj_delta(old, new)["properties_modified"][0]
+    assert item["from"] == "string · 枚举 3" and item["to"] == "string · 枚举 4"
+    assert item["enum_added"] == [{"code": "4", "label": "已拒绝"},
+                                  {"code": "9", "label": "处理中"}]
+    assert item["enum_removed"] == [{"code": "1", "label": "待确认"}]
+    assert item["enum_changed"] == [{"code": "2", "from": "已确认", "to": "已发送"},
+                                    {"code": "3", "from": "加工中", "to": "已接受"}]
+    assert item["field_changes"] == [{"field": "description", "from": "", "to": "订单流转状态"}]
+
+
+def test_enum_code_sort_is_numeric_not_lexical():
+    """码值排序按数值：10 排在 9 之后，不能被字典序打乱成 1,10,2,9。"""
+    old = {"properties": [{"name": "状态", "enum": {}}]}
+    new = {"properties": [{"name": "状态", "enum": {"10": "十", "2": "二", "9": "九", "a": "A"}}]}
+    item = svc._obj_delta(old, new)["properties_modified"][0]
+    assert [e["code"] for e in item["enum_added"]] == ["2", "9", "10", "a"]

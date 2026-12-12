@@ -11,6 +11,7 @@
   只回状态/行数/耗时/脱敏错误。
 """
 
+from backend.common.role_names import is_admin_role
 import logging
 from typing import Optional
 
@@ -46,7 +47,7 @@ async def _dag_access(request: Request):
         raise HTTPException(status_code=404, detail="资源不存在或无权访问")
     if resource:
         authorize_resource_scope(user, resource.get("workspace_id"))
-        if user.get("role") != "admin" and int(resource.get("owner_id") or 0) != int(user["user_id"]):
+        if not is_admin_role(user.get("role")) and int(resource.get("owner_id") or 0) != int(user["user_id"]):
             raise HTTPException(status_code=404, detail="资源不存在或无权访问")
     else:
         ws = request.query_params.get("workspace_id") or request.headers.get("X-Workspace-Id")
@@ -299,7 +300,7 @@ def _load_run_for_write(user: dict, run_id: int):
     if not run or not workflow:
         raise LookupError("运行记录不存在或已被删除，请刷新清单")
     authorize_resource_scope(user, workflow.get("workspace_id"))
-    if user.get("role") != "admin" and int(workflow.get("owner_id") or 0) != int(user["user_id"]):
+    if not is_admin_role(user.get("role")) and int(workflow.get("owner_id") or 0) != int(user["user_id"]):
         raise LookupError("运行记录不存在或已被删除，请刷新清单")
     return run, workflow
 

@@ -1,16 +1,14 @@
 /**
- * 进化中心「待建 / 核绑定 / 字典待办 / 知识更新 / 处置历史」五页签与建议列（spec §P2 / D7）。
+ * 进化中心「语义待办 / 知识待补 / 字典缺口 / 处理记录」四页签（2026-12-04 重设计）。
  *
  * 锁六件事：
- * 1. 队列分流只读服务端 `suggestion.queue`：binding_gap 不出现在「待建」页签
- *    （混在一起会被当成新建任务，占着人工位置却没人能处置）；
- * 2. 档位文案来自服务端 `suggestion.tier`：new_* 命中 1 次显示「待观察」而不是 「推荐建」；
- * 3. 历史页签单独查状态：在历史页选状态不得把待办列表一起换掉（否则待建页签莫名空掉）；
+ * 1. 语义待办是一个入口：pending 候选（含 binding_gap 分组）都在这里，不再分「待建/核绑定」；
+ * 2. 档位文案来自服务端 `suggestion.tier`：new_* 命中 1 次显示「待观察」而不是「推荐建」；
+ * 3. 处理记录单独查状态：在记录页选状态不得把待办列表一起换掉；
  * 4. 写出口按权限码显隐：没有 metrics:manage 就不渲染「建指标草稿」（不造点了必 403 的死按钮）；
- * 5. 知识更新页签：提议只是备忘录（只按状态筛、处置按钮带码、标记失败必须显式报
+ * 5. 知识待补：提议只是备忘录（只按状态筛、处置按钮带码、标记失败必须显式报
  *    “已写入但未标记”），场景类提议跳到共享编辑器而不是另造一套表单；
- * 6. 字典待办页签（2026-11-21 由「建模待办」收敛）：只列未归属/孤儿字典行与未绑定术语，
- *    pending 候选只归待建/核绑定（两处各一套口径 = 漂移源，必须只剩一处）。
+ * 6. 字典缺口（2026-11-21 由「建模待办」收敛）：只列未归属/孤儿字典行与未绑定术语。
  */
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -168,18 +166,15 @@ beforeEach(() => {
 });
 afterEach(() => cleanup());
 
-describe('进化中心：待建 / 核绑定分屏', () => {
-  it('默认「待建」页签不含 binding_gap（DAU），核绑定页签才显示', async () => {
+describe('进化中心：语义待办只有一个入口', () => {
+  it('默认语义待办同时包含待建类与绑定类（binding_gap 作为一个分组）', async () => {
     renderPage();
 
     await screen.findByText('avg_cases_per_device');
     expect(screen.getByText('事件时间')).toBeInTheDocument();
-    // binding_gap 不在待建队列：该行不应出现
-    expect(screen.queryByText('DAU')).not.toBeInTheDocument();
-
-    await userEvent.click(screen.getByRole('tab', { name: '核绑定' }));
-    expect(await screen.findByText('DAU')).toBeInTheDocument();
-    expect(screen.queryByText('avg_cases_per_device')).not.toBeInTheDocument();
+    // binding_gap 不再需要切页签：它只是语义待办里的「待核绑定」分组
+    expect(screen.getByText('DAU')).toBeInTheDocument();
+    expect(screen.getByText('待核绑定')).toBeInTheDocument();
   });
 
   it('档位文案来自服务端：命中 1 次的 new_* 标「待观察」，≥2 标「推荐建」', async () => {
@@ -191,11 +186,11 @@ describe('进化中心：待建 / 核绑定分屏', () => {
     expect(screen.getAllByText('推荐建')).toHaveLength(1);
   });
 
-  it('切到历史页签按所选状态单独查，不拿待办数据充历史', async () => {
+  it('切到处理记录按所选状态单独查，不拿待办数据充历史', async () => {
     renderPage();
     await screen.findByText('avg_cases_per_device');
 
-    await userEvent.click(screen.getByRole('tab', { name: '处置历史' }));
+    await userEvent.click(screen.getByRole('tab', { name: '处理记录' }));
     await waitFor(() => {
       expect(candidateStatusParams()).toContain('converted');
     });
@@ -230,12 +225,12 @@ describe('进化中心：写出口按权限码显隐', () => {
   });
 });
 
-describe('进化中心：字典待办页签', () => {
-  it('只列字典缺口；pending 候选只在待建/核绑定，不在这里重复出现', async () => {
+describe('进化中心：字典缺口页签', () => {
+  it('只列字典缺口；pending 候选只在语义待办，不在这里重复出现', async () => {
     renderPage();
     await screen.findByText('avg_cases_per_device');
 
-    await userEvent.click(screen.getByRole('tab', { name: '字典待办' }));
+    await userEvent.click(screen.getByRole('tab', { name: '字典缺口' }));
     expect(await screen.findByText('近30天成交金额')).toBeInTheDocument();
     // 候选不随页签搬过来（否则又成了两套候选出口）
     expect(screen.queryByText('avg_cases_per_device')).not.toBeInTheDocument();
@@ -243,7 +238,7 @@ describe('进化中心：字典待办页签', () => {
   });
 });
 
-describe('进化中心：知识更新页签（提议只是备忘录）', () => {
+describe('进化中心：知识待补页签（提议只是备忘录）', () => {
   const grant = (perms: string[]) => usePermissionStore.setState({
     perms, allowedMenus: null, unrestricted: false, loaded: true,
   });
@@ -252,7 +247,7 @@ describe('进化中心：知识更新页签（提议只是备忘录）', () => {
     grant(['evolution:read', 'knowledge:manage']);
     renderPage();
 
-    const tab = await screen.findByRole('tab', { name: /知识更新/ });
+    const tab = await screen.findByRole('tab', { name: /知识待补/ });
     await waitFor(() => expect(within(tab).getByText('2')).toBeInTheDocument());
     await userEvent.click(tab);
 
@@ -268,7 +263,7 @@ describe('进化中心：知识更新页签（提议只是备忘录）', () => {
   it('切到「已处理」：显示处理人与落点，不把待处理当成已完成', async () => {
     grant(['evolution:read', 'knowledge:manage']);
     renderPage();
-    await userEvent.click(await screen.findByRole('tab', { name: /知识更新/ }));
+    await userEvent.click(await screen.findByRole('tab', { name: /知识待补/ }));
 
     await userEvent.click(screen.getByRole('combobox', { name: '状态' }));
     await userEvent.click(await screen.findByRole('option', { name: '已处理' }));
@@ -282,7 +277,7 @@ describe('进化中心：知识更新页签（提议只是备忘录）', () => {
   it('缺少 knowledge:manage：不给处置按钮，但把缺哪条码写在页面上', async () => {
     grant(['evolution:read']);
     renderPage();
-    await userEvent.click(await screen.findByRole('tab', { name: /知识更新/ }));
+    await userEvent.click(await screen.findByRole('tab', { name: /知识待补/ }));
 
     expect(await screen.findByText('返利口径说明')).toBeInTheDocument();
     expect(screen.queryByText('去处理')).not.toBeInTheDocument();
@@ -297,7 +292,7 @@ describe('进化中心：知识更新页签（提议只是备忘录）', () => {
       response: { status: 500, data: { detail: '状态机忙' } },
     });
     renderPage();
-    await userEvent.click(await screen.findByRole('tab', { name: /知识更新/ }));
+    await userEvent.click(await screen.findByRole('tab', { name: /知识待补/ }));
     await screen.findByText('返利口径说明');
 
     const row = screen.getByText('返利口径说明').closest('div.border') as HTMLElement;
@@ -319,7 +314,7 @@ describe('进化中心：知识更新页签（提议只是备忘录）', () => {
   it('场景类提议：去处理→追加到已有→打开共享场景编辑器（不另造一套表单）', async () => {
     grant(['evolution:read', 'knowledge:manage']);
     renderPage();
-    await userEvent.click(await screen.findByRole('tab', { name: /知识更新/ }));
+    await userEvent.click(await screen.findByRole('tab', { name: /知识待补/ }));
 
     const row = (await screen.findByText('返利分析场景')).closest('div.border') as HTMLElement;
     await userEvent.click(within(row).getByText('去处理'));
@@ -328,6 +323,59 @@ describe('进化中心：知识更新页签（提议只是备忘录）', () => {
     await userEvent.click(await screen.findByText('追加到已有场景（保留原内容）'));
     expect(await screen.findByRole('combobox', { name: '选择要追加到的场景 *' })).toBeInTheDocument();
     expect(screen.getByText(/正文会拼到所选场景正文之后/)).toBeInTheDocument();
+  });
+});
+
+describe('进化中心：只看懂四个入口（2026-12-04 重设计）', () => {
+  const grant = (perms: string[]) => usePermissionStore.setState({
+    perms, allowedMenus: null, unrestricted: false, loaded: true,
+  });
+
+  it('旧六页签不再出现，统计卡点一下可直达页签', async () => {
+    renderPage();
+    await screen.findByText('avg_cases_per_device');
+
+    // 旧口径（内部数据结构式命名）一律不能再占着页签
+    for (const old of ['待建', '核绑定', '字典待办', '知识更新', '闭环成效', '处置历史']) {
+      expect(screen.queryByRole('tab', { name: old })).not.toBeInTheDocument();
+    }
+    // 入口卡片：语义待办总数来自服务端分布（1+2+1+1=5），不是当前页长度
+    expect(screen.getByText('待处理语义问题')).toBeInTheDocument();
+    expect(screen.getByText('5')).toBeInTheDocument();
+
+    // 点「待补知识」卡就能落到知识待补，不用自己找页签
+    await userEvent.click(screen.getByRole('button', { name: /待补知识/ }));
+    expect(await screen.findByRole('tab', { name: /知识待补/ }))
+      .toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('旧负反馈未补录时显式提示，补录按钮按 evolution:manage 显隐', async () => {
+    grant(['evolution:read', 'evolution:manage']);
+    vi.mocked(client.get).mockImplementation(async (url: string, cfg?: any) => {
+      const params = cfg?.params || {};
+      if (url === '/evolution/candidates') {
+        const rows = CANDIDATES.filter((c: any) => c.status === (params.status || 'pending'));
+        return { data: { items: rows, total: rows.length, page: params.page || 1 } } as any;
+      }
+      if (url === '/evolution/overview') {
+        return { data: { ...OVERVIEW, feedback: { up: 0, down: 3, pending_negative: 3 } } } as any;
+      }
+      return { data: { items: [] } } as any;
+    });
+    renderPage();
+
+    expect(await screen.findByText('旧反馈待补录')).toBeInTheDocument();
+    // 数量与入口都得看得见：旧行不补录，进化中心就永远是半截数据
+    expect(screen.getByText(/3 条升级前提交的负反馈还未归类/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /补录旧反馈/ })).toBeInTheDocument();
+  });
+
+  it('没有旧负反馈时不留一个恒为 0 的空卡片说明', async () => {
+    grant(['evolution:read', 'evolution:manage']);
+    renderPage();
+
+    expect(await screen.findByText('旧反馈待补录')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /补录旧反馈/ })).not.toBeInTheDocument();
   });
 });
 

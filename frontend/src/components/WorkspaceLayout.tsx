@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { Outlet, useNavigate, useLocation, useParams } from 'react-router-dom';
+import { useState, useEffect, useMemo } from 'react';
+import { useNavigate, useLocation, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   MessageSquare, LogOut, Menu, ChevronLeft, ChevronRight, X, ChevronDown, Palette, Folder,
@@ -20,6 +20,8 @@ import { DEFAULT_APP_NAME } from '@/lib/brand';
 import BrandLogo from './BrandLogo';
 import { useWorkspaceStore, type Workspace } from '../stores/workspaceStore';
 import { useMenuAccess } from '../hooks/useMenuAccess';
+import { useModuleMenuGuard } from '../hooks/useModuleMenuGuard';
+import ModuleMenuOutlet from './ModuleMenuOutlet';
 import { SidebarMenuSkeleton } from './SidebarMenuSkeleton';
 import { pruneEmptySections } from '@/lib/menuUtils';
 import SectionSwitcher from './SectionSwitcher';
@@ -32,8 +34,35 @@ import ThemeMenuItems from './ThemeMenuItems';
 import LanguageMenu from './LanguageMenu';
 
 /** 将路由 key 转换为 menu_key: '/ws/3/chat' → 'workspace:chat' */
-function toMenuKey(routeKey: string): string {
+export function toMenuKey(routeKey: string): string {
   return `workspace:${routeKey.split('/').pop()}`;
+}
+
+/**
+ * 工作空间侧栏完整清单（守卫按它判「当前路径命中哪个菜单项」与「第一个可进项」）。
+ *
+ * 导出供 `lib/menuRegistry` 的漂移用例锁定：顺序 / 路由 / menu_key 必须与全局落点清单
+ * 逐项一致，否则「模块零权限时落到有权限清单第一个」会把人送进不存在的落点。
+ */
+export function workspaceMenuItems(
+  workspaceId: string | number | undefined,
+  tMenu: (key: string) => string,
+) {
+  return [
+    { section: tMenu('section.analytics') },
+    // 侧栏顺序随 master「默认页改智能问数」：chat 居首（与 adh_menu_registry sort 同批）
+    { key: `/ws/${workspaceId}/chat`, icon: MessageSquare, label: tMenu('workspace.chat') },
+    { key: `/ws/${workspaceId}/dashboards`, icon: ChartNoAxesCombined, label: tMenu('workspace.dashboards') },
+    { key: `/ws/${workspaceId}/reports`, icon: Folder, label: tMenu('workspace.reports') },
+    /* 决策建议不在工作空间侧栏单独占一项（2026-11-12 拍板）：不是每个问题都需要决策，
+       把它做成一级入口会暗示“每轮都该看建议”。消费入口仍是 Chat 建议卡、看板控件
+       与通知里的实例链接；/ws/:id/decisions 路由保留（那些链接的落地面，菜单码
+       workspace:decisions 同步下架，见 decision_tree_migration.sql）。配置面在数据中台。 */
+    { section: tMenu('section.cloud') },
+    { key: `/ws/${workspaceId}/assets`, icon: Archive, label: tMenu('workspace.assets') },
+    { section: tMenu('section.automation') },
+    { key: `/ws/${workspaceId}/scheduled`, icon: Clock, label: tMenu('workspace.scheduled') },
+  ];
 }
 
 // ── Workspace Selector (sidebar-embedded) ─────────────────────────
@@ -223,21 +252,23 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
   // 菜单文案多语言：label 在渲染期从 menu 语言包取（切语言即时重渲染）。
   // key 与 adh_menu_registry.menu_key 一一对应（冒号落点号，见 i18n.menuI18nKey）；
   // 显隐反查仍用原 menu_key（toMenuKey + 权限码口径不动）。
-  const menuItems = menuAccess.ready ? pruneEmptySections([
-    { section: tMenu('section.analytics') },
-    // 侧栏顺序随 master「默认页改智能问数」：chat 居首（与 adh_menu_registry sort 同批）
-    { key: `/ws/${workspaceId}/chat`, icon: MessageSquare, label: tMenu('workspace.chat') },
-    { key: `/ws/${workspaceId}/dashboards`, icon: ChartNoAxesCombined, label: tMenu('workspace.dashboards') },
-    { key: `/ws/${workspaceId}/reports`, icon: Folder, label: tMenu('workspace.reports') },
-    /* 决策建议不在工作空间侧栏单独占一项（2026-11-12 拍板）：不是每个问题都需要决策，
-       把它做成一级入口会暗示“每轮都该看建议”。消费入口仍是 Chat 建议卡、看板控件
-       与通知里的实例链接；/ws/:id/decisions 路由保留（那些链接的落地面，菜单码
-       workspace:decisions 同步下架，见 decision_tree_migration.sql）。配置面在数据中台。 */
-    { section: tMenu('section.cloud') },
-    { key: `/ws/${workspaceId}/assets`, icon: Archive, label: tMenu('workspace.assets') },
-    { section: tMenu('section.automation') },
-    { key: `/ws/${workspaceId}/scheduled`, icon: Clock, label: tMenu('workspace.scheduled') },
-  ].filter(item => !('key' in item) || menuAccess.allowed(toMenuKey((item as any).key)))) : [];
+  // 完整菜单清单（守卫按它判「当前路径命中哪个菜单项」与「第一个可进项」），
+  // 渲染用的 menuItems 再按权限过滤 —— 守卫不能只看过滤后的清单，否则无权限页无从判被拒。
+  const allMenuItems = useMemo(
+    () => workspaceMenuItems(workspaceId, tMenu as unknown as (key: string) => string),
+    [tMenu, workspaceId],
+  );
+  const menuItems = menuAccess.ready ? pruneEmptySections(
+    allMenuItems.filter(item => !('key' in item) || menuAccess.allowed(toMenuKey((item as any).key)))
+  ) : [];
+  // 工作空间根(/ws/:id)与无权限菜单页落到侧栏顺序里第一个可进项（不再写死跳 chat）。
+  // ask 独立模式（/ask/:id）不归菜单裁决：它只有 chat/profile/memory，不走守卫。
+  const guard = useModuleMenuGuard({
+    items: allMenuItems,
+    toMenuKey,
+    rootPath: workspaceId ? `/ws/${workspaceId}` : undefined,
+    enabled: module === 'workspace',
+  });
 
   const currentPath = location.pathname;
   // 顶栏左侧过去只在独立模块下才填内容：看板详情这类自带页头的子页，顶栏空成一条白带，
@@ -482,7 +513,7 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
         {/* relative 与 SystemLayout 同口径：页面内 position:absolute 且祖先链无定位元素的后代
             （如 sr-only 标签）以 ICB 为包含块，会越过本口的裁剪把文档撑高 —— 表现为整个系统页面被滚动。 */}
         <main className="relative min-h-0 min-w-0 flex-1 overflow-auto bg-background">
-          <Outlet />
+          <ModuleMenuOutlet verdict={guard} />
         </main>
       </div>
     </div>

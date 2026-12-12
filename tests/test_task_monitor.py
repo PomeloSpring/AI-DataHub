@@ -272,3 +272,106 @@ def test_api_maps_missing_and_terminal_errors():
         with pytest.raises(HTTPException) as exc:
             api._call(operation)
         assert exc.value.status_code == expected
+
+
+# ── 筛选与服务端分页 ─────────────────────────────────────────────────
+
+
+def _stub_task_sources(monkeypatch):
+    """三类任务源（看板刷新配置 / 内置任务注册表 / 用户定时任务）的离线桩。"""
+    from backend.core import task_runtime
+    monkeypatch.setattr(task_runtime, "call", lambda name: [
+        {"dashboard_id": 7, "name": "看板A", "is_active": 1, "run_count": 3,
+         "active_runs": 0, "stuck_runs": 1},
+    ])
+    monkeypatch.setattr(monitor.task_monitor_service, "list_system_jobs", lambda: [
+        {"job_key": "runs_reconcile", "name": "运行对账", "description": "对账",
+         "schedule_desc": "每 60 秒", "is_active": 0, "run_count": 1},
+    ])
+    monkeypatch.setattr(monitor, "execute_query", lambda sql, params=None: [
+        {"id": 11, "name": "用户任务", "description": "日报", "task_type": "agent",
+         "is_active": 1, "owner_id": 5, "run_count": 0, "active_runs": 0, "stuck_runs": 0,
+         "cron_expression": "0 9 * * *", "timeout_seconds": 60, "workspace_id": 0},
+    ])
+
+
+def test_list_tasks_filters_and_paginates_on_server(monkeypatch):
+    """total 必须是过滤后的全量计数、页窗口由服务端切（前端不得 filter/slice）。"""
+    _stub_task_sources(monkeypatch)
+    full = monitor.task_monitor_service.list_tasks()
+    assert full["total"] == 3 and len(full["items"]) == 3
+
+    page1 = monitor.task_monitor_service.list_tasks(page=1, page_size=2)
+    page2 = monitor.task_monitor_service.list_tasks(page=2, page_size=2)
+    assert page1["total"] == 3 and len(page1["items"]) == 2
+    assert page2["total"] == 3 and len(page2["items"]) == 1
+    # 相邻页不得重行（排序确定 + 唯一 tiebreaker）
+    ids1 = {(i["kind"], i["task_id"]) for i in page1["items"]}
+    ids2 = {(i["kind"], i["task_id"]) for i in page2["items"]}
+    assert not (ids1 & ids2)
+
+
+def test_list_tasks_status_and_type_filters(monkeypatch):
+    """状态/类型筛选口径：stuck 看 stuck_runs，内置与看板刷新按 kind、用户任务按 task_type。"""
+    _stub_task_sources(monkeypatch)
+    svc = monitor.task_monitor_service
+    assert [i["kind"] for i in svc.list_tasks(status="stuck")["items"]] == ["dashboard_refresh"]
+    assert [i["kind"] for i in svc.list_tasks(status="disabled")["items"]] == ["system_job"]
+    assert [i["kind"] for i in svc.list_tasks(status="enabled")["items"]] == ["dashboard_refresh", "scheduled_task"]
+    assert [i["task_id"] for i in svc.list_tasks(task_type="system_job")["items"]] == ["runs_reconcile"]
+    assert [i["task_id"] for i in svc.list_tasks(task_type="agent")["items"]] == [11]
+    assert svc.list_tasks(task_type="query")["items"] == []
+    assert [i["task_id"] for i in svc.list_tasks(keyword="日报")["items"]] == [11]
+
+
+def test_list_tasks_rejects_unknown_filter_values(monkeypatch):
+    """未知筛选取值 fail-loud，不得静默当“全部”。"""
+    _stub_task_sources(monkeypatch)
+    with pytest.raises(ValueError):
+        monitor.task_monitor_service.list_tasks(status="nope")
+    with pytest.raises(ValueError):
+        monitor.task_monitor_service.list_tasks(task_type="nope")
+
+
+def test_list_runs_keyword_pushed_to_sql_with_stable_order(monkeypatch):
+    """任务名搜索下推 SQL；排序必须带唯一 tiebreaker，否则相邻页会重行/漏行。"""
+    captured = []
+
+    def fake_query(sql, params=None):
+        captured.append((sql, params))
+        return [{"total": 0}] if sql.strip().startswith("SELECT COUNT") else []
+
+    monkeypatch.setattr(monitor, "execute_query", fake_query)
+    monitor.task_monitor_service.list_runs(keyword="看板")
+    for sql, params in captured:
+        assert "task_name LIKE %s" in sql
+        assert "%看板%" in (params or ())
+    page_sql = [sql for sql, _ in captured if not sql.strip().startswith("SELECT COUNT")][0]
+    assert "ORDER BY started_at DESC, kind ASC, run_id DESC" in page_sql
+
+
+def test_list_sync_tasks_pushes_filters_and_counts_total(monkeypatch):
+    """同步任务：筛选下推 SQL、total 来自 COUNT(*)、分页由服务端算 LIMIT/OFFSET。"""
+    captured = []
+
+    def fake_query(sql, params=None):
+        captured.append((sql, params))
+        if sql.strip().startswith("SELECT COUNT"):
+            return [{"total": 7}]
+        return [{"id": 1, "name": "同步A", "is_active": 1, "active_runs": 0}]
+
+    monkeypatch.setattr(monitor, "execute_query", fake_query)
+    result = monitor.task_monitor_service.list_sync_tasks(
+        keyword="同步", status="active", sync_mode="full", page=2, page_size=20)
+    assert result["total"] == 7 and len(result["items"]) == 1
+    count_sql, count_params = captured[0]
+    assert count_sql.strip().startswith("SELECT COUNT") and "is_active = 1" in count_sql
+    assert count_params == ("%同步%", "%同步%", "full")
+    page_sql, page_params = captured[1]
+    assert "LIMIT %s OFFSET %s" in page_sql
+    assert page_params[-2:] == (20, 20)  # 第 2 页偏移由服务端算，不接受调用方传 offset
+
+
+def test_list_sync_tasks_rejects_unknown_status():
+    with pytest.raises(ValueError):
+        monitor.task_monitor_service.list_sync_tasks(status="nope")

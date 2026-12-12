@@ -27,6 +27,11 @@ import {
   fromInputValue, maxEndFor, presetLabel, resolvePreset, toInputValue, type TimeGranularity,
 } from '@/lib/timePresets';
 import { useTranslation } from 'react-i18next';
+import { isTimeColumn } from '@/lib/chartFields';
+
+// 时间列判定与字段推断共用一份实现（lib/chartFields）：渲染侧与推断侧口径分裂时，
+// 会出现"字段推断觉得不是时间列、渲染又当时间轴处理"的错位。
+export { isTimeColumn };
 
 // Lucide icon map for chart types
 const CHART_ICON_MAP: Record<string, React.ComponentType<any>> = {
@@ -135,23 +140,6 @@ export function detectGroupColumn(columns: string[], rows: any[], config: Record
   });
 
   return candidateCols[0] || null;
-}
-
-// Helper: detect if a column contains time/date values
-export function isTimeColumn(values: any[]): boolean {
-  if (!values.length) return false;
-  const sample = values.slice(0, 10);
-  const timePatterns = [
-    /^\d{4}-\d{2}-\d{2}/,
-    /^\d{4}\/\d{2}\/\d{2}/,
-    /^\d{4}\d{2}\d{2}/,
-    /^\d{2}:\d{2}:\d{2}/,
-    /^\d{10,13}$/,
-  ];
-  return sample.every(v => {
-    const str = String(v);
-    return timePatterns.some(p => p.test(str)) || !isNaN(Date.parse(str));
-  });
 }
 
 // Helper: parse time value to Date object
@@ -1908,7 +1896,15 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
   const theme = useThemeStore(s => s.theme);
   const isDark = visual?.mode ? visual.mode === 'dark' : IS_DARK[theme];
   const refreshing = useDashboardStore(s => chartId != null && s.refreshingChartIds.has(chartId));
-  const isLoading = loading ?? refreshing;
+  // 整板服务端刷新（顶栏「刷新数据」）进行中：本板每张图的单独刷新按钮同步转起来。
+  // 任务在服务端跑、浏览器不再逐图发请求，图面静止会让用户以为"点了没反应"——
+  // 这里只展示状态（不发起任何查询），与单图刷新共用同一套 loading 视觉。
+  const boardRefreshing = useDashboardStore(s => chartId != null && dashboardId != null && s.refreshingBoardIds.has(dashboardId));
+  // 整板刷新逐图写库、页面轮询回报进度：本图已拿到本次结果就撤蒙层，
+  // 图面随取随到；仅靠 boardRefreshing 会让每张图都被盖到整板跑完
+  //（= "所有图表一起蹦出来"，2026-12-07 用户反馈）。
+  const boardChartRefreshed = useDashboardStore(s => chartId != null && s.boardRefreshedIds.has(chartId));
+  const isLoading = loading ?? (refreshing || (boardRefreshing && !boardChartRefreshed));
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<Chart | null>(null);
   const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
@@ -2509,9 +2505,12 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
         const dashboard = store.dashboards.find(d => d.id === store.currentId);
         const targetChart = dashboard?.charts.find(c => c.id === targetChartId);
         if (!targetChart) { toast.error(`要导出的图表（id ${targetChartId}）已不在当前看板，请重新选择`); return; }
-        if (!targetChart.data_cache) { toast.error(`「${targetChart.name}」暂无数据，请先刷新后重试`); return; }
+        // 实时取数覆盖层优先（与图面渲染同源）：参数栏/控件上的临时查询不写看板缓存，
+        // 只看 data_cache 会把用户刚查的结果当成“没数据/旧数据”导出
+        const raw = store.chartCache[targetChartId] || targetChart.data_cache;
+        if (!raw) { toast.error(`「${targetChart.name}」暂无数据，请先刷新后重试`); return; }
         try {
-          const { columns, rows } = JSON.parse(targetChart.data_cache);
+          const { columns, rows } = JSON.parse(raw);
           const csv = [columns.join(','), ...rows.map((r: any) => columns.map((c: string) => String(r[c] ?? '')).join(','))].join('\n');
           const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
           const url = URL.createObjectURL(blob);
@@ -2568,12 +2567,52 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
   }
 
   if (!view.columns?.length || !view.rows?.length) {
+    // 空态也必须是 chart-cell 容器：刷新按钮的 hover 显隐（.chart-cell:hover）与
+    // absolute 定位都挂在这个类上，裸文本会让按钮永远选不到（历史缺陷）。
+    const emptyIsWidget = chartType.startsWith('widget_');
     return (
-      <div style={{
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-        position: 'absolute', inset: 0, color: '#999',
-      }}>
-        暂无数据
+      <div
+        className="chart-cell"
+        style={{ position: 'absolute', inset: 0, overflow: 'hidden', ...style }}
+      >
+        <div style={{
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          position: 'absolute', inset: 0, color: '#999',
+        }}>
+          暂无数据
+        </div>
+        {chartId != null && !emptyIsWidget && (
+          <button
+            className={`chart-refresh-btn${isLoading ? ' is-active' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              useDashboardStore.getState().refreshSingleChart(chartId, { dashboardId, chartName });
+            }}
+            title={t("k_a6ce897c8e")}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
+              style={isLoading ? { animation: 'spin 1s linear infinite' } : undefined}>
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+              <path d="M3 3v5h5" />
+              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+              <path d="M16 16h5v5" />
+            </svg>
+          </button>
+        )}
+        {isLoading && (
+          <div style={{
+            position: 'absolute', inset: 0, zIndex: 10,
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            background: isDark ? 'rgba(0,0,0,0.4)' : 'rgba(255,255,255,0.6)',
+            borderRadius: 'inherit',
+            backdropFilter: 'blur(2px)',
+          }}>
+            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" style={{ animation: 'spin 1s linear infinite' }}>
+              <circle cx="12" cy="12" r="10" stroke={isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.1)'} strokeWidth="3" />
+              <path d="M12 2a10 10 0 0 1 10 10" stroke="hsl(var(--primary))" strokeWidth="3" strokeLinecap="round" />
+            </svg>
+          </div>
+        )}
       </div>
     );
   }
@@ -2687,6 +2726,13 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
     const tableZebraBg = cfg?.zebraBg || (isDark ? '#ffffff0a' : '#00000005');
     const tableFontSize = Number(cfg?.tableFontSize) || 12;
     const tableRowHeight = Number(cfg?.rowHeight) || 0;
+    // 列级对齐口径：数值列整列右对齐，表头与单元格同侧（null/'-' 也跟随列口径）。
+    // 以前表头恒左、单元格逐格判型 —— 数值贴右、表头居左视觉错位，null 行还会破坏同列数轴。
+    const numCols = new Set<string>();
+    view.columns.forEach((col: string) => {
+      if (allRows.some((row: any) => row && typeof row[col] === 'number')) numCols.add(col);
+    });
+    const alignOf = (col: string): 'left' | 'right' => (numCols.has(col) ? 'right' : 'left');
 
     return (
       <div className="chart-cell" style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', position: 'relative', color: tableText, ...style }}>
@@ -2705,7 +2751,7 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
         )}
         {showRefreshBtn && (
           <button
-            className="chart-refresh-btn"
+            className={`chart-refresh-btn${isLoading ? ' is-active' : ''}`}
             onClick={(e) => {
               e.stopPropagation();
               useDashboardStore.getState().refreshSingleChart(chartId!, { dashboardId, chartName });
@@ -2730,7 +2776,7 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
               <tr style={{ borderBottom: `2px solid ${tableBorder}`, position: 'sticky', top: 0, background: tableHeaderBg || visual?.viewBg || (isDark ? '#0f172a' : '#ffffff'), zIndex: 1, height: tableRowHeight || undefined }}>
                 {showIndex && <th style={{ padding: '6px 8px', textAlign: 'left', fontWeight: 500, color: tableHeaderColor, width: 40 }}>#</th>}
                 {view.columns.map(col => (
-                  <th key={col} style={{ padding: '6px 8px', textAlign: 'left', fontWeight: 500, color: tableHeaderColor, whiteSpace: 'nowrap' }}>{col}</th>
+                  <th key={col} style={{ padding: '6px 8px', textAlign: alignOf(col), fontWeight: 500, color: tableHeaderColor, whiteSpace: 'nowrap' }}>{col}</th>
                 ))}
               </tr>
             </thead>
@@ -2744,13 +2790,13 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
                   {showIndex && <td style={{ padding: '4px 8px', color: 'hsl(var(--muted-foreground))', fontSize: 11 }}>{startIndex + i + 1}</td>}
                   {view.columns.map(col => {
                     const val = row[col];
-                    const isNum = typeof val === 'number';
+                    const isNum = numCols.has(col);
                     const linkDef = links.find(l => l.column === col);
                     const isLink = !!linkDef;
                     return (
                       <td key={col} style={{
                         padding: '4px 8px',
-                        textAlign: isNum ? 'right' : 'left',
+                        textAlign: alignOf(col),
                         fontFamily: isNum ? 'var(--font-mono, monospace)' : undefined,
                         whiteSpace: 'nowrap',
                       }}>
@@ -2883,7 +2929,7 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
     >
       {chartId != null && !isWidget && (
         <button
-          className="chart-refresh-btn"
+          className={`chart-refresh-btn${isLoading ? ' is-active' : ''}`}
           onClick={(e) => {
             e.stopPropagation();
             useDashboardStore.getState().refreshSingleChart(chartId, { dashboardId, chartName });

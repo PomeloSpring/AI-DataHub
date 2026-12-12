@@ -41,7 +41,11 @@ const OPTIONS: ScenarioFormOptions = {
   reportTemplates: [],
   reportTemplatesError: '',
   reloadReportTemplates: vi.fn(),
+  canUseSubjectAll: true,
 }
+
+/** 普通用户面：服务端回 can_use_subject_all=false，「不限主体」开关不出现 */
+const USER_OPTIONS: ScenarioFormOptions = { ...OPTIONS, canUseSubjectAll: false }
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -174,6 +178,90 @@ describe('场景编辑器 — 新建与编辑', () => {
     expect(payload.metadata.triggers).toEqual(['官网', 'UV'])
     expect(payload.priority).toBe(60)
     expect(payload.is_active).toBe(1)
+  })
+})
+
+describe('场景编辑器 — 可见范围与使用面', () => {
+  it('新建默认私有，且提交体带 visibility（不靠服务端猜默认档）', async () => {
+    render(
+      <ScenarioEditorDialog
+        open onOpenChange={vi.fn()} options={OPTIONS}
+        prefill={{ title: '返利分析', content: '按月份分组看返利', triggers: ['返利'], subjects: ['rum_event'] }}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(mockClient.post).toHaveBeenCalledTimes(1))
+    const [, payload] = mockClient.post.mock.calls[0] as [string, any]
+    expect(payload.visibility).toBe('private')
+  })
+
+  it('选「公开」才出警告文案，且提交体是 public', async () => {
+    render(
+      <ScenarioEditorDialog
+        open onOpenChange={vi.fn()} options={OPTIONS}
+        prefill={{ title: '返利分析', content: '按月份分组看返利', triggers: ['返利'], subjects: ['rum_event'] }}
+      />,
+    )
+
+    expect(screen.queryByText(/公开后其他用户也能看到/)).not.toBeInTheDocument()
+    await userEvent.click(screen.getByRole('combobox', { name: '可见范围' }))
+    fireEvent.click(await screen.findByRole('option', { name: '公开（全部可见）' }))
+    expect(await screen.findByText(/公开后其他用户也能看到/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+    await waitFor(() => expect(mockClient.post).toHaveBeenCalledTimes(1))
+    const [, payload] = mockClient.post.mock.calls[0] as [string, any]
+    expect(payload.visibility).toBe('public')
+  })
+
+  it('追加模式不出可见范围：追加只拼正文与触发词，不顺手改目标场景的可见范围', async () => {
+    render(
+      <ScenarioEditorDialog
+        open onOpenChange={vi.fn()} options={OPTIONS} appendMode
+        prefill={{ content: '补一段' }}
+      />,
+    )
+
+    expect(screen.queryByRole('combobox', { name: '可见范围' })).not.toBeInTheDocument()
+  })
+
+  it('surface=user 走用户面端点，且普通用户看不到「不限主体」开关', async () => {
+    render(
+      <ScenarioEditorDialog
+        open onOpenChange={vi.fn()} options={USER_OPTIONS} surface="user"
+        prefill={{ title: '返利分析', content: '按月份分组看返利', triggers: ['返利'], subjects: ['rum_event'] }}
+      />,
+    )
+
+    expect(screen.getByText(/「不限主体」需要/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '保存' }))
+
+    await waitFor(() => expect(mockClient.post).toHaveBeenCalledTimes(1))
+    const [url] = mockClient.post.mock.calls[0] as [string, any]
+    expect(url).toBe('/chat/scenarios')
+  })
+
+  it('Chat 草稿（origin=chat）的提示与越界主体清单都当场显示，不静默丢', async () => {
+    render(
+      <ScenarioEditorDialog
+        open onOpenChange={vi.fn()} options={USER_OPTIONS} surface="user"
+        prefill={{
+          origin: 'chat', title: '官网流量分析', content: '步骤正文', triggers: ['官网'],
+          subjects: ['rum_event'], notes: ['未识别到触发词，保存后不会被自动命中'],
+          subjectsDropped: ['内部薪酬'], subjectsAmbiguous: ['用户'],
+        }}
+      />,
+    )
+
+    expect(await screen.findByText(/AI 已把这一轮分析总结成草稿/)).toBeInTheDocument()
+    expect(screen.getByText('未识别到触发词，保存后不会被自动命中')).toBeInTheDocument()
+    expect(screen.getByText(/内部薪酬/)).toBeInTheDocument()
+    // 「用户」单独作正则会撞上触发词说明里的「用户问题命中任一触发词…」，先定位这条提示再核内容
+    const ambiguousNote = screen.getByText(/无法自动对应/)
+    expect(ambiguousNote).toBeInTheDocument()
+    expect(ambiguousNote.textContent).toContain('用户')
   })
 })
 

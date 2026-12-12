@@ -9,6 +9,7 @@ Uses shared DB connection from backend/common/db.
 Tables: adh_dashboards, adh_charts, adh_chart_snapshots, adh_saved_queries
 """
 
+from backend.common.role_names import ADMIN_ROLE_NAME, is_admin_role
 import copy
 import hashlib
 import json
@@ -444,6 +445,16 @@ def _paging_extra(result: dict) -> dict:
         out["unpaged"] = True
     if isinstance(result.get("field_formats"), dict) and result["field_formats"]:
         out["field_formats"] = result["field_formats"]
+    # 参数落地诊断随缓存一起落库：整板刷新在 worker 里跑，浏览器拿不到当次响应，
+    # 只能从 data_cache 读回“本图哪些入参没给值（正按数据集自身默认口径出数）”。
+    # 少了它，整板刷新后 23 张图全 0 也只是“成功”，用户在图卡上看不到任何参数没传的提示
+    # （no-silent-degradation：静默按默认值出数必须显式暴露）。
+    if isinstance(result.get("unbound_params"), list) and result["unbound_params"]:
+        out["unbound_params"] = result["unbound_params"]
+    if isinstance(result.get("param_notes"), list) and result["param_notes"]:
+        out["param_notes"] = result["param_notes"]
+    if isinstance(result.get("default_window"), dict) and result["default_window"]:
+        out["default_window"] = result["default_window"]
     return out
 
 
@@ -503,13 +514,72 @@ def _chart_cache_json(chart: dict, columns, rows, extra: dict | None = None) -> 
     return text
 
 
+# 图表 config 里随意图一起存的取数口径键（直建通道写入）：刷新时补回数据集入参。
+# 相对时间窗（近 7 天/本月/今年）必须每次刷新按**当前时刻**重算 —— 把绝对日期
+# 固化进数据集/图表就等于“建屏时对、第二天错”。
+_INTENT_PASSTHROUGH_KEYS = ("time_window", "time_column", "time_grain",
+                            "time_range", "time_start", "time_end")
+
+
+# 取数口径的 config 键白名单：只有这些键会改变取数结果（其余全是样式/展示键）。
+# 样式变更必须保留 data_cache（用户只改图表样式时数据直接套新样式生效），
+# 而口径变更必须清缓存（宁清勿错数）—— 判定依据就是这份清单。
+_QUERY_CONFIG_KEYS = ("pageSize", "limit", "filters", "order", "dimensions",
+                      "measures", "metrics", "datasource", "datasource_id",
+                      "as_bot_design") + _INTENT_PASSTHROUGH_KEYS
+# adh_charts 行上影响取数结果的字段（config 之外）。
+_QUERY_ROW_FIELDS = ("chart_type", "source_type", "source_id",
+                     "semantic_query", "query_source", "sql_query")
+# update_chart patch 里可能改变取数口径的字段（含 config 整份）。
+_QUERY_PATCH_FIELDS = _QUERY_ROW_FIELDS + ("config",)
+
+
+def _query_config_view(config) -> dict:
+    """config 里真正参与取数的键（样式键不进缓存键/签名，否则改样式必丢缓存）。"""
+    cfg = _json_loads_safe(config)
+    if not isinstance(cfg, dict):
+        return {}
+    return {k: cfg[k] for k in _QUERY_CONFIG_KEYS if k in cfg}
+
+
+def _query_signature(row: dict) -> str:
+    """图表行的取数口径签名：只有口径变化才改变它（样式变化不改）。"""
+    payload = {
+        "chart_type": str(row.get("chart_type") or ""),
+        "source_type": str(row.get("source_type") or ""),
+        "source_id": row.get("source_id"),
+        "semantic_query": _json_loads_safe(row.get("semantic_query")) or None,
+        "query_source": str(row.get("query_source") or ""),
+        "sql_query": str(row.get("sql_query") or ""),
+        "config": _query_config_view(row.get("config")),
+    }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), default=str)
+
+
+def _read_query_row(dashboard_id: int, chart_id: int) -> dict | None:
+    """回读图表行的取数口径字段（判定本次 patch 是否改口径用）。
+
+    读不到（连接异常/行不存在）返回 None → 调用方按“无法判定”清缓存（宁清勿错数）。
+    """
+    try:
+        return execute_query(
+            "SELECT chart_type, source_type, source_id, semantic_query, query_source, "
+            "sql_query, config FROM adh_charts WHERE id = %s AND dashboard_id = %s",
+            (chart_id, dashboard_id), fetchone=True) or None
+    except Exception as e:  # noqa: BLE001 — 读失败必须可观测且走保守分支
+        logger.warning("update_chart 回读口径失败，按口径变更清缓存（dashboard=%s chart=%s: %s）",
+                       dashboard_id, chart_id, e)
+        return None
+
+
 def _chart_cache_key(chart: dict, params: dict | None = None, scope: str = "") -> str:
-    """图表级缓存键：图表口径 + 默认参数 + 安全作用域。"""
+    """图表级缓存键：图表取数口径 + 默认参数 + 安全作用域（样式键不进键）。"""
     raw = json.dumps({
         "chart_id": int(chart.get("id") or 0),
         "source_type": chart.get("source_type"),
         "source_id": chart.get("source_id"),
-        "config": _json_loads_safe(chart.get("config")) or {},
+        "config": _query_config_view(chart.get("config")),
         "semantic_query": _json_loads_safe(chart.get("semantic_query")) or {},
         "params": params or {},
         "scope": scope or "",
@@ -556,6 +626,9 @@ def _write_chart_cache(chart: dict, columns, rows, extra: dict | None = None,
         conn.commit()
     finally:
         conn.close()
+    # 数据缓存变了，详情载荷里的 data_cache/data_cache_at（「更新于」= 数据新鲜度）也变了：
+    # 必须同批失效，否则刷新完成后 120s TTL 内页头时间与图面仍读旧载荷，用户会以为刷新没生效。
+    _invalidate_dashboard_payload(int(chart.get("dashboard_id") or 0) or None, structural=False)
 
 
 def _cache_chart_result(chart: dict, result: dict, cache_key: str | None = None,
@@ -657,13 +730,6 @@ def _dataset_bound_args(dataset_id: int, params: dict) -> tuple[dict, dict]:
         return {}, {"unbound": [], "notes": [], "skipped": 0}
     values = {k: v for k, v in params.items() if k not in _NON_PARAM_KEYS}
     return param_plan.bound_args(ds, values)
-
-
-# 图表 config 里随意图一起存的取数口径键（直建通道写入）：刷新时补回数据集入参。
-# 相对时间窗（近 7 天/本月/今年）必须每次刷新按**当前时刻**重算 —— 把绝对日期
-# 固化进数据集/图表就等于“建屏时对、第二天错”。
-_INTENT_PASSTHROUGH_KEYS = ("time_window", "time_column", "time_grain",
-                            "time_range", "time_start", "time_end")
 
 
 def _chart_effective_source(data: dict, chart_id: int) -> dict:
@@ -865,7 +931,7 @@ def _clear_default(user_id: int, workspace_id: int = 0):
 # 短 TTL 兑底防漏失效。
 CARDS_KEY = "dash:cards:v4"            # 共享: 目录行 + 卡片预览摘要（v4: 补 tags 下发; v3: blocks → charts 摘要）
 GROUPS_KEY = "dash:groups:v2"          # 共享: 组 + 组内看板 + 组→角色绑定
-DETAIL_KEY = "dash:detail:{}"          # 共享: 单看板完整载荷(charts 含 data_cache)
+DETAIL_KEY = "dash:detail:v2:{}"       # 共享: 单看板完整载荷(v2 起含刷新管理能力与缓存 TTL 元数据)
 USER_ROLES_KEY = "dash:user_roles:{}"  # 按用户: 角色 id 集(仅分组编排用)
 PAYLOAD_TTL = 120                      # 共享载荷 TTL(写路径会提前失效)
 USER_ROLES_TTL = 30
@@ -970,7 +1036,7 @@ def _is_admin_user(user_id: int, user_role: str = "") -> bool:
     仅当角色缺失才回查 adh_user_roles ⋈ adh_roles —— 这与 docstring 原有口径一致,
     也与 list_current_permissions 的 JWT 口径一致(DB 里新增 admin 未换令牌前按最小权限)。
     """
-    if (user_role or "").lower() == "admin":
+    if is_admin_role(user_role):
         return True
     if not user_id:
         return False
@@ -982,8 +1048,8 @@ def _is_admin_user(user_id: int, user_role: str = "") -> bool:
             cur.execute(
                 "SELECT COUNT(*) AS cnt FROM adh_user_roles ur "
                 "JOIN adh_roles r ON r.id = ur.role_id "
-                "WHERE ur.user_id = %s AND r.name = 'admin'",
-                (user_id,),
+                "WHERE ur.user_id = %s AND r.name = %s",
+                (user_id, ADMIN_ROLE_NAME),
             )
             return int((cur.fetchone() or {}).get("cnt") or 0) > 0
     finally:
@@ -1594,6 +1660,11 @@ class DashboardService:
                     _normalize_chart(c)
                 _normalize_dashboard(dashboard)
                 dashboard["charts"] = charts
+                # 页头「更新于」是**数据新鲜度**，不是看板配置的 updated_at：取各图缓存时间的
+                # 最新值（刷新只重查数据，不动看板行，拿 updated_at 会让用户以为刷新没生效）。
+                # 无任何数据缓存（新看板/全占位图）时为 None，由前端回退配置时间。
+                cache_times = [c["data_cache_at"] for c in charts if c.get("data_cache_at")]
+                dashboard["data_updated_at"] = max(cache_times) if cache_times else None
                 return dashboard
         finally:
             conn.close()
@@ -1992,6 +2063,27 @@ class ChartService:
         assert_chart_data_source(payload, identity or {}, chart_id=chart_id)
         data = self._apply_demo_to_live_transition(dashboard_id, chart_id, payload)
 
+        # 缓存去留按**取数口径签名**判定（宁清勿错数）：
+        # - 显式 data_cache=None（demo 转真实等）→ 清；
+        # - 口径字段出现 → 回读旧行比签名，变了才清（只改样式 → 保留缓存，
+        #   数据直接套新样式生效）；读不到旧行 = 无法判定 → 清（fail-safe）；
+        # - 未动口径 → 不清。
+        # 判定在打开写连接之前完成，避免同池嵌套占位（与闸门回读同一时机）。
+        if "data_cache" in data and data.get("data_cache") is None:
+            clear_cache = True
+        elif any(field in data for field in _QUERY_PATCH_FIELDS):
+            old_row = _read_query_row(dashboard_id, chart_id)
+            if old_row is None:
+                clear_cache = True
+            else:
+                merged = dict(old_row)
+                for field in _QUERY_PATCH_FIELDS:
+                    if field in data:
+                        merged[field] = data[field]
+                clear_cache = _query_signature(merged) != _query_signature(old_row)
+        else:
+            clear_cache = False
+
         conn = get_metadata_conn()
         try:
             with conn.cursor() as cur:
@@ -2021,9 +2113,7 @@ class ChartService:
                         value = json.dumps(value, ensure_ascii=False) if value is not None else None
                     sets.append(f"`{field}`=%s")
                     params.append(value)
-                if any(field in data for field in (
-                        "chart_type", "config", "source_type", "source_id", "semantic_query", "query_source")) \
-                        or ("data_cache" in data and data.get("data_cache") is None):
+                if clear_cache:
                     sets.extend(("data_cache=NULL", "data_cache_at=NULL", "data_cache_key=NULL",
                                  "data_cache_scope=NULL"))
                 if sets:

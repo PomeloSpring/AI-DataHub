@@ -43,14 +43,15 @@ def enforce_payload_budget(payload, max_chars: int, tool_name: str):
 
 
 def _text(data, is_error: bool = False, *, compact: bool = False,
-          max_chars: int | None = None) -> dict:
+          max_chars: int | None = None, tool_name: str = "tool") -> dict:
     """统一 CallToolResult 构造(content 块 + MCP 标准 isError 键).
 
     ``compact=True`` 用于检索/目录工具，避免 indent 空白把已通过预算的结果再次撑大；
-    ``max_chars`` 是最后一道硬闸门，超限返回可诊断错误而不是半份 JSON。
+    ``max_chars`` 是最后一道硬闸门，超限返回可诊断错误而不是半份 JSON；
+    ``tool_name`` 只进超限文案（让模型知道是哪个工具超了，不是笼统的 tool）。
     """
     if max_chars is not None and not isinstance(data, str):
-        data = enforce_payload_budget(data, max_chars, "tool")
+        data = enforce_payload_budget(data, max_chars, tool_name)
         is_error = is_error or bool(isinstance(data, dict)
                                    and data.get("code") == "TOOL_OUTPUT_BUDGET_EXCEEDED")
     if isinstance(data, str):
@@ -160,7 +161,8 @@ async def search_metadata(args):
             10,
         )
         return _text(_strip_physical_ids(result, _ds_name_map()),
-                     compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS)
+                     compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS,
+                     tool_name="search_metadata")
     except Exception as e:
         logger.error("search_metadata error: %s", e)
         return _text({"error": str(e)}, is_error=True)
@@ -178,7 +180,11 @@ async def get_table_schema(args):
         )
         if not result:
             return _text({"error": f"Table '{args['table_name']}' not found"}, is_error=True)
-        return _text(_strip_physical_ids(result, _ds_name_map()))
+        # 宽表（几百列）不接预算就会被 SDK 静默落盘成文件指针：模型读不到结构，
+        # 转去 bash 找文件又因沙箱路径不同失败。超限显式拒绝（不截断成半份 schema）。
+        return _text(_strip_physical_ids(result, _ds_name_map()),
+                     compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS,
+                     tool_name="get_table_schema")
     except Exception as e:
         logger.error("get_table_schema error: %s", e)
         return _text({"error": str(e)}, is_error=True)
@@ -192,7 +198,9 @@ async def list_datasources(args):
         from backend.modules.catalog.services.datasource_service import datasource_service
         rows = await datasource_service.list_datasources(
             workspace_id=ctx.workspace_id, user_id=ctx.user_id)
-        return _text({"datasources": rows, "total": len(rows)})
+        return _text({"datasources": rows, "total": len(rows)},
+                     compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS,
+                     tool_name="list_datasources")
     except Exception as e:
         logger.error("list_datasources error: %s", e)
         return _text({"error": str(e)}, is_error=True)

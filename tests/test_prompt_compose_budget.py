@@ -216,14 +216,18 @@ def test_prompt_size_guardrail_multi_skill_role():
                                  skills=skills, capabilities=caps, question="")
     # 改造前同等配置实测 45,548 字符；旧形态 20,000。2026-11-20 常驻「数据查询规范」按
     # “约束/权威划分/工具返回契约”去重后实测 14,152，上限收到 16,000（~13% 余量）。
-    assert len(empty) < 16_000, f"空输入 system_prompt 回涨到 {len(empty)} 字符"
+    # 2026-12-07 拍板：新增常驻「平台请求与反馈渠道（不得编造入口）」513 字符，换来“不再为
+    # “提工单/报缺陷”编造系统内不存在的入口”（实测缺陷：系统配置/个人设置根本没有反馈入口），
+    # 按精确增量 16,000→16,700（实测 16,472，余量 ~230）。不是瘦身失败。
+    assert len(empty) < 16_700, f"空输入 system_prompt 回涨到 {len(empty)} 字符"
 
     analysis = compose_system_prompt(None, [], username="u", user_role="admin",
                                      skills=skills, capabilities=caps, question="看下趋势")
     assert "剧本剧本" not in analysis and "SQL剧本" not in analysis, "正文常驻 = 护栏白做"
     # 正文退出提示词后的实测基线：25,973（全量正文）→ 15,146（本轮之前）→ 14,126（去重后）。
     # 上限按 ~17% 余量取 16,500；再涨说明往常驻指令里堆料，必须显式拍板。
-    assert len(analysis) < 16_500, f"分析回合 system_prompt 回涨到 {len(analysis)} 字符"
+    # 2026-12-07 同上一条拍板（+513 后实测 16,446）：16,500→16,700。
+    assert len(analysis) < 16_700, f"分析回合 system_prompt 回涨到 {len(analysis)} 字符"
 
 
 def test_safety_sections_never_dropped_by_slimming():
@@ -237,11 +241,15 @@ def test_safety_sections_never_dropped_by_slimming():
     prompt = compose_system_prompt(None, [], username="u", user_role="viewer",
                                    skills=skills, capabilities=caps, question="趋势")
     for must in ("## 数据源黑盒（强约束）", "## 敏感数据合规（强约束，不可协商）",
-                 "## 数据查询规范", "名称来源（两处，不必都查）",
-                 "实时目录是最终裁决者", "# 数据可视化输出约定"):
+                 "## 数据查询规范", "名称来源（知识库语料 + 服务端解析裁决）",
+                 "## 平台请求与反馈渠道（不得编造入口）", "# 数据可视化输出约定"):
         assert must in prompt, f"强约束段缺失: {must}"
-    # 旧硬口径不得回归：知识与目录双源是唯一口径，模型不再被要求每轮先调目录
+    # 旧硬口径不得回归：名称来源已改为「知识库语料 + 服务端解析裁决」
+    # 2026-11-27 口径迁移（服务端解析裁决），本用例此前仍断言旧标题「名称来源（两处，不必都查）」
+    # 与「实时目录是最终裁决者」，已随 2026-12-07 对齐现状措辞（不是放宽：仍在锁名称来源
+    # 必须在常驻段、且不得回退成「实时目录为唯一权威」）。
     assert "实时目录为唯一权威" not in prompt
+    assert "知识库语料" in prompt and "服务端解析裁决" in prompt
 
 
 def test_shipped_skills_declare_loading_contract():
@@ -342,7 +350,8 @@ def test_shipped_skill_bodies_keep_traffic_prompt_within_guardrail():
     assert loaded == [], "正文常驻回来了（本用例的护栏前提被破坏）"
     assert {k for k, v in reasons.items() if v.startswith("命中 ")} == {"data-analysis", "arms-observability"}
     # 实测基线：25,000+（两剧本常驻）→ 12,415（正文退出）→ 11,560（常驻段去重后）。
-    assert len(prompt) < 13_000, f"两个分析剧本命中的 system_prompt 回涨到 {len(prompt)} 字符"
+    # 2026-12-07 拍板：+513（平台请求与反馈渠道常驻段）后实测 13,280，13,000→13,400。
+    assert len(prompt) < 13_400, f"两个分析剧本命中的 system_prompt 回涨到 {len(prompt)} 字符"
 
     # 生产同形：加上知识库段与站点拓扑段（聚合态的逐站规则 ③ 是最长的一条注入项），护栏必须跟着抬
     rich_caps = _caps(*[f"mcp__datahub_semantic__{n}" for n in (
@@ -357,7 +366,7 @@ def test_shipped_skill_bodies_keep_traffic_prompt_within_guardrail():
                                        skills=skills, capabilities=rich_caps, quick_paths=[],
                                        site_code="global", authorized_sites=sites, question=question)
     assert "## 数据源拓扑" in prod_shape and "运营知识库" in prod_shape, "生产同形载荷未注入拓扑/知识库段"
-    assert len(prod_shape) < 15_000, f"生产同形载荷（含拓扑与知识库）回涨到 {len(prod_shape)} 字符"
+    assert len(prod_shape) < 15_300, f"生产同形载荷（含拓扑与知识库）回涨到 {len(prod_shape)} 字符"
 
     # 多源知识检索注入段必须真的在载荷里（写了但被条件分支吞掉 = 白付字数也白拍板）
     assert "（平台同步语料）" in prod_shape, "知识库归属标注未按 provider 派生（措辞回潮或注入被吞）"
@@ -419,6 +428,32 @@ def test_shipped_time_window_directive_matches_implementation():
     arms = bodies["arms-observability"]
     assert "time_window" in arms and "静默丢掉" in arms, "观测域缺窗口口径与静默丢参告警"
 
+def test_platform_request_rules_forbid_fabricated_entries():
+    """平台缺陷/工单类请求不得编造入口（2026-12-07 实测缺陷）。
+
+    用户问"能提交工单吗"，模型答"请走人工反馈渠道（系统配置/我的页面的反馈入口）"——
+    这两处从来没有反馈入口（SystemLayout 菜单、Profile 页、全仓后端都无此能力），
+    属典型的空承诺。本节必须**常驻**（不看角色能力叠加）：未授权平台功能的角色同样会被问，
+    也最容易编入口。锁三件事：禁令在、真实渠道写对、旧幻觉措辞不得回潮。
+    """
+    prompt = compose_system_prompt(None, [], username="u", user_role="viewer",
+                                   capabilities=_caps())
+    assert "## 平台请求与反馈渠道（不得编造入口）" in prompt
+    assert "不得编造入口" in prompt and "只回答\"系统内没有该入口\"" in prompt
+    # 现状如实：两处被幻觉点名的页面确实都没有
+    assert "系统配置、个人设置里都没有" in prompt
+    # 真实渠道：点踩 → 进化中心两个目录；平台需求 → 联系管理员
+    assert "点踩必填「类别 + 具体内容」" in prompt
+    assert "语义待办" in prompt and "知识待补" in prompt
+    assert "联系平台管理员" in prompt
+    # 不得承诺它没有的提交/转达能力（no-silent-degradation 的空承诺形态）
+    assert "不得声称\"已提交 / 已转达 / 已排队\"" in prompt
+    # 业务工单与平台请求分开：不得拿取数工具冒充提单，也不得反过来拒查业务工单
+    assert "业务工单不是平台请求" in prompt and "当前语义层未建模" in prompt
+    # 旧幻觉措辞不得作为可用路径出现在提示词里
+    assert "「系统配置/我的」页面的反馈入口" not in prompt
+
+
 # ── 工具自主编排 + 取数前语义确认（常驻段）与三个剧本的「入口分诊」────────
 # 取向：工具选择权归模型，提示词只给判断依据与预算；关键语义缺失/多义必须先问。
 
@@ -430,7 +465,7 @@ def test_orchestration_and_semantic_confirmation_rules_are_always_injected():
     assert "不规定你必须调用哪几个工具" in prompt          # 反白名单：由模型自己判断查哪件
     assert "先 `ask_user` 再取数" in prompt                 # 缺项/多义 → 不许猜
     assert "不要先按某个默认值跑出结果再解释" in prompt
-    assert "目录命中只证明名称存在，不等于用户已经确认该口径" in prompt
+    assert "目录命中不等于用户确认" in prompt            # 目录命中 → 仍需语义确认（现行措辞）
     assert "`dimensions=[]`" in prompt and "不得自己补一个“最贴近”的维度" in prompt
     assert "个人记忆不得自动补时间、维度或范围" in prompt
     assert "建议补知识、补建模或联系管理员" in prompt

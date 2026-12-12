@@ -9,7 +9,6 @@ import { WorkspaceEntry, WorkspaceBoundary } from './components/WorkspaceRoute';
 import SystemLayout from './components/SystemLayout';
 import DataPlatformLayout from './components/DataPlatformLayout';
 import ContentLayout from './components/ContentLayout';
-import ContentHome from './pages/content/ContentHome';
 import ContentPreview from './pages/content/ContentPreview';
 import MyDrafts from './pages/content/MyDrafts';
 import ContentManage from './pages/content/ContentManage';
@@ -143,8 +142,9 @@ export default function App() {
 
         {/* Workspace mode: /ws/:workspaceId/* */}
         <Route path="/ws/:workspaceId" element={<PrivateRoute><WorkspaceBoundary><WorkspaceLayout /></WorkspaceBoundary></PrivateRoute>}>
-          {/* 工作空间默认页 = 智能问数(与侧栏「数据分析」组第一项、workspaceLandingPath 同一口径) */}
-          <Route index element={<Navigate to="chat" replace />} />
+          {/* 工作空间默认页：不再写死跳 chat —— 无 workspace:chat 权限的角色会被带进空壳页。
+              落点由 Layout 内的菜单守卫按「侧栏顺序里第一个可进项」决定（与 adh_menu_registry sort 同口径）。 */}
+          <Route index element={null} />
           <Route path="chat" element={<Chat />} />
           {/* 资产清单: 账号级归档资产(会话产物归档收藏, OSS 托管, 跨工作空间随用户走) */}
           <Route path="assets" element={<WorkspaceAssets />} />
@@ -168,7 +168,9 @@ export default function App() {
 
         {/* Data Platform mode: /data/* */}
         <Route path="/data" element={<PrivateRoute><DataPlatformLayout /></PrivateRoute>}>
-          <Route index element={<Navigate to="/data/datasources" replace />} />
+          {/* 落地页不写死跳某个子页（可能该角色无此子页权限 → 点进去空壳）：
+              由 Layout 内的菜单守卫按「侧栏顺序里第一个可进项」决定 */}
+          <Route index element={null} />
           <Route path="datasources" element={<Admin embeddedTab="datasources" />} />
           <Route path="tables" element={<Admin embeddedTab="metadata" />} />
           <Route path="ontology" element={<OntologyModeling />} />
@@ -217,7 +219,8 @@ export default function App() {
             /content/preview/:slug 是编排期的稿件预览（不计阅读数, 仅编辑权可见）。
             入口显隐由菜单权限码反查（content:*）, 路由存在不等于能进来。 */}
         <Route path="/content" element={<PrivateRoute><ContentLayout /></PrivateRoute>}>
-          <Route index element={<ContentHome />} />
+          {/* 落地页不写死跳某个子页：由 Layout 内的菜单守卫按「侧栏顺序里第一个可进项」决定 */}
+          <Route index element={null} />
           <Route path="drafts" element={<MyDrafts />} />
           <Route path="manage" element={<ContentManage />} />
           {/* 「审核发布」已并入「内容管理」（2026-11-13）：旧地址重定向到待审筛选，
@@ -234,7 +237,8 @@ export default function App() {
 
         {/* System config mode: /system/* */}
         <Route path="/system" element={<PrivateRoute><SystemLayout /></PrivateRoute>}>
-          <Route index element={<Navigate to="/system/models" replace />} />
+          {/* 落地页不写死跳模型中心：由 Layout 内的菜单守卫按「侧栏顺序里第一个可进项」决定 */}
+          <Route index element={null} />
           <Route path="users" element={<Admin embeddedTab="users" />} />
           <Route path="models" element={<ModelCenter />} />
           <Route path="mcp" element={<MCPConfig />} />
@@ -314,9 +318,11 @@ export default function App() {
         {/* Other legacy routes */}
         <Route path="/playground" element={<PrivateRoute><Playground /></PrivateRoute>} />
 
-        {/* 默认首页: '/' 恒展示 Home。是模块切换选「首页」的落点与书签地址；
-            登录成功不再落这里，而是默认进工作空间（见 Login.tsx + workspaceLandingPath） */}
-        <Route path="/" element={<PrivateRoute><Home /></PrivateRoute>} />
+        {/* 首页: 独立地址 /home（模块切换选「首页」的落点与书签地址）。
+            根路径 '/' 不再是首页 —— 它是进入「工作空间」的入口（与登录落地同一口径），
+            无可访问工作空间时由 WorkspaceEntry 显式呈现状态并给「返回首页」出口。 */}
+        <Route path="/home" element={<PrivateRoute><Home /></PrivateRoute>} />
+        <Route path="/" element={<PrivateRoute><WorkspaceEntry module="workspace" /></PrivateRoute>} />
         {/* 首页资讯区的落点：面向全体读者（article:read），不进 ContentLayout（那个布局按
             content:* 菜单裁决，只勾读者码的人会直接被布局挡在门外）。 */}
         <Route path="/read/:slug" element={<PrivateRoute><ReadArticle /></PrivateRoute>} />

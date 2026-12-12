@@ -74,6 +74,9 @@ def _normalize(row: dict) -> dict:
         "triggers": clean,
         "subjects": subjects,
         "subject_all": subject_all,
+        # 归属可见性（private/role/public）：与主体门 AND 叠加，裁决在 scenario_access
+        "owner_id": int(row.get("owner_id") or 0),
+        "visibility": str(row.get("visibility") or "public"),
         "related_tables": row.get("related_tables") or "",
         "priority": int(row.get("priority") or 0),
         "workspace_id": int(row.get("workspace_id") or 0),
@@ -96,7 +99,7 @@ def _load_rows() -> list[dict]:
             with conn.cursor() as cur:
                 cur.execute(
                     """SELECT id, workspace_id, datasource_id, title, content,
-                              metadata, related_tables, priority, i18n
+                              metadata, related_tables, priority, i18n, owner_id, visibility
                        FROM adh_knowledge_items
                        WHERE knowledge_type = 'quick_path' AND is_active = 1"""
                 )
@@ -137,18 +140,34 @@ def _score(path: dict, q_norm: str) -> tuple[int, list[str]]:
     return score, hits
 
 
-def _subject_ok(path: dict, allowed_subjects: set[str] | None) -> bool:
-    """主体门控：`allowed_subjects=None` = 调用方显式声明不做主体裁决。
+def _visible_ok(path: dict, allowed_subjects: set[str] | None, viewer=None) -> tuple[bool, str]:
+    """**唯一裁决点**：归属可见性（private/role/public）AND 主体授权。
 
-    传集合时按「不限主体」或「与可见主体有交集」放行；**空集 = 只有不限主体的场景可用**
-    （fail-closed，不把空授权当全量）。没登记主体又没勾不限主体的场景一律不命中。
+    `viewer=None` = 调用方显式声明不做归属裁决（仅内部路径允许；生产调用点必须传）。
+    `allowed_subjects=None` = 调用方显式声明不做主体裁决。
+    两道门都过才算可见，不可见时回可诊断原因（不静默丢）。
     """
-    if allowed_subjects is None:
-        return True
-    if path.get("subject_all"):
-        return True
-    keys = path.get("subjects") or []
-    return bool(keys) and bool(set(keys) & set(allowed_subjects))
+    from backend.core.scenario_access import scenario_visible_to
+    return scenario_visible_to(path, viewer, allowed_subjects)
+
+
+def _bump_usage(ids: list) -> None:
+    """命中计数 best-effort +1（列表页「命中」列与按命中排序的唯一数据源）。
+
+    历史上 usage_count 对 quick_path 没有任何更新逻辑，恒为 0；不补就是"存了不生效"。
+    写失败只告警：计数是旁路面，不得阻断提示词注入（fde-evolution §4）。
+    """
+    clean = [int(i) for i in (ids or []) if str(i).strip().isdigit() and int(i) > 0]
+    if not clean:
+        return
+    try:
+        from backend.common.db import execute_write
+        placeholders = ",".join(["%s"] * len(clean))
+        execute_write(
+            f"UPDATE adh_knowledge_items SET usage_count = usage_count + 1 "
+            f"WHERE id IN ({placeholders})", tuple(clean))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[QuickPath] 命中计数更新失败（不影响本次注入）: %s", e)
 
 
 def match_quick_paths(
@@ -157,6 +176,7 @@ def match_quick_paths(
     datasource_id: int = 0,
     limit: int = 3,
     allowed_subjects: set[str] | None = None,
+    viewer=None,
 ) -> list[dict]:
     """按用户问题命中快速路径（分析场景）。
 
@@ -165,6 +185,8 @@ def match_quick_paths(
             **生产调用点必须显式传**（secure_sdk / scheduled_analysis / chat 候选三处同源），
             否则就是“靠触发词把别人主体的场景正文带进提示词”的越权信息面。
             这条由 tests/test_scenario_subject_access.py 源码级护栏锁定。
+        viewer: 归属可见性判定主体（scenario_access.ScenarioViewer）。**生产调用点必须传**，
+            否则私有场景会被触发词带给别人（只过滤列表等于假私有）。
 
     Returns: 命中路径列表（按得分/优先级降序），每项
       ``{id, title, content, scenario, related_tables, subjects, matched_triggers}``；无命中返回 ``[]``。
@@ -178,7 +200,7 @@ def match_quick_paths(
             continue
         if not _in_scope(path, workspace_id, datasource_id):
             continue
-        if not _subject_ok(path, allowed_subjects):
+        if not _visible_ok(path, allowed_subjects, viewer)[0]:
             continue
         score, hits = _score(path, q_norm)
         if score <= 0:
@@ -189,6 +211,7 @@ def match_quick_paths(
     out: list[dict] = []
     for score, _prio, path, hits in scored[:limit]:
         out.append(_hit_payload(path, hits))
+    _bump_usage([p["id"] for p in out])
     return out
 
 
@@ -217,9 +240,13 @@ def paths_by_ids(
     allowed_subjects: set[str] | None = None,
     limit: int = 3,
     max_requested: int = 5,
+    workspace_id: int = 0,
+    datasource_id: int = 0,
+    viewer=None,
 ) -> tuple[list[dict], list[dict]]:
     """按用户显式选中的场景 id 取方案（`/` 面板选场景 → 不看触发词也强制注入）。
 
+    工作空间、数据源与主体都在服务端运行时复核；客户端候选清单不是授权凭据。
     不静默丢弃：被拒的 id 连同原因一并回传（护栏 no-silent-degradation）。
     `limit` 只封顶**注入份数**，不封顶待评定的 id 数 —— 旧写法先截断再判定，
     第 4 个选中项会连原因一起消失（用户以为选了，实际没人处理它）。超出
@@ -239,14 +266,16 @@ def paths_by_ids(
         if not path:
             rejected.append({"id": wid, "title": "", "reason": "场景不存在或已停用"})
             continue
+        if not _in_scope(path, workspace_id, datasource_id):
+            # 不回传标题，避免通过手工提交的场景 id 枚举其他工作空间/数据源的配置。
+            rejected.append({"id": wid, "title": "",
+                             "reason": "场景不在当前工作空间或数据源范围内"})
+            continue
         if not path["content"]:
             rejected.append({"id": wid, "title": path["title"], "reason": "场景正文为空，无可注入的方案"})
             continue
-        if not _subject_ok(path, allowed_subjects):
-            from backend.core.scenario_access import is_scenario_visible
-            _ok, reason = is_scenario_visible({"subjects": path.get("subjects") or [],
-                                               "subject_all": bool(path.get("subject_all"))},
-                                              allowed_subjects or set())
+        _ok, reason = _visible_ok(path, allowed_subjects, viewer)
+        if not _ok:
             rejected.append({"id": wid, "title": path["title"],
                              "reason": reason or "当前身份无权使用该场景"})
             continue
@@ -256,21 +285,22 @@ def paths_by_ids(
             continue
         # pinned 标记随载荷走：提示词要按“用户指定”与“触发词命中”分档措辞
         accepted.append(_hit_payload(path, [], pinned=True))
+    _bump_usage([p["id"] for p in accepted])
     return accepted, rejected + overflow
 
 
 def list_visible_paths(allowed_subjects: set[str] | None = None,
                        workspace_id: int = 0, datasource_id: int = 0,
-                       limit: int = 50) -> tuple[list[dict], int]:
+                       limit: int = 50, viewer=None) -> tuple[list[dict], int]:
     """当前身份可见的启用场景清单（`/` 面板候选）。
 
-    Returns ``(items, hidden_count)``：hidden_count = 因主体无权/未绑主体而被隐去的条数，
-    调用方得把它告诉用户（“不是没配场景，是那些场景的主体你没权限”），不能静默少返。
+    Returns ``(items, hidden_count)``：hidden_count = 因归属不可见 / 主体无权 / 未绑主体
+    而被隐去的条数，调用方得把它告诉用户（“不是没配场景，是那些场景你看不到”），不能静默少返。
     """
     from backend.common import i18n
 
     rows = [p for p in _load_rows() if p["content"] and _in_scope(p, workspace_id, datasource_id)]
-    visible = [p for p in rows if _subject_ok(p, allowed_subjects)]
+    visible = [p for p in rows if _visible_ok(p, allowed_subjects, viewer)[0]]
     visible.sort(key=lambda p: (-int(p.get("priority") or 0), (p.get("title") or "")))
     # 字段名跟前端契约一致：候选标识叫 `key`（叫 id 的话前端读 s.key=undefined，
     # 同一组内所有项的 React key 撞成一个，来回切类别就渲染出重复行与 Esc 关不掉的残影）。

@@ -5,7 +5,7 @@ import { t , t as tr } from '@/i18n/runtime';
 import {
   RefreshCw, Search, Plus, Edit, Trash2, Database, Users, UserPlus,
   Wifi, Globe, Cylinder, Palette, Upload, X as XIcon, Link, AlertTriangle, Plug,
-  HelpCircle, Maximize2, Minimize2, Server,
+  HelpCircle, Maximize2, Minimize2, Server, Eye, EyeOff,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -1495,13 +1495,18 @@ export function DatasourceTab() {
 
   useEffect(() => { loadDatasources(); }, []);
 
-  // 站点候选来自 adh_sites（选择框不手输代码）；加载失败只让站点框空，不拖垮列表
-  useEffect(() => {
+  // 站点候选来自 adh_sites（选择框不手输代码）；加载失败只让站点框空，不拖垮列表。
+  // 站点清单就在同页「站点管理」页签里维护：只在挂载时取一次，刚新增的站点会从归属选择框里
+  // 缺席（候选过期 = 用户选不到新站点），所以打开编辑弹窗与切回本页签时都要重取。
+  const loadSites = useCallback(() => {
     listSites({ includeAggregate: false }).then(setSites).catch(() => setSites([]));
   }, []);
 
+  useEffect(() => { loadSites(); }, [loadSites]);
+
   const openCreate = () => {
     setEditing(null);
+    loadSites();  // 候选取最新：站点可能刚在同页另一个页签里新增
     setFormValues({
       name: '',
       db_type: 'mysql',
@@ -1530,6 +1535,7 @@ export function DatasourceTab() {
 
   const openEdit = (record: any) => {
     setEditing(record);
+    loadSites();  // 同上：打开弹窗即重取，避免拿着过期清单让用户选不到新站点
     const extra = esExtraOf(record);
     setFormValues({
       name: record.name || '',
@@ -1689,7 +1695,8 @@ export function DatasourceTab() {
   };
 
   return (
-    <Tabs defaultValue="sources" className="space-y-4">
+    <Tabs defaultValue="sources" className="space-y-4"
+      onValueChange={(v) => { if (v === 'sources') loadSites(); }}>
       <TabsList>
         <TabsTrigger value="sources"><Database className="h-4 w-4 mr-2" />{t("k_a3ccf702c5")}</TabsTrigger>
         <TabsTrigger value="sites"><Globe className="h-4 w-4 mr-2" />{t("k_f40b79d76f")}</TabsTrigger>
@@ -1939,6 +1946,7 @@ export function DatasourceTab() {
                   <div className="space-y-2">
                     <Label>{tr('k_04c3dd6f32')}</Label>
                     <Input
+                      autoComplete="off"
                       value={formValues.username}
                       onChange={(e) => setFormValues({ ...formValues, username: e.target.value })}
                       placeholder="root"
@@ -1948,7 +1956,10 @@ export function DatasourceTab() {
                     <Label>{tr('k_c839a8ff17')}{' '}{editing ? tr('k_7289ea78d4') : '*'}</Label>
                     <Input
                       type="password"
-                      value={formValues.password}
+                      autoComplete="new-password"
+                      spellCheck={false}
+                      onFocus={(e) => { if (e.currentTarget.value !== (formValues.password || '')) e.currentTarget.value = formValues.password || ''; }}
+                      value={formValues.password || ''}
                       onChange={(e) => setFormValues({ ...formValues, password: e.target.value })}
                       placeholder="••••••"
                     />
@@ -2145,6 +2156,8 @@ function UsersTab() {
   const [createForm, setCreateForm] = useState<any>({ role: 'viewer' });
   const [editForm, setEditForm] = useState<any>({});
   const [resetPwdForm, setResetPwdForm] = useState<any>({});
+  const [showResetPwd, setShowResetPwd] = useState(false);
+  const resetPwdInputRef = useRef<HTMLInputElement>(null);
 
   const loadUsers = async (p?: number, sizeOverride?: number) => {
     setLoading(true);
@@ -2225,17 +2238,33 @@ function UsersTab() {
   };
 
   // ── Reset password ──
+  // 浏览器/密码管理器可能无视 autoComplete 把已保存的凭据直接写进 DOM，而 autofill 不触发
+  // React onChange：state 仍为空、界面却有值（提交时还会被判成"未填"）。这里把 DOM 恢复成 state
+  // 的值（state 空 → 清掉注入值；state 有值 → 恢复用户输入，避免所见非所提交），绝不静默把注入值
+  // 当成新密码提交。
+  const clearAutofilledResetPwd = () => {
+    const el = resetPwdInputRef.current;
+    const expected = resetPwdForm.new_password || '';
+    if (el && el.value !== expected) {
+      el.value = expected;
+    }
+  };
+
   const openResetPwd = (user: any) => {
     setSelectedUser(user);
     setResetPwdForm({ new_password: '' });
+    setShowResetPwd(false);
     setResetPwdOpen(true);
   };
 
   const handleResetPwd = async () => {
+    clearAutofilledResetPwd();
     if (!resetPwdForm.new_password) { toast.error(tr('k_abdd7ea830')); return; }
     try {
       await client.put(`/users/${selectedUser.id}/password`, resetPwdForm);
       toast.success(tr('k_2f1f1d2769'));
+      setResetPwdForm({ new_password: '' });
+      setShowResetPwd(false);
       setResetPwdOpen(false);
     } catch (e: any) {
       toast.error(e.response?.data?.detail || tr('k_4d71382234'));
@@ -2434,6 +2463,9 @@ function UsersTab() {
               <Label>{tr('k_3140c0460f')}</Label>
               <Input
                 type="password"
+                autoComplete="new-password"
+                spellCheck={false}
+                onFocus={(e) => { if (e.currentTarget.value !== (createForm.password || '')) e.currentTarget.value = createForm.password || ''; }}
                 placeholder={t("k_31273e6ecf")}
                 value={createForm.password || ''}
                 onChange={(e) => setCreateForm({ ...createForm, password: e.target.value })}
@@ -2552,12 +2584,29 @@ function UsersTab() {
               {tr('k_31f64c4c20')}{' '}<strong>{selectedUser?.username}</strong> {tr('k_9c04e9caa2')}</p>
             <div className="space-y-2">
               <Label>{tr('k_511261d829')}</Label>
-              <Input
-                type="password"
-                placeholder={t("k_31273e6ecf")}
-                value={resetPwdForm.new_password || ''}
-                onChange={(e) => setResetPwdForm({ ...resetPwdForm, new_password: e.target.value })}
-              />
+              <div className="relative">
+                <Input
+                  type={showResetPwd ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  name="new-password"
+                  spellCheck={false}
+                  ref={resetPwdInputRef}
+                  onFocus={clearAutofilledResetPwd}
+                  placeholder={t("k_31273e6ecf")}
+                  value={resetPwdForm.new_password || ''}
+                  onChange={(e) => setResetPwdForm({ ...resetPwdForm, new_password: e.target.value })}
+                  className="pr-10"
+                />
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  aria-label={showResetPwd ? tr('k_dd909adbe3') : tr('k_5f26be784a')}
+                  onClick={() => setShowResetPwd((v) => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                >
+                  {showResetPwd ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
             </div>
           </div>
           <DialogFooter>
@@ -3311,7 +3360,9 @@ function ModelConfigTab() {
             </div>
             <div className="space-y-2">
               <Label>API Key {editing && <span className="text-muted-foreground">{tr('k_e5c0be91b8')}</span>}</Label>
-              <Input type="password" value={form.api_key || ''} onChange={(e) => setForm({ ...form, api_key: e.target.value })}
+              <Input type="password" autoComplete="off" name="api_key" spellCheck={false}
+                onFocus={(e) => { if (e.currentTarget.value !== (form.api_key || '')) e.currentTarget.value = form.api_key || ''; }}
+                value={form.api_key || ''} onChange={(e) => setForm({ ...form, api_key: e.target.value })}
                 placeholder="sk-..." />
             </div>
             <div className="grid grid-cols-2 gap-4">

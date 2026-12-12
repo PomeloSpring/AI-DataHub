@@ -758,7 +758,7 @@
     <b>数据来源与口径</b>
     <ul class="flat">
       <li>现网数字来自元库 <code>adh2</code> 直读实测（<code>adh_ontology_models</code> / <code>adh_column_metadata</code> / <code>adh_table_info</code> / <code>adh_ontology_bindings</code> / <code>adh_ontology_carriers</code> / <code>adh_metrics</code> / <code>adh_dimensions</code>），非估算。</li>
-      <li>「links 可走通/断裂」判定与 <code>semantics/planner.py::_rewrite_join</code> 及其调用点<b>同口径</b>，固化在 <code>backend/scripts/propose_business_links.py</code>（默认只报告，不自动改）。</li>
+      <li>「links 可走通/断裂」判定与 <code>semantics/planner.py::_rewrite_join</code> 及其调用点<b>同口径</b>，固化在 <code>ops/propose_business_links.py</code>（默认只报告，不自动改）。</li>
       <li>跨站同构性 = 逐表比对 <code>adh_table_info</code> 与 <code>adh_column_metadata</code> 列集合（prd-cn 为基准）：16/17 对象五站一致，仅 <code>t_ai_conversation</code> 只有中国站。</li>
       <li><b>第 5 节是模拟图</b>：对象与源（业务库/数仓/日志）取自现网真实存在的表，但"客户经营本体"及其跨源边是<b>目标态示例</b>，现网尚未登记。</li>
       <li>本轮修订依据：用户 2026-10-28 三条纠正（优先级不靠 authority 而靠指标/维度编排且数仓优先、全球数默认分站不去重、取数路径与规则+场景及快速路径重叠需收敛、业务本体按"管几个源本体"定价值）。改代码后需同步此图。</li>

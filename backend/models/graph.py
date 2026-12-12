@@ -114,6 +114,14 @@ class GraphData(BaseModel):
     nodes: List[GraphNode] = Field(default_factory=list, description="节点列表")
     edges: List[GraphEdge] = Field(default_factory=list, description="边列表")
     stats: GraphStats = Field(default_factory=GraphStats, description="统计信息")
+    # 预算截断事实（no-silent-degradation）：get_graph_data 末尾 nodes[:limit] /
+    # edges[:limit*2] 会丢东西，丢了多少、丢的是哪些类型必须回给调用方 —— 否则
+    # 「图上就这么多」与「预算装不下被砍了」在响应里长得一模一样，用户会以为
+    # 任务流/流程步骤本来就不存在（实测缺陷：链路节点被静默砍光却看着像“没有”）。
+    truncated_nodes: int = Field(0, description="因节点预算被截断丢弃的节点数")
+    truncated_edges: int = Field(0, description="因边预算被截断丢弃的边数")
+    dropped_by_type: Dict[str, int] = Field(
+        default_factory=dict, description="被截断丢弃的节点按类型分布")
 
 
 class AskResponse(BaseModel):

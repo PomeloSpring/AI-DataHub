@@ -1312,12 +1312,57 @@ def test_scoped_metadata_aggregate_global_not_blocked_and_includes_authorized_si
     assert "聚合态" in (result.get("note") or "")
 
 
-def test_scoped_metadata_multi_source_unselected_still_fail_closed(monkeypatch):
-    """非聚合、未选源、多授权：仍必须硬拒（不能把'没选源'当'全站点'误放行）。"""
+def test_scoped_metadata_unselected_source_sees_authorized_business_models(monkeypatch):
+    """站点是**偏好**不是权限边界：非聚合、未选源但有角色授权集时，授权集内业务本体必须可见。
+
+    回归（侧边 AS-BOT「对比两个本体」）：旧实现 src_ids=[datasource_id or 0]=[0]，角色已授权的
+    业务本体被整体排除，只回系统本体并标 incomplete_scope；而“读本体模型定义”不是取数，
+    不该由会话站点拦截（waker-datasource-domain §1：站点是授权集的派生视图，不是第二套裁决）。
+    """
     from backend.core import site_service
     from backend.modules.mind.execution.sdk_tools import scoped_metadata
     monkeypatch.setattr(site_service, "is_aggregate_site", lambda ref: False)
+
+    def query(sql, params=(), **kw):
+        if "adh_ontology_models" in sql:
+            return [{"id": 9, "name": "联耀业务本体", "status": "active", "kind": "business",
+                     "datasource_id": 7, "deploy_sites": None, "json_content": {"objects": [
+                {"key": "case_order", "display_name": "案例订单"}]}}]
+        return []
+
+    monkeypatch.setattr(scoped_metadata, "execute_query", query)
     ctx = ExecutionContext(datasource_id=0, extra={"site_code": "", "available_datasource_ids": [7, 8]})
+    result = scoped_metadata.execute("search_metadata", {"query": "案例"}, ctx)
+    assert any(o["object_key"] == "case_order" for o in result["objects"])
+    # 目录按授权集是全的，不得再标「目录不完整」（留着等于继续教模型目录不全）
+    assert "incomplete_scope" not in result
+
+
+def test_scoped_metadata_source_outside_authorization_still_excluded(monkeypatch):
+    """可见域放宽到角色授权集，但授权集**外**的源仍必须排除 —— 不放大任何权限。"""
+    from backend.core import site_service
+    from backend.modules.mind.execution.sdk_tools import scoped_metadata
+    monkeypatch.setattr(site_service, "is_aggregate_site", lambda ref: False)
+
+    def query(sql, params=(), **kw):
+        if "adh_ontology_models" in sql:
+            return [{"id": 9, "name": "别站本体", "status": "active", "kind": "business",
+                     "datasource_id": 99, "deploy_sites": None, "json_content": {"objects": [
+                {"key": "other", "display_name": "别站对象"}]}}]
+        return []
+
+    monkeypatch.setattr(scoped_metadata, "execute_query", query)
+    ctx = ExecutionContext(datasource_id=0, extra={"site_code": "", "available_datasource_ids": [7, 8]})
+    result = scoped_metadata.execute("search_metadata", {}, ctx)
+    assert not any(o["object_key"] == "other" for o in result["objects"])
+
+
+def test_scoped_metadata_empty_authorization_still_fail_closed(monkeypatch):
+    """授权集为空必须硬拒（fail-closed），不得把「没有授权」当成「看得到全部」。"""
+    from backend.core import site_service
+    from backend.modules.mind.execution.sdk_tools import scoped_metadata
+    monkeypatch.setattr(site_service, "is_aggregate_site", lambda ref: False)
+    ctx = ExecutionContext(datasource_id=0, extra={"site_code": "", "available_datasource_ids": []})
     with pytest.raises(PermissionError, match="数据源"):
         scoped_metadata.execute("get_metrics", {"keyword": "事件"}, ctx)
 
@@ -1502,6 +1547,89 @@ def test_sql_capable_as_bot_metadata_tools_bypass_projection(monkeypatch):
     assert called["handler"] == 1 and called["projection"] == 0
     run(frozenset({"mcp__datahub_semantic__get_metrics"}))       # 语义层 → 本体投影
     assert called["projection"] == 1 and called["handler"] == 1
+
+
+def test_system_scope_as_bot_metadata_tools_bypass_projection(monkeypatch):
+    """系统能力面（授权 system 工具组）必须能读物理元数据 —— 读 catalog 不等于执行 SQL。
+
+    历史缺陷（会话 1783069459411）：判据只看「能不能写 SQL」，admin（system 组已授权、
+    query 组为空）被归成语义层，search_metadata / get_table_schema 全被换成业务本体投影，
+    查物理表名在业务投影里查不到 → 元数据能力「凭空消失」，本体建模也做不了。
+    """
+    import asyncio
+    import json
+    from backend.modules.mind.execution.sdk_tools import compat, scoped_metadata
+    from backend.modules.mind.execution.sdk_tools.context import set_execution_context, ExecutionContextVar, ExecutionContext
+    called = {"handler": 0, "projection": 0}
+
+    async def physical_handler(args):
+        called["handler"] += 1
+        return {"content": [{"type": "text", "text": json.dumps({"columns": [{"column_name": "amount"}]})}]}
+
+    def fake_execute(name, args, ctx):
+        called["projection"] += 1
+        return {"objects": []}
+
+    monkeypatch.setattr(scoped_metadata, "execute", fake_execute)
+    monkeypatch.setattr(compat, "load_sdk", lambda *a: SimpleNamespace(tool=lambda *x, **k: (lambda h: h)))
+    monkeypatch.setattr("backend.modules.mind.execution.tool_policy.check_tool", lambda *a: None)
+    monkeypatch.setattr("backend.modules.mind.execution.resource_guard.validate_tool_resources", lambda *a: a[2])
+
+    def run(allowed, selection):
+        runtime = SimpleNamespace(policy=SimpleNamespace(allowed=allowed, selection=selection),
+                                  tool_tasks=set())
+        ctx = ExecutionContext(user_id=1, user_role="admin", workspace_id=3, datasource_id=7,
+                               extra={"as_bot_key": "test", "secure_runtime": runtime})
+        tool = compat.make_tool("qoder", "get_table_schema", "desc", {}, physical_handler,
+                                qualified_name="mcp__datahub_catalog__get_table_schema")
+        tok = set_execution_context(ctx)
+        try:
+            asyncio.run(tool({"table_name": "t"}))
+        finally:
+            ExecutionContextVar.reset(tok)
+
+    # 系统能力面（无 execute_sql）→ 物理 handler
+    run(frozenset({"mcp__datahub_system__system_overview"}), {"system": ["system_overview"]})
+    assert called["handler"] == 1 and called["projection"] == 0
+    # 纯语义层（无 system 组、无 execute_sql）→ 仍走投影，护栏 §6 防线不变
+    run(frozenset({"mcp__datahub_semantic__get_metrics"}), {"semantic": ["get_metrics"]})
+    assert called["projection"] == 1 and called["handler"] == 1
+    # 无 selection 属性的替身按「无系统能力」处理（fail-closed）
+    run(frozenset({"mcp__datahub_semantic__get_metrics"}), None)
+    assert called["projection"] == 2 and called["handler"] == 1
+
+
+def test_projection_channel_states_no_physical_schema(monkeypatch):
+    """投影通道下 get_table_schema 必须显式说明「没有物理表结构」，不得静默回空对象列表。
+
+    旧实现把 table_name 当关键词找本体对象，返回 {"objects":[], "view":"business_ontology"}
+    —— 工具名与返回完全不匹配，模型据此认定元数据工具不可用。
+    """
+    from backend.core import site_service
+    from backend.modules.mind.execution.sdk_tools import scoped_metadata
+    monkeypatch.setattr(site_service, "is_aggregate_site", lambda ref: False)
+    monkeypatch.setattr(scoped_metadata, "execute_query", lambda *a, **k: [])
+
+    ctx = ExecutionContext(datasource_id=0, extra={"site_code": "", "available_datasource_ids": [7]})
+    result = scoped_metadata.execute("get_table_schema", {"table_name": "t_design_case"}, ctx)
+    assert result["physical_schema_available"] is False
+    assert result["table_name"] == "t_design_case"
+    assert "没有物理表/列结构可给" in result["error"]
+    assert "不是「表不存在」" in result["error"]
+    assert "search_ontology" in result["how_to"]
+
+
+def test_as_bot_can_read_physical_metadata_detection():
+    from backend.modules.mind.execution.sdk_tools.compat import _as_bot_can_read_physical_metadata
+    sql = SimpleNamespace(policy=SimpleNamespace(allowed=frozenset({"mcp__datahub_query__execute_sql"})))
+    system = SimpleNamespace(policy=SimpleNamespace(
+        allowed=frozenset({"mcp__datahub_system__system_overview"}), selection={"system": ["system_overview"]}))
+    sem = SimpleNamespace(policy=SimpleNamespace(
+        allowed=frozenset({"mcp__datahub_semantic__get_metrics"}), selection={"semantic": ["get_metrics"]}))
+    assert _as_bot_can_read_physical_metadata(sql) is True
+    assert _as_bot_can_read_physical_metadata(system) is True
+    assert _as_bot_can_read_physical_metadata(sem) is False
+    assert _as_bot_can_read_physical_metadata(None) is False
 
 
 @pytest.mark.skipif(os.getenv("ADH_TEST_AGENT_DOCKER") != "1", reason="需显式启用真实 Docker 沙箱实测")

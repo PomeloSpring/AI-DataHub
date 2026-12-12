@@ -119,7 +119,9 @@ def verify_physical_columns(doc: dict) -> None:
 def verify_m234(doc: dict) -> None:
     from backend.modules.catalog.services import ontology_service
 
-    errors = [it for it in ontology_service.find_m234_issues(doc)
+    # 本函数只服务系统本体发布（load_active_system_model），故 kind 固定 system：
+    # 系统本体的动作必须全是 nature=dynamic，否则 capability_runtime 消费不到。
+    errors = [it for it in ontology_service.find_m234_issues(doc, "system")
               if it.get("severity") == "error"]
     if errors:
         raise ReleaseError(
@@ -273,9 +275,19 @@ def release_system_ontology(*, actor: str = "", dry_run: bool = False,
         result = ontology_service.save_draft(
             model_id, json.dumps(new_doc, ensure_ascii=False),
             allow_full_regenerate=True)
+        gr = result.get("graph_rebuild")
+        if gr is None:
+            gr_txt = "未触发（非激活态模型）"
+        elif gr.get("success"):
+            gr_txt = f"成功（表 {gr.get('tables', 0)} / 关系 {gr.get('relations', 0)}）"
+        else:
+            # 图是派生投影，重建失败不阻断发布（本体正文已存库），但报告必须如实说未完成 + 原因
+            reason = next((str(w) for w in (result.get("validation_warnings") or [])
+                           if str(w).startswith("[图谱]")), "未给出原因")
+            gr_txt = f"未完成（{reason[:200]}）"
         side_effects.append(
             f"生效 doc 已落库并级联（object_count={result.get('object_count')}，"
-            f"图谱重建={'是' if result.get('graph_rebuild') else '未返回'}）")
+            f"图谱重建={gr_txt}）")
 
         # ③ 对象展开核对：展开表行数必须与 doc 对象数一致（防半截级联）
         rows = _object_rows(model_id)

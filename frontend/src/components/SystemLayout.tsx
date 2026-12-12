@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Outlet, useNavigate, useLocation } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import {
   Database, FileText, BookOpen, Users, Brain, Bot, Settings, LogOut, Menu, Palette, UserCircle, X,
   ChevronLeft, ChevronRight, Clock, Bell, BarChart3, Shield, GitBranch, Eye, Activity, Server,
@@ -24,6 +24,8 @@ import { useGuideStore } from '@/stores/guideStore';
 import AsBotButton from './AsBotButton';
 import AsBotPanel from './asbot/AsBotPanel';
 import { useMenuAccess } from '../hooks/useMenuAccess';
+import { useModuleMenuGuard } from '../hooks/useModuleMenuGuard';
+import ModuleMenuOutlet from './ModuleMenuOutlet';
 import { SidebarMenuSkeleton } from './SidebarMenuSkeleton';
 import { pruneEmptySections } from '@/lib/menuUtils';
 import ThemeMenuItems from './ThemeMenuItems';
@@ -31,15 +33,17 @@ import LanguageMenu from './LanguageMenu';
 import { useTranslation } from 'react-i18next';
 
 /** 将路由 key 转换为 menu_key: '/system/models' → 'system:models' */
-function toMenuKey(routeKey: string): string {
+export function toMenuKey(routeKey: string): string {
   return routeKey.replace('/system/', 'system:').replace(/^\//, '');
 }
 
 /**
  * 侧栏菜单：`labelKey` / `section` 都是 menu 语言包的 key（渲染期解析，切语言即时重渲染）。
  * key 与 adh_menu_registry.menu_key 逐字对应；显隐反查仍用 menu_key（权限码口径不动）。
+ *
+ * 导出供 `lib/menuRegistry` 的漂移用例锁定：顺序 / 路由 / menu_key / hidden 必须与全局落点清单逐项一致。
  */
-const SYSTEM_MENU_ITEMS = [
+export const SYSTEM_MENU_ITEMS = [
   { section: 'section.ai' },
   { key: '/system/models', icon: Brain, labelKey: 'system.models' },
   { key: '/system/mcp', icon: Server, labelKey: 'system.mcp' },
@@ -110,6 +114,15 @@ export default function SystemLayout() {
   const visibleMenu = menuAccess.ready ? pruneEmptySections(
     SYSTEM_MENU_ITEMS.filter(item => !('key' in item) || (!(item as any).hidden && menuAccess.allowed(toMenuKey((item as any).key))))
   ) : [];
+  // 模块根(/system)与无权限菜单页落到侧栏顺序里第一个可进项（不再写死跳模型中心）。
+  // 非 admin 不走守卫：上面的 useEffect 已把他们硬跳回工作空间，不与守卫抢路由；
+  // 用户信息未回来前也不拦，避免把人先关在骨架里。
+  const guard = useModuleMenuGuard({
+    items: SYSTEM_MENU_ITEMS,
+    toMenuKey,
+    rootPath: '/system',
+    enabled: !user || user.role === 'admin',
+  });
 
   return (
     <div className="flex h-screen overflow-hidden">
@@ -295,7 +308,7 @@ export default function SystemLayout() {
             relative 是兜底护栏：页面内 position:absolute 且祖先链无定位元素的后代（如 sr-only 标签）
             默认以 ICB 为包含块，会越过本口的 overflow 裁剪把文档撑高，滚轮就会连侧栏/顶栏一起卷走。 */}
         <main className="relative min-h-0 min-w-0 flex-1 overflow-auto bg-background p-6">
-          <Outlet />
+          <ModuleMenuOutlet verdict={guard} />
         </main>
       </div>
       <AsBotPanel />

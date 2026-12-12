@@ -746,9 +746,27 @@ async def refresh_all_charts_endpoint(
     dashboard_id: int,
     user: dict = Depends(get_current_user),
 ):
-    """管理动作：整板刷新进入 Celery 专用队列，TTL 内直接命中缓存。"""
+    """管理动作（需 `dashboard:manage` 权限码）：整板刷新进入 Celery 专用队列（手动触发强制重查，不受 TTL 约束）。"""
     try:
         return dashboard_refresh_service.request_refresh(dashboard_id, user)
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+
+
+@router.post("/{dashboard_id}/refresh-if-stale", status_code=202)
+def refresh_if_stale_endpoint(dashboard_id: int, user: dict = Depends(get_current_user)):
+    """系统能力：进入看板发现缓存失效 → 触发一次整板刷新。
+
+    可见即可用：只要求看得见这块板（与 GET 详情同一把 `check_dashboard_visible` 门），
+    不要求看板管理权限；手动整板刷新才要 `dashboard:manage`。未失效 / 未启用自动刷新 / 已有实例
+    在跑都直接回，不派发（返回 `cache_hit` / `not_configured` / `deduplicated`）。
+    """
+    try:
+        return dashboard_refresh_service.request_stale_refresh(dashboard_id, user)
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
     except ValueError as e:
@@ -794,13 +812,34 @@ def toggle_refresh_config_endpoint(dashboard_id: int, req: DashboardRefreshToggl
 @router.get("/{dashboard_id}/refresh-runs/{run_id}")
 def get_refresh_run_endpoint(dashboard_id: int, run_id: int,
                              user: dict = Depends(get_current_user)):
+    """实例状态：看得见这块板就能看（进入失效自动刷新是系统能力，查看者要能看到成败）。"""
     try:
-        run = dashboard_refresh_service.get_run(run_id, dashboard_id, user)
+        run = dashboard_refresh_service.get_run(run_id, dashboard_id, user, viewer_ok=True)
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     if not run:
         raise HTTPException(status_code=404, detail="刷新实例不存在")
     return run
+
+
+@router.get("/{dashboard_id}/refresh-runs/{run_id}/charts")
+def list_refresh_run_charts_endpoint(dashboard_id: int, run_id: int, since: str = "",
+                                    user: dict = Depends(get_current_user)):
+    """整板刷新的渐进式进度：已写完缓存的图（图面不等整板跑完才更新）。
+
+    只回本实例启动后写过缓存的图（`data_cache_at >= run.started_at`）；
+    页面轮询后把它们先落到实时覆盖层，终态再由详情载荷统一采纳。
+    看得见这块板就能看进度（与 GET 详情同一把门）：自动刷新对所有可见者发起，
+    进度也必须对他们可见，否则查看者的图面只能等整板跑完一起更新。
+    """
+    try:
+        return dashboard_refresh_service.list_run_chart_caches(run_id, dashboard_id, user, since=since)
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 
 @router.put("/{dashboard_id}/layout")

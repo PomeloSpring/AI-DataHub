@@ -271,14 +271,10 @@ def test_enforcer_denies_table_outside_whitelist(monkeypatch):
     from backend.core import role_service as rs_mod
 
     class _RS:
+        # 表级/列级只走 RLS（adh_role_table_access / adh_role_column_access 已退役），
+        # 角色服务只需提供数据源授权。
         def get_user_allowed_datasources(self, uid, ws):
             return [1]
-
-        def get_user_allowed_tables(self, uid, ds, ws):
-            return []
-
-        def get_user_column_restrictions(self, uid, ds, t, ws):
-            return {}
 
     monkeypatch.setattr(rs_mod, "role_service", _RS())
     monkeypatch.setattr(rls_svc_mod.rls_service, "get_role_table_whitelist",

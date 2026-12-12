@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 from backend.modules.mind.execution.models import ExecutionContext
 from backend.modules.mind.execution.sdk_tools.context import set_execution_context, ExecutionContextVar
 from backend.modules.mind.execution.stream_utils import ToolEventTracker
+from backend.modules.mind.execution.system_prompt_file import SystemPromptError, argv_overflow_code
 from backend.core.task_runtime import RunInterrupted
 
 SDK_BACKEND = "qoder"
@@ -259,7 +260,37 @@ def load_profile(config, identity) -> dict:
     # 后端随 profile 带走：options 构造与单发流必须用**同一个** SDK，
     # 缺这个字段会让运行悄悄退回 qoder（见 _build_oneshot_options）。
     profile["backend"] = layer["backend"]
+    profile["process"] = _resolve_process(config, policy)
     return profile
+
+
+def _resolve_process(config: dict, policy) -> dict:
+    """校验任务固化的既定执行过程，并确认它点名的技能仍绑定在属主角色的 AS-BOT 上。
+
+    两条都是 fail-loud（no-silent-degradation §1）：
+    - 形状非法（带 SQL / 内部标识等禁固化字段、版本不符）→ ``PROCESS_INVALID``；
+    - 技能已解绑 → ``SKILL_NOT_BOUND``。固化技能的作业细则是“本任务必达”的口径，
+      送达不了就等于让无人值守拿不到口径去跑一份“以为按原过程”的报告 ——
+      宁可显式失败让人重新绑定，也不能静默按通用口径出一份假报告。
+    """
+    from backend.core.analysis_process import sanitize_process
+    from backend.modules.mind.execution import as_bots
+
+    try:
+        process = sanitize_process((config or {}).get("process"))
+    except ValueError as exc:
+        raise ScheduledScopeError(f"任务固化的执行过程不可用：{exc}", "PROCESS_INVALID") from exc
+    if not process:
+        return {}
+    bound = [str(n).strip() for n in as_bots.collect_skill_names([policy.as_bot])]
+    missing = [s for s in process["skills"]
+               if not any(str(s).strip().lower() == b.lower() for b in bound)]
+    if missing:
+        raise ScheduledScopeError(
+            "任务固化的技能已不在属主角色 AS-BOT 的绑定里（" + "、".join(missing) + "）："
+            "作业细则本轮无法送达，本轮中止。请让管理员重新绑定该技能，"
+            "或到任务调度页去掉固化后重跑。", "SKILL_NOT_BOUND")
+    return process
 
 
 def validate_task_as_bot(task) -> dict | None:
@@ -273,6 +304,40 @@ def validate_task_as_bot(task) -> dict | None:
                                   "数据中台的数据同步里配置", "TASK_TYPE_INVALID")
     return load_profile(task.get("task_config") or {}, {
         "user_id": task.get("owner_id"), "workspace_id": task.get("workspace_id") or 0})
+
+
+def skill_options(identity: dict) -> dict:
+    """当前属主角色 AS-BOT 绑定的技能清单 —— 编辑任务「既定执行过程」时的候选。
+
+    任务不持有 AS-BOT，候选按**当前用户角色**实时解析，与执行时 `_resolve_process`
+    的 `SKILL_NOT_BOUND` 判定同源（同一个 `collect_skill_names`），避免出现
+    "界面上能选、保存后执行必中止"的两套口径。
+
+    只回可读信息（name/display_name/description）；解析不出 AS-BOT 或一个技能都没绑时
+    **不静默回空**，回 `reason` 让界面把"为什么没有候选"写给人看（no-silent-degradation §1）。
+    `bound` 是绑定名全集：候选里没有它、但固化过程点名了它，说明该技能绑了却没有正文。
+    """
+    from backend.modules.mind.execution import as_bots
+    from backend.modules.mind.execution.tool_policy import resolve_policy
+
+    user_id = int((identity or {}).get("user_id") or 0)
+    workspace_id = int((identity or {}).get("workspace_id") or 0)
+    if user_id <= 0:
+        return {"items": [], "bound": [], "reason": "缺少可信属主身份，无法解析角色绑定的技能"}
+    ctx = ExecutionContext(user_id=user_id, workspace_id=workspace_id, datasource_id=0,
+                           extra={"as_bot_key": ""})
+    try:
+        policy = resolve_policy(ctx, None)
+    except PermissionError as exc:
+        return {"items": [], "bound": [],
+                "reason": f"当前角色未绑定可用的 AS-BOT（{exc}），无法列出技能候选"}
+    bound = [str(n).strip() for n in as_bots.collect_skill_names([policy.as_bot]) if str(n).strip()]
+    items = [{"name": s.get("name"), "display_name": s.get("display_name") or s.get("name"),
+              "description": s.get("description") or ""}
+             for s in as_bots.load_skills(bound)]
+    return {"items": items, "bound": bound,
+            "reason": "" if items else "当前角色的 AS-BOT 没有绑定带作业细则的技能，"
+                                       "可请管理员在「AS-BOT 配置」里绑定"}
 
 
 SCHEDULED_GUIDANCE = (
@@ -302,8 +367,8 @@ def _scope_guidance(profile: dict) -> str:
     return (f"- 本轮可查站点（共 {len(labels)} 站）：{' / '.join(labels)}。\n"
             f"- 问题或任务背景点名了站点（或域名等语言段能唯一判定）→ 只查那一站并在结论里说明范围；\n"
             f"- 未点名站点 → 对每个站点各调一次 run_semantic_query(site=<站点业务名>)，"
-            f"结果**分站呈现**（每站一行），不得把各站数字相加当作全局值；"
-            f"确需全局去重/汇总口径而知识库未定义时，如实说明「各站分别统计、未合计」。")
+            f"结果**分站呈现**（每站一行）；用户明确要合计时对已回的各站数字相加并标注"
+            f"「各站之和（各站独立统计，非跨站去重值）」，不重跑取数；共享统一台账/跨站重复登记的主体不得相加。")
 
 
 class _ScheduledRun:
@@ -518,6 +583,11 @@ class _ScheduledRun:
         try:
             try:
                 options = _build_oneshot_options(self)
+            except SystemPromptError as exc:
+                # 提示词交付不出去（超上限 / 写不进运行目录）：分析模型根本没启动，
+                # 必须用它自己的错码对外，不能坠进下面的通用兜底（no-silent-degradation §1）。
+                logger.error("定时分析系统提示词无法交付: %s", exc)
+                return {"status": "failed", "error_code": exc.code, "needs_attention": True}
             except (PermissionError, ValueError, HTTPException) as exc:
                 logger.warning("定时分析运行配置错误: %s", exc)
                 return {"status": "failed", "error_code": getattr(exc, "code", "ASBOT_SCOPE_DENIED"),
@@ -533,8 +603,12 @@ class _ScheduledRun:
                 logger.warning("定时分析运行权限或配置已失效: %s", exc)
                 return {"status": "failed", "error_code": getattr(exc, "code", "ASBOT_SCOPE_DENIED"),
                         "needs_attention": True}
-            except Exception:
+            except Exception as exc:
                 logger.exception("定时分析一次性运行未完成")
+                # CLI 子进程因 argv/env 超上限没起来：确定性失败，不能说成“模型没跑完、可重试”。
+                overflow = argv_overflow_code(exc)
+                if overflow:
+                    return {"status": "failed", "error_code": overflow, "needs_attention": True}
                 return self._failure("LLM_UNAVAILABLE", retryable=not self.results)
             return self._finalize()
         finally:
@@ -548,7 +622,7 @@ def _build_oneshot_options(run: "_ScheduledRun"):
     与 Chat 的差异只有三处，且都是"无人值守"本身的要求：
     - 不带 resume、不落会话（sdk.query 单发）；
     - 不注册会话工作区文件/命令执行与外部 MCP（原因写进提示词，不静默）；
-    - 技能正文一律展开（没人在现场纠偏，不因省字数拿分析剧本冒险）。
+    - 技能正文与 Chat 同一套渐进披露（工具边界附带）；任务固化的技能**必达**（绕作用域闸）。
     """
     import os
     from backend.modules.mind.execution.sdk_tools.compat import load_sdk, make_server
@@ -556,6 +630,7 @@ def _build_oneshot_options(run: "_ScheduledRun"):
     from backend.modules.mind.execution.secure_sdk import resolve_access_token, enforce_tool_round_limit
     from backend.modules.mind.execution import as_bots
     from backend.modules.mind.execution.quick_paths import match_quick_paths
+    from backend.modules.mind.execution.system_prompt_file import as_file_option
     from backend.modules.mind.execution.tool_policy import is_system_scope
     from backend.core import scenario_access
     from qodercn_agent_sdk.auth import AccessTokenAuthOptions
@@ -598,22 +673,31 @@ def _build_oneshot_options(run: "_ScheduledRun"):
                                            "permissionDecisionReason": "当前任务未授权该工具或权限已变化"}}
 
     home = run.run_dir
+    process = run.profile.get("process") or {}
     # 分析场景按“任务属主可见主体”过滤（与交互会话同一判定函数）：无人值守不能比
     # 真人在线时拿到更多场景正文；空授权 = 只用不限主体的场景（fail-closed）。
     scene_subjects = scenario_access.visible_subject_keys(
         run.ctx.user_id, run.ctx.workspace_id, role=run.ctx.user_role or "",
         system_scope=is_system_scope(run.policy))
-    scene_hits = match_quick_paths(run.question, run.ctx.workspace_id, run.ctx.datasource_id,
-                                   allowed_subjects=scene_subjects)
+    # 归属可见性同口径（按任务属主身份）：无人值守不得比真人在线时拿到更多场景
+    scene_viewer = scenario_access.viewer_from_user(run.ctx.user_id, run.ctx.user_role or "")
+    # 已固化执行过程的任务**不叠加**平台通用分析场景（quick_path）：前者是属主自己的
+    # 过程，后者是平台共享剧本，两套口径同时进提示词就是让答案取决于模型先读到哪条。
+    scene_hits = [] if process else match_quick_paths(
+        run.question, run.ctx.workspace_id, run.ctx.datasource_id,
+        allowed_subjects=scene_subjects, viewer=scene_viewer)
     env = {k: None for k in os.environ if k not in ("PATH", "LANG", "LC_ALL")}
     env.update({"HOME": str(home), "XDG_CONFIG_HOME": str(home), "TMPDIR": str(home / "tmp"),
                 "QODERCN_CONFIG_DIR": str(home) + "/qoder-cn"})
     _skill_state: dict = {}
-    system_prompt = "\n".join([
+    from backend.core.analysis_process import render_process_block
+    process_block = render_process_block(process)
+    system_prompt = "\n".join([x for x in [
         SCHEDULED_GUIDANCE,
         "## 本轮可查范围（服务端按任务属主角色派生）",
         _scope_guidance(run.profile),
         "",
+        process_block,
         compose_system_prompt(
             run.policy.as_bot, [run.policy.as_bot], run.ctx.username, run.ctx.user_role,
             knowledge_bases=as_bots.load_knowledge_bases(
@@ -632,16 +716,20 @@ def _build_oneshot_options(run: "_ScheduledRun"):
             # 回复语言仍按「任务指令正文的语言」判——中文指令出中文、英文指令出英文，
             # 判不出才回平台默认。不能在这里写死语言，否则英文任务又被拉回中文。
             question=run.question or "",
-            # 无人值守：没有人在现场纠偏，不因省字数拿技能正文（分析剧本/交付口径）冒险；
-            # 仍走能力门控，未授权的工具不会诱导模型去用。
-            force_all_skill_bodies=True,
+            # 技能正文与 Chat 同一套渐进披露（工具边界附带为主通道），不再全量常驻：
+            # 过去 `force_all_skill_bodies=True` 把全部技能正文堆进系统提示词，实测
+            # 180,943 字节整份塞进 argv → execve E2BIG，CLI 子进程根本起不来
+            # （2026-12-07 报表重跑整轮失败的真因）。口径送达由“固化技能必达”保证：
+            # 任务点名的技能绕过 attach_scope 闸，首次用到该域工具时一定随结果附带。
             skill_state=_skill_state,
         ),
-    ])
-    # 正文已全量常驻，所以本链路里 load_skill_guide 只会回“已在上下文”（不重复下发）；
-    # 仍回写决议，避免“细则拉不到”被当成故障：渐进披露在无人值守上不生效是有意选择。
-    from backend.modules.mind.execution.sdk_tools.skill_tools import RESIDENT_KEY
+    ] if x])
+    # 正文不再全量常驻：决议回写供 load_skill_guide 判定“已在上下文”，避免重复下发。
+    from backend.modules.mind.execution.sdk_tools.skill_tools import PINNED_KEY, RESIDENT_KEY
     ctx.extra[RESIDENT_KEY] = _skill_state
+    # 固化技能必达：点名了哪几份，口径就得到达模型（绕过“本轮问题不在该技能作用域”的闸）——
+    # 作用域闸是防“问错域”的，任务固化的是属主真跑通过的域，不适用。
+    ctx.extra[PINNED_KEY] = [str(s).strip() for s in (process.get("skills") or []) if str(s).strip()]
     token = resolve_access_token()
     if not token and backend != "claude":
         # claude 直连不需要 Qoder 凭据（它用模型中心登记的供应商 Key），不能因为
@@ -659,7 +747,12 @@ def _build_oneshot_options(run: "_ScheduledRun"):
     shared = dict(
         tools=[], allowed_tools=allowed_tools, permission_mode="default", setting_sources=[],
         cwd=str(home / "workspace"), add_dirs=[], env=env,
-        mcp_servers=servers, agents={}, system_prompt=system_prompt,
+        mcp_servers=servers, agents={},
+        # 系统提示词落本轮运行目录的文件、走 --system-prompt-file：整份塞进 argv 会撞
+        # Linux 单参数上限（32×PAGE_SIZE=131072 字节），实测本链路 180,943 字节 → execve E2BIG，
+        # CLI 进程根本起不来（2026-12-07 报表重跑整轮失败的真因）。文件形态两个后端都支持，
+        # 提示词内容一字不变。超平台上限时 as_file_option 显式报错，不截断、不降级。
+        system_prompt=as_file_option(system_prompt, run.run_dir),
         max_turns=run.max_turns, include_partial_messages=True,
         can_use_tool=permit, hooks={"PreToolUse": [sdk.HookMatcher(hooks=[before_tool])]})
     if backend == "claude":

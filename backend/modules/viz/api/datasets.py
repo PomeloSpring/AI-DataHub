@@ -5,6 +5,7 @@
 无可信身份 fail-closed(NoIdentityError→403), 对外不回显 SQL/数据源/原始报错(护栏 §7)。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import logging
 from typing import Optional
@@ -291,7 +292,7 @@ def get_dataset(dataset_id: int,
     ds["visibility"] = dataset_service.normalize_visibility(ds.get("visibility"))
     ds["visibility_label"] = dataset_service.VISIBILITY_LABELS[ds["visibility"]]
     ds["owner_name"] = dataset_service.owner_name_of(int(ds.get("owner_id") or 0))
-    ds["editable"] = bool(ident["role"] == "admin"
+    ds["editable"] = bool(is_admin_role(ident["role"])
                           or int(ds.get("owner_id") or 0) == ident["user_id"])
     ds["chart_preset"] = dataset_service._parse_json(ds.get("chart_preset"), {})
     # ES 执行通道：把方言规则随详情下发（文案源只有 `_ES_SQL_HINT` 一处）。

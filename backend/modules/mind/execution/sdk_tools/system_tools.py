@@ -9,12 +9,13 @@ AS-BOT 是应用内运维助手，回答“本系统”的用量/健康/建模�
 - 不回显数据源主机/账号/密码等基础设施细节。
 """
 
+from backend.common.role_names import is_admin_role
 import json
 import logging
 from datetime import date, datetime, timedelta
 from typing import Annotated, Optional
 
-from backend.modules.mind.execution.sdk_tools.catalog_tools import _text
+from backend.modules.mind.execution.sdk_tools.catalog_tools import MAX_TOOL_PAYLOAD_CHARS, _text
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,7 @@ def _admin_identity():
         identity = resolve_execution_owner(uid, ws)
     except Exception:
         return None
-    return identity if identity.get("role") == "admin" else None
+    return identity if is_admin_role(identity.get("role")) else None
 
 
 def _period(args) -> tuple[str, str]:
@@ -83,11 +84,13 @@ async def system_usage(args):
         if group_by == "user":
             items = obs.usage_by_user(params)
             return _text({"period": {"start": start, "end": end}, "entrypoint": entrypoint or "all",
-                          "group_by": "user", "users": items[:50], "user_count": len(items)})
+                          "group_by": "user", "users": items[:50], "user_count": len(items)},
+                         compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS, tool_name="system_usage")
         if group_by == "model":
             items = obs.usage_by_model(params)
             return _text({"period": {"start": start, "end": end}, "entrypoint": entrypoint or "all",
-                          "group_by": "model", "models": items[:50]})
+                          "group_by": "model", "models": items[:50]},
+                         compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS, tool_name="system_usage")
         result = obs.usage_summary(params)
         summary = result.get("summary") or {}
         return _text({
@@ -102,7 +105,7 @@ async def system_usage(args):
             "has_usage": bool((summary.get("turns") or 0) > 0),
             "daily": result.get("daily") or [],
             "note": "数据来自本系统 LLM 交互可观测（adh_llm_traces）。active_users>0 即该期间有用户使用。",
-        })
+        }, compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS, tool_name="system_usage")
     except Exception as e:  # noqa: BLE001
         logger.error("[system_usage] failed: %s", e)
         return _text({"error": "系统用量查询未完成，请稍后重试或查看『LLM 交互可观测』看板"}, is_error=True)
@@ -138,7 +141,8 @@ async def system_overview(args):
     }
     return _text({"generated_at": datetime.now().isoformat(timespec="seconds"),
                   "overview": overview,
-                  "note": "系统级只读快照；None 表示该项统计不可用（表/列缺失），不代表 0。"})
+                  "note": "系统级只读快照；None 表示该项统计不可用（表/列缺失），不代表 0。"},
+                 compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS, tool_name="system_overview")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -253,7 +257,7 @@ async def system_capability_plan(args):
                             "executable": bool(s.get("flow"))} for s in scenarios],
             "note": "未指定场景：以上是全部候选（title/aliases/key 任一可作为 scenario 重试）。"
                     "executable=false 的是问答型场景（没有任务步骤），按 uses_objects/uses_rules 口径回答。",
-        })
+        }, compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS, tool_name="system_capability_plan")
     scn, candidates = _pick_scenario(scenarios, query)
     if scn is None:
         pool = candidates or scenarios
@@ -294,7 +298,7 @@ async def system_capability_plan(args):
             "principles": _scenario_principles(scn),
             "note": "这是问答型场景：本体里没有任务步骤（flow）。按 uses_objects / uses_rules 的口径"
                     "回答即可，不得自行编造步骤顺序。",
-        })
+        }, compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS, tool_name="system_capability_plan")
 
     # P2：步骤执行契约（精确工具名/executor/Schema/幂等/超时）由 capability_runtime
     # 从 active 本体契约展开；这里只叠加“当前身份能不能做”，不重复裁决。
@@ -322,7 +326,7 @@ async def system_capability_plan(args):
         "note": "按 order 逐步执行：channel=ai 的步骤可直接调对应功能工具；channel=human 的步骤"
                 "必须交给人到界面操作。每步权限仍由权限码在调用时裁决，本计划不替代裁决；"
                 "you_can_run=false 的步骤不得声称已完成。",
-    })
+    }, compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS, tool_name="system_capability_plan")
 
 
 TOOL_SPECS = [

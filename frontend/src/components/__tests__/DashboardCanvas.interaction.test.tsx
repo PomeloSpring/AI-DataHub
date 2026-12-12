@@ -343,6 +343,31 @@ describe('刷新与查询按钮必须真实重查询', () => {
     useDashboardStore.setState(old);
   });
 
+  it('整板刷新中已完成的图立即撤蒙层：谁先跑完谁先显示，不等整板一起蹦', () => {
+    const old = useDashboardStore.getState();
+    // 带 unpaged 声明：否则表值图会因“旧缓存没带分页事实”自己补一次取数，
+    // refreshingChartIds 被置位，测的就不再是整板刷新那一条链路了
+    const table = { ...chart, chart_type: 'table_value',
+      data_cache: JSON.stringify({ columns: ['名称'], rows: [{ 名称: '旧值' }], unpaged: true }) } as ChartModel;
+    useDashboardStore.setState({
+      dashboards: [], chartCache: {}, refreshingChartIds: new Set(),
+      refreshingBoardIds: new Set([88]), boardRefreshedIds: new Set(),
+    });
+    const view = render(<DashboardChartCard chart={table} design={design()} items={[]} dashboardId={88} />);
+    // 刚点刷新：本图还没回结果，蒙层在
+    expect(view.container.querySelector('.chart-refresh-btn.is-active')).toBeTruthy();
+
+    act(() => {
+      useDashboardStore.getState().applyBoardRefreshCharts(88, [
+        { id: chart.id, data_cache: JSON.stringify({ columns: ['名称'], rows: [{ 名称: '新值' }], unpaged: true }) },
+      ]);
+    });
+    // 本次整板刷新已轮到本图：蒙层立刻撤掉并显示新结果（不是等整板跑完才一起换）
+    expect(view.container.querySelector('.chart-refresh-btn.is-active')).toBeNull();
+    expect(view.getByText('新值')).toBeTruthy();
+    useDashboardStore.setState(old);
+  });
+
   it('查询按钮带所属看板 id 刷新，不只看 store 的当前看板', () => {
     const old = useDashboardStore.getState();
     const refresh = vi.spyOn(useDashboardStore.getState(), 'refreshCharts').mockResolvedValue(true);

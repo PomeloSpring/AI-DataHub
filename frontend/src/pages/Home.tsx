@@ -183,9 +183,15 @@ export default function Home() {
     navigate(wsId ? `/ws/${wsId}/memory` : '/data/memory');
   };
   const goBoard = useCallback((id: number) => {
-    // -1 = 「全部」：落看板清单；具体看板落详情（走旧看板域入口，是链接语义，不随工作空间默认页移动）
-    navigate(id > 0 ? `/dashboards/${id}` : '/dashboards');
-  }, [navigate]);
+    // 看板 id 必须落工作空间详情路由。旧域单段 /dashboards/<id> 的参数语义是**组合 id**
+    // （App.tsx 路由名就是 :groupId，WorkspaceEntry 把它重定向成 …/dashboards/group/<id>），
+    // 右栏列的是看板却走那条链接 → 组合入口按组 id 查不到，必然报「组合不存在」；
+    // 看板 id 恰好撞上某个组合时更糟：静默跳进别的组合的首位看板（2026-12-07 修）。
+    // -1 = 「全部」：落看板组合清单。无可用工作空间时落旧域清单入口，由 WorkspaceEntry 显式呈现状态。
+    const wsId = getDefaultWorkspaceId();
+    if (!wsId) return navigate('/dashboards');
+    navigate(id > 0 ? `/ws/${wsId}/dashboards/${id}` : `/ws/${wsId}/dashboards`);
+  }, [getDefaultWorkspaceId, navigate]);
   const goContent = () => navigate('/content');
   const goRead = useCallback((slug: string) => navigate(`/read/${encodeURIComponent(slug)}`), [navigate]);
 
@@ -379,7 +385,7 @@ export default function Home() {
 
         {/* ③ 底部一行模块入口 */}
         {!!mods.length && (
-          <nav data-tour={TOUR.homeQuick} aria-label={t("switcher.label")}
+          <nav data-tour={TOUR.homeQuick} aria-label={tMenu("switcher.label")}
             className="mt-5 grid gap-2.5 rounded-2xl border bg-card/70 p-3 sm:grid-cols-2 lg:grid-cols-4">
             {mods.map(m => {
               const Icon = m.icon;

@@ -298,6 +298,44 @@ describe('本体建模 · 草案工作区（双视图 + 可视化审阅）', () 
     expect(screen.queryByRole('button', { name: /查看草案/ })).toBeNull();
   });
 
+  it('「变更对比」给枚举码值级明细：只报“枚举 7 → 枚举 10”等于让人自己猜', async () => {
+    const enumDelta = {
+      ...CASE_DELTA,
+      properties_added: [], aliases_added: [], aliases_removed: [],
+      properties_modified: [{
+        key: 'order_status', name: '订单状态',
+        from: 'string · 枚举 3', to: 'string · 枚举 4',
+        enum_added: [{ code: '4', label: '已拒绝' }],
+        enum_removed: [{ code: '1', label: '待确认' }],
+        enum_changed: [{ code: '3', from: '加工中', to: '已接受' }],
+        field_changes: [{ field: 'description', from: '旧口径', to: '新口径' }],
+      }],
+    };
+    const changedObj = { ...OBJ_CHANGED, delta: enumDelta };
+    mockApi();
+    const base = vi.mocked(client.get).getMockImplementation()!;
+    vi.mocked(client.get).mockImplementation(((url: string, ...rest: any[]) => {
+      if (url === '/catalog/ontology/models/901/draft') {
+        return Promise.resolve({ data: {
+          ...draftPayload(), objects: [changedObj], changed: [changedObj],
+          added: [], unchanged_count: 0,
+        } });
+      }
+      return (base as any)(url, ...rest);
+    }) as any);
+
+    await pickModel();
+    await toChangesTab();
+    const toggles = await screen.findAllByTitle('展开变更明细');
+    await userEvent.click(toggles[0]);
+
+    // 摘要之外必须落到码值：哪个码新增/删除/改标签，外加标量字段的 from → to
+    expect(await screen.findByText('4 = 已拒绝')).toBeTruthy();
+    expect(screen.getByText('1 = 待确认')).toBeTruthy();
+    expect(screen.getByText('3：加工中 → 已接受')).toBeTruthy();
+    expect(screen.getByText('旧口径 → 新口径')).toBeTruthy();
+  });
+
   it('撤销草案（变更对比页签）→ DELETE 后回到生效版，待发布标记与变更对比页签一起消失', async () => {
     await pickModel();
     await toChangesTab();
@@ -403,6 +441,11 @@ describe('本体建模 · 草案工作区（双视图 + 可视化审阅）', () 
     expect(screen.queryByRole('button', { name: /导入 YAML/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /发布草案/ })).toBeNull();
     expect(screen.queryByRole('tab', { name: /变更对比/ })).toBeNull();
+    // 只读只挡 canonical doc 编辑；派生处置入口（重建图/同步库，graph:manage、kb:manage 把关）
+    // 必须照常给出——否则系统本体的「滞后·需重建」徽章成了无人可处置的死提示
+    // （历史缺陷：4712ae9 给工具栏加 !systemReadOnly 连派生动作一起藏了）
+    expect(screen.getByRole('button', { name: /图谱生成/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /同步知识库/ })).toBeTruthy();
     expect(vi.mocked(client.put)).not.toHaveBeenCalled();
     expect(vi.mocked(client.post)).not.toHaveBeenCalled();
     expect(vi.mocked(client.delete)).not.toHaveBeenCalled();
@@ -413,9 +456,9 @@ describe('本体建模 · 草案工作区（双视图 + 可视化审阅）', () 
     // 未选模型也必须可达（跨模型视图），所以入口是 tab 而不是 link
     const entry = await screen.findByRole('tab', { name: /进化中心/ });
     await userEvent.click(entry);
-    // 画布就地渲染进化中心：候选分诊 + 字典待办（原建模待办内容）在同一页
-    expect(await screen.findByRole('tab', { name: '待建' })).toBeTruthy();
-    expect(screen.getByRole('tab', { name: '字典待办' })).toBeTruthy();
+    // 画布就地渲染进化中心（2026-12-04 四页签）：语义待办（含原「待建/核绑定」）与字典缺口同页
+    expect(await screen.findByRole('tab', { name: '语义待办' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: '字典缺口' })).toBeTruthy();
     // 旧入口（/data/asset-pool 独立页）已不存在，页内渲染不依赖任何旧路由
     expect(screen.queryByText('建模待办')).toBeNull();
   });

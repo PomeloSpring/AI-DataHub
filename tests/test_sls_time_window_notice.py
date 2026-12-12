@@ -1,6 +1,6 @@
 """SLS 默认时间窗提醒（no-silent-degradation §1：静默截断必须显式暴露）。
 
-背景（会话 1783069459151 实测 + backend/scripts/probe_sls_default_time_window.py 取证）：
+背景（会话 1783069459151 实测 + ops/probe_sls_default_time_window.py 取证）：
 SLS(PG 协议) 端点在 SQL 未写 `__time__` 比较谓词时只扫描引擎默认窗（实测≈最近 15 分钟），
 而返回体的 `row_count` / `truncated:false` 完全看不出被截断 —— 同一条
 `SELECT COUNT(*) FROM observability_rum` 无谓词 37 行、加 `__time__` 一年 2200 万+ 行。

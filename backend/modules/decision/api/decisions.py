@@ -15,6 +15,7 @@
 """
 
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import logging
 from typing import Any, Optional
@@ -210,7 +211,7 @@ def query_run(run_id: int, user: dict = Depends(get_current_user)):
         authorize_resource_scope(user, int(run.get("workspace_id") or 0))
         # 实例是按"当时那个人的授权"取的数：别人（尤其无该源授权者）不该看到数值
         if int(run.get("user_id") or 0) not in (0, int(user.get("user_id") or 0)) \
-                and str(user.get("role") or "") != "admin":
+                and not is_admin_role(user.get("role")):
             raise service.DecisionError("这条评估由他人发起，只对其本人与管理员可见",
                                         "RUN_NOT_OWNER", 403)
         return run
@@ -241,7 +242,7 @@ def query_turn_advice(conversation_id: int = Query(..., ge=1),
         if not conv:
             raise service.DecisionError("会话不存在或已清理", "CONVERSATION_NOT_FOUND", 404)
         # 会话归属：建议实例里带实测值，只能看自己（admin 走 API 层旁路）
-        if str(user.get("role") or "") != "admin" \
+        if not is_admin_role(user.get("role")) \
                 and int(conv.get("user_id") or 0) != int(user.get("user_id") or 0):
             raise service.DecisionError("无权读取该会话的决策建议记录", "NOT_CONVERSATION_OWNER", 403)
         authorize_resource_scope(user, int(conv.get("workspace_id") or 0))

@@ -15,7 +15,7 @@
 --   或在「分析场景」页保存一次触发 clear_cache()。
 -- 注意：本体对象业务名 `rum_event` 属派生视图，必须走「canonical doc → 保存草案 → 发布」
 --   级联（本体建模规范 §1），不在本文件里直接 UPDATE adh_ontology_objects。
---   同名改动见 backend/scripts/build_app_usage_ontology.py 与 arms-observability/SKILL.md。
+--   同名改动见 ops/build_app_usage_ontology.py 与 arms-observability/SKILL.md。
 -- ============================================================================
 USE adh2;
 

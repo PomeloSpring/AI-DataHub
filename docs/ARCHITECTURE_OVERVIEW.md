@@ -253,7 +253,7 @@ sequenceDiagram
 
 | 模块 | API 前缀 | 核心职责 | 关键服务 |
 |---|---|---|---|
-| auth | `/api/auth` `/api/users` `/api/roles` `/api/workspaces` `/api/audit` `/api/admin`(RLS/knowledge) `/api/observability` `/api/eval` | 身份、角色、工作空间、RLS 策略配置、审计、评测入口、可观测查询 | `auth_service` `rbac_service` `observability_service` |
+| auth | `/api/auth` `/api/users` `/api/roles` `/api/workspaces` `/api/audit` `/api/admin`(RLS/knowledge) `/api/observability` `/api/eval` | 身份、角色、工作空间、RLS 策略配置、审计、评测入口、可观测查询 | `auth_service` `role_service`(core) `observability_service` |
 | catalog | `/api/catalog` `/api/admin/*`(metadata/templates/terms/relations) `/api/metrics` `/api/tags` `/api/datasources` `/api/menu` `/api/evolution` | 数据源登记、元数据同步、本体建模（唯一可编辑源）、指标/维度字典、术语、血缘、数据产品（L1 治理身份）、自进化 | `ontology_service` `ontology_kb_sync` `metadata_sync` `metrics_service` `data_product_service` `evolution_service` |
 | gov | `/api/quality` `/api/lineage` `/api/standards` `/api/security` | 数据质量规则引擎、血缘持久化、**敏感字段基线** `adh_sensitive_fields` 的识别与建议 | `quality_engine` `lineage_service` `sensitive_suggest` |
 | flow | `/api/sync` `/api/dag` `/api/scheduled-tasks` `/api/notification` `/api/task-monitor` `/api/udf` `/api/report-templates` | 同步任务与水位线、DAG 编排（planner/validator/node_runners/sql_translator）、Celery 调度、通知、任务监控、UDF 注册表 | `sync_service` `dag/*` `scheduled_task_service` `beat_schedule` |
@@ -337,7 +337,7 @@ flowchart LR
   `llm`(轨迹回放 trace / 真实 handler / 真实 LLM；断言该调的调了、涉密被拒、出站无泄露)。
 - **双口径门禁（正交，不得顶替）**：`baseline_ok` = 相对上次完成运行未回退；`floor_ok` = 绝对正确率下限 `floor_accuracy` **且** 活跃用例数达 `min_cases`（专门拦"删难用例刷通过率"）。历史上出现过"14 条只过 5 条却报绿"，因此发布结论一律看 `release_ok`。`passed` 由确定性断言给出，`score`（LLM 辅助）不影响 `passed`；落库失败抛 `EvalStoreError`（结果丢了却报通过 = 降级掩盖）。
 - 自进化（`evolution_service` + `adh_message_feedback`/`adh_alias_suggestions`/`adh_evolution_candidates`）：信号采集 → 定时归纳候选（每条写 `classify_reason`）→ 人工四出口审核 → 回归验证。候选 `target_ref` 为空的真实缺口（指标还没建）也可审核落库。
-- 定期巡检脚本：`backend/scripts/check_alias_projection.py`（对象 aliases 源 → 图谱 skos:altLabel 投影一致性，只报告不自动改）。
+- 定期巡检脚本：`ops/check_alias_projection.py`（对象 aliases 源 → 图谱 skos:altLabel 投影一致性，只报告不自动改）。
 
 ---
 
@@ -464,7 +464,7 @@ flowchart TB
 | ⑤ | 意图契约 | `extra="forbid"` + `_FORBIDDEN_KEYS = {sql,query,rawSql,raw_sql,statement,table,tables}`；包含式模糊只回抛候选 | 拒收并把错误回喂 LLM 自纠 | `semantics/intent.py`、`semantics/planner.py` |
 | ⑥ | 七闸门 | identity（非 dry_run 必须有请求者身份）→ permission（表级+`permission_token`+block 列显式请求即拒，对 admin 同效）→ preflight（对象已绑定/指标已解析/binding 无孤儿漂移）→ proposal（huge/raw_source/无过滤/写回 生成 ProposedEdit）→ approval（高风险未批准则 `needs_approval` 挂起）→ execute → audit | `allowed=False` + `blocked_at` + `gate_trail`，不静默放行 | `semantics/gates.py: run_gates` |
 | ⑦ | SQL 语法 | 仅 `SELECT`/`WITH`；禁 CREATE/ALTER/DROP/TRUNCATE/RENAME/GRANT/REVOKE、INSERT/UPDATE/DELETE/REPLACE、引号外分号多语句；默认要求 LIMIT | `ValueError` 带原因，执行前中止 | `core/query_executor.py: validate_sql`、`core/sql_validator.py` |
-| ⑧ | 数据护城河 | 见 §5.2 顺序；表级白名单双源取**交集**；列级只能追加 hidden、只能对非敏感列追加 mask | `PermissionError` → 下发前提中止 + 拒绝落审计 | `core/enforcer.py: _check_access_impl / enforce_sql` |
+| ⑧ | 数据护城河 | 见 §5.2 顺序；表级只认 RLS 白名单单源（`adh_role_table_access` 已退役冻结）；列级只能追加 hidden、只能对非敏感列追加 mask | `PermissionError` → 下发前提中止 + 拒绝落审计 | `core/enforcer.py: _check_access_impl / enforce_sql` |
 | ⑨ | 引擎纵深 | 上游改写后**再加载 RLS 策略二次注入**（同表多策略 AND 合并）；视图化强制覆盖 JOIN 两侧；连接器不可用/失败一律 raise | 保守上抛拒绝，禁止回退裸 `execute_query`/`get_connection` | `core/query_executor.py: _execute_via_semantic_execution`、`semantics/security/policy_views.py` |
 | ⑩ | 序列化与出站 | 重名列 `col__1…` 无损消歧；工具结果统一过 `outbound_guard`；对外文本过 `LEAK_KEYWORDS` | 原始引擎细节只进服务端日志，对外 `_EXEC_FAIL_HINT` | `common/df_serialize.py`、`mind/execution/outbound_guard.py`、`semantics/contract.py` |
 | ⑪ | 旁路隔离 | observability 未开启即全链路 no-op 绝不抛出；span 按 `OBSERVABILITY_SPAN_MAX_CHARS` 截断；跨线程 `contextvars.copy_context().run` 传播 recorder | 旁路失败不得影响取数主链路 | `backend/observability/*` |
@@ -538,8 +538,8 @@ flowchart TB
     end
     subgraph DIMB["B 数据资源（能看哪些行/列/源）"]
         B1["adh_role_datasource_access 源级"]
-        B2["adh_role_table_access / adh_rls_policies(table 白名单)"]
-        B3["adh_role_column_access / adh_rls_column_policies"]
+        B2["adh_rls_policies(policy_type=table) 表级白名单"]
+        B3["adh_rls_column_policies 列级 hidden/masked"]
         B4["adh_rls_policies row_filter + adh_role_attributes 变量"]
         B5["adh_sensitive_fields 敏感基线（不可被角色弱化）"]
         B6["裁决：core/enforcer（唯一裁决点）"]
@@ -658,7 +658,7 @@ flowchart LR
         T1["adh_users / adh_workspaces / adh_workspace_users<br/>adh_roles / adh_user_roles / adh_role_attributes<br/>adh_perm_registry / adh_role_perms<br/>adh_menu_registry / adh_menu_items / adh_role_menus / adh_role_apis"]
     end
     subgraph G2["资源授权域"]
-        T2["adh_role_datasource_access / adh_role_table_access / adh_role_column_access<br/>adh_rls_policies / adh_rls_column_policies / adh_role_rls_policies<br/>adh_role_dashboard_access / adh_role_dataset_access / adh_dataset_scopes<br/>adh_sensitive_fields（治理基线）"]
+        T2["adh_role_datasource_access<br/>adh_rls_policies / adh_rls_column_policies / adh_role_rls_policies<br/>adh_role_dashboard_access / adh_role_dataset_access / adh_dataset_scopes<br/>adh_sensitive_fields（治理基线）<br/>（adh_role_table_access / adh_role_column_access = 已退役冻结表，代码零读写）"]
     end
     subgraph G3["物理元数据与资产域"]
         T3["adh_datasources / adh_catalogs / adh_table_info / adh_column_metadata<br/>adh_meta_sync_state / adh_table_relations / adh_data_lineage<br/>adh_data_products / adh_data_product_versions / adh_datasets"]

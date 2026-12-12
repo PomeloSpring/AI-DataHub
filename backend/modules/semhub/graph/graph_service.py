@@ -27,8 +27,41 @@ logger = logging.getLogger(__name__)
 _TYPE_PRIORITY = {
     "Object": 0, "Metric": 1, "Dimension": 2, "Property": 3, "Term": 4,
     "Table": 5, "Column": 6,
+    # 状态流转 / 长尾边界 / 口径说明：业务语义明细，显式排在既有类型之后（含
+    # Action/Rule/Scenario 走的默认 99），预算不足时先舍弃它们、不挤掉业务主干。
+    "StateMachine": 100, "State": 101, "Transition": 102, "EdgeCase": 103, "Note": 104,
 }
 _TYPE_PRIORITY_DEFAULT = 99
+
+# 任务流链路的节点类型白名单（按模型聚焦时用，见 _filter_graph_to_model）：
+# 锚点类型 = 链路边至少有一端是它们（flowOf/stepOfFlow/hasFlowStep/stepAction/
+# nextStep/stepGatedBy 全部满足）；可扩类型 = 允许顺着链路边补进图里的类型。
+# 只列链路自身（任务流/步骤 + 步骤指向的动作/规则门），不放开成任意多跳。
+_FLOW_ANCHOR_TYPES = {"TaskFlow", "FlowStep"}
+_FLOW_EXPAND_TYPES = {"TaskFlow", "FlowStep", "Action", "Rule"}
+
+# 语义节点的字面量明细（RDF 谓词 → 响应属性键）。
+# 只列业务语义字段：详情面板靠它们回答「这个节点具体是什么」，
+# 白名单外的谓词一律不进响应（护栏 §7：join 表达式/物理信息不出图）。
+# 多值谓词（执行角色/前置条件/状态属性）在读侧合并成一行。
+_SEM_DETAIL_PROPS = {
+    # 流程步骤
+    "stepOrder": "step_order", "stepChannel": "step_channel", "stepPerm": "step_perm",
+    "stepProduces": "step_produces", "stepConsumes": "step_consumes",
+    # 行为
+    "actionKey": "action_key", "readOnly": "read_only", "actionNature": "action_nature",
+    "actionTrigger": "action_trigger", "actionActor": "action_actor",
+    "actionPrecondition": "action_precondition",
+    # 规则
+    "ruleType": "rule_type", "ruleCategory": "rule_category", "rulePhase": "rule_phase",
+    # 场景
+    "scenarioTrigger": "scenario_trigger", "scenarioResult": "scenario_result",
+    "scenarioActor": "scenario_actor",
+    # 状态流转 / 长尾边界
+    "smProperty": "sm_property", "smDimension": "sm_dimension", "smDerivation": "sm_derivation",
+    "isInitial": "is_initial", "transitionCondition": "transition_condition",
+    "situation": "situation",
+}
 
 
 class GraphService:
@@ -166,15 +199,27 @@ class GraphService:
             # 节点/边独立截断后, 剪掉端点已被丢弃的悬空边(各视图通用不变式)。
             final_nodes = nodes[:limit]
             kept_ids = {n.id for n in final_nodes}
+            budgeted_edges = edges[:limit * 2]
             final_edges = [
-                e for e in edges[:limit * 2]
+                e for e in budgeted_edges
                 if e.source in kept_ids and e.target in kept_ids
             ]
+
+            # 截断事实必须回给调用方（no-silent-degradation）：静默砍掉会让「预算装不下」
+            # 看起来像「本模型就只有这些」。实测：联耀业务本体按模型聚焦全图 1468 节点，
+            # 1200 预算下任务流 22/51、流程步骤 0/122 —— 用户看到的是「没有流程步骤」。
+            dropped_nodes = nodes[limit:]
+            dropped_by_type: Dict[str, int] = {}
+            for n in dropped_nodes:
+                dropped_by_type[n.label] = dropped_by_type.get(n.label, 0) + 1
 
             return GraphData(
                 nodes=final_nodes,
                 edges=final_edges,
-                stats=stats
+                stats=stats,
+                truncated_nodes=len(dropped_nodes),
+                truncated_edges=len(edges) - len(budgeted_edges),
+                dropped_by_type=dropped_by_type,
             )
 
         except Exception as e:
@@ -184,17 +229,25 @@ class GraphService:
     def _filter_graph_to_model(
         self, nodes: List[GraphNode], edges: List[GraphEdge], model_id: int
     ) -> tuple[List[GraphNode], List[GraphEdge]]:
-        """把已组装的图收窄到指定本体模型：保留该模型对象类 + 其一跳邻居。
+        """把已组装的图收窄到指定本体模型：保留该模型对象类 + 其一跳邻居 + 本模型任务流链路。
 
         背景：业务本体共享一张聚合图 ds:0（多模型共存），建模工作区选中某模型时应只看
         该模型的对象及其直连的指标/维度/属性/绑定表，不被其他业务模型串味（用户反馈：
         选 ARMS 却画出联耀对象）。一跳邻居 = 与本模型对象直接相连的节点（hasMetric/
         hasDimension/hasProperty/血缘）；本模型对象间、对象↔邻居的边保留，邻居之间的边不扩。
-        本模型对象一个都不在图里（未重建）→ 返回空，让前端如实显示“需重建”，不掺别模型。
+        本模型对象一个都不在图里（未重建）→ 返回空，让前端如实显示“需重建” ，不掺别模型。
+
+        任务流链路（场景→TaskFlow→FlowStep→动作/规则门）在对象种子之外隔 2~3 跳，一跳口径
+        必然整类砍掉（用户反馈「任务流/流程步骤不显示」）。补齐只沿链路边走、只补链路自身
+        节点类型；场景种子取本模型 canonical 的 scenarios[].key（场景没引用本模型对象时，
+        它的任务流也该看得见）。不放开成任意多跳，避免顺着 usesObject 串进别的模型。
         """
         try:
             from backend.modules.catalog.services.ontology_service import get_model
-            from backend.common.rdf.ontology_to_rdf import ontology_class_keys
+            from backend.common.rdf.ontology_to_rdf import (
+                ontology_class_keys,
+                ontology_scenario_keys,
+            )
             model = get_model(model_id)
             if not model:
                 return nodes, edges
@@ -210,11 +263,46 @@ class GraphService:
                     kept.add(e.target)
                 elif e.target in present:
                     kept.add(e.source)
+
+            # ── 任务流链路补齐（场景→TaskFlow→FlowStep→动作/规则门）──────────────
+            # 这条链在对象种子之外隔 2~3 跳，一跳口径必然整类砍掉（用户反馈「任务流/
+            # 流程步骤不显示」）。只沿**链路边**（至少一端是 TaskFlow/FlowStep）走，
+            # 且只允许补进链路自身的节点类型 —— 不放开成任意多跳，否则会顺着
+            # usesObject 把别的模型对象串进来。
+            type_of = {n.id: n.label for n in nodes}
+
+            def _is_flow_edge(e: GraphEdge) -> bool:
+                return (type_of.get(e.source) in _FLOW_ANCHOR_TYPES
+                        or type_of.get(e.target) in _FLOW_ANCHOR_TYPES)
+
+            flow_touched = {e.source for e in edges if _is_flow_edge(e)}
+            flow_touched |= {e.target for e in edges if _is_flow_edge(e)}
+            # 本模型自己的场景也入图（任务流的挂点）：只入节点、不按一跳扩邻居。
+            # 仅补「确实带任务流」的场景 —— 既不引用本模型对象、又没有 flow 的场景单独
+            # 入图只会变成孤点（看着像 bug），不如留在图外由 SPARQL 面板如实列出。
+            scenario_seeds = {f"adh:scenario:{k}" for k in ontology_scenario_keys(model)}
+            kept |= scenario_seeds & node_ids & flow_touched
+
+            # 沿链路补齐到不动点（深度不固定：场景→任务流→步骤→动作/规则门/下一步）
+            changed = True
+            while changed:
+                changed = False
+                for e in edges:
+                    if not _is_flow_edge(e):
+                        continue
+                    s, t = e.source, e.target
+                    if s in kept and t not in kept and type_of.get(t) in _FLOW_EXPAND_TYPES:
+                        kept.add(t)
+                        changed = True
+                    elif t in kept and s not in kept and type_of.get(s) in _FLOW_EXPAND_TYPES:
+                        kept.add(s)
+                        changed = True
+
             kept_nodes = [n for n in nodes if n.id in kept]
             kept_edges = [
                 e for e in edges
                 if e.source in kept and e.target in kept
-                and (e.source in present or e.target in present)
+                and (e.source in present or e.target in present or _is_flow_edge(e))
             ]
             return kept_nodes, kept_edges
         except Exception as e:  # noqa: BLE001 — 过滤失败退回全图，不因聚焦需求把整页弄挂
@@ -551,19 +639,29 @@ class GraphService:
                     # 指向）。字典层孤点（adh:metric:*/adh:term:* 投影，绑定在别的模型对象上）
                     # 不属本体的语义展开，不入本体总览——与「指标/维度/行为」等 Tab 的
                     # 模型作用域口径一致（图里有、Tab 无的口径裂缝历史缺陷）。
+                    # 后半段是新增的归属谓词：状态流转/长尾边界/口径说明（对象级动态语义）
+                    # 与规则 trigger 形态（规则↔对象/动作/场景）——不登记则这些节点
+                    # 因「无归属」整类不入图。
                     FILTER EXISTS {{
                         ?owner ?rel ?iri .
                         FILTER(?rel IN (adh:hasAction, adh:hasProperty, adh:hasMetric,
                                         adh:hasDimension,
                                         adh:governs, adh:controls,
                                         adh:usesObject, adh:usesAction, adh:usesRule,
-                                        adh:flowOf, adh:stepOfFlow))
+                                        adh:flowOf, adh:stepOfFlow,
+                                        adh:hasStateMachine, adh:hasState, adh:hasTransition,
+                                        adh:hasEdgeCase, adh:hasNote,
+                                        adh:hasRule, adh:hasFlowStep,
+                                        adh:triggerOn, adh:triggerAction, adh:triggerScenario,
+                                        adh:ruleObject, adh:governsState, adh:governsAction))
                     }}
         """
         # 属性节点是否入图由调用方声明：本体总览页默认把属性展开（对象直连的语义明细），
         # 统一大图则默认剔除（include_properties=False，图面克制）。
         sem_types = ["Action", "Metric", "Dimension", "Rule", "Scenario",
-                     "TaskFlow", "FlowStep"]
+                     "TaskFlow", "FlowStep",
+                     # 对象级动态语义：状态流转 / 长尾边界 / 口径说明
+                     "StateMachine", "State", "Transition", "EdgeCase", "Note"]
         if include_properties:
             sem_types.append("Property")
         for ntype_local in sem_types:
@@ -596,6 +694,73 @@ class GraphService:
             except Exception as e:
                 logger.warning("Ontology overview: semantic node query failed (%s): %s", ntype_local, e)
 
+        # 4.5) 语义节点的字面量明细：步骤序号/产出/消耗/通道/权限码、规则类型与阶段、
+        #      场景触发与结果、动作性质与前置条件……只取白名单谓词，让详情面板能显示
+        #      「这个节点具体是什么」而不是只有一个标题。
+        sem_detail_sparql = f"""
+            {SPARQL_PREFIXES}
+            SELECT ?iri ?p ?o WHERE {{
+                GRAPH <{graph}> {{
+                    ?iri a ?ntype ; ?p ?o .
+                    FILTER(?ntype IN (adh:Action, adh:Rule, adh:Scenario, adh:TaskFlow,
+                                      adh:FlowStep, adh:StateMachine, adh:State,
+                                      adh:Transition, adh:EdgeCase, adh:Note))
+                    FILTER(isLiteral(?o))
+                }}
+            }} LIMIT {limit * 8}
+        """
+        try:
+            detail_map: Dict[str, Dict[str, str]] = {}
+            for r in self._client.query(sem_detail_sparql):
+                iri = str(r.get("iri", ""))
+                prop_key = _SEM_DETAIL_PROPS.get(str(r.get("p", "")).replace(ADH_NS, ""))
+                val = str(r.get("o", "")).strip()
+                if not iri or not prop_key or not val:
+                    continue
+                bucket = detail_map.setdefault(self._iri_to_node_id(iri), {})
+                # 多值谓词合并成一行，避免同名字段互相覆盖
+                bucket[prop_key] = f"{bucket[prop_key]}、{val}" if bucket.get(prop_key) else val
+            for n in nodes:
+                extra = detail_map.get(n.id)
+                if extra:
+                    n.properties.update(extra)
+        except Exception as e:
+            logger.warning("Ontology overview: semantic detail query failed: %s", e)
+
+        # 4.6) 流程步骤标题兜底：业务本体的 flow 步骤不写 action_label（ontology-modeling
+        #      §10.1 禁止手写），旧投影只能回落到动作 key，图上就显示 user.a05 这类编号。
+        #      沿 stepAction 边取动作业务名覆盖退化的标题，原 key 留在 action_key 供排查，
+        #      不重建图也能显示可读名（ui-resource-display：不得拿内部标识当名称）。
+        step_label_sparql = f"""
+            {SPARQL_PREFIXES}
+            SELECT ?step ?actLabel ?akey WHERE {{
+                GRAPH <{graph}> {{
+                    ?step adh:stepAction ?act .
+                    ?act rdfs:label ?actLabel .
+                    OPTIONAL {{ ?act adh:actionKey ?akey }}
+                }}
+            }} LIMIT {limit * 2}
+        """
+        try:
+            step_fix: Dict[str, tuple] = {}
+            for r in self._client.query(step_label_sparql):
+                step_id = self._iri_to_node_id(str(r.get("step", "")))
+                act_label = str(r.get("actLabel", "")).strip()
+                akey = str(r.get("akey", "")).strip()
+                if step_id and act_label and akey:
+                    step_fix[step_id] = (act_label, akey)
+            for n in nodes:
+                fix = step_fix.get(n.id)
+                if not fix or n.label != "FlowStep":
+                    continue
+                act_label, akey = fix
+                # 只在「标题就是动作 key」时覆盖；系统本体已注入 action_label 的步骤保持原样
+                if str(n.properties.get("label", "")) == akey:
+                    n.properties["action_key"] = akey
+                    n.properties["label"] = act_label
+        except Exception as e:
+            logger.warning("Ontology overview: flow step label fallback failed: %s", e)
+
         rel_names = {
             "hasAction": "行为", "hasProperty": "属性", "hasMetric": "指标",
             "hasDimension": "维度",
@@ -605,6 +770,18 @@ class GraphService:
             "flowOf": "任务流", "stepOfFlow": "流程步骤",
             "stepAction": "步骤动作", "nextStep": "下一步",
             "stepGatedBy": "步骤规则门",
+            # 状态流转 / 长尾边界 / 口径说明
+            "hasStateMachine": "状态流转", "hasState": "状态", "hasTransition": "迁移",
+            "nextState": "下一状态", "transitionFrom": "迁移起点", "transitionTo": "迁移终点",
+            "transitionByAction": "推进动作",
+            "hasEdgeCase": "长尾边界", "edgeCaseState": "相关状态", "edgeCaseRule": "相关规则",
+            "hasNote": "口径说明",
+            # 规则 = 触发条件（trigger 形态）：规则↔对象/动作/场景
+            "hasRule": "规则", "hasFlowStep": "任务流步骤",
+            "triggerOn": "触发对象", "triggerAction": "触发动作", "triggerScenario": "触发场景",
+            "ruleObject": "规则对象", "governsState": "约束状态", "governsAction": "约束动作",
+            # 行为 ↔ 对象/规则
+            "actionObject": "涉及对象", "actionRule": "受规则约束",
         }
         # 与节点同理按关系类型分别取；顺序让业务主干（指标/维度/行为）先占边预算，
         # 属性明细放最后 —— 截断时先牺牲物理/明细边。
@@ -613,6 +790,14 @@ class GraphService:
                     "flowOf", "stepOfFlow", "stepAction", "nextStep", "stepGatedBy"]
         if include_properties:
             sem_rels.append("hasProperty")
+        # 新增语义关系一律放最后：边预算被截断时先牺牲它们，不挤掉业务主干。
+        sem_rels += ["hasStateMachine", "hasState", "hasTransition", "nextState",
+                     "transitionFrom", "transitionTo", "transitionByAction",
+                     "hasEdgeCase", "edgeCaseState", "edgeCaseRule", "hasNote",
+                     "hasRule", "hasFlowStep",
+                     "triggerOn", "triggerAction", "triggerScenario",
+                     "ruleObject", "governsState", "governsAction",
+                     "actionObject", "actionRule"]
         for rel_local in sem_rels:
             sem_edges_sparql = f"""
                 {SPARQL_PREFIXES}

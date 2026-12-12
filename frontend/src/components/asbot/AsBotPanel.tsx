@@ -1,32 +1,42 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
-import { X, Send, Loader2, Bot, User, Plus, History, Trash2, ExternalLink } from 'lucide-react';
+import { X, Send, Loader2, Bot, Plus, History, Trash2, ExternalLink } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
-import { IntentGateBadge } from '@/components/chat/IntentGateBadge';
 import { Input } from '@/components/ui/input';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
-import MarkdownWithCharts from '../MarkdownWithCharts';
-import ProcessTimeline from '../ProcessTimeline';
-import { TurnScreenPreview } from '../ScreenPreviewEntry';
+// 单条消息渲染的唯一实现处（与工作空间 Chat 共用）：执行过程限高窗口/全屏查看、
+// 执行统计摘要条、ask_user 交互卡、按 errorKind 给下一步的错误卡都在这里。
+// 侧边栏过去自写了一份 MessageBubble，这些全都没有 —— 不再各写一套气泡。
+import ChatMessageItem from '../chat/ChatMessageItem';
+import MessageActions from '../chat/MessageActions';
+import { CapacityNotice } from '../chat/CapacityNotice';
 import BotAvatar from '../chat/BotAvatar';
 import WaitingIndicator from '../chat/WaitingIndicator';
 import BackToBottomButton from '../chat/BackToBottomButton';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
 import { useAsBotStore } from '../../stores/asBotStore';
-import type { AsBotMessage } from '../../stores/asBotStore';
 import { useThemeStore, applyTheme } from '../../stores/themeStore';
 import { hasPerm } from '../../stores/permissionStore';
 import { useChatStore } from '../../stores/chatStore';
+import type { ChatMessage } from '../../stores/chatStore';
 import { useTranslation } from 'react-i18next';
 
 /**
  * AS-BOT 聊天面板 — 抽屉(variant=drawer)与全屏独立标签页(fullscreen)复用同一实现.
+ *
+ * 与工作空间 Chat 的关系：**能力同源、作用域不同**。消息渲染与流式解析都走共享实现
+ * （`components/chat/ChatMessageItem` + `lib/chatStream`），本文件只保留侧边栏独有的部分：
+ * 面板开关、后台静默任务横幅、历史浮层、跳转工作空间、以及 `workspace_id=0` 的全局语境。
+ *
+ * 页面级动作（附件、3D 预览、删除本轮、报告草稿、存工作空间、分析/预测、转文档、切换模型）
+ * 一律**不传**给共享组件 —— 没传的能力不渲染按钮，不给一个点了调不通的入口。
  */
 export default function AsBotPanel({ fullscreen = false }: { fullscreen?: boolean }) {
   const { t } = useTranslation('ui');
   const {
-    panelOpen, messages, loading, loadingStep, stopping,
-    sendMessage, cancelMessage,
+    panelOpen, messages, loading, loadingStep, stopping, capacity,
+    sendMessage, cancelMessage, retryLastTurn,
+    respondToAsk, cancelAsk, setViewMode,
     closePanel, newConversation,
     conversations, conversationId, switchConversation, deleteConversation, loadConversations,
     backgroundTasks, tasksError, refreshBackgroundTasks, refreshConversation,
@@ -119,6 +129,21 @@ export default function AsBotPanel({ fullscreen = false }: { fullscreen?: boolea
       e.preventDefault();
       handleSend();
     }
+  };
+
+  // 后台任务在跑时，最后一条同样按“流式中”渲染（面板只是观察者，进度来自轮询）
+  const streaming = loading || currentTaskRunning;
+
+  /** 消息操作行：侧边栏只给复制（赞踩/转文档/报告草稿都要工作空间的落库入口，不在这里给死按钮）。 */
+  const renderActions = (idx: number, msg: ChatMessage) => {
+    const answer = String(msg.reply || '').trim() ? String(msg.reply) : String(msg.content || '');
+    if (!answer.trim()) return null;
+    return (
+      <MessageActions
+        markdown={answer}
+        disabled={streaming && idx === messages.length - 1}
+      />
+    );
   };
 
   if (!fullscreen && !panelOpen) return null;
@@ -268,27 +293,43 @@ export default function AsBotPanel({ fullscreen = false }: { fullscreen?: boolea
           )}
 
           {messages.map((msg, idx) => (
-            <MessageBubble
+            <ChatMessageItem
               key={idx}
               msg={msg}
+              idx={idx}
+              isLast={idx === messages.length - 1}
+              loading={streaming}
+              stopping={stopping}
               conversationId={conversationId}
-              isStreaming={(loading || currentTaskRunning) && idx === messages.length - 1}
-              onDeepAnalysis={() => {
+              // 420px 窄栏版式：头像/内边距/字号按窄栏收敛（能力与分支逻辑不变）
+              compact
+              onDrill={q => { setInput(q); inputRef.current?.focus(); }}
+              onDeepAnalysis={(i, m) => {
                 // 重发本轮对应的原始输入（不折返改写的文本），并显式绕过漏斗
-                const q = messages.slice(0, idx).filter(m => m.role === 'user').pop()?.content
-                  || msg.content;
+                const q = m.question
+                  || messages.slice(0, i).filter(mm => mm.role === 'user').pop()?.content
+                  || '';
                 if (q) void sendMessage(q, { forceAgent: true });
               }}
+              onAskRespond={(requestId, response) => { void respondToAsk(requestId, response); }}
+              onAskCancel={requestId => { void cancelAsk(requestId); }}
+              onRetryTurn={() => { void retryLastTurn(); }}
+              onResend={q => { void sendMessage(q); }}
+              onViewModeChange={setViewMode}
+              renderActions={renderActions}
             />
           ))}
 
-          {/* Loading indicator:打字点 + 阶段/友好文案(取代机械转圈+“处理中”) */}
+          {/* 阶段文案 + 取消：等待指示只在最后一条不是助手气泡时补 ——
+              助手气泡里已有同一个指示器（共享组件），两处都画就是双转圈。 */}
           {(loading || stopping) && (
             <div className="flex items-center gap-2">
-              <WaitingIndicator
-                size="sm"
-                label={stopping ? '正在停止上一轮…' : loadingStep || undefined}
-              />
+              {(stopping || messages[messages.length - 1]?.role !== 'assistant') && (
+                <WaitingIndicator
+                  size="sm"
+                  label={stopping ? '正在停止上一轮…' : loadingStep || undefined}
+                />
+              )}
               <Button
                 variant="ghost"
                 size="sm"
@@ -313,101 +354,38 @@ export default function AsBotPanel({ fullscreen = false }: { fullscreen?: boolea
 
       {/* Input */}
       <div className="border-t px-4 py-3 shrink-0">
-        <div className={`flex gap-2 ${contentWidth}`}>
-          <Input
-            ref={inputRef}
-            value={input}
-            onChange={e => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={stopping ? '上一轮正在停止，请稍候…' : '输入消息... (Enter 发送)'}
-            className="flex-1 h-9 text-sm"
-            disabled={loading || stopping}
+        <div className={contentWidth}>
+          {/* 排队/重试提示：与 Chat 同一组件、同一锚位（挂在输入区上方） */}
+          <CapacityNotice
+            state={capacity}
+            onCancel={loading || capacity.phase === 'queued' || capacity.phase === 'retrying' ? cancelMessage : undefined}
+            onRetry={() => { void retryLastTurn(); }}
           />
-          <Button
-            size="sm"
-            className="h-9 w-9 p-0"
-            disabled={!input.trim() || loading || stopping}
-            onClick={handleSend}
-          >
-            {(loading || stopping) ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Send className="h-4 w-4" />
-            )}
-          </Button>
+          <div className="flex gap-2">
+            <Input
+              ref={inputRef}
+              value={input}
+              onChange={e => setInput(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder={stopping ? '上一轮正在停止，请稍候…' : '输入消息... (Enter 发送)'}
+              className="flex-1 h-9 text-sm"
+              disabled={loading || stopping}
+            />
+            <Button
+              size="sm"
+              className="h-9 w-9 p-0"
+              disabled={!input.trim() || loading || stopping}
+              onClick={handleSend}
+            >
+              {(loading || stopping) ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Send className="h-4 w-4" />
+              )}
+            </Button>
+          </div>
         </div>
       </div>
-    </div>
-  );
-}
-
-// ── Message Bubble ────────────────────────────────────────────────
-
-function MessageBubble({
-  msg, isStreaming, conversationId, onDeepAnalysis,
-}: {
-  msg: AsBotMessage;
-  isStreaming: boolean;
-  conversationId: number | null;
-  onDeepAnalysis?: () => void;
-}) {
-  const isUser = msg.role === 'user';
-
-  return (
-    <div className={`flex gap-2 ${isUser ? 'justify-end' : 'justify-start'}`}>
-      {!isUser && (
-        <BotAvatar size={28} active={isStreaming} className="mt-0.5" />
-      )}
-      <div className={`min-w-0 flex-1 max-w-[85%] space-y-2 ${isUser ? 'order-first' : ''}`}>
-        {/* 思考 + 工具调用时间线（复用 Chat 的 ProcessTimeline） */}
-        {!isUser && (
-          <ProcessTimeline
-            toolCalls={msg.tool_calls as any}
-            progressStages={msg.progressStages as any}
-            thinking={msg.thinking}
-            isStreaming={isStreaming}
-          />
-        )}
-
-        {/* Main content */}
-        {msg.content && (
-          <div className={`text-sm break-words ${isUser
-            ? 'bg-primary text-primary-foreground rounded-2xl rounded-tr-sm px-4 py-3'
-            : 'bg-muted rounded-2xl rounded-tl-sm px-4 py-3 overflow-hidden'}`}>
-            {isUser ? (
-              <p className="whitespace-pre-wrap">{msg.content}</p>
-            ) : (
-              <div className="prose prose-sm dark:prose-invert max-w-none break-words [&_table]:block [&_table]:overflow-x-auto [&_table]:max-w-full [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_code]:break-all">
-                {/* 与工作空间 Chat 同一渲染（图表契约/表格/代码/设计卡片样式一致） */}
-                <MarkdownWithCharts text={msg.content} conversationId={conversationId} />
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* 整回合的产物入口：建/改大屏任务完成后只给一次（与 Chat 同一组件、同一口径） */}
-        {!isUser && (
-          <TurnScreenPreview toolCalls={msg.tool_calls as any} streaming={isStreaming} />
-        )}
-
-        {/* Error */}
-        {msg.error && (
-          <div className="rounded-lg px-3 py-2 text-sm bg-destructive/10 text-destructive border border-destructive/20 break-words">
-            {msg.error}
-          </div>
-        )}
-
-        {/* 前置意图漏斗本地直答：只给「转深度分析」逃生门，不在聊天界面打内部术语标记 */}
-        {!isUser && msg.handledBy === 'intent_gate' && (
-          <IntentGateBadge gate={msg.gate} onDeepAnalysis={onDeepAnalysis} />
-        )}
-      </div>
-
-      {isUser && (
-        <div className="h-7 w-7 rounded-full bg-muted flex items-center justify-center shrink-0 mt-0.5">
-          <User className="h-3.5 w-3.5 text-muted-foreground" />
-        </div>
-      )}
     </div>
   );
 }

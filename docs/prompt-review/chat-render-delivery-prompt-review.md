@@ -440,5 +440,5 @@ venv/bin/python -m pytest tests/test_render_tools.py -q -k "size or contract"
 venv/bin/python -m pytest tests/test_prompt_compose_budget.py -q     # 阈值一律未动
 
 # 选道分布复盘（§10 待确认 1 的判据入口）
-venv/bin/python -m backend.scripts.render_channel_audit --days 14
+venv/bin/python -m ops.render_channel_audit --days 14
 ```

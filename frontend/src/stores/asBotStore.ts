@@ -1,47 +1,48 @@
 import { create } from 'zustand';
 import client from '../api/client';
-import { localeHeaders } from '@/i18n';
+import i18n, { localeHeaders } from '@/i18n';
 import { listOntologyGenerateTasks, type GenerateTask } from '../api/ontology';
 import { toast } from '@/lib/toast';
+// 流式解析/定稿/入库投影的唯一实现处（工作空间 Chat 与侧边 AS-BOT 面板共用）。
+// 侧边栏过去自己另写了一份只认 7 种事件的解析：ask_user / capacity / capabilities 被静默丢弃，
+// 有序时间线 process 与 errorKind / retryable / executionStats 从来没落到消息上 ——
+// 同一句话在两个入口看到的结果不一样，而差异全在“用户以为两边一样”的地方。
+import {
+  deriveTitle, clipConversationTitle, projectMessagesForPersist,
+  createStreamAccumulator, applyStreamEvent,
+  finalizeAssistantMessage, interruptedAssistantMessage,
+  cancelledAssistantMessage, failedAssistantMessage,
+  postAskResponse, pollExecutionRelease,
+  STOP_CONFIRM_TIMEOUT_MS,
+} from '@/lib/chatStream';
+import { IDLE_CAPACITY, useChatStore } from './chatStore';
+import type { CapacityState, ChatMessage } from './chatStore';
 
 // AS-BOT 面板与智能问数同一载体、不同入口：会话历史合并共用，
 // 设计会话绑定只校验归属（user_id），不再需要入口哨兵。
 
-// 「正在停止…」轮询参数（与 chatStore 同口径）：点取消只是断开 SSE，
-// 后端要先确认在跑的工具任务与 SDK 子进程已收尾才会释放执行权。
-const STOP_POLL_INTERVAL_MS = 1000;
-const STOP_CONFIRM_TIMEOUT_MS = 120000;
+/**
+ * 会话站点范围：与工作空间 Chat **同源**（角色数据源授权的派生视图，不另造第二套裁决）。
+ *
+ * 为什么侧边栏必须带站点：服务端 `scoped_metadata` 按「会话绑定源 或 聚合态」算可见域。
+ * 侧边栏会话 `datasource_id=0` 且不传 `site_code` → 非聚合态 → `src_ids=[0]` →
+ * `_model_visible` 里所有 business 本体（要求模型触达源 ∩ src_ids 非空）被整体过滤，
+ * 只回系统本体并标 `incomplete_scope`，于是「对比两个业务本体」这类需求在侧边栏
+ * **结构上做不了** —— 不是权限问题、也不是没建模。
+ *
+ * 带上站点后候选仍局限在角色授权集内（`bind_resources` 只在 allowed 内解析），
+ * 不放大任何权限；授权集为空时依旧 fail-closed。
+ */
+const resolveSiteCode = async (): Promise<string> => {
+  const chat = useChatStore.getState();
+  if (!chat.sitesLoaded) {
+    // 侧边栏可能从没进过 Chat：主动拉一次可查站点（失败显式记在 chat.siteError，不静默当无站点）
+    await chat.loadAuthorizedSites(0);
+  }
+  return useChatStore.getState().selectedSiteCode || '';
+};
 
 // ── Types ──────────────────────────────────────────────────────────
-
-export interface AsBotMessage {
-  role: 'user' | 'assistant';
-  content: string;
-  thinking?: string;
-  // 工具调用
-  tool_calls?: Array<{
-    step: number;
-    tool_call_id?: string;
-    tool: string;
-    arguments?: Record<string, any>;
-    result?: string;
-    error?: string;
-  }>;
-  // 进度
-  progressStages?: Array<{
-    stage: string;
-    message: string;
-    timestamp: number;
-  }>;
-  error?: string;
-  // 前置意图漏斗：agent=模型回答 / intent_gate=本地直答。只驱动「转深度分析」逃生门，
-  // 不在聊天界面渲染内部术语（归属可审计：traces.handled_by + 拦截流水）
-  handledBy?: 'agent' | 'intent_gate';
-  gate?: {
-    mode: string; layer: string; label: string; reason: string;
-    signals?: string[]; latency_ms?: number; gate_error?: string;
-  };
-}
 
 export interface AsBotConversation {
   id: number;
@@ -55,45 +56,18 @@ export interface AsBotConversation {
 
 // AS-BOT 继承当前角色的 AS-BOT（与问数页面一致）
 
-// 从会话首条用户消息派生标题(与主聊天一致)
-function deriveTitle(messages: AsBotMessage[]): string {
-  const firstUser = messages.find(m => m.role === 'user');
-  if (firstUser) {
-    const t = firstUser.content.slice(0, 30);
-    return t.length < firstUser.content.length ? t + '...' : t;
-  }
-  return '新对话';
-}
-
-// 持久化前裁剪:工具结果/进度按长度截断, 避免 messages blob 膨胀(转录正文保留)
-function slimForStore(messages: AsBotMessage[]): AsBotMessage[] {
-  return messages.map(m => ({
-    role: m.role,
-    content: m.content,
-    thinking: m.thinking ? m.thinking.slice(0, 8000) : undefined,
-    error: m.error,
-    // 分流标记必须随会话 JSON 入库，否则历史回放时徽章消失（拦截痕迹丢了就等于隐身）
-    handledBy: m.handledBy,
-    gate: m.gate,
-    tool_calls: (m.tool_calls || []).map(tc => ({
-      ...tc,
-      result: tc.result ? tc.result.slice(0, 4000) : tc.result,
-      error: tc.error ? tc.error.slice(0, 1000) : tc.error,
-    })),
-    progressStages: (m.progressStages || []).slice(-40),
-  }));
-}
-
 interface AsBotState {
   // Panel state
   panelOpen: boolean;
-  // Messages
-  messages: AsBotMessage[];
+  // Messages（与工作空间 Chat 同一份消息类型：同一 SSE 端点、同一渲染组件）
+  messages: ChatMessage[];
   loading: boolean;
   loadingStep: string;
   abortController: AbortController | null;
   /** 已点“取消”但后端尚未释放执行权（断连后收尾核验中）。 */
   stopping: boolean;
+  /** 排队/重试可见状态（SSE `capacity` 事件驱动；与 Chat 同源）。 */
+  capacity: CapacityState;
   // Conversation history (persisted to adh_conversations; 两入口合并共用)
   conversationId: number | null;
   conversations: AsBotConversation[];
@@ -109,6 +83,13 @@ interface AsBotState {
   sendMessage: (text: string, opts?: { forceAgent?: boolean }) => Promise<void>;
   cancelMessage: () => void;
   waitForExecutionRelease: (conversationId: number) => Promise<void>;
+  /** ask_user 交互卡：作答后同一条流恢复（与 Chat 同一口径）。 */
+  respondToAsk: (requestId: string, response: string) => Promise<void>;
+  cancelAsk: (requestId: string) => void;
+  /** 结果卡视图切换（图表/明细/画像/SQL）。 */
+  setViewMode: (idx: number, mode: NonNullable<ChatMessage['viewMode']>) => void;
+  /** 重试最后一轮：先摘掉待重试的那一轮再原样重发（否则记录里会出现两条一样的提问）。 */
+  retryLastTurn: () => Promise<void>;
   loadConversations: () => Promise<void>;
   newConversation: () => void;
   switchConversation: (convId: number) => Promise<void>;
@@ -129,6 +110,7 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
   loadingStep: '',
   abortController: null,
   stopping: false,
+  capacity: IDLE_CAPACITY,
   conversationId: null,
   conversations: [],
   executorSessionId: null,
@@ -147,14 +129,17 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
 
   newConversation: () => {
     get().abortController?.abort();
-    set({ conversationId: null, messages: [], executorSessionId: null, loading: false, loadingStep: '', abortController: null });
+    set({
+      conversationId: null, messages: [], executorSessionId: null,
+      loading: false, loadingStep: '', abortController: null, capacity: IDLE_CAPACITY,
+    });
   },
 
   loadConversations: async () => {
     try {
       const { data } = await client.get('/chat/conversations', { params: { workspace_id: 0 } });
       set({ conversations: Array.isArray(data) ? data : [] });
-    } catch { toast.error('会话列表加载失败'); }
+    } catch { toast.error(i18n.t('chat:store.convListFailed')); }
   },
 
   refreshBackgroundTasks: async () => {
@@ -195,11 +180,14 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
       const { data } = await client.get(`/chat/conversations/${convId}`);
       if (get().abortController !== switching) return;
       const msgs = Array.isArray(data.messages) ? data.messages : [];
-      set({ conversationId: convId, messages: msgs, executorSessionId: null, abortController: null });
+      set({
+        conversationId: convId, messages: msgs, executorSessionId: null,
+        abortController: null, capacity: IDLE_CAPACITY,
+      });
     } catch {
       if (get().abortController !== switching) return;
       set({ abortController: null });
-      toast.error('切换会话失败，当前会话未改变');
+      toast.error(i18n.t('chat:store.switchFailed'));
     }
   },
 
@@ -215,7 +203,7 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
       });
     } catch (e: any) {
       const detail = e.response?.data?.detail;
-      toast.error(typeof detail === 'string' ? detail : '删除会话失败，记录未移除');
+      toast.error(typeof detail === 'string' ? detail : i18n.t('chat:store.deleteFailed'));
     }
   },
 
@@ -223,21 +211,24 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
     const state = get();
     if (state.loading || !text.trim()) return;
     if (state.stopping) {
-      toast.error('上一轮正在停止，请稍候…');
+      toast.error(i18n.t('chat:store.stoppingWait'));
       return;
     }
 
-    const userMsg: AsBotMessage = { role: 'user', content: text };
+    const userMsg: ChatMessage = { role: 'user', content: text };
     const currentMessages = state.messages;
 
     const abortController = new AbortController();
     const ownsRequest = () => get().abortController === abortController;
     set({
       loading: true,
-      loadingStep: '正在分析...',
+      loadingStep: i18n.t('chat:store.analyzingIntent'),
       messages: [...currentMessages, userMsg],
       abortController,
     });
+
+    // 站点范围（与 Chat 同源）：必须在建会话与发流之前定下来
+    const siteCode = await resolveSiteCode();
 
     // 首次发送惰性建会话(空会话不落库); 建失败不阻断对话, 仅本轮不持久化
     let convId = get().conversationId;
@@ -245,8 +236,9 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
       try {
         const { data } = await client.post('/chat/conversations', {
           workspace_id: 0, datasource_id: 0,  // workspace_id=0 未指定 → 服务端解析为用户默认工作空间
+          site_code: siteCode,
           // 首条提问当初始标题：建会话到本轮结束之间列表不能一直显示“新对话”
-          title: deriveTitle([userMsg]),
+          title: clipConversationTitle(text),
         });
         if (!ownsRequest() || abortController.signal.aborted) return;
         convId = data.id;
@@ -259,23 +251,24 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
       } catch {
         if (ownsRequest()) {
           set(s => ({ loading: false, abortController: null, loadingStep: '',
-            messages: [...s.messages, { role: 'assistant', content: '', error: '创建会话失败，消息未发送，请重试' }] }));
+            messages: [...s.messages, { role: 'assistant', content: '', error: i18n.t('chat:store.createFailedNotSent') }] }));
         }
         return;
       }
     }
 
-    // 持久化当前转录到会话(标题取首条用户消息); 失败静默不阻断对话
+    // 持久化当前转录到会话(标题取首条用户消息); 投影口径与 Chat 同源（只裁体积、不删语义字段）
     const persist = async () => {
       if (!convId || get().conversationId !== convId || abortController.signal.aborted) return;
       const msgs = get().messages;
+      const title = deriveTitle(msgs);
       try {
         await client.put(`/chat/conversations/${convId}`, {
-          messages: slimForStore(msgs),
-          title: deriveTitle(msgs),
+          messages: projectMessagesForPersist(msgs),
+          ...(title ? { title } : {}),
         });
         set(s => ({ conversations: s.conversations.map(c => c.id === convId ? { ...c, updated_at: new Date().toISOString() } : c) }));
-      } catch { toast.error('会话记录保存失败，请重试'); }
+      } catch { toast.error(i18n.t('chat:store.saveFailed')); }
     };
 
     const history = currentMessages.map(m => ({
@@ -291,9 +284,13 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
       pipeline_mode: 'agent',
       workspace_id: 0,
       conversation_id: convId || 0,
+      // 会话站点：不带则服务端把业务本体整体排除（见 resolveSiteCode）
+      site_code: siteCode,
       // 「转深度分析」：只绕开前置分流，不关任何数据/权限护栏
       force_agent: !!opts?.forceAgent,
     };
+
+    const startTime = Date.now();
 
     try {
       const response = await fetch('/api/pipeline/send/stream', {
@@ -310,18 +307,27 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
 
       if (!ownsRequest()) { await response.body?.cancel(); return; }
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+        // 服务端错误带可诊断 detail（HTTPException），必须透传给用户，不得只报状态码
+        let reason = '';
+        try {
+          const body = await response.json();
+          const d = body?.detail ?? body?.error ?? body?.message;
+          if (typeof d === 'string') reason = d;
+          else if (d != null) reason = JSON.stringify(d);
+        } catch { /* 非 JSON 响应体（如网关错误页）忽略 */ }
+        throw new Error(reason
+          ? i18n.t('chat:store.sendFailedReason', { status: response.status, reason })
+          : i18n.t('chat:store.sendFailedHttp', { status: response.status }));
       }
 
       const reader = response.body!.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
-      let streamingText = '';
-      let streamingThinking = '';
+      // 跨事件累积量（正文/思考增量、done 快照、error 事件文案）由共享解析层持有
+      const acc = createStreamAccumulator();
 
       // Insert empty assistant message for streaming
-      const streamingMsg: AsBotMessage = { role: 'assistant', content: '' };
-      set(state => ({ messages: [...state.messages, streamingMsg] }));
+      set(state => ({ messages: [...state.messages, { role: 'assistant', content: '', thinking: '' }] }));
 
       let currentEvent = '';
       let dataBuffer = '';
@@ -343,126 +349,33 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
           } else if (line === '' && dataBuffer) {
             try {
               const data = JSON.parse(dataBuffer);
-
-              if (currentEvent === 'progress') {
+              // 事件语义集中在 lib/chatStream（两侧同一份）：这里只负责把补丁落到本面板的 state。
+              const effect = applyStreamEvent(
+                currentEvent, data, get().messages[get().messages.length - 1], acc,
+              );
+              if (effect.message || effect.top || effect.capacity) {
                 set(state => {
                   const msgs = [...state.messages];
                   const lastIdx = msgs.length - 1;
-                  if (msgs[lastIdx]?.role === 'assistant') {
-                    const prev = msgs[lastIdx].progressStages || [];
-                    msgs[lastIdx] = {
-                      ...msgs[lastIdx],
-                      progressStages: [...prev, {
-                        stage: data.stage || '',
-                        message: data.message || '',
-                        timestamp: Date.now(),
-                      }],
-                    };
+                  if (effect.message && msgs[lastIdx]?.role === 'assistant') {
+                    msgs[lastIdx] = effect.message;
                   }
-                  return { messages: msgs, loadingStep: data.message || '' };
+                  // 共享层还会给出 capabilities / contextCompacting：侧边栏没有对应 UI，
+                  // 排队与重试的可见文案已由 loadingStep 承载，不留“存了不生效”的状态。
+                  const top: Partial<AsBotState> = {};
+                  if (effect.top?.loadingStep !== undefined) top.loadingStep = effect.top.loadingStep;
+                  if (effect.top?.loading !== undefined) top.loading = effect.top.loading;
+                  return {
+                    messages: msgs,
+                    ...top,
+                    ...(effect.capacity ? { capacity: { ...state.capacity, ...effect.capacity } } : {}),
+                  };
                 });
-              } else if (currentEvent === 'thinking') {
-                streamingThinking += data.text;
-                set(state => {
-                  const msgs = [...state.messages];
-                  const lastIdx = msgs.length - 1;
-                  if (msgs[lastIdx]?.role === 'assistant') {
-                    msgs[lastIdx] = { ...msgs[lastIdx], thinking: streamingThinking };
-                  }
-                  return { messages: msgs };
-                });
-              } else if (currentEvent === 'token') {
-                streamingText += data.text;
-                set(state => {
-                  const msgs = [...state.messages];
-                  const lastIdx = msgs.length - 1;
-                  if (msgs[lastIdx]?.role === 'assistant') {
-                    msgs[lastIdx] = { ...msgs[lastIdx], content: streamingText };
-                  }
-                  return { messages: msgs };
-                });
-              } else if (currentEvent === 'tool_start') {
-                set(state => {
-                  const msgs = [...state.messages];
-                  const lastIdx = msgs.length - 1;
-                  if (msgs[lastIdx]?.role === 'assistant') {
-                    const prev = msgs[lastIdx].tool_calls || [];
-                    msgs[lastIdx] = {
-                      ...msgs[lastIdx],
-                      tool_calls: [...prev, {
-                        step: prev.length + 1,
-                        tool_call_id: data.tool_call_id,
-                        tool: data.tool,
-                        arguments: data.arguments,
-                      }],
-                    };
-                  }
-                  return { messages: msgs };
-                });
-              } else if (currentEvent === 'tool_result') {
-                set(state => {
-                  const msgs = [...state.messages];
-                  const lastIdx = msgs.length - 1;
-                  if (msgs[lastIdx]?.role === 'assistant') {
-                    const updated = (msgs[lastIdx].tool_calls || []).map(tc =>
-                      tc.tool_call_id && tc.tool_call_id === data.tool_call_id
-                        ? { ...tc, result: data.output, error: data.error }
-                        : tc
-                    );
-                    msgs[lastIdx] = { ...msgs[lastIdx], tool_calls: updated };
-                  }
-                  return { messages: msgs };
-                });
-              } else if (currentEvent === 'done') {
-                set(state => {
-                  const msgs = [...state.messages];
-                  const lastIdx = msgs.length - 1;
-                  if (msgs[lastIdx]?.role === 'assistant') {
-                    msgs[lastIdx] = {
-                      ...msgs[lastIdx],
-                      // done 带 error（超时/中断）时保留已流式输出的正文：
-                      // 错误卡说明原因，但不能把已经读到的答案抹掉（与 chatStore 同口径）
-                      content: data.error
-                        ? (streamingText || msgs[lastIdx].content || '')
-                        : (data.reply || streamingText),
-                      thinking: data.thinking || streamingThinking,
-                      error: data.error,
-                      tool_calls: data.tool_calls || msgs[lastIdx].tool_calls,
-                      handledBy: data.handled_by,
-                      gate: data.gate,
-                    };
-                  }
-                  return { messages: msgs, loading: false, loadingStep: '' };
-                });
-
-                set({ executorSessionId: null });
-                void persist();
-              } else if (currentEvent === 'error') {
-                throw new Error(data.message);
               }
-            } catch (e: any) {
+            } catch (e) {
               if (currentEvent === 'error' || currentEvent === 'done' || !currentEvent) {
-                // Only throw for actual errors
-                if (currentEvent === 'error') {
-                  // 解析错误消息：优先从 JSON 中提取 message 字段
-                  let errorMsg = e.message || '请求失败';
-                  try {
-                    const parsed = JSON.parse(dataBuffer);
-                    errorMsg = parsed.message || errorMsg;
-                  } catch {
-                    errorMsg = dataBuffer || errorMsg;
-                  }
-                  set(state => {
-                    const msgs = [...state.messages];
-                    const lastIdx = msgs.length - 1;
-                    if (msgs[lastIdx]?.role === 'assistant') {
-                      msgs[lastIdx] = { ...msgs[lastIdx], error: errorMsg };
-                    }
-                    return { messages: msgs, loading: false, loadingStep: '', abortController: null };
-                  });
-                  void persist();
-                  return;
-                }
+                console.error('[SSE] Parse error on', currentEvent, e);
+                throw e;
               }
             } finally {
               dataBuffer = '';
@@ -472,50 +385,74 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
         }
       }
 
-      // Stream ended without done event
-      if (get().loading) {
+      const elapsed = Date.now() - startTime;
+      const { streamingText, doneData } = acc;
+      if (!ownsRequest()) return;
+
+      if (!doneData) {
+        // 流结束却没收到 done：显式报错，同时保留断流前已输出的正文（不得静默当正常结束）
+        console.error('[SSE] No done event received, stream ended unexpectedly');
         set(state => {
           const msgs = [...state.messages];
           const lastIdx = msgs.length - 1;
-          // 未收到 done 事件就是异常：即使已有部分正文也必须把错误说出来（不得静默当正常结束），
-          // 同时保留中断前已输出的内容。
           if (msgs[lastIdx]?.role === 'assistant') {
-            msgs[lastIdx] = {
-              ...msgs[lastIdx],
-              content: msgs[lastIdx].content || streamingText || '',
-              error: '响应异常: 未收到完成事件',
-            };
+            msgs[lastIdx] = interruptedAssistantMessage(msgs[lastIdx], acc);
           }
-          return { messages: msgs, loading: false, loadingStep: '', abortController: null };
+          return { messages: msgs, loading: false, loadingStep: '', abortController: null, capacity: IDLE_CAPACITY };
         });
+        // 同异常收场：有正文就落库，不让刷新后连「跑到哪断的」都看不到
+        if (streamingText) await persist();
+        return;
       }
-      void persist();
+
+      // done 定稿口径在 lib/chatStream（与 Chat 同一份）：失败回合保留已输出正文、分类/可重试/时间线对齐
+      const existing = get().messages[get().messages.length - 1];
+      const { message: finalMsg, doneError, capacityExhausted } =
+        finalizeAssistantMessage({ doneData, existing, acc, question: text, elapsed });
+
+      set(state => {
+        const msgs = [...state.messages];
+        msgs[msgs.length - 1] = finalMsg;
+        return {
+          messages: msgs,
+          loading: false,
+          loadingStep: '',
+          abortController: null,
+          executorSessionId: null,
+          capacity: capacityExhausted
+            ? { ...state.capacity, phase: 'exhausted', reason: doneError } : IDLE_CAPACITY,
+        };
+      });
+      await persist();
     } catch (e: any) {
       if (!ownsRequest()) return;
+      const elapsed = Date.now() - startTime;
+
       if (e.name === 'AbortError') {
         set(state => {
           const msgs = [...state.messages];
           const lastIdx = msgs.length - 1;
           if (msgs[lastIdx]?.role === 'assistant') {
-            msgs[lastIdx] = { ...msgs[lastIdx], content: msgs[lastIdx].content || '(已取消)' };
+            msgs[lastIdx] = cancelledAssistantMessage(msgs[lastIdx], elapsed);
           }
-          return { messages: msgs, loading: false, loadingStep: '', abortController: null };
+          return { messages: msgs, loading: false, loadingStep: '', abortController: null, capacity: IDLE_CAPACITY };
         });
-        void persist();
+        await persist();
         return;
       }
-      const errorMsg: AsBotMessage = {
-        role: 'assistant',
-        content: '',
-        error: e.message || '请求失败',
-      };
-      set(state => ({
-        messages: [...state.messages, errorMsg],
-        loading: false,
-        loadingStep: '',
-        abortController: null,
-      }));
-      void persist();
+
+      // 异常收场（断连 / 解析失败）同样不得丢掉已输出的正文
+      const prev = get().messages[get().messages.length - 1];
+      const { message: errorMsg, mergeable } =
+        failedAssistantMessage(prev, e?.message || i18n.t('chat:store.serverError'), elapsed);
+      set(state => {
+        const msgs = [...state.messages];
+        if (mergeable) msgs[msgs.length - 1] = errorMsg;
+        else msgs.push(errorMsg);
+        return { messages: msgs, loading: false, loadingStep: '', abortController: null, capacity: IDLE_CAPACITY };
+      });
+      // 已输出的正文是用户资产：本轮失败也要落库
+      if (errorMsg.content.trim()) await persist();
     }
   },
 
@@ -531,27 +468,62 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
   },
 
   waitForExecutionRelease: async (conversationId) => {
-    const deadline = Date.now() + STOP_CONFIRM_TIMEOUT_MS;
-    let released = false;
-    let queryFailed = false;
-    while (Date.now() < deadline) {
-      try {
-        const { data } = await client.get('/pipeline/send/status', {
-          params: { conversation_id: conversationId },
-        });
-        if (!data?.busy) { released = true; break; }
-      } catch {
-        queryFailed = true;
-        break;
-      }
-      await new Promise(r => setTimeout(r, STOP_POLL_INTERVAL_MS));
-    }
+    const { released, queryFailed } = await pollExecutionRelease(conversationId, STOP_CONFIRM_TIMEOUT_MS);
+    // 用户已切走/新开会话：只清 stopping，不弹提示打断新的上下文
     if (get().conversationId !== conversationId) { set({ stopping: false }); return; }
     set({ stopping: false });
     if (!released) {
       toast.error(queryFailed
-        ? '无法确认上一轮已停止（状态查询失败）。请稍候再发送，或联系管理员查看会话状态。'
-        : '上一轮仍未确认停止（后端需先收尾工具任务与 SDK 子进程）。请稍候再发送，或联系管理员查看会话状态。');
+        ? i18n.t('chat:store.stopUnconfirmedQuery')
+        : i18n.t('chat:store.stopUnconfirmed'));
     }
+  },
+
+  respondToAsk: async (requestId, response) => {
+    // 把用户的回答写进气泡并清掉待答卡；后端收到后同一条流恢复
+    set(state => ({
+      messages: state.messages.map(m =>
+        m.pendingAsk?.request_id === requestId
+          ? { ...m, pendingAsk: undefined, content: m.content + `\n\n💬 ${response}` }
+          : m
+      ),
+      loading: true,
+      loadingStep: i18n.t('chat:store.agentContinuing'),
+    }));
+    await postAskResponse(requestId, response);
+  },
+
+  cancelAsk: async (requestId) => {
+    set(state => ({
+      messages: state.messages.map(m =>
+        m.pendingAsk?.request_id === requestId
+          ? { ...m, pendingAsk: undefined, content: m.content + '\n\n' + i18n.t('chat:store.taskCancelledMarker') }
+          : m
+      ),
+      loading: false,
+      loadingStep: '',
+    }));
+    await postAskResponse(requestId, '__CANCEL__');
+  },
+
+  setViewMode: (idx, mode) => {
+    set(state => {
+      const msgs = [...state.messages];
+      if (msgs[idx]) msgs[idx] = { ...msgs[idx], viewMode: mode };
+      return { messages: msgs };
+    });
+  },
+
+  retryLastTurn: async () => {
+    const state = get();
+    if (state.loading || state.stopping) return;
+    const idx = [...state.messages].map(m => m.role).lastIndexOf('user');
+    if (idx < 0) return;
+    const question = (state.messages[idx].content || '').trim();
+    if (!question) return;
+    // 先摘掉待重试的那一轮再原样重发：sendMessage 会自己追加一条用户气泡，
+    // 不摘就直接重发，记录里会出现两条一模一样的提问。
+    set({ messages: state.messages.slice(0, idx) });
+    await get().sendMessage(question);
   },
 }));

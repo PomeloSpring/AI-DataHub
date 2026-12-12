@@ -32,8 +32,8 @@ description: 本体建模规范（Ontology Modeling Spec）。本体是唯一语
 - 触碰对象 key 的任何变更（重命名/删除/合并），必须保证字典 `bound_object_key` 不悬空：
   - `save_draft`（草案）→ `find_orphan_dict_bindings` 告警不阻断（返回 `validation_warnings`）；
   - `activate` → 孤儿引用**硬阻断**（ValueError），不得为"先激活再修"开口子。
-- 定期巡检：`backend/scripts/check_alias_projection.py` 单向校验「对象 aliases（源）→ 图谱 skos:altLabel（投影）」一致性并报术语-字典重叠（明细跑 `backend/scripts/absorb_business_terms.py`），只报告不自动改。
-- **任何级联失效语句不得触碰 `deploy_sites`**：它是模型级人工配置（不是派生表），与 `adh_ontology_bindings` 同属“多归属行”——历史事故是 `_persist_bindings` 按整个 model_id 废弃导致跨站部署被打废（见 common_pitfalls）。站点收敛/回退一律走 `backend/scripts/deploy_contract_bindings.py`（dry-run 默认，不同构行保留 active 并出例外清单，不静默删差异数据）。
+- 定期巡检：`ops/check_alias_projection.py` 单向校验「对象 aliases（源）→ 图谱 skos:altLabel（投影）」一致性并报术语-字典重叠（明细跑 `ops/absorb_business_terms.py`），只报告不自动改。
+- **任何级联失效语句不得触碰 `deploy_sites`**：它是模型级人工配置（不是派生表），与 `adh_ontology_bindings` 同属“多归属行”——历史事故是 `_persist_bindings` 按整个 model_id 废弃导致跨站部署被打废（见 common_pitfalls）。站点收敛/回退一律走 `ops/deploy_contract_bindings.py`（dry-run 默认，不同构行保留 active 并出例外清单，不静默删差异数据）。
 
 ## 5. 术语分层（business_terms 是缓冲区，不是第二事实源）
 - `adh_business_terms` 只保留**尚未绑定到任何对象/字典的纯业务黑话**；一旦收编，其同义词应落对象/字典 aliases，术语行退役或改为溯源注释。
@@ -78,11 +78,15 @@ description: 本体建模规范（Ontology Modeling Spec）。本体是唯一语
 | 能力 | 权限码 | 接口落点 |
 |---|---|---|
 | 查看本体/对象/草案/版本/同步状态/生成任务/KB 候选 | `ontology:read` | GET `/api/catalog/ontology/*`（全前缀） |
-| 保存 canonical doc（对象增删改、站点白名单、挂 KB） | `ontology:save` | PUT `/api/catalog/ontology/models*` |
-| 发布草案（级联生效：objects→bindings→图→KB） | `ontology:publish` | POST `/models/*/publish` |
+| 保存 canonical doc（对象增删改、站点白名单、挂 KB） | `ontology:save` | PUT/DELETE `/api/catalog/ontology/models/*`（**方法限定条目**，收窄见 `ontology_save_pattern_narrow_migration.sql`） |
+| 提交**变更点**（顶层标量 / 对象级局部合并），只落草案 | `ontology:save` | PATCH `/models/*`、PATCH `/models/*/objects/*`（方法限定条目，见 `ontology_save_patch_pattern_migration.sql`） |
+| 发布前快照清单（不回正文，只给人判该回哪一份） | `ontology:read` | GET `/models/*/snapshots` |
+| 回滚到发布前快照（**以快照内容落新草案**，需再独立 publish 才生效） | `ontology:save` | POST `/models/*/snapshots/*/rollback`（方法限定条目，见 `ontology_model_snapshots_migration.sql`） |
+| 发布草案（级联生效：objects→bindings→图→KB；**发布前自动留快照，留底失败即阻断发布**） | `ontology:publish` | POST `/models/*/publish` |
 | 激活 / 归档 / 恢复 | `ontology:activate` | POST `/models/*/{activate,archive,restore}` |
 | 生成本体草案、取消生成任务 | `ontology:generate` | POST `/generate*` |
-| 导入 YAML | `ontology:import` | POST `/import-yaml` |
+| 导入 YAML（默认 `mode=draft`：**只落草案**，不激活、不级联） | `ontology:import` | POST `/import-yaml` |
+| 导入 YAML **预览**（只读：不写库、不动草案、不激活、不级联） | `ontology:import` | POST `/import-yaml/preview`（见 `ontology_import_preview_perm_migration.sql`） |
 | 重建命名图（系统图 ds:-1 / 聚合图 ds:0 / 本源图 ds:N） | `graph:manage` | POST `/api/graph/{sync,rebuild}` |
 | 原生 SPARQL / 最短路径（`/query` 可执 update） | `graph:manage` | POST `/api/graph/{query,shortest-path}` |
 | 读图（节点/统计/检索/邻接） | `graph:read` | GET `/api/graph*` |
@@ -128,7 +132,7 @@ description: 本体建模规范（Ontology Modeling Spec）。本体是唯一语
 1. 新增能力对象必须同批声明权限码；确实暂无码的，进 `CAPABILITY_NO_OWN_CODE` 并写清**真实原因**（个人自助属主校验 / 路由层 `require_admin` 把门），**禁止省略**，也禁止笼统写「仅管理员可达」——它会让人误以为补码就能开放。
 2. 规则（M3）里凡声明某能力由某码把关，该码必须**写进 `statement`**——上云投影（`to_cloud_md`）只渲染 statement/source，`enforcement` 不上云，码只放 enforcement 等于没告诉模型。
 3. 绑定进 doc 用关系 `requires_permission`（与菜单的 `gated_by` 区分：后者是「菜单挂载权限点」）；每个对象恰好一条。
-4. 改完必须重跑 `./venv/bin/python -m backend.scripts.refresh_system_ontology --apply`（走 `save_draft → 级联 → 图谱 → KB 同步`），并在库里核 `object_count` 与 `adh_ontology_objects` 行数一致；只改 py 不落库 = 本体继续教旧口径。
+4. 改完必须重跑 `./venv/bin/python -m ops.refresh_system_ontology --apply`（走 `save_draft → 级联 → 图谱 → KB 同步`），并在库里核 `object_count` 与 `adh_ontology_objects` 行数一致；只改 py 不落库 = 本体继续教旧口径。
 
 **当前无码能力（诚实记账，收敛前不得当「已隔离」）**
 

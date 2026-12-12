@@ -101,6 +101,7 @@ export default function ChartRefCard({ chartRef, title, onDrill }: Props) {
           <ChartPicker
             data={{ columns: chart.columns, rows: chart.rows }}
             defaultType={chart.chartType || undefined}
+            fieldHints={chart.fieldHints}
             sql={chart.sql}
             onDrill={onDrill}
           />

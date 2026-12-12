@@ -5,6 +5,7 @@
 写操作另受权限码中间件 `task-monitor:manage` 门控。
 """
 
+from backend.common.role_names import is_admin_role
 import logging
 from typing import Optional
 
@@ -25,7 +26,7 @@ async def _monitor_access(request: Request):
             raise HTTPException(status_code=401, detail="请先登录")
         user = resolve_current_user(header[7:])
         request.state.current_user = user
-    if user.get("role") != "admin":
+    if not is_admin_role(user.get("role")):
         raise HTTPException(status_code=403, detail="任务监控仅管理员可用")
     return user
 
@@ -68,9 +69,14 @@ def monitor_summary():
 def list_monitored_tasks(
     source: Optional[str] = Query(None, description="system=系统内置 / user=用户创建，缺省全部"),
     keyword: Optional[str] = Query(None, description="按任务名/描述过滤"),
+    status: Optional[str] = Query(None, description="enabled=启用 / disabled=已停用 / stuck=卡住待清理"),
+    task_type: Optional[str] = Query(None, description="system_job / dashboard_refresh / query / agent"),
+    page: int = Query(1, ge=1),
+    page_size: Optional[int] = Query(None, ge=1, le=200, description="缺省返回全量；传入则服务端分页"),
 ):
-    """定时任务清单：系统内置任务 + 用户创建任务（统一视图）。"""
-    return {"items": _call(task_monitor_service.list_tasks, source=source, keyword=keyword)}
+    """定时任务清单：系统内置任务 + 用户创建任务（统一视图，服务端过滤 + 分页）。"""
+    return _call(task_monitor_service.list_tasks, source=source, keyword=keyword, status=status,
+                 task_type=task_type, page=page, page_size=page_size)
 
 
 @router.post("/tasks/{task_id}/stop")
@@ -119,12 +125,13 @@ def list_queued_runs(
     kind: Optional[str] = Query(None, description="scheduled=定时执行 / report=报表生成 / sync=同步执行"),
     status: Optional[str] = Query(None, description="active / stuck / success / partial / failed / timeout / cancelled"),
     task_id: Optional[int] = Query(None, description="按任务过滤其执行历史"),
+    keyword: Optional[str] = Query(None, description="按任务名过滤（下推 SQL）"),
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=100),
 ):
     """跨队列执行实例列表（进度、结果、卡死标记）；task_id 供任务详情弹窗查执行历史。"""
     return _call(task_monitor_service.list_runs, kind=kind, status=status, task_id=task_id,
-                 page=page, size=size)
+                 keyword=keyword, page=page, size=size)
 
 
 @router.post("/runs/{kind}/{run_id}/stop")
@@ -148,9 +155,16 @@ def cleanup_stale_runs(
 
 
 @router.get("/sync-tasks")
-def list_monitored_sync_tasks():
-    """数据同步任务清单（含运行中实例计数）。"""
-    return {"items": _call(task_monitor_service.list_sync_tasks)}
+def list_monitored_sync_tasks(
+    keyword: Optional[str] = Query(None, description="按任务名/描述过滤（下推 SQL）"),
+    status: Optional[str] = Query(None, description="active=启用 / inactive=已停用 / running=有运行中实例"),
+    sync_mode: Optional[str] = Query(None, description="同步模式：full / incremental"),
+    page: int = Query(1, ge=1),
+    page_size: Optional[int] = Query(None, ge=1, le=200, description="缺省返回全量；传入则服务端分页"),
+):
+    """数据同步任务清单（含运行中实例计数；服务端过滤 + 真分页）。"""
+    return _call(task_monitor_service.list_sync_tasks, keyword=keyword, status=status,
+                 sync_mode=sync_mode, page=page, page_size=page_size)
 
 
 @router.post("/sync-tasks/{task_id}/toggle")

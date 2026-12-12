@@ -18,6 +18,7 @@
 语义层配置页的读权限塞给每个用户。故消费面只回标题 + 适用场景（不含正文、不含物理表列名）。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import json
 import logging
@@ -57,12 +58,12 @@ RETIRED_TYPES = {
 def _held_codes(user: dict) -> set:
     """用户经角色持有的权限码（唯一真值源，与中间件/AS-BOT 同一口径）。
 
-    admin 恒放行 —— 与 ``check_api_permission`` 对 role='admin' 的处理一致，不是本模块
-    新增特权；否则补了类型校验反而会把超级用户挡在门外。
+    admin 恒放行 —— 与 ``check_api_permission`` 对系统管理员角色的处理一致（同一
+    ``is_admin_role()`` 真值源），不是本模块新增特权；否则补了类型校验反而会把超级用户挡在门外。
     """
     if not isinstance(user, dict):
         return set()
-    if str(user.get("role") or "") == "admin":
+    if is_admin_role(user.get("role")):
         return {"*"}
     uid = int(user.get("user_id") or 0)
     if not uid:
@@ -167,6 +168,36 @@ def _assert_scenario_subjects(ktype: str, metadata: dict | None) -> None:
                    + "（请重新选择主体；主体清单来自启用中的本体模型）")
 
 
+def _scenario_viewer(user: dict):
+    """管理面的归属可见性 viewer。
+
+    持 `knowledge:manage`（或 admin）看全部 —— 管理动作需要看得见才能改；只有读码的
+    角色按归属可见性（public ∪ 自己的 ∪ 同角色）。用户面 / AI 命中链路不得用
+    `manage_all=True`，否则归属可见性形同虚设。
+    """
+    from backend.core import scenario_access
+
+    codes = _held_codes(user)
+    manage = "*" in codes or "knowledge:manage" in codes or "knowledge:*" in codes
+    return scenario_access.viewer_from_user(int(user.get("user_id") or 0),
+                                            str(user.get("role") or ""),
+                                            manage_all=manage)
+
+
+def _can_edit_scenario(user: dict, row: dict) -> bool:
+    """写口裁决：属主本人，或持 knowledge:manage / admin。"""
+    codes = _held_codes(user)
+    if "*" in codes or "knowledge:manage" in codes or "knowledge:*" in codes:
+        return True
+    return int(row.get("owner_id") or 0) == int(user.get("user_id") or 0) and int(user.get("user_id") or 0) > 0
+
+
+def _assert_can_edit_scenario(user: dict, row: dict) -> None:
+    if not _can_edit_scenario(user, row):
+        raise HTTPException(status_code=403,
+                            detail="只能修改自己创建的分析场景（他人的场景需要「编辑分析场景」权限）")
+
+
 def _scenario_visibility(rows: list, user: dict) -> None:
     """给管理面清单补上「主体业务名」与「当前身份是否看得见/为什么看不见」。
 
@@ -182,6 +213,7 @@ def _scenario_visibility(rows: list, user: dict) -> None:
     except Exception as e:  # noqa: BLE001 — 可见性补充失败不能拖死清单（降级为未标注）
         logger.warning("[knowledge] 场景主体可见性计算失败: %s", e)
         return
+    viewer = _scenario_viewer(user)
     for r in rows:
         if r.get("knowledge_type") != "quick_path":
             continue
@@ -191,9 +223,11 @@ def _scenario_visibility(rows: list, user: dict) -> None:
         r["subject_all"] = all_visible
         r["subject_names"] = scenario_access.subject_display_names(keys) if keys else (
             ["不限主体"] if all_visible else [])
-        ok, reason = scenario_access.is_scenario_visible(meta, allowed)
+        ok, reason = scenario_access.scenario_visible_to(r, viewer, allowed)
         r["visible_to_me"] = ok
         r["visibility_note"] = "" if ok else reason
+        r["visibility"] = scenario_access.normalize_visibility(r.get("visibility"))
+        r["can_edit"] = _can_edit_scenario(user, r)
 
 
 # ── Pydantic models ────────────────────────────────────────────────
@@ -210,6 +244,8 @@ class KnowledgeCreate(BaseModel):
     is_active: int = 1
     # 双语覆盖层（quick_path 场景：title/scenario 支持 en-US，前端场景编辑器写入）
     i18n: Optional[dict] = None
+    # 可见范围 private/role/public；不传 = private（新建默认不外传，需显式放开）
+    visibility: Optional[str] = None
 
 
 class KnowledgeUpdate(BaseModel):
@@ -220,6 +256,7 @@ class KnowledgeUpdate(BaseModel):
     priority: Optional[int] = None
     is_active: Optional[int] = None
     i18n: Optional[dict] = None
+    visibility: Optional[str] = None
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -248,13 +285,13 @@ def _invalidate_quick_paths() -> None:
         logger.warning("[Knowledge] 分析场景缓存未失效（配置将按旧缓存命中一次）: %s", e)
 
 
-def _item_type(cur, item_id: int) -> str:
-    """取条目所属类型（改/删前要用它判类型级归属，不能信请求体）。"""
-    cur.execute("SELECT knowledge_type FROM adh_knowledge_items WHERE id = %s", (item_id,))
+def _item_row(cur, item_id: int) -> dict:
+    """取条目整行（写口要判属主，不能信请求体）。"""
+    cur.execute("SELECT * FROM adh_knowledge_items WHERE id = %s", (item_id,))
     row = cur.fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="条目不存在")
-    return str(row["knowledge_type"])
+    return row
 
 
 # ── 消费面（面向全员, 只读, 只回标题与适用场景）─────────────────────────────
@@ -269,6 +306,9 @@ def list_scenarios_for_chat(
 
     只回 ``title`` 与 ``metadata.scenario``（适用场景一句话）—— 正文里有对象与指标的
     编排细节，属配置面内容，不下发给无 knowledge:read 的用户。
+
+    归属可见性：本端点**无身份**（开放读路由），因此只放 ``visibility='public'`` 的场景；
+    private / role 档一律不出现在示例里（否则私有标题会泄露给所有人）。
     """
     from backend.common.ttl_cache import workspace_cache
     cache_key = f"scenarios:{workspace_id}:{datasource_id}:{limit}"
@@ -276,7 +316,7 @@ def list_scenarios_for_chat(
     if cached is not None:
         return cached
 
-    where = ["knowledge_type = 'quick_path'", "is_active = 1"]
+    where = ["knowledge_type = 'quick_path'", "is_active = 1", "visibility = 'public'"]
     params: list = []
     if workspace_id:
         where.append("(workspace_id = %s OR workspace_id = 0)")
@@ -322,34 +362,43 @@ def list_knowledge(
 
     if knowledge_type:
         _assert_type_perm(user, knowledge_type)
-        where.append("knowledge_type = %s")
+        where.append("k.knowledge_type = %s")
         params.append(knowledge_type)
     else:
         readable = _readable_types(user)
         if not readable:
             raise HTTPException(status_code=403,
                                 detail="查看语义层语料需要「查看分析场景」权限")
-        where.append(f"knowledge_type IN ({','.join(['%s'] * len(readable))})")
+        where.append(f"k.knowledge_type IN ({','.join(['%s'] * len(readable))})")
         params.extend(readable)
 
     if workspace_id:
-        where.append("workspace_id = %s")
+        where.append("k.workspace_id = %s")
         params.append(workspace_id)
     if search:
-        where.append("(title LIKE %s OR content LIKE %s)")
+        where.append("(k.title LIKE %s OR k.content LIKE %s)")
         params.extend([f"%{search}%", f"%{search}%"])
+    # 归属可见性下推到 SQL（与 COUNT 同源）：Python 侧二次过滤会让 total 与渲染行数错配
+    from backend.core import scenario_access
+    vis_sql, vis_params = scenario_access.visibility_sql_predicate(_scenario_viewer(user), alias="k")
+    where.append(vis_sql)
+    params.extend(vis_params)
 
     where_sql = " AND ".join(where)
 
     with get_metadata_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(f"SELECT COUNT(*) as total FROM adh_knowledge_items WHERE {where_sql}", params)
+            cur.execute(f"SELECT COUNT(*) as total FROM adh_knowledge_items k WHERE {where_sql}", params)
             total = cur.fetchone()["total"]
 
             offset = (page - 1) * size
+            # 属主显示业务名（ui-resource-display）：不把裸 id 当名称
             cur.execute(
-                f"""SELECT * FROM adh_knowledge_items WHERE {where_sql}
-                    ORDER BY priority DESC, created_at DESC
+                f"""SELECT k.*, COALESCE(NULLIF(u.display_name, ''), u.username) AS owner_name
+                    FROM adh_knowledge_items k
+                    LEFT JOIN adh_users u ON u.id = k.owner_id
+                    WHERE {where_sql}
+                    ORDER BY k.priority DESC, k.created_at DESC
                     LIMIT %s OFFSET %s""",
                 params + [size, offset],
             )
@@ -414,6 +463,10 @@ def random_knowledge(
 
     where = ["knowledge_type = %s", "is_active = 1"]
     params: list = [knowledge_type]
+    from backend.core import scenario_access
+    vis_sql, vis_params = scenario_access.visibility_sql_predicate(_scenario_viewer(user))
+    where.append(vis_sql)
+    params.extend(vis_params)
 
     if workspace_id:
         where.append("workspace_id = %s")
@@ -449,6 +502,10 @@ def knowledge_stats(
         raise HTTPException(status_code=403, detail="查看语义层语料统计需要对应的查看权限")
     where = [f"knowledge_type IN ({','.join(['%s'] * len(readable))})"]
     params: list = list(readable)
+    from backend.core import scenario_access
+    vis_sql, vis_params = scenario_access.visibility_sql_predicate(_scenario_viewer(user))
+    where.append(vis_sql)
+    params.extend(vis_params)
     if workspace_id:
         where.append("workspace_id = %s")
         params.append(workspace_id)
@@ -482,22 +539,26 @@ def create_knowledge(body: KnowledgeCreate, user: dict = Depends(get_current_use
     _assert_scenario_template(body.knowledge_type, body.metadata)
     item_id = uuid.uuid4().int & ((1 << 63) - 1)  # 正 BIGINT
     metadata_json = json.dumps(body.metadata, ensure_ascii=False) if body.metadata else None
+    from backend.core import scenario_access
+    # 属主一律服务端注入（不信请求体）；可见范围不传 = private
+    visibility = scenario_access.normalize_visibility(body.visibility or "private")
 
     with get_metadata_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """INSERT INTO adh_knowledge_items
                    (id, workspace_id, datasource_id, knowledge_type, title, content,
-                    metadata, related_tables, priority, is_active, i18n)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    metadata, related_tables, priority, is_active, i18n, owner_id, visibility)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (item_id, body.workspace_id, body.datasource_id, body.knowledge_type,
                  body.title, body.content, metadata_json, body.related_tables,
                  body.priority, body.is_active,
-                 json.dumps(body.i18n or {}, ensure_ascii=False)),
+                 json.dumps(body.i18n or {}, ensure_ascii=False),
+                 int(user.get("user_id") or 0), visibility),
             )
 
     _invalidate_quick_paths()
-    return {"id": item_id, "message": "created"}
+    return {"id": item_id, "message": "created", "visibility": visibility}
 
 
 @router.put("/knowledge/{item_id}")
@@ -520,6 +581,11 @@ def update_knowledge(item_id: int, body: KnowledgeUpdate, user: dict = Depends(g
         updates.append("metadata = %s")
         params.append(json.dumps(body.metadata, ensure_ascii=False))
 
+    if body.visibility is not None:
+        from backend.core import scenario_access
+        updates.append("visibility = %s")
+        params.append(scenario_access.normalize_visibility(body.visibility))
+
     if not updates:
         raise HTTPException(status_code=400, detail="No fields to update")
 
@@ -528,8 +594,10 @@ def update_knowledge(item_id: int, body: KnowledgeUpdate, user: dict = Depends(g
 
     with get_metadata_conn() as conn:
         with conn.cursor() as cur:
-            ktype = _item_type(cur, item_id)
+            row = _item_row(cur, item_id)
+            ktype = str(row["knowledge_type"])
             _assert_type_perm(user, ktype, write=True)
+            _assert_can_edit_scenario(user, row)
             if body.metadata is not None:
                 # 主体声明只在写 metadata 时校（没改 metadata 就不拿旧数据为新的错负责）
                 _assert_scenario_subjects(ktype, body.metadata)
@@ -547,11 +615,11 @@ def toggle_knowledge(item_id: int, user: dict = Depends(get_current_user)):
     """切换条目的启用/禁用状态（停用即不再注入提示词，属写动作）。"""
     with get_metadata_conn() as conn:
         with conn.cursor() as cur:
-            ktype = _item_type(cur, item_id)
+            row = _item_row(cur, item_id)
+            ktype = str(row["knowledge_type"])
             _assert_type_perm(user, ktype, write=True)
-            cur.execute("SELECT is_active FROM adh_knowledge_items WHERE id = %s", (item_id,))
-            row = cur.fetchone()
-            new_val = 0 if row["is_active"] else 1
+            _assert_can_edit_scenario(user, row)
+            new_val = 0 if row.get("is_active") else 1
             cur.execute("UPDATE adh_knowledge_items SET is_active = %s WHERE id = %s", (new_val, item_id))
 
     _invalidate_quick_paths()
@@ -563,8 +631,10 @@ def delete_knowledge(item_id: int, user: dict = Depends(get_current_user)):
     """删除知识条目。"""
     with get_metadata_conn() as conn:
         with conn.cursor() as cur:
-            ktype = _item_type(cur, item_id)
+            row = _item_row(cur, item_id)
+            ktype = str(row["knowledge_type"])
             _assert_type_perm(user, ktype, write=True)
+            _assert_can_edit_scenario(user, row)
             cur.execute("DELETE FROM adh_knowledge_items WHERE id = %s", (item_id,))
             if cur.rowcount == 0:
                 raise HTTPException(status_code=404, detail="条目不存在")

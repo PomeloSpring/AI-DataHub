@@ -410,7 +410,11 @@ def test_system_group_registered():
     from backend.modules.mind.execution.sdk_tools import TOOL_SERVER_BUILDERS, TOOL_SERVER_TOOLS
     assert "system" in TOOL_SERVER_BUILDERS
     srv, tools = TOOL_SERVER_TOOLS["system"]
-    assert srv == "datahub_system" and set(tools) == {"system_usage", "system_overview"}
+    # system 组现有 3 个工具：system_usage / system_overview 之外还有
+    # system_capability_plan（任务流计划，ontology-modeling §10.5）—— 早先这条断言
+    # 只列两个，加该工具时漏改，在 HEAD 上就是红的。
+    assert srv == "datahub_system" and set(tools) == {
+        "system_usage", "system_overview", "system_capability_plan"}
 
 
 def test_system_scope_requires_system_tool_group():
@@ -485,8 +489,12 @@ class TestScopedMetadataViewsByToolAuth:
         with pytest.raises(PermissionError, match="数据源"):
             sm.execute("search_ontology", {}, ctx)
 
-    def test_unselected_source_marks_incomplete_scope(self, monkeypatch):
-        """未选源时目录不完整必须显式标注（防'上下文不完整'被误报成'对象不存在'）。"""
+    def test_unselected_source_no_longer_marks_incomplete_scope(self, monkeypatch):
+        """未选源不再等于目录不完整：目录按角色授权集收口，站点只是默认取数范围偏好。
+
+        旧口径给未选源会话刷 incomplete_scope，模型据此判定业务本体不可用、跳过语义层去手写
+        SQL（会话 1783069459277）。目录既已不归站点管，这个标注就不能再出现。
+        """
         from backend.modules.mind.execution.sdk_tools import scoped_metadata as sm
         monkeypatch.setattr(sm, "execute_query",
                             lambda sql, params=None, fetchone=False: [])
@@ -494,13 +502,10 @@ class TestScopedMetadataViewsByToolAuth:
         ctx.datasource_id = 0
         out = sm.execute("get_metrics", {"keyword": "订单"}, ctx)
         assert out["total"] == 0
-        assert out.get("incomplete_scope") is True
-        assert "目录为空≠对象不存在" in out.get("note", "")
-        out2 = sm.execute("get_metrics", {"keyword": "订单"}, self._ctx(system=True))  # 已选源则完整、不标注
-        assert "incomplete_scope" not in out2
+        assert "incomplete_scope" not in out
 
     def test_system_scope_dict_condition_unified(self, monkeypatch):
-        """get_metrics 字典作用域统一 `(本源 OR 全局)`（系统对象字典行在 ds=0 内）。"""
+        """get_metrics 字典作用域统一 `(授权集 OR 全局)`（系统对象字典行在 ds=0 内）。"""
         from backend.modules.mind.execution.sdk_tools import scoped_metadata as sm
         for system in (True, False):
             calls = []
@@ -508,5 +513,5 @@ class TestScopedMetadataViewsByToolAuth:
                                 lambda sql, params=None, fetchone=False: calls.append((sql, params)) or [])
             sm.execute("get_metrics", {"keyword": "订单"}, self._ctx(system=system))
             dict_calls = [c for c in calls if "adh_metrics" in c[0] or "adh_dimensions" in c[0]]
-            assert dict_calls and all("datasource_id = %s OR datasource_id = 0" in c[0]
+            assert dict_calls and all("datasource_id IN (%s) OR datasource_id = 0" in c[0]
                                       for c in dict_calls)

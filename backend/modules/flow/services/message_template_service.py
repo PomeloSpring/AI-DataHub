@@ -17,6 +17,7 @@ Table: adh_message_templates
    （`unknown_variables`），预览与发送结果都看得到 —— 否则用户会以为通知里就是这几个字。
 """
 
+from backend.common.role_names import is_admin_role
 import json
 import logging
 import re
@@ -283,7 +284,7 @@ class MessageTemplateService:
                                        fmt=str(data.get("format") or "text"),
                                        content=str(data.get("content") or ""),
                                        subject=str(data.get("subject") or ""))
-        is_admin = bool((user or {}).get("role") == "admin")
+        is_admin = is_admin_role((user or {}).get("role"))
         # 内置模板由迁移维护；非 admin 不得声明 is_builtin（与字模库同一口径）
         is_builtin = 1 if (bool(data.get("is_builtin")) and is_admin) else 0
         code = str(data.get("code") or "").strip() or f"mt_{clean['template_kind']}_{int(datetime.now().timestamp() * 1000)}"
@@ -305,7 +306,7 @@ class MessageTemplateService:
                             (template_id,), fetchone=True)
         if not row:
             raise ValueError("消息模板不存在或已删除")
-        is_admin = bool((user or {}).get("role") == "admin")
+        is_admin = is_admin_role((user or {}).get("role"))
         if bool(row.get("is_builtin")) and not is_admin:
             raise PermissionError("内置模板仅管理员可修改")
         current = _row_to_dict(row)
@@ -335,7 +336,7 @@ class MessageTemplateService:
                             (template_id,), fetchone=True)
         if not row:
             raise ValueError("消息模板不存在或已删除")
-        is_admin = bool((user or {}).get("role") == "admin")
+        is_admin = is_admin_role((user or {}).get("role"))
         if bool(row.get("is_builtin")) and not is_admin:
             raise PermissionError("内置模板仅管理员可删除")
         hits = self.usages().get(row.get("code") or "", [])

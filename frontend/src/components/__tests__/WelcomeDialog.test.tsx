@@ -121,7 +121,7 @@ describe('开始引导', () => {
 
 describe('只讲当前页面', () => {
   it('在首页只给首页总览卡片，不列其他模块', async () => {
-    renderDialog([], '/');
+    renderDialog([], '/home');
     expect(await screen.findByText('首页总览')).toBeInTheDocument();
     expect(screen.queryByText('工作空间（日常用数）')).not.toBeInTheDocument();
     expect(screen.queryByText('数据中台（建模与治理）')).not.toBeInTheDocument();

@@ -47,6 +47,16 @@ export default defineConfig(({ mode }) => {
    */
   const env = loadEnv(mode, path.resolve(__dirname, '..'), '')
   const port = Number(env.FRONTEND_PORT || DEFAULT_FRONTEND_PORT)
+  /**
+   * 绑定地址：缺省只绑回环。
+   *
+   * dev server 会按 URL 转换任意模块、直出源码，是 Vite 全部高危漏洞的唯一入口
+   * （GHSA-p4f5-76q4-ffq7：`__vite-browser-external:` 模块 id 未转义 → import.meta.glob
+   * 的服务端 eval → 任意命令执行）。一旦它网络可达就等于把开发机交给扫描器。
+   * 对外提供前端只允许走 FRONTEND_MODE=static（npm run build + nginx 托管 dist）。
+   * 确需局域网调试时显式 FRONTEND_HOST=0.0.0.0，并自行承担暴露面。
+   */
+  const host = env.FRONTEND_HOST || '127.0.0.1'
 
   return {
     plugins: [react()],
@@ -56,12 +66,29 @@ export default defineConfig(({ mode }) => {
       },
     },
     server: {
-      host: '0.0.0.0',
+      host,
       port,
       // 端口被占时直接失败，不静默 +1：否则监听口与脚本/代理口径分叉，缺陷同样静默
       strictPort: true,
-      // nginx 反代透传的 Host 需在此登记，否则 Vite 6+ 的 host 检查返回 403
+      // nginx 反代透传的 Host 需在此登记，否则 Vite 6+ 的 host 检查返回 403。
+      // 注意：allowedHosts 只是 Host 头校验，不是安全边界——攻击者可以伪造 Host，
+      // 真正挡住攻击面的是“dev server 不对外”（见上方 host 注释）。
       allowedHosts: ['datapilot.allied-star.com'],
+      // 显式锁定文件访问边界：deny 默认已含 .env/.env.*，这里写明是为了防止后续改动
+      // 把敏感文件重新划进可读范围（该边界被绕过是 Vite 历史 CVE 的常见后果）。
+      fs: {
+        strict: true,
+        deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**'],
+      },
+      proxy: createProxyConfig(),
+    },
+    // vite preview 走的是静态产物（不经 dev 的模块转换管道），可作为“本机没有 nginx”时的
+    // 临时托管（FRONTEND_STATIC_SERVER=preview）；它不是生产服务器，并发/缓存均未校准。
+    preview: {
+      host,
+      port,
+      strictPort: true,
+      // preview 不继承 server.proxy，必须单列，否则静态产物下 /api 全部 404
       proxy: createProxyConfig(),
     },
   }

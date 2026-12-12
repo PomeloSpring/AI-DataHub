@@ -1,5 +1,15 @@
 import dagre from 'dagre';
-import { Node, Edge, Position } from '@xyflow/react';
+import type { Node, Edge } from '@xyflow/react';
+import { buildAnchorClusters } from './clusters';
+
+// ── 连接点方向：本地镜像 ReactFlow 的 Position 枚举值 ────────────────────
+// Position 是纯字符串枚举（top/right/bottom/left），值与 @xyflow/react 完全一致。
+// 这里刻意**不**从 '@xyflow/react' 取运行时值：布局算法要能进 Web Worker
+// （见 layout.worker.ts / layoutClient.ts），而运行时 import 整个 ReactFlow 会把
+// React 与 DOM 依赖一起带进 worker 上下文。类型侧仍用 Node['sourcePosition'] 对齐。
+const Position = { Top: 'top', Right: 'right', Bottom: 'bottom', Left: 'left' } as const;
+type Pos = (typeof Position)[keyof typeof Position];
+const asNodePos = (p: Pos) => p as unknown as Node['sourcePosition'];
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -88,8 +98,8 @@ export function applyDagreLayout(
     };
 
     // Set source and target positions based on direction
-    let sourcePosition = Position.Bottom;
-    let targetPosition = Position.Top;
+    let sourcePosition: Pos = Position.Bottom;
+    let targetPosition: Pos = Position.Top;
 
     if (opts.direction === 'LR') {
       sourcePosition = Position.Right;
@@ -105,10 +115,14 @@ export function applyDagreLayout(
     return {
       ...node,
       position,
-      sourcePosition,
-      targetPosition,
+      sourcePosition: asNodePos(sourcePosition),
+      targetPosition: asNodePos(targetPosition),
       // 自定义节点的 Handle 读取 data；只设置 Node 顶层方向不会改变其连接点。
-      data: { ...node.data, sourcePosition, targetPosition },
+      data: {
+        ...node.data,
+        sourcePosition: asNodePos(sourcePosition),
+        targetPosition: asNodePos(targetPosition),
+      },
     };
   });
 
@@ -168,20 +182,25 @@ export function applyForceLayout(
         .sort((a, b) => (degree.get(b.id)! - degree.get(a.id)!) || a.id.localeCompare(b.id))
         .slice(0, Math.max(1, Math.round(Math.sqrt(nodes.length) / 2)))
         .map((n) => n.id);
-  const anchorSet = new Set(anchorIds);
 
-  // ── 2) 成员归属最近的簇心（取第一个命中的锚点，保证一个节点只在一个簇里） ──
+  // ── 2) 成员归属最近的簇心（多源 BFS，与 KnowledgeGraph 骨架展开/收起同一口径） ──
+  // 隔两跳以上的语义节点（TaskFlow→场景、FlowStep→任务流）也必须进簇：口径若与渲染侧
+  // 不一致，收起时它们留在原地、展开时又不在簇里，布局与骨架状态对不上。
+  const { clusterOf, strayIds } = buildAnchorClusters(
+    nodes.map((n) => n.id),
+    edges,
+    anchorIds,
+  );
   const members = new Map<string, string[]>(anchorIds.map((id) => [id, []]));
-  const stray: string[] = [];
-  for (const n of nodes) {
-    if (anchorSet.has(n.id)) continue;
-    const hit = adjacency.get(n.id)!.find((x) => anchorSet.has(x));
-    if (hit) members.get(hit)!.push(n.id);
-    else stray.push(n.id);
-  }
+  clusterOf.forEach((anchor, leaf) => {
+    members.get(anchor)?.push(leaf);
+  });
+  const stray: string[] = strayIds;
   // 簇内按类型分组（指标/维度/属性各成一段，同色成片更好读）
   const typeRank: Record<string, number> = {
     Metric: 0, Dimension: 1, Property: 2, Term: 3, Table: 4, Column: 5,
+    Action: 6, Rule: 7, Scenario: 8, TaskFlow: 9, FlowStep: 10,
+    StateMachine: 11, State: 12, Transition: 13, EdgeCase: 14, Note: 15,
   };
   members.forEach((list) =>
     list.sort(
@@ -409,8 +428,8 @@ export function applyForceLayout(
   }
 
   // Apply positions to nodes (力导向无固定方向, 连接点沿用 TB 口径)
-  const sourcePosition = Position.Bottom;
-  const targetPosition = Position.Top;
+  const sourcePosition: Pos = Position.Bottom;
+  const targetPosition: Pos = Position.Top;
   const layoutedNodes = nodes.map((node) => {
     const center = positions.get(node.id)!;
     const half = sizeOf(node) / 2;
@@ -418,10 +437,14 @@ export function applyForceLayout(
       ...node,
       // position 是节点左上角（碰撞模型用的是圆心），必须回退半径，否则整体偏移半径
       position: { x: center.x - half, y: center.y - half },
-      sourcePosition,
-      targetPosition,
+      sourcePosition: asNodePos(sourcePosition),
+      targetPosition: asNodePos(targetPosition),
       // 自定义节点的 Handle 读取 data；只设置 Node 顶层方向不会改变其连接点。
-      data: { ...node.data, sourcePosition, targetPosition },
+      data: {
+        ...node.data,
+        sourcePosition: asNodePos(sourcePosition),
+        targetPosition: asNodePos(targetPosition),
+      },
     };
   });
 

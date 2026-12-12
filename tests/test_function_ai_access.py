@@ -124,7 +124,7 @@ def test_secret_action_blocked_even_with_write_config():
     }
     perms = {c: {"ai_access": perm_link.AI_LEVEL_WRITE, "label": c, "ai_note": ""}
              for c in ("datasource:manage", "datasource:read")}
-    allowed, denied = perm_link.resolve_function_actions(specs, perms)
+    allowed, denied, _codes = perm_link.resolve_function_actions(specs, perms)
 
     # none 硬上界：连只读都不给
     assert "ds.config" not in allowed
@@ -142,7 +142,8 @@ def test_registered_actions_stay_within_secret_bounds():
     perms = {spec["perm_code"]: {"ai_access": perm_link.AI_LEVEL_WRITE,
                                   "label": spec["label"], "ai_note": ""}
              for spec in function_tools.FUNCTION_ACTION_SPECS.values()}
-    allowed, _ = perm_link.resolve_function_actions(function_tools.FUNCTION_ACTION_SPECS, perms)
+    allowed, _denied, _codes = perm_link.resolve_function_actions(
+        function_tools.FUNCTION_ACTION_SPECS, perms)
     for action, level in allowed.items():
         perm = function_tools.FUNCTION_ACTION_SPECS[action]["perm_code"]
         assert level == perm_link.cap_level(perm, perm_link.AI_LEVEL_WRITE), action
@@ -155,7 +156,7 @@ def test_write_action_rejected_when_level_is_read():
     """写动作在 read 级别下必须被拒，且原因可读。"""
     perms = {"report:manage": {"ai_access": perm_link.AI_LEVEL_READ,
                                "label": "管理报告", "ai_note": ""}}
-    allowed, denied = perm_link.resolve_function_actions(
+    allowed, denied, _codes = perm_link.resolve_function_actions(
         function_tools.FUNCTION_ACTION_SPECS, perms)
     assert "report.generate" not in allowed
     assert "写操作" in denied["report.generate"]
@@ -350,13 +351,14 @@ def test_quality_check_result_projects_away_physical_table(monkeypatch):
 # ═══════════════════════════════════════════════════════════════════════════
 
 def test_resolve_policy_always_supplies_role_perms(monkeypatch):
-    """生产路径必须把角色权限传进 compile_policy，否则功能能力会静默消失。"""
+    """生产路径必须把角色权限与菜单门控事实传进 compile_policy，否则功能能力会静默消失。"""
     captured = {}
     real_compile = policies.compile_policy
 
-    def fake_compile(as_bot, ceiling=None, role_perms=None):
+    def fake_compile(as_bot, ceiling=None, role_perms=None, menu_gates=None):
         captured["role_perms"] = role_perms
-        return real_compile(as_bot, ceiling, role_perms={})
+        captured["menu_gates"] = menu_gates
+        return real_compile(as_bot, ceiling, role_perms={}, menu_gates=None)
 
     monkeypatch.setattr(policies, "compile_policy", fake_compile)
     monkeypatch.setattr("backend.common.auth.resolve_execution_owner",
@@ -370,12 +372,19 @@ def test_resolve_policy_always_supplies_role_perms(monkeypatch):
     import backend.core.role_service as rs
     monkeypatch.setattr(rs.role_service, "get_user_role_ai_perms",
                         lambda *a, **k: {"report:read": {"ai_access": "read", "label": "x", "ai_note": ""}})
+    monkeypatch.setattr(rs.role_service, "get_menu_ai_gates",
+                        lambda *a, **k: {"data:datasets": {"label": "数据集",
+                                                           "perm_code": "dataset:read",
+                                                           "ai_access": "read", "is_active": True}})
 
     ctx = SimpleNamespace(user_id=1, workspace_id=0, user_role="", username="",
                           extra={"as_bot_key": ""})
     policies.resolve_policy(ctx, ceiling=None)
     assert captured["role_perms"] is not None, "resolve_policy 必须传 role_perms"
     assert "report:read" in captured["role_perms"]
+    assert captured["menu_gates"], (
+        "resolve_policy 必须传菜单门控事实 —— 缺了等于悄悄关掉第二道裁剪"
+        "（菜单不可见的用户仍可经 AI 操作该菜单功能）")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -465,7 +474,7 @@ def test_knowledge_proposal_mirrors_db_and_takes_stricter_level():
     # 级别取更严者：DB 配 write 也抬不过涉密硬上界；write 才放行这个写动作
     effective = perm_link.cap_level("knowledge:manage", db_level)
     for configured in ("none", "read", "write"):
-        allowed, denied = perm_link.resolve_function_actions(
+        allowed, denied, _codes = perm_link.resolve_function_actions(
             {"knowledge_proposal.create": spec},
             {"knowledge:manage": {"ai_access": configured, "label": "知识管理",
                                  "ai_note": ""}})
@@ -615,16 +624,22 @@ def test_action_spec_perm_codes_are_declared():
 # 当前“配了级别但无消费方”的已声明缺口：新增码必须走登记（补投影或补把关点），
 # 不得默默多一个选了不生效的开关（no-silent-degradation §1）。
 # 收敛方向：要么在 FUNCTION_ACTION_SPECS 补安全投影，要么把 ai_access 改回 none。
+# 2026-11-28 已收敛一批 write 级空承诺 → 钉回 none 并移出本清单（迁移
+# perm_wide_pattern_narrow_migration.sql）：catalog:manage / dataset:query / graph:manage /
+# kb:manage / playground:execute / quality-review:manage / quality-rules:manage /
+# report-template:manage / scheduled:execute / standard:manage / tags:manage /
+# task-monitor:manage / vis:manage / workspace:manage。确需开放：同批补
+# PERM_GATED_ACTION_PERMS 登记或 FUNCTION_ACTION_SPECS 安全投影并配用例，再显式抬级。
 KNOWN_NO_CHANNEL_PERMS = frozenset({
-    "asbot:use", "asset:read", "audit:read", "catalog:manage", "catalog:read", "chat:use",
-    "dataset:query", "glossary:read", "graph:manage", "graph:read", "kb:manage", "kbdoc:read",
+    "asbot:use", "asset:read", "audit:read", "catalog:read", "chat:use",
+    "glossary:read", "graph:read", "kbdoc:read",
     "knowledge:manage", "knowledge:read", "lineage:read", "metrics:manage", "metrics:read",
-    "model:read", "monitor:read", "observability:read", "ontology:read", "playground:execute",
-    "playground:read", "quality-review:manage", "quality-review:read", "quality-rules:manage",
-    "quality-rules:read", "report-template:manage", "report-template:read", "scheduled:execute",
-    "sensitive:read", "standard:manage", "standard:read", "sync-logs:read", "sync:execute",
-    "sync:manage", "sync:read", "tags:manage", "task-monitor:manage", "vis:manage", "vis:read",
-    "workspace:manage", "workspace:read",
+    "model:read", "monitor:read", "observability:read", "ontology:read",
+    "playground:read", "quality-review:read",
+    "quality-rules:read", "report-template:read",
+    "sensitive:read", "standard:read", "sync-logs:read", "sync:execute",
+    "sync:manage", "sync:read", "vis:read",
+    "workspace:read",
 })
 
 
@@ -785,6 +800,314 @@ def test_run_platform_function_rejects_unknown_name_without_dispatch(monkeypatch
         assert function_tools.DISCOVER_TOOL in _payload(res)["error"], bad
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# 5. 菜单功能权限裁剪（第二道裁剪：可见性 + 域上界）
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _specs(read_only=True, perm_code="report:read"):
+    return {"report.list": {"perm_code": perm_code, "read_only": read_only, "label": "查看报告"}}
+
+
+def _grant(perm_code="report:read", level=perm_link.AI_LEVEL_WRITE, menu_key="system:reports"):
+    """带 menu_key 的角色授权 —— 菜单门控必须读 grant.menu_key，缺了视为无菜单约束。"""
+    return {perm_code: {"ai_access": level, "label": "查看报告", "ai_note": "",
+                        "menu_key": menu_key}}
+
+
+def _gates(ai_access="write", is_active=1, perm_code="report:read", menu_key="system:reports"):
+    return {menu_key: {"label": "报告中心", "perm_code": perm_code,
+                       "ai_access": ai_access, "is_active": is_active}}
+
+
+def test_menu_gates_none_means_explicitly_no_menu_clipping():
+    """menu_gates=None = 本次显式不参与菜单裁剪（仅存量单测用），不得被当成「菜单不可见」。"""
+    allowed, denied, codes = perm_link.resolve_function_actions(
+        _specs(), _grant(), menu_gates=None)
+    assert allowed == {"report.list": perm_link.AI_LEVEL_WRITE}
+    assert not denied and not codes
+
+
+def test_menu_gate_missing_menu_row_fails_closed():
+    """权限点声明的菜单在登记表里查不到 → fail-closed 拒，不当成「无菜单约束」放行。"""
+    allowed, denied, codes = perm_link.resolve_function_actions(
+        _specs(), _grant(menu_key="ghost:menu"), menu_gates={})
+    assert not allowed
+    assert codes["report.list"] == perm_link.MENU_GATE_NOT_FOUND
+    assert "未登记" in denied["report.list"]
+
+
+def test_menu_gate_inactive_menu_denies_with_reason():
+    """菜单停用（入口不在导航）→ 该域功能不对 AI 开放，原因要能解释给用户。"""
+    allowed, denied, codes = perm_link.resolve_function_actions(
+        _specs(), _grant(), menu_gates=_gates(is_active=0))
+    assert not allowed
+    assert codes["report.list"] == perm_link.MENU_GATE_INACTIVE
+    assert "已停用" in denied["report.list"]
+
+
+def test_menu_gate_visibility_uses_union_not_only_primary_code():
+    """一菜单多码：只持归属该菜单的非主码也算看得见（与角色页下发 menus 同一口径）。"""
+    role_perms = {"article:review": {"ai_access": perm_link.AI_LEVEL_READ, "label": "审核",
+                                     "ai_note": "", "menu_key": "system:reports"}}
+    allowed, denied, codes = perm_link.resolve_function_actions(
+        _specs(perm_code="article:review"), role_perms,
+        menu_gates=_gates(perm_code="report:read"))
+    assert allowed == {"report.list": perm_link.AI_LEVEL_READ}, (denied, codes)
+
+
+def test_menu_gate_visibility_supports_module_wildcard():
+    """角色持 module:* 通配时，菜单主码同样算持有（与 roles.py 同一口径）。"""
+    role_perms = _grant()
+    role_perms["report:*"] = {"ai_access": perm_link.AI_LEVEL_READ, "label": "",
+                              "ai_note": "", "menu_key": ""}
+    allowed, denied, codes = perm_link.resolve_function_actions(
+        _specs(), role_perms, menu_gates=_gates(perm_code="report:manage"))
+    assert allowed == {"report.list": perm_link.AI_LEVEL_WRITE}, (denied, codes)
+
+
+def test_menu_gate_not_visible_when_role_holds_neither_code():
+    """既不持主码也不持归属码 → 界面看不到的功能 AI 不代为操作。
+
+    直接测 menu_gate：resolve_function_actions 里 grant 自身就归属该菜单，②归属反查
+    必然命中，NOT_VISIBLE 在那条路径上不可达；这里把 role_perms 换成不含归属码的
+    事实，锁的是可见性判定本身（主码 + 归属反查两条都不命中即拒）。
+    """
+    code, reason, cap = perm_link.menu_gate(
+        "report:read",
+        {"ai_access": perm_link.AI_LEVEL_WRITE, "label": "查看报告", "ai_note": "",
+         "menu_key": "system:reports"},
+        {"other:code": {"ai_access": perm_link.AI_LEVEL_READ, "menu_key": "system:other"}},
+        _gates(perm_code="report:manage"))
+    assert code == perm_link.MENU_GATE_NOT_VISIBLE
+    assert cap == ""
+    assert "界面看不到" in reason
+
+
+def test_menu_gate_ai_none_denies_whole_domain():
+    """菜单所在域 ai_access=none → 该域功能一律不对 AI 开放（权限点配成 write 也不抬）。"""
+    allowed, denied, codes = perm_link.resolve_function_actions(
+        _specs(), _grant(), menu_gates=_gates(ai_access="none"))
+    assert not allowed
+    assert codes["report.list"] == perm_link.MENU_GATE_AI_NONE
+
+
+def test_menu_gate_level_cap_narrows_read_action_without_hiding_it():
+    """菜单只开放到 read：只读动作收窄到 read 仍可用（不能因为菜单严就整条消失）。"""
+    allowed, denied, codes = perm_link.resolve_function_actions(
+        _specs(read_only=True), _grant(), menu_gates=_gates(ai_access="read"))
+    assert allowed == {"report.list": perm_link.AI_LEVEL_READ}, (denied, codes)
+
+
+def test_menu_gate_level_cap_blocks_write_action_with_menu_code():
+    """菜单只开放到 read：写动作显式拒并标 menu_ai_level（与「角色无码」区分开）。"""
+    allowed, denied, codes = perm_link.resolve_function_actions(
+        _specs(read_only=False), _grant(), menu_gates=_gates(ai_access="read"))
+    assert not allowed
+    assert codes["report.list"] == perm_link.MENU_GATE_AI_LEVEL
+    assert "写操作" in denied["report.list"] and "报告中心" in denied["report.list"]
+
+
+def test_menu_gate_codes_reach_policy_unavailable_codes():
+    """原因码必须透传到 ToolPolicy，模型/前端才能区分「谁裁的」，不靠文案匹配。"""
+    p = policies.compile_policy(_as_bot(), role_perms=_grant(),
+                                menu_gates=_gates(is_active=0))
+    name = function_tools.qualified_tool_name("report.list")
+    assert name not in p.allowed
+    assert p.unavailable_codes[name] == perm_link.MENU_GATE_INACTIVE
+
+
+def test_write_perm_check_respects_menu_gate():
+    """写动作直执行把关同样吃菜单门控：菜单不可见 / 域未开放到 write 一律拒。"""
+    ok, why = perm_link.check_write_perm(
+        _grant(), "report:read", "生成报告", menu_gates=_gates(ai_access="read"))
+    assert not ok and "写操作" in why
+    ok, why = perm_link.check_write_perm(
+        _grant(), "report:read", "生成报告", menu_gates=_gates(is_active=0))
+    assert not ok and "已停用" in why
+    ok, why = perm_link.check_write_perm(
+        _grant(), "report:read", "生成报告", menu_gates=_gates(ai_access="write"))
+    assert ok and not why
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 6. run 壳入参严格校验（未知参数 / 必填 / 枚举 / 类型一律显式拒，不静默忽略）
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _no_dispatch(monkeypatch):
+    """把裁决与资源校验都换成「走到就算错」，证明坏入参在校验阶段就被拦下。"""
+    from backend.modules.mind.execution import resource_guard, tool_policy
+
+    def boom(*a, **kw):
+        raise AssertionError("入参未通过校验时不得进入裁决/派发")
+
+    monkeypatch.setattr(tool_policy, "check_tool", boom)
+    monkeypatch.setattr(resource_guard, "validate_tool_resources", boom)
+
+
+def test_run_rejects_unknown_argument_instead_of_ignoring(monkeypatch):
+    """未知参数必须拒收：静默忽略会让模型以为传了生效（no-silent-degradation §1）。"""
+    _no_dispatch(monkeypatch)
+    res = function_tools._run_platform_function(
+        {"function": "list_reports", "arguments": {"limit": 5, "page_size": 10}})
+    assert res.get("isError")
+    body = _payload(res)
+    assert body["code"] == "INVALID_FUNCTION_ARGUMENTS"
+    assert "page_size" in body["error"] and "不接受参数" in body["error"]
+
+
+def test_run_rejects_missing_required_argument(monkeypatch):
+    """缺必填项当场拒（与 P2 capability_runtime 的 jsonschema 校验同口径）。"""
+    _no_dispatch(monkeypatch)
+    res = function_tools._run_platform_function(
+        {"function": "generate_report", "arguments": {}})
+    assert res.get("isError")
+    body = _payload(res)
+    assert body["code"] == "INVALID_FUNCTION_ARGUMENTS"
+    assert "title" in body["error"] and "缺少必填参数" in body["error"]
+
+
+def test_run_rejects_enum_out_of_range(monkeypatch):
+    """枚举越界拒收并回可选值，不静默当默认值处理。"""
+    _no_dispatch(monkeypatch)
+    res = function_tools._run_platform_function(
+        {"function": "list_content_articles", "arguments": {"status": "published_or_not"}})
+    assert res.get("isError")
+    body = _payload(res)
+    assert body["code"] == "INVALID_FUNCTION_ARGUMENTS"
+    assert "不在可选值内" in body["error"] and "published" in body["error"]
+
+
+def test_run_rejects_wrong_type(monkeypatch):
+    """非数字字符串 / bool 都不能当整数：handler 用 int()/bool() 会静默改义。"""
+    _no_dispatch(monkeypatch)
+    for bad in ("abc", True, ["5"]):
+        res = function_tools._run_platform_function(
+            {"function": "list_reports", "arguments": {"limit": bad}})
+        assert res.get("isError"), bad
+        assert "类型不对" in _payload(res)["error"], bad
+
+
+def test_run_accepts_numeric_string_for_integer_param(monkeypatch):
+    """数值型接受数字字符串（handler 一律 int()/float()），不得误拒合法入参。"""
+    from backend.modules.mind.execution import resource_guard, tool_policy
+    from backend.modules.mind.execution.sdk_tools import context as ctx_mod
+    monkeypatch.setattr(tool_policy, "check_tool", lambda ctx, name: None)
+    monkeypatch.setattr(resource_guard, "validate_tool_resources",
+                        lambda ctx, name, args: dict(args))
+    monkeypatch.setattr(ctx_mod, "get_execution_context",
+                        lambda: SimpleNamespace(user_id=7, workspace_id=3))
+    called = {}
+    monkeypatch.setitem(function_tools.FUNCTION_ACTION_SPECS["report.list"], "handler",
+                        lambda args: called.update(args) or function_tools._text({"ok": True}))
+    res = function_tools._run_platform_function(
+        {"function": "list_reports", "arguments": {"limit": "5"}})
+    assert not res.get("isError"), _payload(res)
+    assert called == {"limit": "5"}
+
+
+def test_run_rejects_identity_fields_before_schema_check(monkeypatch):
+    """身份字段优先于参数校验：伪造执行身份先拒，不进 schema 判定也不派发。"""
+    _no_dispatch(monkeypatch)
+    res = function_tools._run_platform_function(
+        {"function": "list_reports", "arguments": {"user_id": 1, "bogus": 2}})
+    assert res.get("isError")
+    assert "身份" in _payload(res)["error"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 7. list 壳：原因码 / 分页三件套 / 预算超限显式报错
+# ═══════════════════════════════════════════════════════════════════════════
+
+def test_list_exposes_reason_code_per_unavailable_item(monkeypatch):
+    """unavailable 逐项带 reason_code 与 perm_code，模型/前端不靠文案匹配猜「谁裁的」。"""
+    name = function_tools.qualified_tool_name("dataset.list")
+    policy = SimpleNamespace(
+        function_names=(),
+        unavailable={name: "角色未获得菜单「数据集」的入口，界面看不到的功能 AI 不代为操作"},
+        unavailable_codes={name: perm_link.MENU_GATE_NOT_VISIBLE})
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, policy))
+    data = _payload(function_tools._list_platform_functions({}))
+    item = data["unavailable"][0]
+    assert item["function"] == "list_datasets"
+    assert item["reason_code"] == perm_link.MENU_GATE_NOT_VISIBLE
+    assert item["perm_code"] == "dataset:read"
+
+
+def _full_policy():
+    names = tuple(s["tool_name"] for s in function_tools.FUNCTION_ACTION_SPECS.values())
+    return SimpleNamespace(function_names=names, unavailable={}, unavailable_codes={},
+                           resolved_inputs={"role_perms": {}, "menu_gates": {}})
+
+
+def test_list_pagination_reports_true_total_and_next_offset(monkeypatch):
+    """分页三件套：total 是不受 limit 影响的真总数，truncated 时给 next_offset。"""
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, _full_policy()))
+    total = len(function_tools.FUNCTION_ACTION_SPECS)
+    full = _payload(function_tools._list_platform_functions({}))
+    assert full["total"] == total and full["truncated"] is False
+    assert "next_offset" not in full
+
+    page = _payload(function_tools._list_platform_functions({"limit": 3}))
+    assert page["total"] == total, "total 不得随 limit 变小（否则模型会去数返回条数）"
+    assert page["returned"] == 3 and page["limit"] == 3 and page["offset"] == 0
+    assert page["truncated"] is True and page["next_offset"] == 3
+
+    nxt = _payload(function_tools._list_platform_functions({"limit": 3, "offset": 3}))
+    assert nxt["offset"] == 3 and nxt["returned"] == 3
+    assert [f["function"] for f in nxt["functions"]] != [f["function"] for f in page["functions"]]
+
+
+def test_list_detail_over_budget_fails_loud_with_way_out(monkeypatch):
+    """detail=true 的全量实测超下发预算 → 显式报错并指路，绝不静默截断成半份清单。"""
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, _full_policy()))
+    res = function_tools._list_platform_functions({"detail": True})
+    assert res.get("isError")
+    body = _payload(res)
+    assert body["code"] == "TOOL_OUTPUT_BUDGET_EXCEEDED"
+    assert body["truncated"] is True
+    assert body["max_chars"] == function_tools.MAX_FUNCTION_RESULT_CHARS
+    assert "detail=false" in body["error"] or "domain" in body["error"]
+
+
+def test_list_default_shape_stays_within_budget(monkeypatch):
+    """默认形状（detail=false）必须落在预算内 —— 否则加了闸门等于把清单永久拒发。"""
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, _full_policy()))
+    res = function_tools._list_platform_functions({})
+    assert not res.get("isError"), _payload(res)
+    assert function_tools._compact_len(_payload(res)) <= function_tools.MAX_FUNCTION_RESULT_CHARS
+
+
+def test_list_marks_basis_error_when_facts_missing(monkeypatch):
+    """取不到角色权限码/菜单登记事实时显式标注 basis_error，不编造依据也不装作已按权限裁剪。"""
+    policy = SimpleNamespace(function_names=("list_reports",), unavailable={}, unavailable_codes={})
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, policy))
+    data = _payload(function_tools._list_platform_functions({}))
+    assert data.get("basis_error")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 8. 补齐的 6 个只读能力：注册、权限码与能力域
+# ═══════════════════════════════════════════════════════════════════════════
+
+def test_new_read_actions_registered_with_domain_and_perm():
+    """补齐的 6 个只读能力必须在注册表里带权限码、read_only 标记与真实能力域。"""
+    from backend.modules.mind.execution.capability_contracts import action_domain
+    expected = {
+        "report_template.list": "report-template:read",
+        "quality_result.list": "quality:read",
+        "data_standard.list": "standard:read",
+        "vis_component.list": "vis:read",
+        "saved_query.list": "playground:read",
+        "dashboard_design.list": "dashboard:read",
+    }
+    for key, code in expected.items():
+        spec = function_tools.FUNCTION_ACTION_SPECS[key]
+        assert spec["perm_code"] == code, key
+        assert spec["read_only"] is True, key
+        assert action_domain(key) != "general", f"{key} 未归能力域（会落进兜底域）"
+        assert spec["tool_name"] and spec["label"] and spec["description"], key
+
+
 def test_prompt_rules_tell_lazy_flow():
     """提示词只教“先取清单再调用”，不再写死具体功能名清单。"""
     from backend.modules.mind.execution import prompt_composer as pc
@@ -811,3 +1134,91 @@ def test_prompt_lists_shells_not_action_names():
     assert function_tools.qualified_tool_name("dataset.list") not in prompt
     denied = {t["name"] for t in caps["unavailable_tools"]}
     assert function_tools.qualified_tool_name("dataset.list") in denied, "面板仍要逐条看到不可用原因"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 5. 下发结果必须过出站守卫（键名撞黑名单 = 整条拒发）
+# ═══════════════════════════════════════════════════════════════════════════
+# 守卫判定**只看完整键名、不看值**，撞名即拒**整条**工具结果（不是剥字段）。
+# 2026-12-11 事故：清单顶层字段曾叫 `authorization`（正在 SENSITIVE_OUTPUT_KEYS
+# 里）→ 整条清单被拒发，用户侧表现为“取不到平台功能清单”。历史同型：RAG 侧
+# `provenance` 撞名让知识问答只会道歉。
+# 纪律：本节用例**真跑守卫**（find_sensitive_hits），不靠“列字段清单自证干净”
+# —— 只断言 JSON 结构查不出键名撞车。
+
+
+def _guard_hits(result):
+    return outbound_guard.find_sensitive_hits(result["content"][0]["text"])
+
+
+@pytest.mark.parametrize("args", [
+    {},                                # 默认全量
+    {"detail": True},                  # 超预算的显式报错信封
+    {"domain": "data"},
+    {"limit": 3},
+    {"offset": 5},
+    {"domain": "data", "limit": 2},
+])
+def test_list_every_shape_passes_outbound_guard(monkeypatch, args):
+    """清单的每种形状都必须能下发（改字段名修的，不给守卫加白名单）。"""
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, _full_policy()))
+    result = function_tools._list_platform_functions(args)
+    assert _guard_hits(result) == [], f"清单形状 {args} 撞出站守卫"
+
+
+def test_list_envelope_keys_avoid_guard_blacklist(monkeypatch):
+    """信封字段名不得与黑名单撞名（防后人把 access_basis 改回 authorization）。"""
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, _full_policy()))
+    payload = _payload(function_tools._list_platform_functions({}))
+    clash = [k for k in payload if k in outbound_guard.SENSITIVE_OUTPUT_KEYS]
+    assert clash == [], f"信封字段名撞守卫黑名单：{clash}"
+    assert "access_basis" in payload, "权限依据段仍要在（只是改名）"
+
+
+def test_list_unavailable_entries_pass_outbound_guard(monkeypatch):
+    """被裁条目（reason/reason_code/action_key/perm_code/menu）同样要能下发。
+
+    用**真实** compile_policy 产出的拒因文案，不手写一份“看起来干净”的。
+    """
+    p = policies.compile_policy(_as_bot(), role_perms={
+        "report:read": {"ai_access": "read", "label": "查看报告", "ai_note": ""}})
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, p))
+    result = function_tools._list_platform_functions({})
+    payload = _payload(result)
+    assert len(payload["unavailable"]) > 1, "夹具要真产生被裁条目"
+    assert _guard_hits(result) == []
+
+
+def test_list_degraded_annotations_pass_guard_and_hide_exception_text(monkeypatch):
+    """两个降级标注都要能下发，且**异常原文不得进结果**。
+
+    DB/解析类异常的文案会带库表名甚至 SQL，拼进下发结果会被守卫整条拒发
+    （护栏 §7：原始细节仅进服务端日志）。对外只留异常类型名，仍可诊断。
+    """
+    def boom():
+        raise RuntimeError("select id from adh2.adh_ontology_objects where 1=1")
+
+    # action_context_index 是 list 壳内部从 capability_contracts import 的，
+    # patch 源模块才生效（函数内 import 每次调用都重新取属性）。
+    from backend.modules.mind.execution import capability_contracts
+    monkeypatch.setattr(capability_contracts, "action_context_index", boom)
+    pol = SimpleNamespace(function_names=(), unavailable={}, unavailable_codes={},
+                          resolved_inputs={"role_perms": None, "menu_gates": None})
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, pol))
+    result = function_tools._list_platform_functions({})
+    text = result["content"][0]["text"]
+    payload = _payload(result)
+    assert payload.get("context_error") and payload.get("basis_error"), "降级必须显式标注"
+    assert "adh_ontology_objects" not in text, "异常原文（含库表名/SQL）不得下发"
+    assert "RuntimeError" in payload["context_error"], "保留异常类型名，仍可诊断"
+    assert _guard_hits(result) == []
+
+
+def test_run_error_envelopes_pass_outbound_guard(monkeypatch):
+    """run 壳的每条拒收信封都要能下发（拒因文案不得带内部标识）。"""
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, _full_policy()))
+    for args in ({},                                   # 缺 function
+                 {"function": "no_such_function"},     # 未知功能
+                 {"function": "report.list", "arguments": []}):  # arguments 非对象
+        result = function_tools._run_platform_function(args)
+        assert _guard_hits(result) == [], f"run 拒收信封撞守卫：{args}"

@@ -264,7 +264,7 @@ def _engine_of_datasource(ds_id: Optional[int]) -> str:
     """数据源引擎名（mysql/doris/postgres/sls）—— mask 表达式按引擎取函数系。
 
     方言族不够用：SLS 走 PG 协议但函数是 Presto 子集，拿 PG 写法下发会报错/静默不脱敏
-    （取证见 backend/scripts/probe_sls_mask_functions.py）。推不到引擎时回空串
+    （取证见 ops/probe_sls_mask_functions.py）。推不到引擎时回空串
     （按族出写法，与改动前行为一致）并留日志，不静默当"已适配"。
     """
     if not ds_id:

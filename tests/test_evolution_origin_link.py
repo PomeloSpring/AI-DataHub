@@ -121,14 +121,26 @@ def test_record_parse_fail_terms_passes_origin(monkeypatch):
     assert captured[0]["origin_message_uuid"] == "u-conv"
 
 
-def test_semantic_query_call_site_passes_conversation():
-    """工具调用点必须传会话上下文（源码级：回链不得只存在于服务层签名里）。"""
+def test_semantic_query_no_longer_collects_terms_automatically():
+    """主链路不得再自动造候选（2026-12-04 用户拍板）。
+
+    过去工具层把 planner 的未解析词直接落 `adh_evolution_candidates`，结果是聊天里
+    任何黑话/错字都变成待办；现在只认用户主动提单（Chat 点踩必填类别+内容）。
+    这里锁住两件事：
+
+    1. 代码里不得出现 `record_parse_fail_terms` 调用（注释里提及它是允许的，用于说明
+       该接口仍留给脚本/人工补录）；
+    2. 辅助函数 `_origin_message_uuid()` 随采集口一起下线，不得残留“待接回采集”的垃圾代码。
+
+    不采集不等于不告知：未解析词仍必须经 `unresolved` 回给模型/用户。
+    """
     src = (ROOT / "backend/modules/mind/execution/sdk_tools/semantic_query.py").read_text(encoding="utf-8")
-    assert 'get("conversation_id")' in src
-    assert "_origin_message_uuid()" in src
-    idx = src.index("record_parse_fail_terms")
-    tail = src[idx: idx + 800]
-    assert "conversation_id" in tail and "_origin_message_uuid()" in tail
+    for line in src.splitlines():
+        code = line.split("#", 1)[0]
+        assert "record_parse_fail_terms" not in code, (
+            f"主链路不得再调用自动采集口：{line.strip()}")
+    assert "_origin_message_uuid()" not in src
+    assert "unresolved" in src, "取消采集后仍必须把缺口回给模型（不能静默吞掉）"
 
 
 def test_migration_is_idempotent_and_carries_both_columns():

@@ -35,6 +35,16 @@ vi.mock('@/api/report', () => ({
   fetchReportContent: vi.fn(() => Promise.resolve(BODY)),
   updateReport: vi.fn(), deleteReport: vi.fn(), saveReportAsTemplate: vi.fn(),
   createTaskFromReport: vi.fn(),
+  // 可变量清单：默认这份报告没有必须确认的项（点下去直接开播），
+  // 有必选项的分支见 ReportsCenterVariables.test.tsx
+  getReportVariables: vi.fn(() => Promise.resolve({
+    report_id: 843, workspace_id: 3, question: '查访问 ip 归属地分布',
+    process_fixed: true, variables: [], must_confirm: [],
+  })),
+  VariablesNeedConfirmError: class extends Error {
+    variables: any[];
+    constructor(message: string, variables: any[]) { super(message); this.variables = variables; }
+  },
   refreshReportStream: vi.fn(async (id: number, handlers: any) => {
     h.calls.push([id, handlers]);
     handlers.signal.addEventListener('abort', () => h.aborted.push(id));
@@ -45,7 +55,7 @@ vi.mock('@/api/report', () => ({
     await h.gate;
   }),
   isEditableReport: (r: any) => ['manual', 'conversation'].includes(r.source_type),
-  isDeletableReport: (r: any) => ['manual', 'conversation', 'legacy', 'analysis'].includes(r.source_type),
+  isDeletableReport: (r: any) => ['manual', 'conversation', 'legacy', 'analysis', 'scheduled'].includes(r.source_type),
 }));
 vi.mock('@/api/scheduledTask', () => ({ triggerScheduledTask: vi.fn() }));
 vi.mock('@/lib/toast', () => ({

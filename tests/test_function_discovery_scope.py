@@ -79,7 +79,13 @@ def test_context_index_failure_is_explicit_not_silent(monkeypatch):
     data = _payload(ft._list_platform_functions({}))
     # 清单仍可用（域/参数不受影响），但缺失原因必须显式可诊断
     assert data["functions"], "清单本体不得因反查失败而消失"
-    assert "系统本体不可用" in data.get("context_error", "")
+    # 原因要显式，但**只给异常类型名**：异常原文可能带库表名甚至 SQL，拼进下发结果
+    # 会被出站守卫整条拒发（护栏 §7：原始细节仅进服务端日志）—— 那时清单整个拿不到，
+    # 比“缺场景提示”严重得多。原文进日志，仍可排障。
+    err = data.get("context_error", "")
+    assert err, "反查失败必须显式标注，不得静默装作“无约束”"
+    assert "RuntimeError" in err, "保留异常类型名，仍可诊断"
+    assert "系统本体不可用" not in err, "异常原文不得下发"
     for item in data["functions"]:
         assert item["scenarios"] == [] and item["rules_hint"] == []
 

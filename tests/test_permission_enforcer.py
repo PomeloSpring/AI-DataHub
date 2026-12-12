@@ -232,8 +232,6 @@ class TestCheckAccess:
         """Admin role follows role-based permission checks (no automatic bypass)."""
         mock_role.get_user_roles.return_value = [{"id": 1, "name": "admin"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # 显式授权 DS1（fail-closed：空=拒绝，不再是 No restriction）
-        mock_role.get_user_allowed_tables.return_value = []  # No restriction
-        mock_role.get_user_column_restrictions.return_value = {"hidden_columns": [], "masked_columns": {}}
         mock_rls.get_effective_policies.return_value = {"row_filter": "", "hidden_columns": [], "masked_columns": {}, "policies_applied": []}
         result = enforcer.check_access(user_id=1, workspace_id=0, datasource_id=1)
         assert result.allowed is True
@@ -251,15 +249,15 @@ class TestCheckAccess:
     @patch("backend.core.role_service.role_service")
     @patch("backend.core.rls_service.rls_service")
     def test_table_denied(self, mock_rls, mock_role, enforcer):
-        mock_rls.get_role_table_whitelist.return_value = None  # 未绑表策略 → 表级不限制
+        """表级只认 RLS 白名单单源（adh_role_table_access 已退役，不再有第二套 fail-open 裁决）。"""
+        mock_rls.get_role_table_whitelist.return_value = {"orders", "products"}  # 清单外即拒
         mock_role.get_user_roles.return_value = [{"id": 2, "name": "viewer"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # 显式授权 DS1（fail-closed：空=拒绝，不再是 No restriction）
-        mock_role.get_user_allowed_tables.return_value = ["orders", "products"]  # No users table
         result = enforcer.check_access(
             user_id=1, workspace_id=0, datasource_id=1, table_name="users"
         )
         assert result.allowed is False
-        assert "表" in result.reason
+        assert "表" in result.reason and "白名单" in result.reason
 
     @patch.object(PermissionEnforcer, "_get_sensitive_policies", return_value=({}, []))
     @patch("backend.core.role_service.role_service")
@@ -268,15 +266,11 @@ class TestCheckAccess:
         mock_rls.get_role_table_whitelist.return_value = None  # 未绑表策略 → 表级不限制
         mock_role.get_user_roles.return_value = [{"id": 2, "name": "analyst"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # fail-closed：空=拒绝，须显式授权
-        mock_role.get_user_allowed_tables.return_value = []
-        mock_role.get_user_column_restrictions.return_value = {
-            "hidden_columns": ["salary"],
-            "masked_columns": {"phone": "partial"},
-        }
+        # 列级限制只来自 RLS 列策略（+ 敏感基线），不再有角色级第二套
         mock_rls.get_effective_policies.return_value = {
             "row_filter": "region = '华东'",
-            "hidden_columns": [],
-            "masked_columns": {},
+            "hidden_columns": ["salary"],
+            "masked_columns": {"phone": "partial"},
             "policies_applied": [123],
         }
         result = enforcer.check_access(
@@ -295,11 +289,6 @@ class TestCheckAccess:
         mock_rls.get_role_table_whitelist.return_value = None  # 未绑表策略 → 表级不限制
         mock_role.get_user_roles.return_value = [{"id": 2, "name": "analyst"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # fail-closed：空=拒绝，须显式授权
-        mock_role.get_user_allowed_tables.return_value = []
-        mock_role.get_user_column_restrictions.return_value = {
-            "hidden_columns": [],
-            "masked_columns": {},
-        }
         mock_rls.get_effective_policies.return_value = {
             "row_filter": "",
             "hidden_columns": [],
@@ -324,11 +313,6 @@ class TestEnforceSQL:
         mock_rls.get_role_table_whitelist.return_value = None  # 未绑表策略 → 表级不限制
         mock_role.get_user_roles.return_value = [{"id": 2, "name": "analyst"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # fail-closed：空=拒绝，须显式授权
-        mock_role.get_user_allowed_tables.return_value = []
-        mock_role.get_user_column_restrictions.return_value = {
-            "hidden_columns": [],
-            "masked_columns": {},
-        }
         mock_rls.get_effective_policies.return_value = {
             "row_filter": "region = '华东'",
             "hidden_columns": [],

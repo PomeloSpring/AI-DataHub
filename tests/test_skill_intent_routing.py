@@ -110,6 +110,28 @@ def test_skills_without_intent_are_not_listed():
     assert "legacy-skill" in prompt, "但它仍须出现在「已绑定技能」清单里（不静默消失）"
 
 
+def test_bound_skill_list_shows_technical_name():
+    """清单行必须同时给 display_name 与技术名。
+
+    历史缺陷：分诊表给 key、清单只给 display_name，两套名字体系并存 → 模型写出
+    「数据分析」被 load_skill_guide 判成“未绑定”（实际 display_name 是「数据分析（语义层）」）。
+    """
+    prompt = pc.compose_system_prompt(
+        None, [], username="u", user_role="admin",
+        skills=_multi_skill(), capabilities=_caps(SEM, SCREEN, GUIDE), question="看下趋势")
+    section = prompt.split("## 已绑定技能", 1)[1].split("\n## ", 1)[0]
+    assert "- 数据分析（语义层）〔data-analysis〕" in section
+    assert "- 看板设计〔screen-builder〕" in section
+
+
+def test_routing_table_says_which_name_to_pass():
+    """取回命令里的“该类的技能名”必须点明 = 上表反引号里的那个，不得让模型另起中文简称。"""
+    prompt = pc.compose_system_prompt(
+        None, [], username="u", user_role="admin",
+        skills=_multi_skill(), capabilities=_caps(SEM, SCREEN, GUIDE), question="看下趋势")
+    assert "技能名 = 上表反引号里的那个" in prompt
+
+
 def test_unbound_intent_is_declared_not_pretended():
     prompt = pc.compose_system_prompt(
         None, [], username="u", user_role="admin",
@@ -145,7 +167,7 @@ def test_shipped_skills_declare_intent():
 
     names = ["data-analysis", "pro-analysis", "arms-observability", "screen-builder",
              "report-delivery", "ontology-builder", "metadata-manager",
-             "content-writer", "knowledge-qa"]
+             "content-writer", "knowledge-qa", "process-freeze"]
     loaded = {s["name"]: s for s in load_skills(names)}
     assert len(loaded) == len(names)
     for name, s in loaded.items():
@@ -167,7 +189,7 @@ def test_requires_any_names_exist_in_registry():
 
     names = ["data-analysis", "pro-analysis", "arms-observability", "screen-builder",
              "report-delivery", "ontology-builder", "metadata-manager",
-             "content-writer", "knowledge-qa"]
+             "content-writer", "knowledge-qa", "process-freeze"]
     for s in load_skills(names):
         needs = set(s.get("requires_any") or [])
         assert needs, f"{s['name']} 未声明 requires_any：工具边界附带永远送不到它的细则"

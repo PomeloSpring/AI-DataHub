@@ -137,7 +137,7 @@ def test_review_and_publish_perms_are_not_ai_callable():
 
 def test_role_without_article_manage_denies_every_content_action():
     """fail-closed：角色没这个码，六个动作全拒且原因点名权限码（不是静默少注册）。"""
-    allowed, denied = perm_link.resolve_function_actions(
+    allowed, denied, _codes = perm_link.resolve_function_actions(
         {k: ft.FUNCTION_ACTION_SPECS[k] for k in CONTENT_ACTIONS},
         {"article:review": {"ai_access": "none", "label": "审核内容"}})
     assert allowed == {}
@@ -147,7 +147,7 @@ def test_role_without_article_manage_denies_every_content_action():
 
 def test_read_level_blocks_write_content_actions():
     """把 article:manage 配成 read：读放行、写全拒，且原因说清"是写操作"。"""
-    allowed, denied = perm_link.resolve_function_actions(
+    allowed, denied, _codes = perm_link.resolve_function_actions(
         {k: ft.FUNCTION_ACTION_SPECS[k] for k in CONTENT_ACTIONS},
         {"article:manage": {"ai_access": "read", "label": "编辑内容条目", "ai_note": ""}})
     assert set(allowed) == {"content_article.list", "content_article.get", "content_taxonomy.list"}

@@ -1,8 +1,8 @@
 """角色一键复制（含 AS-BOT 配置，不含绑定用户）—— 离线单测（不触碰真实数据库）。
 
 覆盖:
-  D1  duplicate_role 整份复制角色级授权（权限码/数据源/数据集/看板/RLS 绑定/数据范围/
-      表级/列级），新角色 is_system=0，逐表复制计数随返回值回报;
+  D1  duplicate_role 整份复制角色级授权（权限码/数据源/数据集/看板/RLS 绑定/数据范围），
+      新角色 is_system=0，逐表复制计数随返回值回报;
   D2  **不复制绑定用户**（adh_user_roles / adh_users 零写入）——复制是"快速造角色"，
       人员归属由管理员另行指派;
   D3  AS-BOT 一对一复制：as_bot_key/name/display_name 随新角色名，工具/知识库/模型等
@@ -33,7 +33,9 @@ roles_api = importlib.import_module("backend.modules.auth.api.roles")
 
 ADMIN = {"role": "admin", "user_id": 1}
 
-# 与 role_service._ROLE_COPY_TABLES 同一份口径（用例锁“八张授权表一张不漏”）
+# 与 role_service._ROLE_COPY_TABLES 同一份口径（用例锁“六张授权表一张不漏”）。
+# adh_role_table_access / adh_role_column_access 已退役冻结（表级/列级统一走 RLS 策略），
+# 不在复制/清理清单内——若哪天回潮，这里会红。
 GRANT_COLS = {
     "adh_role_perms": ("perm_code",),
     "adh_role_datasource_access": ("datasource_id",),
@@ -41,8 +43,6 @@ GRANT_COLS = {
     "adh_role_dashboard_access": ("dashboard_id",),
     "adh_role_rls_policies": ("policy_id",),
     "adh_role_attributes": ("workspace_id", "attr_key", "attr_value"),
-    "adh_role_table_access": ("datasource_id", "table_name", "access_type"),
-    "adh_role_column_access": ("datasource_id", "table_name", "column_name", "access_type", "mask_pattern"),
 }
 
 # 与活库真实列型一致（2026-11 实测 SHOW COLUMNS）：这四张表 id 是自增列，
@@ -67,8 +67,6 @@ class FakeDB:
                            ("adh_role_dashboard_access", ("dashboard_id",), (7,)),
                            ("adh_role_rls_policies", ("policy_id",), (10,)),
                            ("adh_role_attributes", ("workspace_id", "attr_key", "attr_value"), (0, "region", "华东")),
-                           ("adh_role_table_access", ("datasource_id", "table_name", "access_type"), (5, "orders", "read")),
-                           ("adh_role_column_access", ("datasource_id", "table_name", "column_name", "access_type", "mask_pattern"), (5, "users", "phone", "masked", "partial")),
                        )}
         self.as_bots = {
             100: {
@@ -200,7 +198,7 @@ def test_duplicate_copies_all_grant_tables(db):
             assert params[2:] == [src[c] for c in cols], f"{table} 业务列应与来源一致"
 
     assert result["copied"] == {"permissions": 1, "datasources": 1, "datasets": 1, "dashboards": 1,
-                                "rls_policies": 1, "attributes": 1, "tables": 1, "columns": 1}
+                                "rls_policies": 1, "attributes": 1}
     # 显式事务：成功只 COMMIT 一次，中途不得提前提交
     assert db.txn == ["START TRANSACTION", "COMMIT"]
 
@@ -328,6 +326,8 @@ def test_delete_role_cleans_all_grant_tables_and_as_bot(db):
     deleted = [s for s, _ in db.writes if s.startswith("DELETE FROM")]
     for table in GRANT_COLS:
         assert any(f"DELETE FROM {table} WHERE role_id" in s for s in deleted), f"{table} 漏清会留孤儿行"
+    # 已退役冻结的两张表不得再被任何写路径触碰（回潮即红）
+    assert not any("adh_role_table_access" in s or "adh_role_column_access" in s for s in deleted)
     assert any("DELETE FROM adh_as_bots" in s for s in deleted)
     assert any("DELETE FROM adh_user_roles" in s for s in deleted)
     assert db.txn == ["START TRANSACTION", "COMMIT"]

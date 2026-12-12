@@ -15,7 +15,7 @@ AI 只能退到裸 SQL 猜列名（把宿主产品 appCode 当"应用"，而 app
 4. **渗透率不得登记成伪指标**：分子分母来自不同过滤集，无法编译成单表聚合 → 只登记两个
    计数指标 + 口径文字（伪指标退役时的教训：目录挂着、编译用不了）。
 
-建模型脚本：`backend/scripts/build_app_usage_ontology.py`（幂等，可重跑收敛）。
+建模型脚本：`ops/build_app_usage_ontology.py`（幂等，可重跑收敛）。
 """
 import json
 import os
@@ -34,7 +34,10 @@ DS_NAMES = ["prd-sls-cn", "prd-sls-en", "prd-sls-jp", "prd-sls-uk", "prd-sls-eu"
 METRIC_NAMES = ["应用使用事件数", "应用活跃用户数", "应用活跃设备数",
                 "应用中心活跃用户数", "人均使用事件数"]
 DIM_NAMES = ["事件形态", "宿主应用", "宿主应用版本", "操作目标", "界面路径",
-             "应用用户账号", "设备标识", "使用日期", "使用小时"]
+             "应用用户账号", "设备标识", "使用日期", "使用小时",
+             # 终端环境四维度（2026-11-28 拍板）：target_column 直存 JSON 提取表达式，
+             # 历史数据无平铺索引只能按 JSON 函数计算（见 tests/test_dimension_expression.py）
+             "终端CPU", "终端显卡", "终端内存", "终端操作系统"]
 
 
 def _model_row():
@@ -43,7 +46,7 @@ def _model_row():
         "WHERE name = %s ORDER BY updated_at DESC LIMIT 1", (MODEL_NAME,), fetchone=True)
     if not row:
         pytest.fail(f"生产本体缺模型「{MODEL_NAME}」：重跑 "
-                    "venv/bin/python -m backend.scripts.build_app_usage_ontology --apply")
+                    "venv/bin/python -m ops.build_app_usage_ontology --apply")
     return row
 
 
@@ -59,8 +62,13 @@ def test_model_is_active_business_with_contract_binding():
     # 属性必须有业务中文名且列名实存（本体建模规范 §2：照搬表名/列名即泄露物理结构）
     props = {p["name"]: p["column"] for p in obj.get("properties") or []}
     assert {"事件形态", "宿主应用", "操作目标", "应用用户账号", "设备标识"} <= set(props)
+    # 终端环境四属性绑平铺列（2026-11-28 拍板入契约；平铺列仅覆盖新采集数据，
+    # 历史统计走 JSON 表达式维度——覆盖缺口写在 description 里）
+    assert {"终端CPU": "osInfo.cpu", "终端显卡": "osInfo.gpu",
+            "终端内存": "osInfo.ram", "终端操作系统": "osInfo.os"}.items() <= props.items()
     assert set(props.values()) <= {"action", "appCode", "appVersion", "target", "page",
-                                   "userCode", "pcId", "__time__"}, props
+                                   "userCode", "pcId", "__time__",
+                                   "osInfo.cpu", "osInfo.gpu", "osInfo.os", "osInfo.ram"}, props
 
     binds = execute_query(
         "SELECT datasource_name, physical_table, column_map FROM adh_ontology_bindings "
@@ -94,6 +102,13 @@ def test_dict_rows_are_compilable_on_the_physical_table():
     assert len(dims) == len(DIM_NAMES), f"维度缺行: {sorted(set(DIM_NAMES) - {r['name'] for r in dims})}"
     for d in dims:
         assert str(d["target_table"]) == TABLE, f"{d['name']} target_table 为空 → 语义层不可编译"
+    # 终端四维度必须存 JSON 提取表达式（历史数据无平铺索引；gpu 是数组取首项）——
+    # 表达式即 col：planner `_col` 原样透传，写入门禁白名单放行（不被当列名拒登/包引号）
+    by_dim = {d["name"]: str(d["target_column"]) for d in dims}
+    assert by_dim["终端CPU"] == "json_extract_scalar(osInfo,'$.cpu')"
+    assert by_dim["终端显卡"] == "json_extract_scalar(osInfo,'$.gpu[0]')"
+    assert by_dim["终端内存"] == "json_extract_scalar(osInfo,'$.ram')"
+    assert by_dim["终端操作系统"] == "json_extract_scalar(osInfo,'$.os')"
     labels = json.loads((execute_query(
         "SELECT value_labels FROM adh_dimensions WHERE name = '操作目标'", fetchone=True
     ) or {}).get("value_labels") or "{}")
@@ -188,9 +203,63 @@ def test_cloud_doc_leaks_no_physical_identifiers():
     ambiguous = {"date", "ip", "page", "target", "tags", "region", "timestamp",
                  "properties", "parameters"}
     banned = (cols - ambiguous) | {TABLE, "osInfo", "__time__"}
+    # 「又称」段有意上云字典英文句柄 name_en（检索断链修复：用户拿英文句柄检索口径），
+    # 而历史建模的句柄恰与物理列同形（action/appCode…）→ 只豁免「又称」段内与 name_en
+    # 同形的命中；口径描述、别名、正文里出现列名照旧全拦（banned 集合本身不变，
+    # 豁免面不外溢到段外）。
+    aka_handles = {str(r["name_en"]) for r in execute_query(
+        "SELECT name_en FROM adh_dimensions WHERE bound_object_key = %s AND name_en <> '' "
+        "UNION SELECT name_en FROM adh_metrics WHERE bound_object_key = %s AND name_en <> ''",
+        (OBJECT_KEY, OBJECT_KEY)) or [] if r.get("name_en")}
+
+    def _aka_segments(t: str) -> list[tuple[int, int]]:
+        """按**平衡括号**切出「（又称: …）」段。
+
+        不能用 `（又称: [^）]*）`：别名里常带内层括号（如「宿主客户端版本号（形如 1.0.42.5）」、
+        「埋点行为形态（取值清单见枚举）」），`[^）]*` 会在内层 `）` 处提前截断，段内后半部分的
+        name_en 句柄落到豁免面之外，被误判成物理标识泄露（2026-12-10 实测：action / appCode /
+        appVersion / pcId / userCode 全部如此）。豁免范围不变（仍是「又称段内 + 与 name_en 同形」），
+        只修正段的边界。
+        """
+        out: list[tuple[int, int]] = []
+        i, n = 0, len(t)
+        while True:
+            i = t.find("（又称: ", i)
+            if i < 0:
+                return out
+            depth, j = 0, i
+            while j < n:
+                if t[j] == "（":
+                    depth += 1
+                elif t[j] == "）":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            out.append((i, j + 1))
+            i = j + 1
+
+    def _scrub_aka_handles(t: str) -> str:
+        parts, last = [], 0
+        for a, b in _aka_segments(t):
+            parts.append(t[last:a])
+            seg = t[a:b]
+            for h in aka_handles:
+                seg = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(h) + r"(?![A-Za-z0-9_])", "·", seg)
+            parts.append(seg)
+            last = b
+        parts.append(t[last:])
+        return "".join(parts)
+
+    scanned = _scrub_aka_handles(text)
     hits = [t for t in banned
-            if re.search(r"(?<![A-Za-z0-9_])" + re.escape(t) + r"(?![A-Za-z0-9_])", text, re.I)]
+            if re.search(r"(?<![A-Za-z0-9_])" + re.escape(t) + r"(?![A-Za-z0-9_])", scanned, re.I)]
     assert not hits, f"上云文档出现物理标识 {hits}：请改用业务名描述口径"
+
+    # 豁免面不得外溢：段外（口径描述/别名/正文）出现物理列名照旧要红
+    leaked = _scrub_aka_handles(text + "\n- 伪造行：口径按 userCode 去重")
+    assert re.search(r"(?<![A-Za-z0-9_])userCode(?![A-Za-z0-9_])", leaked), \
+        "豁免面外溢：段外的物理标识必须仍被拦住"
 
 
 def test_skill_declares_the_domain_split():

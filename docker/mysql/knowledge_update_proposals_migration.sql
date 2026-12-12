@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS adh_knowledge_update_proposals (
   updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX idx_kup_queue (status, target_type, created_at),
   INDEX idx_kup_origin (origin_conversation_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
   COMMENT='知识更新提议（备忘录；落库由人在目标域执行）';
 
 -- AI 通道镜像：功能动作 knowledge_proposal.create ↔ 权限码 knowledge:manage

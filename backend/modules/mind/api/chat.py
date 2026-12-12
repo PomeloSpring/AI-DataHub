@@ -9,7 +9,7 @@ import mimetypes
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -28,8 +28,13 @@ router = APIRouter()
 
 # ── 会话缓存辅助 ────────────────────────────────────────────────────────
 
-def _conv_list_key(user_id: int, workspace_id: int, as_bot_key: str) -> str:
-    return f"list:{user_id}:{workspace_id}:{as_bot_key}"
+def _conv_list_key(user_id: int, workspace_id: int, as_bot_key: str,
+                   limit: int = 0, offset: int = 0) -> str:
+    """列表缓存键必须带分页口径：漏了会把「第一页 20 条」当整份缓存住，翻页永远读不到旧页。
+
+    前缀 `list:{user_id}:` 是失效锚点（`_invalidate_conv_cache` 按前缀清），后缀只加不改前缀。
+    """
+    return f"list:{user_id}:{workspace_id}:{as_bot_key}|{int(limit)}|{int(offset)}"
 
 
 def _conv_detail_key(conv_id: int, msg_limit: int = 0, before_seq: int = -1) -> str:
@@ -178,17 +183,27 @@ def list_chat_as_bots(
 
     与运行时 resolve_as_bots 解析口径一致(工作空间绑定回退全局 + 角色白名单),
     确保聊天端选择器展示的候选与后端实际允许的集合对齐。
+
+    清单含两类来源(每项带 grant_source):role = 角色 1:1 绑定的默认 AS-BOT(问数定位);
+    extra = 经 adh_role_as_bot_grants 额外授权的 AS-BOT(Studio 系统能力模式)。
+    **只有存在 extra 项时前端才渲染 Studio/Quest 切换器**，单模式用户无感知。
+
+    本接口只负责列举「能主动切到哪些」，不参与裁决：真正能不能用某个 key 仍由
+    `resolve_as_bots(..., as_bot_key=...)` 在每轮起点与每次工具调用时 fail-closed 复核。
     """
     from backend.modules.mind.execution import as_bots as as_bot_service
 
-    cache_key = f"as_bots:{workspace_id}:{user.get('role', '')}"
+    # 缓存 key 必须带 user_id：解析走的是该用户的**全部角色**（get_user_roles），
+    # 而 user.role 只是主角色名；只按 role 名缓存会让同主角色不同角色组合的用户
+    # 互相读到对方的候选（额外授权放大了这个差异）。
+    cache_key = f"as_bots:{workspace_id}:{user.get('user_id')}"
     cached = conversation_cache.get(cache_key)
     if cached is not None:
         return cached
 
     authorize_workspace(user, workspace_id)
-    resolved = as_bot_service.resolve_as_bots(workspace_id, user.get("role") or "", user_id=user["user_id"],
-                                              include_unavailable=True)
+    resolved = as_bot_service.resolve_selectable_as_bots(
+        workspace_id, user.get("role") or "", user_id=user["user_id"], include_unavailable=True)
     result = [
         {
             "id": w.get("id"),
@@ -200,6 +215,7 @@ def list_chat_as_bots(
             "is_default": bool(w.get("is_default")),
             "available": w.get("available", True),
             "unavailable_reason": w.get("unavailable_reason", ""),
+            "grant_source": w.get("grant_source") or "role",
         }
         for w in resolved
     ]
@@ -212,6 +228,8 @@ def list_chat_as_bots(
 @router.get("/slash-options")
 def list_chat_slash_options(
     workspace_id: int = Query(0, description="Workspace ID"),
+    datasource_id: int = Query(0, description="当前会话数据源；站点已选择时由 site_code 重算"),
+    site_code: str = Query("", description="当前会话站点（优先于 datasource_id）"),
     as_bot_key: str = Query("", description="会话已选 AS-BOT（空=按角色解析全部生效 AS-BOT 合并）"),
     user: UserInfo = Depends(get_current_user),
 ):
@@ -232,10 +250,30 @@ def list_chat_slash_options(
     from backend.modules.mind.execution import slash_commands
 
     authorize_workspace(user, workspace_id)
-    resolved = as_bot_service.resolve_as_bots(workspace_id, user.get("role") or "",
-                                             user_id=user["user_id"])
-    if as_bot_key:
-        resolved = [w for w in resolved if w.get("as_bot_key") == as_bot_key] or resolved
+    datasource_id = int(datasource_id or 0)
+    if site_code:
+        from backend.modules.mind.services.chat_service import _apply_session_site
+        try:
+            datasource_id = _apply_session_site(
+                site_code, datasource_id, int(user["user_id"]), int(workspace_id or 0))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+    elif datasource_id:
+        from backend.core.role_service import role_service
+        allowed_sources = set(role_service.get_user_allowed_datasources(
+            int(user["user_id"]), int(workspace_id or 0)))
+        if datasource_id not in allowed_sources:
+            raise HTTPException(status_code=403, detail="当前用户无权使用该数据源")
+    # 技能候选必须按**会话已选 AS-BOT** 解析（额外授权的 Studio 也在内）：授权表只在
+    # 显式传 as_bot_key 时参与，默认路径不读授权表，行为与改造前逐字一致。
+    # 未授权的 key 显式拒（403），不得静默回退到默认问数 bot —— 那会让 `/` 面板列出
+    # 「选了也不会展开」的假技能（口径与运行时 resolve_policy 同源）。
+    try:
+        resolved = as_bot_service.resolve_as_bots(
+            workspace_id, user.get("role") or "",
+            as_bot_key=as_bot_key or "", user_id=user["user_id"])
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
     from backend.common import i18n
 
     names = as_bot_service.collect_skill_names(resolved)
@@ -299,8 +337,11 @@ def list_chat_slash_options(
         allowed_subjects = scenario_access.visible_subject_keys(
             int(user["user_id"]), int(workspace_id or 0),
             role=user.get("role") or "", system_scope=_scope)
-        scenes, scenes_hidden = list_visible_paths(allowed_subjects=allowed_subjects,
-                                                  workspace_id=int(workspace_id or 0))
+        _viewer = scenario_access.viewer_from_user(int(user["user_id"]), user.get("role") or "")
+        scenes, scenes_hidden = list_visible_paths(
+            allowed_subjects=allowed_subjects,
+            workspace_id=int(workspace_id or 0), datasource_id=datasource_id,
+            viewer=_viewer)
     except Exception as e:  # noqa: BLE001 — 场景候选不可用不能拖死整个面板，但必须可诊断
         logger.warning("slash-options 分析场景候选加载失败（技能与任务仍可用）: %s", e)
 
@@ -502,13 +543,19 @@ def save_message_feedback(req: FeedbackRequest, user: UserInfo = Depends(get_cur
     可观测页(Trace 列表/满意率 KPI)能直接联表命中该回合。
     无 message_uuid 的旧消息前端不传,此处兼容生成,仅计入满意度不关联 trace。
 
-    踩 + 原因/期望业务名会被每日归纳作业转成进化候选（待开发指标/维度/
-    待收编别名/待核绑定）。`digest_status='new'` 是作业水位线，保证同一批
-    负反馈不被反复归类。
+    踩 + 期望业务名/说明会**立即**生成进化待办（2026-12-04 用户拍板：不再自动收集
+    聊天里的词，只认用户主动提单；点踩必须选类别并写内容）。分流口径：
+
+    * 缺指标 / 缺维度 → 语义待办（``adh_evolution_candidates``）；
+    * 结果不对 / 没理解 / 数据不全 → 知识更新提议（``adh_knowledge_update_proposals``，
+      只做记录，写入仍去目标页面用目标域权限完成）。
+
+    生成待办失败不吞：反馈已保存，响应带 ``warning`` 并保留 ``digest_status='new'``，
+    可经归纳作业补录（不允许把“没生成待办”静默成“已受理”）。
     """
     import uuid as _uuid
 
-    from backend.common.db import execute_write
+    from backend.common.db import execute_query, execute_write
     from backend.modules.catalog.services.evolution_service import FEEDBACK_REASONS
 
     reason_key = (req.dissatisfaction_reason or "").strip()
@@ -516,13 +563,46 @@ def save_message_feedback(req: FeedbackRequest, user: UserInfo = Depends(get_cur
         raise HTTPException(
             status_code=400,
             detail=f"不满意的归因取值不合法: {reason_key!r}，应为 {list(FEEDBACK_REASONS)}")
+    content = (req.reason or "").strip()
     if req.satisfied:
         # 点赞不该带"缺哪个指标"这类归因；默默收下会让后面的归纳读到脏信号
-        reason_key, expected_ref = "", ""
+        reason_key, expected_ref, content = "", "", ""
     else:
         expected_ref = (req.expected_ref or "").strip()[:128]
+        # 类别 + 内容必填：否则“记录了一条不满”对审核人毫无可操作性，
+        # 也会让无效反馈占着待办位置（用户 2026-12-04 口径）。
+        if not reason_key:
+            raise HTTPException(
+                status_code=400,
+                detail="请选择反馈类别（缺指标 / 缺维度 / 结果不对 / 没理解问题 / 数据不全）")
+        if not (content or expected_ref):
+            raise HTTPException(
+                status_code=400,
+                detail="请填写反馈内容：哪里不对，或期望的指标/维度叫什么")
 
     message_uuid = req.message_uuid or _uuid.uuid4().hex
+
+    # 改主意 / 重填：旧负反馈派生的待办必须同时作废，否则“用户已改成点赞”，
+    # 待办队列里还挂着一条他本人不认的诉求（审核人会去处理一个已被否掉的问题）。
+    # 内容未变的重复提交不撤——那是幂等重试，不是改判。
+    from backend.modules.catalog.services.evolution_service import withdraw_feedback_signals
+
+    old = execute_query(
+        "SELECT id, satisfied, dissatisfaction_reason, expected_ref, reason "
+        "FROM adh_message_feedback WHERE message_uuid = %s",
+        (message_uuid,), fetchone=True)
+    # satisfied 缺省用 -1 而不是 0：只有“明确是旧点踩（0）”才需要作废旧信号，
+    # 读不到该字段时不得当作点踩去误撤。
+    if old and int(old.get("satisfied") if old.get("satisfied") is not None else -1) == 0:
+        changed = (
+            req.satisfied
+            or (old.get("dissatisfaction_reason") or "") != reason_key
+            or (old.get("expected_ref") or "") != expected_ref
+            or (old.get("reason") or "") != content
+        )
+        if changed:
+            withdraw_feedback_signals(message_uuid, note="用户重新提交反馈，旧信号作废")
+
     tags = {"tables_used": req.tables_used, "datasource_id": req.datasource_id} if req.tables_used else None
     execute_write(
         """INSERT INTO adh_message_feedback
@@ -531,22 +611,80 @@ def save_message_feedback(req: FeedbackRequest, user: UserInfo = Depends(get_cur
             tags, digest_status)
            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'new')
            ON DUPLICATE KEY UPDATE
+             digest_status=IF(VALUES(reason) <=> reason
+                              AND VALUES(dissatisfaction_reason) <=> dissatisfaction_reason
+                              AND VALUES(expected_ref) <=> expected_ref,
+                              digest_status, 'new'),
              satisfied=VALUES(satisfied), expected_table=VALUES(expected_table),
              expected_ref=VALUES(expected_ref),
              dissatisfaction_reason=VALUES(dissatisfaction_reason),
              reason=VALUES(reason), tags=VALUES(tags),
-             digest_status='new',
              trace_id=IF(VALUES(trace_id)='', trace_id, VALUES(trace_id))""",
         (
             req.trace_id or "", req.conversation_id or 0, message_uuid,
             user["user_id"], req.workspace_id or 0,
             1 if req.satisfied else 0, req.expected_table or "", expected_ref,
-            reason_key, req.reason or "",
+            reason_key, content,
             json.dumps(tags, ensure_ascii=False) if tags else None,
         ),
     )
-    return {"ok": True, "message_uuid": message_uuid,
-            "will_be_digested": bool(not req.satisfied and (expected_ref or reason_key))}
+
+    result: dict = {"ok": True, "message_uuid": message_uuid,
+                    "ticket": {"action": "none", "label": ""}}
+    if not req.satisfied:
+        try:
+            from backend.modules.catalog.services.evolution_service import ingest_feedback
+
+            # 幂等：同一消息重复提交且内容未变时 digest_status 仍是旧值（SQL 里条件保留），
+            # 不再重复生成待办——否则一次点踩重试会在待办列表里堆多条同一诉求。
+            row = execute_query(
+                "SELECT id, digest_status FROM adh_message_feedback WHERE message_uuid = %s",
+                (message_uuid,), fetchone=True)
+            fid = int((row or {}).get("id") or 0)
+            if (row or {}).get("digest_status") == "new":
+                result["ticket"] = ingest_feedback(fid)
+            else:
+                result["ticket"] = {"action": "duplicate", "label": "该反馈已在待办中"}
+        except Exception as exc:  # noqa: BLE001 — 反馈已保存，但待办未生成必须显式告知
+            logger.warning("[chat.feedback] 反馈已保存但生成待办失败 message_uuid=%s: %s: %s",
+                           message_uuid, type(exc).__name__, exc)
+            result["warning"] = f"反馈已保存，但生成待办失败：{exc}"
+    return result
+
+
+@router.delete("/feedback")
+def withdraw_message_feedback(message_uuid: str, user: UserInfo = Depends(get_current_user)):
+    """撤回自己的一条赞/踩反馈（按 message_uuid 定位，幂等可重试）。
+
+    撤回必须连**未处理**的派生待办一起作废（否则进化中心会留下用户已不认的
+    幽灵诉求）；已被人处置过（采纳/驳回/已执行）的待办不回滚——那是当资产做过的
+    决定，由响应 ``warning`` 如实告知，不静默成“全都撤了”。
+    """
+    from backend.common.db import execute_query, execute_write
+    from backend.modules.catalog.services.evolution_service import withdraw_feedback_signals
+
+    uuid_ = (message_uuid or "").strip()
+    if not uuid_:
+        raise HTTPException(status_code=400, detail="message_uuid 必填")
+    row = execute_query(
+        "SELECT id, user_id, satisfied FROM adh_message_feedback WHERE message_uuid = %s",
+        (uuid_,), fetchone=True)
+    if not row:
+        raise HTTPException(status_code=404, detail="该消息没有可撤回的反馈")
+    if int(row.get("user_id") or 0) != int(user["user_id"]):
+        raise HTTPException(status_code=403, detail="只能撤回自己提交的反馈")
+
+    result: dict = {"ok": True, "removed": 0, "withdrawn": {}}
+    if int(row.get("satisfied") or 0) == 0:
+        result["withdrawn"] = withdraw_feedback_signals(uuid_, note="用户撤回反馈")
+    result["removed"] = execute_write(
+        "DELETE FROM adh_message_feedback WHERE message_uuid=%s AND user_id=%s",
+        (uuid_, user["user_id"]))
+    handled = int((result["withdrawn"] or {}).get("already_handled") or 0)
+    if handled:
+        result["warning"] = (f"反馈已撤回；另有 {handled} 条派生待办已被处理，不会随撤回回滚"
+                             "（如已采纳的字典/知识变更）")
+    return result
 
 
 # ── Conversation Management ──────────────────────────────────────
@@ -619,13 +757,26 @@ def get_render_document(doc_id: str, user: UserInfo = Depends(get_current_user))
 def list_conversations(
     workspace_id: int = Query(0, description="Filter by workspace"),
     as_bot_key: str = Query("", description="按归属 AS-BOT 过滤"),
+    limit: Annotated[int, Query(ge=0, le=200,
+                                description="分页窗口大小；0=旧行为（一次回最近 50 条的裸数组）")] = 0,
+    offset: Annotated[int, Query(ge=0, description="分页起点，仅在传了 limit 时生效")] = 0,
     user: UserInfo = Depends(get_current_user),
 ):
     """List user's conversations, optionally filtered by workspace and AS-BOT.
 
     会话历史合并共用（AS-BOT 面板与智能问数同一载体、不同入口），不再按入口区分。
+
+    双模契约（消费方各取所需，不互相牵连）：
+    - 不传 ``limit``（AS-BOT 面板等旧客户端）：返回裸数组，一次取最近 50 条 —— 行为零变化。
+    - 传 ``limit``（Chat 会话历史滚动加载）：返回信封
+      ``{items, total, limit, offset, has_more}``，前端据此决定是否继续往下滚。
+
+    排序钉死 ``updated_at DESC, id DESC``：只按 updated_at 排时同秒并列的行序由引擎自定，
+    OFFSET 翻页会跨页重行/漏行（会话列表恰好大量同秒写入）。
     """
-    cache_key = _conv_list_key(user["user_id"], workspace_id, as_bot_key)
+    paged = limit > 0
+    cache_key = _conv_list_key(user["user_id"], workspace_id, as_bot_key,
+                               limit if paged else 0, offset if paged else 0)
     cached = conversation_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -644,11 +795,26 @@ def list_conversations(
             if as_bot_key:
                 where.append("as_bot_key = %s")
                 params.append(as_bot_key)
-            cur.execute(
-                f"SELECT {cols} FROM adh_conversations "
-                f"WHERE {' AND '.join(where)} ORDER BY updated_at DESC LIMIT 50",
-                tuple(params),
-            )
+            where_sql = " AND ".join(where)
+            total = 0
+            if paged:
+                cur.execute(
+                    f"SELECT COUNT(*) AS cnt FROM adh_conversations WHERE {where_sql}",
+                    tuple(params),
+                )
+                count_row = cur.fetchone() or {}
+                total = int(count_row.get("cnt") or 0)
+                cur.execute(
+                    f"SELECT {cols} FROM adh_conversations "
+                    f"WHERE {where_sql} ORDER BY updated_at DESC, id DESC LIMIT %s OFFSET %s",
+                    tuple(params + [limit, offset]),
+                )
+            else:
+                cur.execute(
+                    f"SELECT {cols} FROM adh_conversations "
+                    f"WHERE {where_sql} ORDER BY updated_at DESC, id DESC LIMIT 50",
+                    tuple(params),
+                )
             rows = cur.fetchall()
             for r in rows:
                 for k in ("created_at", "updated_at"):
@@ -661,8 +827,19 @@ def list_conversations(
             usage = conversation_store.skill_usage_by_conversation([r.get("id") for r in rows])
             for r in rows:
                 r["skill_usage"] = usage.get(int(r.get("id") or 0), {})
-            conversation_cache.set(cache_key, rows)
-            return rows
+            if not paged:
+                conversation_cache.set(cache_key, rows)
+                return rows
+            next_offset = offset + len(rows)
+            result = {
+                "items": rows,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": next_offset < total,
+            }
+            conversation_cache.set(cache_key, result)
+            return result
     finally:
         conn.close()
 
@@ -931,6 +1108,35 @@ def create_report_draft(conv_id: int, req: ReportDraftRequest,
         raise HTTPException(status_code=403, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+class SceneDraftRequest(BaseModel):
+    """分析场景草稿的定位键。正文与标题一律由服务端从已落库会话读，
+    不接受请求体传正文（护栏 §2：身份与内容都不信 body）。"""
+    message_index: Optional[int] = None
+    message_uuid: str = ""
+
+
+@router.post("/conversations/{conv_id}/scene-draft")
+async def create_scene_draft(conv_id: int, req: SceneDraftRequest,
+                             user: UserInfo = Depends(get_current_user)):
+    """把本轮分析总结成**分析场景草稿**（不写库；保存由用户确认可见范围后另行提交）。
+
+    与 ``report-draft`` 共用同一套定位与属主校验；区别是这里要跑一次**无工具** SDK 回合，
+    所以是 async 端点。失败一律显式暴露：模型没交稿 / 输出不是 JSON / 草稿带出 SQL 与
+    基础设施信息 → 502 带原因，不做兜底草稿（no-silent-degradation §1）。
+    """
+    from backend.modules.mind.execution import scene_draft
+    try:
+        return await scene_draft.build_scene_draft(
+            user=user, conversation_id=conv_id,
+            message_index=req.message_index, message_uuid=req.message_uuid)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except scene_draft.SceneDraftFailed as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
 
 
 def persist_turn_fallback(*, conversation_id: int, user_id: int, message: dict,

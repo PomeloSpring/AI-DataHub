@@ -12,7 +12,8 @@
     POST   /models/{id}/archive   归档并下线对象向量
     DELETE /models/{id}           删除模型
     GET    /search                对象向量检索（调试/预览）
-    POST   /import-yaml           导入 Palantir Ontology YAML 为 active 模型并入图
+    POST   /import-yaml/preview   导入预览（只读，不写库）
+    POST   /import-yaml           导入 Palantir Ontology YAML（默认只落草案）
 """
 
 import asyncio
@@ -137,7 +138,7 @@ def _build_task_message(ds_name: str, table_count: int, kb_count: int = 0) -> st
 5. 全部批次完成后汇报：对象总数、业务域、合并告警(warnings)。
 
 注意：工具不接受任何数据源标识参数，目标数据源由服务端绑定；本任务只做归纳与提交，
-是否激活由用户在建模页决定。
+转正（激活）由用户在建模页决定——不要自行尝试激活或发布。
 """
 
 
@@ -1128,6 +1129,84 @@ def get_object_column_options(model_id: int, object_key: str, table: str = "",
             "dataset_ref": dataset_ref, "columns": columns, "note": note}
 
 
+@router.get("/models/{model_id}/objects/{object_key}")
+def get_object_fragment(model_id: int, object_key: str,
+                        as_: str = Query("json", alias="as", description="json|yaml|md"),
+                        user: dict = Depends(get_current_user)):
+    """对象级读：canonical 片段 + 指纹 + 计数（变更点提交的读侧）。
+
+    权限：``ontology:read``（``/api/catalog/ontology/*`` + GET 已覆盖，无需单独登记）；
+    可见性口径与 GET /models/{id} 一致 —— 不可见即 404，不泄露存在性。
+
+    片段含 join / 物理列：人可见全量（建模页本来就要看）；AI 侧摘要口径不动
+    （那是 AS-BOT 工具自己的剥除）。
+
+    ``fingerprint`` 必须**原样回传**给 PATCH 的 ``base_object_fingerprint``：
+    服务端据此判「我看到的这个对象是否已被别人改过」。
+
+    ``as``（json|yaml|md）：只看一个对象时的投影档位，与整份 ``/view`` 端点同口径；
+    响应里的 ``hydrated`` 如实标出 MD 档带了字典口径、json/yaml 是原文。
+    """
+    model = ontology_service.get_model(model_id)
+    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+        raise HTTPException(status_code=404, detail="模型不存在")
+    try:
+        return ontology_service.get_object_fragment(model_id, object_key, as_=as_)
+    except ValueError as e:
+        # 模型存在性已在上方核过，这里剩三类：对象不存在（404）、正文损坏/档位非法（400）
+        raise HTTPException(
+            status_code=404 if "对象不存在" in str(e) else 400, detail=str(e))
+
+
+@router.patch("/models/{model_id}/objects/{object_key}")
+def patch_model_object(model_id: int, object_key: str, req: dict,
+                       user: dict = Depends(get_current_user)):
+    """对象级**变更点**提交：按业务名局部合并单个对象，**只落草案**（不生效、不级联）。
+
+    与 PUT .../scalars 的区别：那条只改三个标量；本条能改属性/关系（含显式删除声明），
+    是「文档页/对象检查器直接提交变更点」的入口。合并全在服务端（未提交的字段、属性、
+    关系一律保留）—— 写入方只能看到局部视图，「不丢东西」只能由服务端保证。
+
+    权限：API 中间件按 ``ontology:save`` 码把关（``PATCH /api/catalog/ontology/models/*``
+    **方法限定条目**），服务层再过 ``require_write_perm`` 双重把关（与 PUT .../scalars 同口径）。
+    发布仍是独立动作（``ontology:publish``）。
+
+    body：``{patch, remove_properties?, remove_links?, base_object_fingerprint?}``。
+    指纹不一致回 **409** 并带服务端最新片段（``latest``）+ 当前指纹（``current_fingerprint``），
+    **只拒该对象**、不牵连整份模型，调用方可直接基于最新内容重试。
+    """
+    from backend.core.perm_link import require_write_perm
+
+    user_id = int(user.get("user_id") or 0)
+    try:
+        require_write_perm(user_id, 0, "ontology:save", "提交本体对象变更点")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    body = req or {}
+    patch = body.get("patch")
+    if not isinstance(patch, dict) or not patch:
+        raise HTTPException(status_code=400, detail="patch 必须是非空对象（含要改的字段）")
+    try:
+        return ontology_service.patch_object(
+            model_id, object_key, patch,
+            remove_properties=body.get("remove_properties"),
+            remove_links=body.get("remove_links"),
+            # 身份只信服务端解析（安全护栏 §2），不从请求体取
+            created_by=str(user.get("username") or user.get("name") or ""),
+            base_object_fingerprint=str(body.get("base_object_fingerprint") or ""))
+    except ontology_service.ObjectConflictError as e:
+        # 必须排在 ValueError 之前：ObjectConflictError 是 ValueError 的子类，
+        # 否则冲突会被降成 400，调用方拿不到 latest / current_fingerprint 去重试。
+        raise HTTPException(status_code=409, detail={
+            "message": str(e),
+            "object_key": e.object_key,
+            "current_fingerprint": e.current_fingerprint,
+            "latest": e.latest,
+        }) from e
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
 @router.put("/models/{model_id}/objects/{object_key}/scalars")
 def update_object_scalars(model_id: int, object_key: str, req: dict,
                           user: dict = Depends(get_current_user)):
@@ -1387,6 +1466,36 @@ def save_model(model_id: int, req: dict):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@router.patch("/models/{model_id}")
+def patch_model_scalars(model_id: int, req: dict, user: dict = Depends(get_current_user)):
+    """doc **顶层**标量变更点（``domain`` / ``description`` / ``sources``），只落草案。
+
+    与 PUT /models/{id} 的区别：那条是整份正文直改（对 active 模型会立即级联），本条只改
+    文档级元信息、不碰任何对象，落草案等 publish。**不支持 ``name``**：草案改名会绕过
+    ``save_draft`` 的「同名模型（含历史版本）」撞名检查造成版本家族错乱，服务层显式拒。
+
+    权限：API 中间件按 ``ontology:save`` 码把关（``PATCH /api/catalog/ontology/models/*``
+    方法限定条目），服务层再过 ``require_write_perm`` 双重把关。
+    """
+    from backend.core.perm_link import require_write_perm
+
+    user_id = int(user.get("user_id") or 0)
+    try:
+        require_write_perm(user_id, 0, "ontology:save", "提交本体顶层变更点")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    patch = req if isinstance(req, dict) else {}
+    if not patch:
+        raise HTTPException(status_code=400, detail="至少提供 domain/description/sources 之一")
+    try:
+        return ontology_service.patch_model_scalars(
+            model_id, patch,
+            # 身份只信服务端解析（安全护栏 §2），不从请求体取
+            created_by=str(user.get("username") or user.get("name") or ""))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
 @router.put("/models/{model_id}/draft")
 def save_model_draft(model_id: int, req: dict, user: dict = Depends(get_current_user)):
     """只存草案（两段式第一段）：不碰生效内容、不级联，等 publish 才生效。
@@ -1456,11 +1565,64 @@ def publish_model_draft(model_id: int, user: dict = Depends(get_current_user)):
         # 把级联里“不致命但用户必须知道”的两件事原样透出：
         # validation_warnings（属性列漂移等）与语义资产收编结果（口径有没有真进字典）。
         # 只回 success:true 等于给用户一个“发好了”的假完成信号。
+        # snapshot：本次发布前已留底（回滚入口在版本管理里），不含正文。
         return {"success": True, "object_count": result.get("object_count"),
                 "semantic_assets": result.get("semantic_assets") or {},
+                "snapshot": result.get("snapshot") or {},
                 "warnings": result.get("validation_warnings") or []}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise  # 内部已定好状态码的异常不得被下面的宽捕获改写成 500
+    except Exception as e:  # noqa: BLE001
+        # 快照留底失败会从这里冒出来（SnapshotError）：不得降成“发布成功”，
+        # 也不能把内部表名/栈泄给前端 —— 只回可操作文案，细节进服务端日志。
+        logger.error("[ontology] publish model=%s 失败: %s", model_id, e, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"发布失败：{e}") from e
+
+
+@router.get("/models/{model_id}/snapshots")
+def list_model_snapshots(model_id: int, user: dict = Depends(get_current_user)):
+    """发布前快照清单（**不回正文**：只给人判“该回哪一份”）。
+
+    权限：``ontology:read``（``/api/catalog/ontology/*`` + GET 已覆盖）；可见性口径与
+    GET /models/{id} 一致 —— 不可见即 404。
+    """
+    model = ontology_service.get_model(model_id)
+    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+        raise HTTPException(status_code=404, detail="模型不存在")
+    from ..services import ontology_snapshots
+
+    return {"model_id": int(model_id), "keep": ontology_snapshots.KEEP,
+            "items": ontology_snapshots.list_snapshots(model_id)}
+
+
+@router.post("/models/{model_id}/snapshots/{snapshot_id}/rollback")
+def rollback_model_snapshot(model_id: int, snapshot_id: int,
+                            user: dict = Depends(get_current_user)):
+    """回滚到某份发布前快照：**以快照内容落新草案**（不直写生效内容、不级联）。
+
+    需再独立 ``publish``（``ontology:publish``）才生效；回滚相对当前生效版必然“丢东西”，
+    所以 ``warnings`` / ``destructive`` 随回执带出，由审阅面板让人看见会丢什么再决定发布。
+
+    权限：API 中间件按 ``ontology:save`` 码把关（``POST .../snapshots/*/rollback``
+    方法限定条目），服务层再过 ``require_write_perm`` 双重把关。
+    """
+    from backend.core.perm_link import require_write_perm
+    from ..services import ontology_snapshots
+
+    user_id = int(user.get("user_id") or 0)
+    try:
+        require_write_perm(user_id, 0, "ontology:save", "回滚本体到发布前快照")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    try:
+        return ontology_snapshots.rollback_to_draft(
+            model_id, snapshot_id,
+            # 身份只信服务端解析（安全护栏 §2），不从请求体取
+            created_by=str(user.get("username") or user.get("name") or ""))
+    except ValueError as e:
+        raise HTTPException(status_code=404 if "不存在" in str(e) else 422, detail=str(e))
 
 
 @router.delete("/models/{model_id}/draft")
@@ -1543,11 +1705,17 @@ def delete_model(model_id: int):
     return {"success": ontology_service.delete_model(model_id)}
 
 
-@router.post("/import-yaml")
-def import_yaml(req: dict):
-    """导入 Palantir Ontology YAML（ontology/*.yaml）为 active 本体模型并重建图谱。
+@router.post("/import-yaml/preview")
+def import_yaml_preview(req: dict):
+    """导入预览（**只读**：不写库、不动草案、不激活、不级联）。
 
-    body: {datasource_id: int, dir?: str, created_by?: str, rebuild_graph?: bool}
+    body: {datasource_id: int, files?: [{name, content}], content?: str, dir?: str,
+           model_id?: int}
+    返回：对象清单 + 六类丢弃项 report + （带 model_id 时）与目标模型的差异、
+    必须显式声明的删除清单、覆盖风险。
+
+    预览的职责是把问题摆给人看：解析失败/护栏超限仍整体 400（附 report），
+    但「同名不同主表」冲突不中止，而是进 report.conflicts。
     """
     from ..services import ontology_yaml_import
 
@@ -1555,17 +1723,65 @@ def import_yaml(req: dict):
     if not datasource_id:
         raise HTTPException(status_code=400, detail="datasource_id 必填")
     try:
-        return ontology_yaml_import.import_palantir_yaml(
-            dir_path=req.get("dir"),
+        return ontology_yaml_import.preview_palantir_import(
+            files=req.get("files") or None,
+            content=req.get("content") or None,
+            dir_path=req.get("dir") or None,
             datasource_id=datasource_id,
-            created_by=str(req.get("created_by") or ""),
-            rebuild_graph=bool(req.get("rebuild_graph", True)),
+            model_id=int(req.get("model_id") or 0),
         )
+    except ontology_yaml_import.OntologyImportError as e:
+        raise HTTPException(status_code=400,
+                            detail={"message": str(e), "report": e.report})
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
+        logger.error("ontology import-yaml preview failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="预览失败，详见服务端日志")
+
+
+@router.post("/import-yaml")
+def import_yaml(req: dict, user: dict = Depends(get_current_user)):
+    """导入 Palantir Ontology YAML。
+
+    body: {datasource_id: int, files?: [{name, content}], content?: str, dir?: str,
+           mode?: "draft"(默认) | "replace" | "new", model_id?: int,
+           rebuild_graph?: bool}
+
+    - ``draft``（默认）：**只落草案**，不激活、不级联；带 model_id 覆盖该模型草案，
+      不带则新建一个 status='draft' 模型。
+    - ``replace``：同 draft，但 model_id 必填。
+    - ``new``：新建并立即激活（现状链路）；它绕过 save_draft 全套校验，
+      回执里的 ``skipped_validations`` 显式列出未执行的校验。
+
+    身份由服务端注入（``created_by`` 不从请求体取，守 security-guardrails §2）。
+    """
+    from ..services import ontology_yaml_import
+
+    datasource_id = int(req.get("datasource_id") or 0)
+    if not datasource_id:
+        raise HTTPException(status_code=400, detail="datasource_id 必填")
+    mode = str(req.get("mode") or "draft").strip() or "draft"
+    try:
+        return ontology_yaml_import.import_palantir_content(
+            files=req.get("files") or None,
+            content=req.get("content") or None,
+            dir_path=req.get("dir") or None,
+            datasource_id=datasource_id,
+            mode=mode,
+            model_id=int(req.get("model_id") or 0),
+            created_by=str((user or {}).get("username") or ""),
+            rebuild_graph=bool(req.get("rebuild_graph", False)),
+        )
+    except ontology_yaml_import.OntologyImportError as e:
+        raise HTTPException(status_code=400,
+                            detail={"message": str(e), "report": e.report})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        # 原始细节仅进服务端日志，对外回通用文案（护栏 §7）
         logger.error("ontology import-yaml failed: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="导入失败，详见服务端日志")
 
 
 @router.get("/models/{model_id}/sync-status")
@@ -1593,8 +1809,21 @@ def kb_sync_options():
 
 
 @router.put("/models/{model_id}/kb")
-def set_model_kb(model_id: int, req: dict):
-    """为模型选定目标知识库(业务本体同步去向); 改绑后自动重推/下线旧库。"""
+def set_model_kb(model_id: int, req: dict, user: dict = Depends(get_current_user)):
+    """为模型选定目标知识库(业务本体同步去向); 改绑后自动重推/下线旧库。
+
+    权限：按 ontology-modeling §9.2 归 ``kb:manage``。但 ``ontology:save`` 的宽 pattern
+    （``/api/catalog/ontology/models*`` + PUT）同样命中本路径，而中间件只能“任一持码
+    pattern 命中即放行”，表达不了“这条必须是 kb:manage” → 持 save 不持 kb:manage 的角色
+    （如 analyst）能改绑知识库。这里补第二道闸，取数与中间件同源（adh_role_perms）。
+    """
+    from backend.common.api_permission import role_has_perm_code
+
+    role = str((user or {}).get("role") or "")
+    if not role_has_perm_code(role, "kb:manage"):
+        raise HTTPException(
+            status_code=403,
+            detail="为模型选定目标知识库需要「kb:manage」权限（当前角色未授予）")
     try:
         return ontology_service.set_model_kb(model_id, req.get("kb_id"))
     except ValueError as e:

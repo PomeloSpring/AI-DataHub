@@ -117,20 +117,20 @@ SPECS = {
 
 class TestAiLevelGate:
     def test_none_level_hides_both_actions(self):
-        allowed, denied = perm_link.resolve_function_actions(
+        allowed, denied, _codes = perm_link.resolve_function_actions(
             SPECS, {"decision:read": {"ai_access": "none", "label": "查看决策建议"}})
         assert allowed == {}
         assert set(denied) == {"decision.list", "decision.evaluate"}
         assert "AI" in denied["decision.list"] or "级别" in denied["decision.list"]
 
     def test_read_level_enables_readonly_actions(self):
-        allowed, _ = perm_link.resolve_function_actions(
+        allowed, _denied, _codes = perm_link.resolve_function_actions(
             SPECS, {"decision:read": {"ai_access": "read", "label": "查看决策建议"}})
         assert set(allowed) == {"decision.list", "decision.evaluate"}
 
     def test_missing_perm_code_is_fail_closed(self):
         """角色没这个码 → 两个动作都不可用，且给出可解释原因（不是空清单）。"""
-        allowed, denied = perm_link.resolve_function_actions(SPECS, {"chat:use": {"ai_access": "read"}})
+        allowed, denied, _codes = perm_link.resolve_function_actions(SPECS, {"chat:use": {"ai_access": "read"}})
         assert allowed == {}
         assert "decision:read" in denied["decision.list"]
 

@@ -1,4 +1,4 @@
-"""单向投影巡检器（backend/scripts/check_alias_projection.py）口径回归。
+"""单向投影巡检器（ops/check_alias_projection.py）口径回归。
 
 锁住的历史误报教训（原 check_alias_drift 连错三次的根因）：
   ① 图谱查询必须遍历命名图（GRAPH ?g），查默认图会拿 0 条误报"图谱滞后"；
@@ -12,9 +12,11 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend", "scripts"))
 
-import check_alias_projection as cap_
+cap_ = pytest.importorskip(
+    "ops.check_alias_projection",
+    reason="ops/ 是本地运维脚本工作区（已 gitignore、不入库），缺失则跳过口径用例",
+)
 
 
 # ── 教训②：IRI 归一 ────────────────────────────────────────────────

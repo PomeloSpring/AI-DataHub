@@ -293,7 +293,10 @@ def _span(channel, *, status="success", doc_id="", blockers=None, notes=None, at
 
 
 def test_audit_counts_channels_and_primary_share():
-    from backend.scripts import render_channel_audit as audit
+    audit = pytest.importorskip(
+        "ops.render_channel_audit",
+        reason="ops/ 是本地运维脚本工作区（已 gitignore、不入库），缺失则跳过",
+    )
 
     rows = [_span("chart"), _span("chart"), _span("html", doc_id="d1"),
             _span("spec", doc_id="d2"), _span("html", status="error", blockers=["外部资源"])]
@@ -309,7 +312,10 @@ def test_audit_counts_channels_and_primary_share():
 
 def test_audit_reads_legacy_and_truncated_payloads():
     """旧写法（channel=doc）归入 html；截断过的回执靠 span 名归位；两条路都不通才算未归因。"""
-    from backend.scripts import render_channel_audit as audit
+    audit = pytest.importorskip(
+        "ops.render_channel_audit",
+        reason="ops/ 是本地运维脚本工作区（已 gitignore、不入库），缺失则跳过",
+    )
 
     rows = [_span("doc", doc_id="d9"),
             _span("chart", raw='{"channel": "chart", "atte'),      # 截断：JSON 解析失败但 name 可用
@@ -323,7 +329,10 @@ def test_audit_reads_legacy_and_truncated_payloads():
 
 def test_audit_refuses_to_invent_a_distribution():
     """零样本必须说"没有样本"，不给百分比（否则会把"没上线"读成"效果差"）。"""
-    from backend.scripts import render_channel_audit as audit
+    audit = pytest.importorskip(
+        "ops.render_channel_audit",
+        reason="ops/ 是本地运维脚本工作区（已 gitignore、不入库），缺失则跳过",
+    )
 
     s = audit.summarize([])
     lines = audit.verdict(s)
@@ -333,7 +342,10 @@ def test_audit_refuses_to_invent_a_distribution():
 
 def test_audit_flags_html_dominance_with_the_soft_constraint_question():
     """§10 待确认 1 的判据入口：html 明显压过 spec 时提示评估软约束（并提醒先抽查）。"""
-    from backend.scripts import render_channel_audit as audit
+    audit = pytest.importorskip(
+        "ops.render_channel_audit",
+        reason="ops/ 是本地运维脚本工作区（已 gitignore、不入库），缺失则跳过",
+    )
 
     rows = [_span("html", doc_id=f"d{i}") for i in range(9)] + [_span("spec", doc_id="s1")]
     text = audit.render_text(audit.summarize(rows), 14)
@@ -343,7 +355,10 @@ def test_audit_flags_html_dominance_with_the_soft_constraint_question():
 
 def test_audit_reports_retry_peaks():
     """重试次数（attempt>1）就是"第一份被打回过"：没有它会把反复试出来的一份交付读成一次成功。"""
-    from backend.scripts import render_channel_audit as audit
+    audit = pytest.importorskip(
+        "ops.render_channel_audit",
+        reason="ops/ 是本地运维脚本工作区（已 gitignore、不入库），缺失则跳过",
+    )
 
     rows = [_span("html", attempt=1, status="error", blockers=["缺 :root 令牌块"]),
             _span("html", attempt=2, status="error", blockers=["缺 :root 令牌块"]),

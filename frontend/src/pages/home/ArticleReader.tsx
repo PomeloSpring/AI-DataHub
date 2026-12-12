@@ -161,7 +161,7 @@ export default function ArticleReader({
             {/* 面包屑：栏目用业务名，不显示 category_id；内嵌视图不回首页 */}
             <nav aria-label={t("k_5b8edc5dfb")} className="mb-3 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
               {showHomeCrumb && (
-                <a href="/" className="hover:text-primary">{t("k_ff93ad0e4e")}</a>
+                <a href="/home" className="hover:text-primary">{t("k_ff93ad0e4e")}</a>
               )}
               {showHomeCrumb && <span>·</span>}
               <span>{article.category_label || tr('k_ab6318298c')}</span>

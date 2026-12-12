@@ -18,7 +18,7 @@
 6. 别名已落地：旧名「ARMS RUM 观测本体」不再作为任何模型名（改写别的脚本时防再造一个旧名模型），
    上云文档不出现 `t_help_center*` 物理表名（护栏 §7 黑盒）。
 
-建模型脚本：`backend/scripts/build_official_website_ontology.py`（幂等，可重跑收敛）。
+建模型脚本：`ops/build_official_website_ontology.py`（幂等，可重跑收敛）。
 """
 import json
 import os
@@ -29,7 +29,10 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from backend.common.db import execute_query  # noqa: E402
-from backend.scripts import build_official_website_ontology as spec  # noqa: E402
+spec = pytest.importorskip(  # noqa: E402
+    "ops.build_official_website_ontology",
+    reason="ops/ 是本地运维脚本工作区（已 gitignore、不入库），缺失则跳过口径用例",
+)
 
 MODEL_NAME = spec.MODEL_NAME
 DS_NAME = spec.DS_NAME
@@ -46,7 +49,7 @@ def _model_row():
         "ORDER BY updated_at DESC LIMIT 1", (MODEL_NAME, DS_NAME), fetchone=True)
     if not row:
         pytest.fail(f"缺模型「{MODEL_NAME}」（主源 {DS_NAME}）：重跑 "
-                    "venv/bin/python -m backend.scripts.build_official_website_ontology --apply")
+                    "venv/bin/python -m ops.build_official_website_ontology --apply")
     return dict(row)
 
 

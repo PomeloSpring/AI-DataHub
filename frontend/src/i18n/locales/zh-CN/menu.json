@@ -83,8 +83,8 @@
     "logout": "退出登录"
   },
   "theme": {
-    "dark": { "label": "暗色", "desc": "深色背景，适合长时间使用" },
     "light": { "label": "亮色", "desc": "浅色背景，清晰明亮" },
+    "dark": { "label": "暗色", "desc": "深色背景，适合长时间使用" },
     "datafoundry": { "label": "DataFoundry", "desc": "克制优雅，近黑主色 + 宝石色调" },
     "tech": { "label": "科技风", "desc": "深蓝底色，霓虹高亮" },
     "finance": { "label": "金融风", "desc": "深色海军蓝，金色主调" },

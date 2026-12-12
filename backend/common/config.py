@@ -335,7 +335,7 @@ SEMANTIC_TIMEOUT = int(os.getenv("SEMANTIC_TIMEOUT", "60"))
 # ES_TIMEOUT_SEC/ES_MAX_ROWS/ES_ALLOWED_INDEXES/ES_MCP_ENABLED）已随阶段三退役：
 # ES 是正式数据源，地址、凭据、证书校验、超时与行上限、开放索引范围全部只从
 # `adh_datasources`（`db_type='es'` + `extra_config`）读——两边都配会变成“改了界面
-# 没反应、变量在 .env 里”的双口径。历史一次性登记脚本 `backend/scripts/register_es_datasource.py`
+# 没反应、变量在 .env 里”的双口径。历史一次性登记脚本 `ops/register_es_datasource.py`
 # 自己读旧变量（不占用本模块），作为运维工具保留。
 
 # 同参数 ES 查询去重的复用窗口（秒，进程内，不落 Redis）：一次看板刷新里多张卡

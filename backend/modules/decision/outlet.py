@@ -17,6 +17,7 @@
 """
 
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import json
 import logging
@@ -127,7 +128,7 @@ def can_read(identity: dict) -> bool:
 
     判定只读 ``role_service``（角色权限码唯一真值源），本模块不新建第二套判断。
     """
-    if str(identity.get("role") or "") == "admin":
+    if is_admin_role(identity.get("role")):
         return True
     from backend.core.role_service import role_service
     try:

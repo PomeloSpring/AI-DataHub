@@ -91,6 +91,31 @@ describe('MessageActions', () => {
     expect(screen.queryByRole('button', { name: '结果准确？满意' })).toBeNull();
   });
 
+  it('已反馈可撤回、可改判（不是死标注）', async () => {
+    const onUp = vi.fn();
+    const onDown = vi.fn();
+    const onWithdraw = vi.fn();
+    const { rerender } = render(
+      <MessageActions markdown="正文" feedback={{ value: 'up', onUp, onDown, onWithdraw }} />,
+    );
+    await openItem(screen.getByRole('button', { name: '修改或撤回反馈' }), '撤销反馈');
+    expect(onWithdraw).toHaveBeenCalledTimes(1);
+    await openItem(screen.getByRole('button', { name: '修改或撤回反馈' }), '改为不满意（需填写原因）');
+    expect(onDown).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <MessageActions markdown="正文" feedback={{ value: 'down', onUp, onDown, onWithdraw }} />,
+    );
+    await openItem(screen.getByRole('button', { name: '修改或撤回反馈' }), '改为满意');
+    expect(onUp).toHaveBeenCalledTimes(1);
+  });
+
+  it('没有撤回回调时菜单不出现撤回项（旧消息无可定位的键）', async () => {
+    render(<MessageActions markdown="正文" feedback={{ value: 'up', onUp: vi.fn(), onDown: vi.fn() }} />);
+    await userEvent.click(screen.getByRole('button', { name: '修改或撤回反馈' }));
+    expect(screen.queryByRole('menuitem', { name: '撤销反馈' })).toBeNull();
+  });
+
   it('存为报告草稿不是每轮都有：只在服务端判 reportable 时收进「更多」菜单', async () => {
     const onSave = vi.fn();
     const { rerender } = render(<MessageActions markdown="正文" allowDoc />);

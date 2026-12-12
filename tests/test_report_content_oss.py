@@ -5,7 +5,7 @@
 * 读侧只回「域名 + 签名」的直链（对象存储模式）或同源代理路径（本地回退模式），
   对象 key 本身不外泄给客户端；
 * 上传失败一律显式外抛，**绝不**回退写库正文（双真值源迟早飘）；
-* 存量正文由 backend/scripts/migrate_report_content_to_oss.py 搬运（dry-run 默认、幂等）。
+* 存量正文由 ops/migrate_report_content_to_oss.py 搬运（dry-run 默认、幂等）。
 
 本文件全程用内存桶 + 假连接，不碰真对象存储、不碰真库。
 """
@@ -379,7 +379,10 @@ def _fake_conn(log, state):
 
 @pytest.fixture
 def migrate_env(monkeypatch, storage):
-    from backend.scripts import migrate_report_content_to_oss as mig
+    mig = pytest.importorskip(
+        "ops.migrate_report_content_to_oss",
+        reason="ops/ 是本地运维脚本工作区（已 gitignore、不入库），缺失则跳过",
+    )
     log: list = []
     state = {"pending": [{"id": 101, "owner_id": 7, "format": "markdown", "bytes": 6,
                           "content": "# 旧"}]}

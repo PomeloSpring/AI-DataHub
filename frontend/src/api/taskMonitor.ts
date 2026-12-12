@@ -93,6 +93,13 @@ export interface KbSyncRow {
 
 // ── API ────────────────────────────────────────────────────────
 
+export interface Paged<T> {
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number | null;
+}
+
 export async function fetchMonitorSummary(): Promise<MonitorSummary> {
   const { data } = await client.get('/task-monitor/summary');
   return data;
@@ -101,7 +108,11 @@ export async function fetchMonitorSummary(): Promise<MonitorSummary> {
 export async function listMonitoredTasks(params?: {
   source?: 'system' | 'user';
   keyword?: string;
-}): Promise<{ items: MonitoredTask[] }> {
+  status?: 'enabled' | 'disabled' | 'stuck';
+  task_type?: 'system_job' | 'dashboard_refresh' | 'query' | 'agent';
+  page?: number;
+  page_size?: number;
+}): Promise<Paged<MonitoredTask>> {
   const { data } = await client.get('/task-monitor/tasks', { params });
   return data;
 }
@@ -140,9 +151,10 @@ export async function listQueuedRuns(params?: {
   kind?: 'scheduled' | 'report' | 'sync' | 'dashboard_refresh';
   status?: string;
   task_id?: number;
+  keyword?: string;
   page?: number;
   size?: number;
-}): Promise<{ items: QueuedRun[]; total: number }> {
+}): Promise<Paged<QueuedRun>> {
   const { data } = await client.get('/task-monitor/runs', { params });
   return data;
 }
@@ -163,8 +175,14 @@ export async function cleanupStaleRuns(timeoutMinutes: number = 10): Promise<{
   return data;
 }
 
-export async function listMonitoredSyncTasks(): Promise<{ items: SyncTaskRow[] }> {
-  const { data } = await client.get('/task-monitor/sync-tasks');
+export async function listMonitoredSyncTasks(params?: {
+  keyword?: string;
+  status?: 'active' | 'inactive' | 'running';
+  sync_mode?: 'full' | 'incremental';
+  page?: number;
+  page_size?: number;
+}): Promise<Paged<SyncTaskRow>> {
+  const { data } = await client.get('/task-monitor/sync-tasks', { params });
   return data;
 }
 

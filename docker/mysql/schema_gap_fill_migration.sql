@@ -166,7 +166,7 @@ CREATE TABLE IF NOT EXISTS adh_skill_templates (
     INDEX idx_skill_key (skill_key),
     INDEX idx_category (category),
     INDEX idx_workspace (workspace_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS adh_skill_template_versions (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -184,7 +184,7 @@ CREATE TABLE IF NOT EXISTS adh_skill_template_versions (
     INDEX idx_skill_id (skill_id),
     INDEX idx_skill_key (skill_key),
     FOREIGN KEY (skill_id) REFERENCES adh_skill_templates(id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 CREATE TABLE IF NOT EXISTS adh_skill_scripts (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
@@ -197,7 +197,7 @@ CREATE TABLE IF NOT EXISTS adh_skill_scripts (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX idx_skill_id (skill_id),
     FOREIGN KEY (skill_id) REFERENCES adh_skill_templates(id) ON DELETE CASCADE
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- ----------------------------------------------------------------------------
 -- 8. 审计（不落 DDL）：确认补齐结果，缺失项应为空

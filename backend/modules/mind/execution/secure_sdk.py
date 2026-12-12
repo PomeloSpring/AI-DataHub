@@ -135,6 +135,7 @@ def build_options(adapter, task, backend):
     from backend.modules.mind.execution.prompt_composer import compose_system_prompt
     from backend.modules.mind.execution import as_bots
     from backend.modules.mind.execution.quick_paths import match_quick_paths, paths_by_ids
+    from backend.modules.mind.execution.system_prompt_file import as_file_option
     from backend.modules.mind.execution.tool_policy import is_system_scope
     from backend.core import scenario_access
     sdk = load_sdk(backend)
@@ -222,11 +223,14 @@ def build_options(adapter, task, backend):
     allowed_subjects = scenario_access.visible_subject_keys(
         ctx.user_id, ctx.workspace_id, role=ctx.user_role or "",
         system_scope=is_system_scope(policy))
+    # 归属可见性（private/role/public）与主体门 AND 叠加：私有场景不得被触发词带进别人的提示词
+    _scene_viewer = scenario_access.viewer_from_user(ctx.user_id, ctx.user_role or "")
     _auto_hits = match_quick_paths(task.question, ctx.workspace_id, ctx.datasource_id,
-                                   allowed_subjects=allowed_subjects)
-    # 用户用 `/` 显式选中的场景：不看触发词也强制注入；被拒的连同原因交给提示词显式告知
+                                   allowed_subjects=allowed_subjects, viewer=_scene_viewer)
+    # 用户用 `/` 显式选中的场景：不看触发词也强制注入；被拒的连同原因交给提示词 显式告知
     _pinned, _scene_rejected = paths_by_ids(
-        list(ctx.extra.get("selected_scenes") or []), allowed_subjects=allowed_subjects)
+        list(ctx.extra.get("selected_scenes") or []), allowed_subjects=allowed_subjects,
+        workspace_id=ctx.workspace_id, datasource_id=ctx.datasource_id, viewer=_scene_viewer)
     _seen_ids = {str(p.get("id")) for p in _pinned}
     # 合并时保留 pinned 标记（paths_by_ids 已打）且置顶：提示词据此分档措辞——
     # “用户点名的场景”不能跟“触发词猜中的建议”混成同一口径，否则模型会把它当噪音
@@ -284,7 +288,13 @@ def build_options(adapter, task, backend):
     ctx.extra[RESIDENT_KEY] = _skill_state
     common = dict(tools=[], allowed_tools=sorted(policy.allowed), permission_mode="default",
                   setting_sources=[], cwd=str(runtime.workspace), add_dirs=[], env=env,
-                  mcp_servers=servers, agents={}, system_prompt=prompt, resume=runtime.sdk_session_id or None,
+                  mcp_servers=servers, agents={},
+                  # 系统提示词落会话运行目录（runtime/，模型不可见）的文件、走 --system-prompt-file：
+                  # 整份塞进 argv 会撞 Linux 单参数上限（32×PAGE_SIZE=131072 字节）。本链路当前
+                  # 约 64KB 还没撞，但技能/场景再涨就会重演无人值守那次 E2BIG（CLI 进程根本起不来），
+                  # 所以与无人值守同批改成文件形态。提示词内容一字不变；超平台上限时显式报错。
+                  system_prompt=as_file_option(prompt, runtime.runtime_dir),
+                  resume=runtime.sdk_session_id or None,
                   max_turns=int(adapter.config.get("max_turns") or DEFAULT_MAX_TOOL_ROUNDS),
                   include_partial_messages=True,
                   can_use_tool=permit,

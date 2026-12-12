@@ -130,3 +130,107 @@ def test_metrics_not_starved_by_dimensions():
     # 截断保护：对象与指标排在维度之前，调用方 nodes[:limit] 砍维度不砍指标
     assert all(n.label in ("Object", "Metric")
                for n in nodes[:1 + _TypeAwareClient.METRICS])
+
+
+# ── 流程步骤标题与明细：图上不得只显示 user.a05 这类编号 ──────────────
+
+def _flow_doc():
+    """业务本体形态：flow 步骤不写 action_label（§10.1 禁止手写），动作业务名在 objects 里。"""
+    return {
+        "name": "业务本体",
+        "objects": [{
+            "key": "user", "display_name": "用户",
+            "actions": [{"key": "user.a05", "label": "禁用账户", "nature": "static"}],
+        }],
+        "scenarios": [{
+            "key": "user.s03", "title": "员工离职注销账户",
+            "uses_actions": ["user.a05"],
+            "flow": [{"order": 1, "action": "user.a05", "purpose": "账户进入已禁用"}],
+        }],
+    }
+
+
+def test_flow_step_label_uses_action_business_name():
+    """步骤标题必须用 doc 里的动作业务名，不得退化成动作 key。"""
+    from backend.common.rdf.ontology_to_rdf import ontology_json_to_turtle
+
+    turtle = ontology_json_to_turtle(_flow_doc(), datasource_id=0)
+    assert 'a adh:FlowStep ;\n    rdfs:label "禁用账户"@zh ;' in turtle
+
+
+def test_flow_step_label_prefers_explicit_action_label():
+    """系统本体注入的 action_label 优先，不得被 doc 里的动作名盖掉。"""
+    from backend.common.rdf.ontology_to_rdf import ontology_json_to_turtle
+
+    doc = _flow_doc()
+    doc["scenarios"][0]["flow"][0]["action_label"] = "系统注入的动作名"
+    turtle = ontology_json_to_turtle(doc, datasource_id=0)
+    assert 'rdfs:label "系统注入的动作名"@zh' in turtle
+
+
+def test_flow_step_label_falls_back_to_key_when_no_business_name():
+    """动作没登记业务名时保留 key（不编造名字），图上靠读侧兜底显示可读名。"""
+    from backend.common.rdf.ontology_to_rdf import ontology_json_to_turtle
+
+    doc = _flow_doc()
+    doc["objects"][0]["actions"][0]["label"] = ""
+    turtle = ontology_json_to_turtle(doc, datasource_id=0)
+    assert 'rdfs:label "user.a05"@zh' in turtle
+
+
+class _FlowStepClient:
+    """只回流程步骤链路：锁「步骤标题不得退化成动作 key」与「明细字段随节点带回」。"""
+
+    def __init__(self, step_label: str = "user.a05"):
+        self.step_label = step_label
+
+    def query(self, sparql):
+        step_iri = f"{ADH_NS}fstep:user_s03_1"
+        if "?ntype = adh:FlowStep" in sparql:
+            return [{"iri": step_iri, "ntype": f"{ADH_NS}FlowStep",
+                     "label": self.step_label, "extra": "「禁用账户」：账户进入已禁用"}]
+        if "?ntype = adh:Action" in sparql:
+            return [{"iri": f"{ADH_NS}act:user_a05", "ntype": f"{ADH_NS}Action",
+                     "label": "禁用账户"}]
+        if "?step ?actLabel ?akey" in sparql:
+            return [{"step": step_iri, "actLabel": "禁用账户", "akey": "user.a05"}]
+        if "SELECT ?iri ?p ?o" in sparql:
+            return [
+                {"iri": step_iri, "p": f"{ADH_NS}stepOrder", "o": "1"},
+                {"iri": step_iri, "p": f"{ADH_NS}stepProduces", "o": "禁用结果"},
+                {"iri": step_iri, "p": f"{ADH_NS}stepChannel", "o": "ai"},
+                # 白名单外谓词一律不带（护栏 §7：join 表达式不出图）
+                {"iri": step_iri, "p": f"{ADH_NS}joinExpr", "o": "t1.id = t2.uid"},
+            ]
+        return []
+
+
+def _flow_nodes(step_label: str = "user.a05"):
+    svc = GraphService.__new__(GraphService)
+    svc._store = FakeStore()
+    svc._client = _FlowStepClient(step_label)
+    nodes, _ = svc._get_ontology_overview_graph(FakeStore.graph_uri(0), 0, 200)
+    return nodes
+
+
+def test_flow_step_title_falls_back_to_action_business_name():
+    """存量图上步骤标题已退化成动作 key 时，读侧用动作业务名覆盖（不重建图也能读）。"""
+    step = next(n for n in _flow_nodes() if n.label == "FlowStep")
+    assert step.properties["label"] == "禁用账户"
+    assert step.properties["action_key"] == "user.a05"   # 原 key 留作次要信息供排查
+
+
+def test_flow_step_keeps_injected_business_label():
+    """标题已是业务名（≠ 动作 key）时不得覆盖。"""
+    step = next(n for n in _flow_nodes("禁用账户（系统注入）") if n.label == "FlowStep")
+    assert step.properties["label"] == "禁用账户（系统注入）"
+    assert "action_key" not in step.properties
+
+
+def test_semantic_detail_props_are_whitelisted():
+    """明细字段随节点带回，且白名单外的谓词不得进响应。"""
+    step = next(n for n in _flow_nodes() if n.label == "FlowStep")
+    assert step.properties["step_order"] == "1"
+    assert step.properties["step_produces"] == "禁用结果"
+    assert step.properties["step_channel"] == "ai"
+    assert "joinExpr" not in step.properties and "join" not in step.properties

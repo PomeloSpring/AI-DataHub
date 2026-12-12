@@ -5,9 +5,9 @@ into the query execution pipeline WITHOUT external dependencies (no Ranger/LDAP/
 
 Permission model:
   1. Datasource access — role_service.get_user_allowed_datasources()
-  2. Table access — role_service.get_user_allowed_tables()
-  3. Column restrictions — role_service.get_user_column_restrictions()
-  4. Row-level security — rls_service.get_effective_policies()
+  2. Table visibility — rls_service.get_role_table_whitelist()（policy_type='table' 白名单）
+  3. Row-level security — rls_service.get_effective_policies()（policy_type='row'|'both'）
+  4. Column restrictions — rls_service.get_effective_policies()（policy_type='column'|'both'）
   5. Sensitive field marks — datagov adh_sensitive_fields（对所有用户生效，含管理员）
 """
 
@@ -229,18 +229,10 @@ class PermissionEnforcer:
             result.reason = _ds_deny_reason(datasource_id)
             return result
 
-        # Step 2: Check table access (if table specified)
+        # Step 2: 表级可见性 (if table specified)
         if table_name:
-            allowed_tables = role_service.get_user_allowed_tables(
-                user_id, datasource_id, workspace_id
-            )
-            if allowed_tables and table_name not in allowed_tables:
-                result.allowed = False
-                result.reason = f"无权访问表 {table_name}"
-                return result
-
-            # Step 2b: 表策略白名单 (policy_type='table', 角色绑定任一即启用)。
-            # None = 未绑定表策略不限制; 集合 = 仅清单内表可访问(与角色表授权取交集)。
+            # 表策略白名单 (policy_type='table', 角色绑定任一即启用)。
+            # None = 未绑定表策略不限制; 集合 = 仅清单内表可访问。
             table_wl = rls_service.get_role_table_whitelist(user_id, workspace_id, datasource_id)
             if table_wl is not None and table_name not in table_wl:
                 result.allowed = False
@@ -249,19 +241,7 @@ class PermissionEnforcer:
             if table_wl is not None:
                 result.policies_applied.append("table_whitelist")
 
-            # Step 3: Get column restrictions (合并, 不得覆盖敏感基线已并入的 hidden/masked)
-            col_restrictions = role_service.get_user_column_restrictions(
-                user_id, datasource_id, table_name, workspace_id
-            )
-            for col in col_restrictions.get("hidden_columns", []):
-                if col not in result.hidden_columns:
-                    result.hidden_columns.append(col)
-            # 角色策略不得弱化敏感基线（不覆盖敏感字段的脱敏方式）
-            for col, mask in col_restrictions.get("masked_columns", {}).items():
-                if col not in sensitive_masked:
-                    result.masked_columns[col] = mask
-
-            # Step 4: Get RLS row filter
+            # Step 3: Get RLS row filter
             rls_policies = rls_service.get_effective_policies(
                 user_id, workspace_id, datasource_id, table_name
             )
@@ -308,7 +288,7 @@ class PermissionEnforcer:
         from backend.semantics.sql_guard import extract_tables, inject_filters, dialect_of_db_type
         # 目标源方言（一次解析，供表提取/投影保护/RLS 注入统一使用）：sls→postgres 等，未知回 mysql。
         # engine 另记一份：同族不同实现的函数系不同（SLS 走 PG 协议但函数是 Presto 子集），
-        # 列级 mask 表达式必须按引擎生成（取证见 backend/scripts/probe_sls_mask_functions.py）。
+        # 列级 mask 表达式必须按引擎生成（取证见 ops/probe_sls_mask_functions.py）。
         ds_dialect, ds_engine = "mysql", ""
         if datasource_id:
             from backend.common.db import get_datasource_by_id
@@ -355,9 +335,7 @@ class PermissionEnforcer:
             allowed_ds = role_service.get_user_allowed_datasources(user_id, workspace_id)
             if datasource_id and datasource_id not in allowed_ds:
                 raise PermissionError(_ds_deny_reason(datasource_id))
-            # 表级访问 — 按表所属源缓存（跨源 SQL 每个源只查一次）
-            allowed_tables_cache: dict = {}
-            # 表策略白名单同样按源缓存（None=未启用, set=仅清单内表可访问）
+            # 表策略白名单按源缓存（None=未启用, set=仅清单内表可访问）
             table_whitelist_cache: dict = {}
 
         for table in tables:
@@ -377,12 +355,6 @@ class PermissionEnforcer:
                 # 空授权时跳过本步（跨源 SQL 的旁路）。无源可解析的裸表跟随主源（已校验）。
                 if table_ds_id and table_ds_id not in allowed_ds:
                     raise PermissionError(_ds_deny_reason(table_ds_id))
-                if table_ds_id not in allowed_tables_cache:
-                    allowed_tables_cache[table_ds_id] = role_service.get_user_allowed_tables(
-                        user_id, table_ds_id, workspace_id)
-                allowed_tables = allowed_tables_cache[table_ds_id]
-                if allowed_tables and policy_table not in allowed_tables:
-                    raise PermissionError(f"无权访问表 {table}")
                 # 表策略白名单: 角色绑定任一表策略即启用, 仅清单内表可访问
                 if table_ds_id not in table_whitelist_cache:
                     table_whitelist_cache[table_ds_id] = rls_service.get_role_table_whitelist(
@@ -396,8 +368,6 @@ class PermissionEnforcer:
             result = self._check_table_permissions(
                 user_id, workspace_id, table_ds_id, policy_table,
                 sensitive_only=only_sensitive,
-                skip_datasource_check=True,
-                skip_table_access_check=True,
             )
 
             # Inject row filter
@@ -472,7 +442,9 @@ class PermissionEnforcer:
 
         if not renderer_faithful(sql, dialect):
             result.policies_applied.append("column_restriction:result_side_fallback(renderer_unfaithful)")
-            logger.info("[enforcer] AST 重渲染不保真，列级策略改走结果侧脱敏（方言/函数形态敏感）")
+            logger.info(
+                "[enforcer] AST 重渲染不保真（整句文本往返有差异，非引擎拒绝），列级策略改走结果侧脱敏: dialect=%s engine=%s",
+                dialect, engine)
             return sql
 
         cache: dict = {}
@@ -559,15 +531,15 @@ class PermissionEnforcer:
         datasource_id: int,
         table_name: str,
         sensitive_only: bool = False,
-        skip_datasource_check: bool = False,
-        skip_table_access_check: bool = False,
     ) -> PermissionResult:
-        """单表权限校验（表级专属查询: 敏感字段 + 列限制 + RLS）。
+        """单表权限校验（表级专属查询: 敏感字段 + RLS 行/列策略）。
 
-        与 check_access 的区别: 调用方已提前校验过数据源/表级访问,
-        这里跳过重复查询, 只做表级专属的 3 项检查。
+        与 check_access 的区别: 调用方已提前校验过数据源授权与表级白名单，
+        这里不重复裁决，只做表级专属的 2 项检查。
+        旧的 `skip_datasource_check` / `skip_table_access_check` 形参已随
+        `adh_role_table_access`（fail-open 表级）退役而移除——表级只认 RLS 白名单
+        一个真值源，签名里不留第二套口径的痕迹。
         """
-        from backend.core.role_service import role_service
         from backend.core.rls_service import rls_service
 
         result = PermissionResult()
@@ -592,18 +564,7 @@ class PermissionEnforcer:
         if sensitive_only:
             return result
 
-        # #4 列限制
-        col_restrictions = role_service.get_user_column_restrictions(
-            user_id, datasource_id, table_name, workspace_id
-        )
-        for col in col_restrictions.get("hidden_columns", []):
-            if col not in result.hidden_columns:
-                result.hidden_columns.append(col)
-        for col, mask in col_restrictions.get("masked_columns", {}).items():
-            if col not in sensitive_masked:
-                result.masked_columns[col] = mask
-
-        # #5 RLS 行级 + 列级
+        # #4 RLS 行级 + 列级
         rls_policies = rls_service.get_effective_policies(
             user_id, workspace_id, datasource_id, table_name
         )

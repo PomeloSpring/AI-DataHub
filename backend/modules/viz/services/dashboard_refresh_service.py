@@ -4,6 +4,7 @@
 图表内交互查询仍走 ChartService，但不得覆盖本模块管理的共享缓存。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import hashlib
 import json
@@ -23,7 +24,9 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_INTERVALS = (30, 60, 300, 600, 1800, 3600, 86400, 604800, 2592000)
 MIN_CACHE_TTL = 30
-MAX_CACHE_TTL = 2592000
+# 180 天：周期任务会把缓存一路续到下一次刷新，TTL 只需覆盖「两次任务之间」，
+# 上限放宽到 180 天让 30 天周期的看板不必卡着边界配（2026-12-11 用户拍板）。
+MAX_CACHE_TTL = 180 * 86400
 DEFAULT_CACHE_TTL = 60
 ACTIVE_STATUSES = ("queued", "running")
 TERMINAL_STATUSES = ("success", "partial", "failed", "timeout", "cancelled")
@@ -91,24 +94,63 @@ def _normalize_run(row: Optional[dict]) -> Optional[dict]:
 
 
 def _dashboard(dashboard_id: int) -> Optional[dict]:
+    # filters 必须一起取：页面参数（filters.pageParams）是整板刷新下发口径的一部分，
+    # 少了这一列 `_default_params` 就只能读 params 列（见该函数注释里的真实事故）
     rows = execute_query(
-        "SELECT id, name, workspace_id, params, owner_id FROM adh_dashboards WHERE id=%s",
+        "SELECT id, name, workspace_id, params, filters, owner_id FROM adh_dashboards WHERE id=%s",
         (int(dashboard_id),), fetchone=True)
     return rows
 
 
 def assert_refresh_manageable(dashboard_id: int, user: dict) -> None:
-    """整板刷新/配置唯一写权限：admin 或 dashboard:manage。"""
+    """整板刷新配置/执行的写权限：由**角色权限码**裁决（当前 = `dashboard:manage`）。
+
+    判定与 HTTP 中间件同源（`check_api_permission`，admin 由它内建旁路放行），
+    服务层不再另写一套角色名白名单 —— 谁能配/跑整板刷新完全由角色配置决定。
+    """
     from backend.common.api_permission import check_api_permission
 
     uid = int((user or {}).get("user_id") or 0)
     role = str((user or {}).get("role") or "")
     if uid <= 0:
         raise PermissionError("缺少可信用户身份")
-    if role != "admin" and not check_api_permission(
-            role, "POST", f"/api/dashboard/{int(dashboard_id)}/refresh-config"):
-        raise PermissionError("仅管理员或具备看板管理权限的角色可控制整板刷新")
+    if not check_api_permission(role, "POST", f"/api/dashboard/{int(dashboard_id)}/refresh-config"):
+        raise PermissionError("当前角色没有看板刷新管理权限（需持有 dashboard:manage）")
     if not _dashboard(dashboard_id):
+        raise ValueError("看板不存在")
+
+
+def assert_manual_refresh_allowed(dashboard_id: int, user: dict) -> None:
+    """手动整板刷新的写权限：由**角色权限码**裁决，不在代码里写死角色名。
+
+    判定与 HTTP 中间件同源（`check_api_permission(role, "POST", .../refresh)`）：当前
+    覆盖该路由的码是 `dashboard:manage`（admin 由该函数内建旁路放行），所以「谁能手动
+    刷整板」完全由角色配置决定 —— 给数据开发/分析师角色勾上 `dashboard:manage` 即可
+    刷新；只读角色没有该码，前端不渲染入口、调用回 403。
+    另加看板可见性（fail-closed）：看不见的板不得触发共享缓存刷新。
+    缓存失效时的系统自动刷新（`request_stale_refresh`）不受此限：看得见看板即可用，
+    人不需要也不应该为「数据旧了」再点一次。
+    """
+    from backend.common.api_permission import check_api_permission
+
+    uid = int((user or {}).get("user_id") or 0)
+    role = str((user or {}).get("role") or "")
+    if uid <= 0:
+        raise PermissionError("缺少可信用户身份")
+    if not check_api_permission(role, "POST", f"/api/dashboard/{int(dashboard_id)}/refresh"):
+        raise PermissionError("当前角色没有整板刷新权限（需持有 dashboard:manage）；缓存失效时系统会自动刷新")
+    assert_board_visible(dashboard_id, user)
+
+
+def assert_board_visible(dashboard_id: int, user: dict) -> None:
+    """看板可见性裁决（与 GET 详情同源，fail-closed）：看不见一律按「不存在」回。"""
+    from backend.modules.viz.services.dashboard_service import check_dashboard_visible
+
+    uid = int((user or {}).get("user_id") or 0)
+    role = str((user or {}).get("role") or "")
+    if uid <= 0:
+        raise PermissionError("缺少可信用户身份")
+    if not check_dashboard_visible(int(dashboard_id), uid, role):
         raise ValueError("看板不存在")
 
 
@@ -221,16 +263,42 @@ def _active_run(dashboard_id: int) -> Optional[dict]:
         (int(dashboard_id),), fetchone=True)
 
 
-def _default_params(dashboard: dict) -> dict:
-    params = dashboard.get("params") or []
-    if isinstance(params, str):
+def _json_or(value, default):
+    """pymysql 把 JSON/TEXT 列回读成字符串：统一按“已是对象 / 是 JSON 串 / 脏值”三档解析。"""
+    if isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, str) and value.strip():
         try:
-            params = json.loads(params)
+            return json.loads(value)
         except (TypeError, ValueError):
-            params = []
-    out = {}
+            return default
+    return default
+
+
+def _default_params(dashboard: dict) -> dict:
+    """整板刷新下发给各图的参数：**必须与页面下发口径同源**。
+
+    看板参数登记在两处（`dashboard_legacy_params_dedup_migration.sql` 已把同名项从
+    `params` 剔除）：`params` 列（控件参数）与 `filters.pageParams`（页面参数，由画布
+    控件 / 页签驱动，app_code 这类 readonly 维度值就住在这里）。
+
+    只读 `params` 会让页面参数整批丢失 → 数据集正文按自身默认值出数：
+    2026-12-07 App 单应用看板整板刷新后 23 张图全 0（app_code 丢 → 正文 `CASE WHEN
+    appCode.keyword = ''` 分子归零），用户看到的是“原有值刷新后没了”，而 run 仍报
+    23/23 成功 —— 取数确实成功，错的是下发的参数口径。
+
+    页面参数优先于同名控件参数，与前端 `{...paramValues, ...pageParamValues}` 同序。
+    """
+    out: dict = {}
+    params = _json_or(dashboard.get("params"), [])
     if isinstance(params, list):
         for item in params:
+            if isinstance(item, dict) and item.get("name"):
+                out[str(item["name"])] = item.get("default", "")
+    filters = _json_or(dashboard.get("filters"), {})
+    page_params = filters.get("pageParams") if isinstance(filters, dict) else None
+    if isinstance(page_params, list):
+        for item in page_params:
             if isinstance(item, dict) and item.get("name"):
                 out[str(item["name"])] = item.get("default", "")
     return out
@@ -247,7 +315,7 @@ def _security_scope_base(user_id: int, user_role: str, workspace_id: int) -> str
     from backend.core.role_service import role_service
 
     role_ids: list[int] = []
-    if user_role != "admin":
+    if not is_admin_role(user_role):
         role_ids = sorted(int(row.get("id") or 0) for row in role_service.get_user_roles(user_id) or [])
         if not role_ids:
             return hashlib.sha256(f"no-role:{int(user_id)}".encode()).hexdigest()
@@ -268,13 +336,11 @@ def _security_scope_base(user_id: int, user_role: str, workspace_id: int) -> str
         "SELECT 'rls_col', CAST(c.id AS CHAR), c.column_name, CONCAT(c.access_type, ':', c.mask_pattern) "
         "FROM adh_rls_column_policies c JOIN adh_role_rls_policies rp ON rp.policy_id=c.policy_id "
         f"WHERE rp.role_id IN ({placeholders}) UNION ALL "
-        "SELECT 'table', CAST(datasource_id AS CHAR), table_name, access_type FROM adh_role_table_access "
-        f"WHERE role_id IN ({placeholders}) UNION ALL "
         "SELECT 'datasource', CAST(datasource_id AS CHAR), '', '' FROM adh_role_datasource_access "
         f"WHERE role_id IN ({placeholders}) UNION ALL "
         "SELECT 'dataset', CAST(dataset_id AS CHAR), '', '' FROM adh_role_dataset_access "
         f"WHERE role_id IN ({placeholders})",
-        params + params + params + params + params + params + params + params) or []
+        params + params + params + params + params + params + params) or []
     policy_rows = sorted(policy_rows, key=lambda row: json.dumps(row, ensure_ascii=False, sort_keys=True, default=str))
     global_rows = execute_query(
         "SELECT 'sensitive' AS kind, CONCAT(CAST(workspace_id AS CHAR), ':', CAST(datasource_id AS CHAR)), "
@@ -294,41 +360,6 @@ def _chart_scope(base_scope: str, chart: dict, dataset: dict | None = None) -> s
     if dataset and str(dataset.get("visibility") or "") == "private":
         return hashlib.sha256(f"{base_scope}:private:{int(dataset.get('owner_id') or 0)}".encode()).hexdigest()
     return base_scope
-
-
-def _cache_is_fresh(dashboard_id: int, config: dict, dashboard: dict, scope: str) -> bool:
-    import importlib
-    dash = importlib.import_module("backend.modules.viz.services.dashboard_service")
-
-    rows = execute_query(
-        "SELECT c.id,c.chart_type,c.config,c.source_type,c.source_id,c.semantic_query,c.data_cache,"
-        "c.data_cache_at,c.data_cache_key,c.data_cache_scope,ds.visibility,ds.owner_id "
-        "FROM adh_charts c LEFT JOIN adh_datasets ds ON c.source_type='dataset' AND c.source_id=ds.id "
-        "WHERE c.dashboard_id=%s",
-        (int(dashboard_id),)) or []
-    targets = []
-    for row in rows:
-        cfg = row.get("config") or {}
-        if isinstance(cfg, str):
-            try:
-                cfg = json.loads(cfg)
-            except (TypeError, ValueError):
-                cfg = {}
-        if str(row.get("chart_type") or "").startswith("widget_") or (isinstance(cfg, dict) and cfg.get("as_bot_design")):
-            continue
-        targets.append(row)
-    if not targets:
-        return False
-    ttl = int(config.get("cache_ttl_seconds") or DEFAULT_CACHE_TTL)
-    boundary = _now() - timedelta(seconds=ttl)
-    board_key = _cache_key(dashboard_id, _default_params(dashboard))
-    for row in targets:
-        chart_scope = _chart_scope(scope, row, row)
-        expected = dash._expected_cache_key(row, board_key, chart_scope)
-        if not (row.get("data_cache") and row.get("data_cache_at") and row["data_cache_at"] >= boundary
-                and row.get("data_cache_key") == expected and row.get("data_cache_scope") == chart_scope):
-            return False
-    return True
 
 
 def _ensure_config(dashboard_id: int, user_id: int) -> dict:
@@ -409,19 +440,17 @@ def _dispatch(run: dict) -> None:
 
 
 def request_refresh(dashboard_id: int, user: dict) -> dict:
-    assert_refresh_manageable(dashboard_id, user)
-    dashboard = _dashboard(dashboard_id)
+    """管理动作（需 `dashboard:manage`）：手动整板刷新**强制重查**，不受缓存有效期约束。
+
+    旧口径在 TTL 内直接回 `cache_hit` 不派发，用户点「刷新数据」看到的是「点了没反应、
+    还是旧数据」（2026-12-11 用户拍板改为强制刷新）。只读角色没有这个入口：缓存失效
+    由系统自动刷新（`request_stale_refresh`），避免无权限的人反复刷取数据。
+    """
+    assert_manual_refresh_allowed(dashboard_id, user)
     config = _ensure_config(dashboard_id, int(user["user_id"]))
     active = _active_run(dashboard_id)
     if active:
         return {**_normalize_run(active), "cache_hit": False, "deduplicated": True}
-    owner = resolve_execution_owner(int(config.get("created_by") or 0),
-                                    int(dashboard.get("workspace_id") or 0))
-    scope = _security_scope_base(int(owner["user_id"]), str(owner.get("role") or ""),
-                                 int(owner.get("workspace_id") or 0))
-    if _cache_is_fresh(dashboard_id, config, dashboard, scope):
-        return {"run_id": None, "status": "cache_hit", "cache_hit": True,
-                "deduplicated": False, "cache_expires_in_seconds": config["cache_ttl_seconds"]}
     run_key = f"dashboard:{dashboard_id}:manual:{_now():%Y%m%d%H%M%S%f}"
     run = _create_run(dashboard_id, config, "manual", run_key, int(user["user_id"]))
     if not run:
@@ -433,7 +462,12 @@ def request_refresh(dashboard_id: int, user: dict) -> dict:
 
 
 def claim_scheduled_run(dashboard_id: int, run_key: str, trigger_type: str) -> Optional[dict]:
-    """Beat 派发前调用；返回 None 表示配置停用或已有活跃实例。"""
+    """Beat 派发前调用；返回 None 表示配置停用、看板已删除或已有活跃实例。
+
+    **到点必跑**：不再因「缓存仍在有效期内」跳过。旧口径下 TTL ≥ 周期时定时任务必然被
+    跳过（缓存正是上一次任务跑完写的，boundary 恰为上一 tick），用户看到的是
+    「配了刷新任务、数据永远不更新」（2026-12-11 用户拍板改掉）。
+    """
     config_row = execute_query(
         "SELECT * FROM adh_dashboard_refresh_configs WHERE dashboard_id=%s AND is_active=1",
         (int(dashboard_id),), fetchone=True)
@@ -442,28 +476,142 @@ def claim_scheduled_run(dashboard_id: int, run_key: str, trigger_type: str) -> O
     if _active_run(dashboard_id):
         return None
     config = _normalize_config(config_row)
-    dashboard = _dashboard(dashboard_id)
-    if not dashboard:
-        return None
-    owner = resolve_execution_owner(int(config.get("created_by") or 0),
-                                    int(dashboard.get("workspace_id") or 0))
-    scope = _security_scope_base(int(owner["user_id"]), str(owner.get("role") or ""),
-                                 int(owner.get("workspace_id") or 0))
-    if _cache_is_fresh(dashboard_id, config, dashboard, scope):
+    if not _dashboard(dashboard_id):
         return None
     return _create_run(dashboard_id, config, trigger_type, run_key, None)
 
 
+def _stale_under_execution_owner(dashboard_id: int, dashboard: dict, config: dict) -> bool:
+    """按**刷新执行身份**的口径判缓存是否失效：判定与写入同源，刷新才必然能修好。
+
+    不按查看者判：整板刷新按配置创建者身份执行并写共享缓存，作用域不同的查看者
+    （2026-12-11 实测 analyst/viewer 与 admin 的作用域指纹不同）会被永久判失效——
+    按查看者判，每次进入都会白刷一整板。
+    """
+    import importlib
+
+    dash = importlib.import_module("backend.modules.viz.services.dashboard_service")
+    payload = dash.dashboard_service._fetch_dashboard_payload(int(dashboard_id))
+    if not payload:
+        raise ValueError("看板不存在")
+    charts = [c for c in (payload.get("charts") or []) if _is_data_chart(c)]
+    if not charts:
+        return False
+    owner = resolve_execution_owner(int(config.get("created_by") or 0),
+                                    int(dashboard.get("workspace_id") or 0))
+    base_scope = _security_scope_base(int(owner["user_id"]), str(owner.get("role") or ""),
+                                      int(owner.get("workspace_id") or 0))
+    board_key = _cache_key(int(dashboard_id), _default_params(dashboard))
+    boundary = _now() - timedelta(seconds=int(config.get("cache_ttl_seconds") or DEFAULT_CACHE_TTL))
+    for chart in charts:
+        # dataset 一律传 None：写侧 `execute_run` → `refresh_all_charts(cache_scope=base)`
+        # 从不按 private 数据集改写作用域，这里若按读侧口径判，私有数据集的图会被永久
+        # 判失效、每次进入都白刷一整板。
+        if not _chart_cache_valid(chart, None, board_key, base_scope, boundary)[0]:
+            return True
+    return False
+
+
+def request_stale_refresh(dashboard_id: int, user: dict) -> dict:
+    """系统能力：查看者进入看板发现缓存失效 → 触发一次整板刷新。
+
+    与手动刷新的边界（2026-12-11 用户拍板）：
+      - 手动整板刷新只给管理员，避免非管理员反复刷取数据；
+      - 缓存失效时的自动刷新是系统能力，只要能看这块板就生效，不需要管理权限；
+      - 只有失效才发起：未失效 / 未启用自动刷新 / 已有实例在跑都直接回，不派发。
+    """
+    assert_board_visible(dashboard_id, user)
+    dashboard = _dashboard(dashboard_id)
+    if not dashboard:
+        raise ValueError("看板不存在")
+    config_row = execute_query(
+        "SELECT * FROM adh_dashboard_refresh_configs WHERE dashboard_id=%s AND is_active=1",
+        (int(dashboard_id),), fetchone=True)
+    if not config_row:
+        return {"run_id": None, "status": "not_configured", "cache_hit": True,
+                "deduplicated": False, "reason": "看板未启用自动刷新"}
+    config = _normalize_config(config_row)
+    if not _stale_under_execution_owner(int(dashboard_id), dashboard, config):
+        return {"run_id": None, "status": "cache_hit", "cache_hit": True, "deduplicated": False}
+    active = _active_run(dashboard_id)
+    if active:
+        return {**_normalize_run(active), "cache_hit": False, "deduplicated": True}
+    run_key = f"dashboard:{dashboard_id}:auto_stale:{_now():%Y%m%d%H%M%S%f}"
+    run = _create_run(dashboard_id, config, "auto_stale", run_key, None)
+    if not run:
+        raise RuntimeError("看板刷新配置不存在")
+    if str(run.get("run_key") or "") != run_key:
+        # 并发下实例已被别的触发建好：复用它，绝不重复派发
+        return {**_normalize_run(run), "cache_hit": False, "deduplicated": True}
+    _dispatch(run)
+    return {**_normalize_run(run), "cache_hit": False, "deduplicated": False}
+
+
+_VIEWER_RUN_FIELDS = (
+    "id", "run_id", "dashboard_id", "trigger_type", "status", "queued_at", "started_at",
+    "finished_at", "total_charts", "succeeded_charts", "failed_charts", "result_summary",
+    "error_code", "error_message",
+)
+
+
+def _viewer_run(run: Optional[dict]) -> Optional[dict]:
+    """查看者口径的实例投影：只给状态与成败原因，剥掉 worker/租约/发起人等内部字段。"""
+    if not run:
+        return None
+    return {field: run.get(field) for field in _VIEWER_RUN_FIELDS}
+
+
 def get_run(run_id: int, dashboard_id: Optional[int] = None,
-            user: Optional[dict] = None) -> Optional[dict]:
+            user: Optional[dict] = None, *, viewer_ok: bool = False) -> Optional[dict]:
     if dashboard_id is not None and user is not None:
-        assert_refresh_manageable(int(dashboard_id), user)
+        # viewer_ok：进入看板触发的系统刷新，查看者只看得到实例状态（不含数据行）
+        (assert_board_visible if viewer_ok else assert_refresh_manageable)(int(dashboard_id), user)
     sql = "SELECT * FROM adh_dashboard_refresh_runs WHERE id=%s"
     params = [int(run_id)]
     if dashboard_id is not None:
         sql += " AND dashboard_id=%s"
         params.append(int(dashboard_id))
-    return _normalize_run(execute_query(sql, tuple(params), fetchone=True))
+    run = _normalize_run(execute_query(sql, tuple(params), fetchone=True))
+    return _viewer_run(run) if viewer_ok else run
+
+
+def list_run_chart_caches(run_id: int, dashboard_id: int, user: dict,
+                          since: str = "") -> dict:
+    """整板刷新的**渐进式**取数：本实例启动后已写完缓存的图表（id + 缓存正文 + 时间）。
+
+    为什么需要它：整板任务在 worker 里逐图取数、逐图写 `adh_charts.data_cache`
+    （每次写都刷新 `data_cache_at`），但页面原先只在 run 终态重载一次详情载荷——
+    一块板 24 图要 40~60 秒，用户看到的就是“等很久、所有图一起蹦出来”
+    （2026-12-07 用户反馈）。轮询本接口把已完成的图先落到实时覆盖层，图面随取随到；
+    终态与成败仍以 run 状态为唯一权威。
+
+    `since` = 上一次拿到的最大 `data_cache_at`：只回该时刻及之后的图，
+    省掉重复下发缓存正文（秒级精度，取 `>=` 宁可重发一图也不漏图）。
+
+    权限口径：与看板详情**同一把门**（`assert_board_visible`）。进入看板触发的系统刷新
+    对所有可见者发起，进度也必须对他们可见 —— 否则查看者的图面只能等整板跑完一起更新
+    （2026-12-11 回归：自动路径一度只轮状态不拉进度，退化成“整体刷新”）。
+    返回字段只有 `id` / `data_cache` / `data_cache_at`，与详情载荷里的图表缓存同源同字段，
+    不含 SQL、数据源、缓存键等内部标识。
+    """
+    run = get_run(int(run_id), int(dashboard_id), user, viewer_ok=True)
+    if not run:
+        raise ValueError("刷新实例不存在")
+    sql = ("SELECT c.id, c.data_cache, c.data_cache_at FROM adh_charts c "
+           "JOIN adh_dashboard_refresh_runs r ON r.id=%s AND r.dashboard_id=%s "
+           "WHERE c.dashboard_id=r.dashboard_id AND r.started_at IS NOT NULL "
+           "AND c.data_cache IS NOT NULL AND c.data_cache_at IS NOT NULL "
+           "AND c.data_cache_at >= r.started_at")
+    params: list = [int(run_id), int(dashboard_id)]
+    if since:
+        # `_iso` 给的是 'T' 分隔，MySQL DATETIME 比较要空格（不能依赖引擎兼容写法）
+        sql += " AND c.data_cache_at >= %s"
+        params.append(str(since).replace("T", " "))
+    sql += " ORDER BY c.data_cache_at, c.id"
+    rows = execute_query(sql, tuple(params)) or []
+    charts = [{"id": int(row["id"]), "data_cache": row.get("data_cache"),
+               "data_cache_at": _iso(row.get("data_cache_at"))} for row in rows]
+    return {"run_id": int(run_id), "status": run.get("status"), "charts": charts}
 
 
 def list_runs(dashboard_id: Optional[int] = None, page: int = 1, size: int = 20) -> dict:
@@ -556,6 +704,13 @@ def execute_run(run_id: int, worker_id: str = "") -> dict:
         summary = f"图表刷新 {succeeded}/{total} 成功"
         if failed:
             summary += f"，{failed} 张失败"
+        # 取数成功 ≠ 口径正确：有图存在“数据集声明了入参、看板没给值”时，它正按数据集
+        # 自身默认值出数（看着正常其实没筛）。整板刷新在 worker 里跑、浏览器拿不到当次
+        # 响应，诊断只能随 data_cache 落库 + 在这里汇总成可见文案（no-silent-degradation）
+        unbound_charts = sum(1 for item in payloads.values()
+                             if isinstance(item, dict) and item.get("unbound_params"))
+        if unbound_charts:
+            summary += f"；{unbound_charts} 张图有参数未绑定（正按数据集默认口径出数）"
         _finish_run(int(run_id), status, total=total, succeeded=succeeded, failed=failed,
                     summary=summary,
                     error_code="CHART_FAILED" if failed else "",
@@ -624,6 +779,37 @@ def list_configs_for_monitor() -> list:
     return out
 
 
+def _is_data_chart(chart: dict) -> bool:
+    """控件与 AS-BOT 设计图不取数、不进整板缓存口径（decorate 与自动刷新同判据）。"""
+    chart_type = str(chart.get("chart_type") or "")
+    return not (chart_type.startswith("widget_") or (chart.get("config") or {}).get("as_bot_design"))
+
+
+def _chart_cache_valid(chart: dict, dataset: dict | None, board_key: str,
+                       base_scope: str, boundary: datetime) -> tuple[bool, Optional[str]]:
+    """单图缓存是否有效（读侧判定唯一口径）→ (valid, cache_at ISO)。
+
+    `decorate_dashboard_payload`（按查看者判新鲜）与「进入失效自动刷新」（按刷新执行
+    身份判）共用这一份：两份各写一遍必然漂移，漂移的方向就是「刷新了还是被判失效」。
+    """
+    import importlib
+
+    dash = importlib.import_module("backend.modules.viz.services.dashboard_service")
+    cache_at = chart.get("data_cache_at")
+    if hasattr(cache_at, "isoformat"):
+        cache_at = cache_at.isoformat()
+    chart_scope = _chart_scope(base_scope, chart, dataset)
+    expected_key = dash._expected_cache_key(chart, board_key, chart_scope)
+    valid = bool(chart.get("data_cache") and cache_at
+                 and chart.get("data_cache_key") == expected_key
+                 and chart.get("data_cache_scope") == chart_scope)
+    try:
+        valid = valid and datetime.fromisoformat(str(cache_at).replace("Z", "+00:00")).replace(tzinfo=None) >= boundary
+    except (TypeError, ValueError):
+        valid = False
+    return valid, cache_at
+
+
 def decorate_dashboard_payload(payload: dict, user_id: int, user_role: str = "",
                                workspace_id: Optional[int] = None) -> None:
     """给详情载荷附加管理能力、刷新配置与缓存 TTL；按查看者剥离越权缓存。"""
@@ -648,14 +834,13 @@ def decorate_dashboard_payload(payload: dict, user_id: int, user_role: str = "",
     base_scope = _security_scope_base(int(user_id), str(user_role or ""),
                                       int(workspace_id or dashboard.get("workspace_id") or 0))
     allowed_sources = None
-    if user_role != "admin":
+    if not is_admin_role(user_role):
         allowed_sources = {int(v) for v in role_service.get_user_allowed_datasources(
             int(user_id), int(workspace_id or dashboard.get("workspace_id") or 0)) or []}
     stale = False
     has_data_chart = False
     for chart in payload.get("charts") or []:
-        chart_type = str(chart.get("chart_type") or "")
-        if chart_type.startswith("widget_") or (chart.get("config") or {}).get("as_bot_design"):
+        if not _is_data_chart(chart):
             continue
         has_data_chart = True
         cached = chart.get("data_cache")
@@ -665,7 +850,7 @@ def decorate_dashboard_payload(payload: dict, user_id: int, user_role: str = "",
             continue
         accessible = True
         dataset = None
-        if user_role != "admin":
+        if not is_admin_role(user_role):
             if chart.get("source_type") == "dataset" and chart.get("source_id"):
                 dataset = dataset_service.get_dataset(int(chart["source_id"])) or {}
                 accessible = dataset_service.dataset_visible_to(
@@ -680,18 +865,8 @@ def decorate_dashboard_payload(payload: dict, user_id: int, user_role: str = "",
             chart["cache_stale"] = True
             stale = True
             continue
-        cache_at = chart.get("data_cache_at")
-        if hasattr(cache_at, "isoformat"):
-            cache_at = cache_at.isoformat()
+        valid, cache_at = _chart_cache_valid(chart, dataset, board_key, base_scope, boundary)
         chart["data_cache_at"] = cache_at
-        chart_scope = _chart_scope(base_scope, chart, dataset)
-        expected_key = dash._expected_cache_key(chart, board_key, chart_scope)
-        valid = bool(cache_at and chart.get("data_cache_key") == expected_key
-                     and chart.get("data_cache_scope") == chart_scope)
-        try:
-            valid = valid and datetime.fromisoformat(str(cache_at).replace("Z", "+00:00")).replace(tzinfo=None) >= boundary
-        except (TypeError, ValueError):
-            valid = False
         chart["cache_stale"] = not valid
         chart["cache_expires_at"] = (
             (datetime.fromisoformat(str(cache_at).replace("Z", "+00:00")).replace(tzinfo=None)
@@ -713,8 +888,10 @@ class DashboardRefreshService:
     save_config = staticmethod(save_config)
     toggle_config = staticmethod(toggle_config)
     request_refresh = staticmethod(request_refresh)
+    request_stale_refresh = staticmethod(request_stale_refresh)
     claim_scheduled_run = staticmethod(claim_scheduled_run)
     get_run = staticmethod(get_run)
+    list_run_chart_caches = staticmethod(list_run_chart_caches)
     list_runs = staticmethod(list_runs)
     execute_run = staticmethod(execute_run)
     cancel_run = staticmethod(cancel_run)

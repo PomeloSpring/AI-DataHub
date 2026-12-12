@@ -83,8 +83,8 @@
     "logout": "Sign out"
   },
   "theme": {
-    "dark": { "label": "Dark", "desc": "Dark background, easy on the eyes" },
     "light": { "label": "Light", "desc": "Bright, clear light background" },
+    "dark": { "label": "Dark", "desc": "Dark background, easy on the eyes" },
     "datafoundry": { "label": "DataFoundry", "desc": "Restrained elegance, near-black with gem tones" },
     "tech": { "label": "Tech", "desc": "Deep blue base with neon highlights" },
     "finance": { "label": "Finance", "desc": "Dark navy with gold accents" },

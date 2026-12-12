@@ -348,6 +348,7 @@ def create_app() -> FastAPI:
 
     # ── mind（原 processes/mind/main.py，8001）────────────────────────
     from backend.modules.mind.api.chat import router as chat_router
+    from backend.modules.mind.api.scenes import router as scenes_router
     from backend.modules.mind.api.session_files import router as session_files_router
     from backend.modules.mind.api.knowledge_bases import router as knowledge_bases_router
     from backend.modules.mind.api.skills_admin import router as skills_admin_router
@@ -361,6 +362,8 @@ def create_app() -> FastAPI:
     from backend.modules.mind.api.user_assets import workspace_router as workspace_artifacts_router
 
     mount("mind", chat_router, "/api/chat", ["Chat / NL2SQL"])
+    # 分析场景用户面（清单/筛选/自建私有）：挂 /api/chat 复用 chat:use 门控，不新增权限码
+    mount("mind", scenes_router, "/api/chat", ["Analysis Scenarios (user)"])
     mount("mind", session_files_router, "/api/chat", ["Session Files Preview"])
     mount("mind", knowledge_bases_router, "/api", ["Knowledge Bases Management"])
     mount("mind", skills_admin_router, "/api", ["Skills Management"])

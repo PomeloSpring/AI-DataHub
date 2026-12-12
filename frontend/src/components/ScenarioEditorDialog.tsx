@@ -6,10 +6,16 @@
  *     静默保存等于配了个永远不会生效的场景；
  *  2. 主体与报告模板只能从服务端候选里选（显示业务名，value 用 key / 名字），
  *     不让人手输 object_key 或模板 id（id 随环境漂移，填了就绑一个读不到的模板）；
- *  3. 候选拉不到要显式报错 + 重试，不回退成空下拉（那会把"查不到"演成"没得选"）。
+ *  3. 候选拉不到要显式报错 + 重试，不回退成空下拉（那会把"查不到"演成"没得选"）；
+ *  4. 可见范围必须显式选（默认私有）：private/role/public 只决定"谁能看见、选用这条场景"，
+ *     命中与取数仍受主体授权约束 —— 公开不是越权取数通道。
+ *
+ * 两个使用面（`surface`）：`user` 走 `/chat/scenarios*`（chat:use 派生，普通用户只能绑自己
+ * 可见的主体、不能勾「不限主体」）；`admin` 走 `/admin/knowledge*`（knowledge:read/manage，
+ * 进化中心用）。两侧字段口径相同，差别只在端点与「不限主体」是否可选。
  *
  * 三个使用方：分析场景页（新建/编辑）、进化中心「知识更新」的 scenario 分支
- * （把提议正文追加到已有场景）、进化中心「直接维护 → 场景」。
+ * （把提议正文追加到已有场景）、Chat 的「总结为分析场景」。
  * 追加模式只做两件事：正文拼到所选场景正文之后、触发词取并集 —— 其余配置沿用原场景，
  * 不覆盖任何既有内容（覆盖式改写不是"追加"，也没有 diff 可审）。
  */
@@ -30,11 +36,24 @@ import { toast } from '@/lib/toast';
 import client from '@/api/client';
 import { useTranslation } from 'react-i18next';
 import { t as i18nTr } from '@/i18n/runtime';
+import type { ScenarioVisibility } from '@/api/scenario';
 
 // ── Types ──────────────────────────────────────────────────────────
 
+/** 使用面：user = 用户面端点（/chat/scenarios*），admin = 管理面端点（/admin/knowledge*）。 */
+export type ScenarioSurface = 'user' | 'admin';
+
+const SURFACE_BASE: Record<ScenarioSurface, string> = {
+  user: '/chat/scenarios',
+  admin: '/admin/knowledge',
+};
+
+/** 未知/空值一律落最严档 private（与后端 normalize_visibility 同口径，fail-closed）。 */
+export const normalizeVisibility = (v: unknown): ScenarioVisibility =>
+  v === 'role' || v === 'public' ? v : 'private';
+
 export interface ScenarioItem {
-  id: number;
+  id: number | string;
   workspace_id?: number;
   datasource_id?: number;
   knowledge_type?: string;
@@ -55,6 +74,13 @@ export interface ScenarioItem {
   subject_all?: boolean;
   visible_to_me?: boolean;
   visibility_note?: string;
+  /** 归属可见性（服务端裁决后回显）：private/role/public */
+  visibility?: string;
+  owner_id?: number;
+  /** 属主业务名（不裸 id，ui-resource-display §1） */
+  owner_name?: string;
+  /** 当前身份能否改这条（属主或持 knowledge:manage）；false = 只读 */
+  can_edit?: boolean;
 }
 
 /** 主体候选（本体对象）：显示业务名、value 用内部 key。 */
@@ -66,8 +92,24 @@ export interface SubjectOption { key: string; name: string; model_name: string; 
  */
 export interface ReportTemplateOption { name: string; format: string; usable: boolean; sections: number }
 
-/** 提议预填（来自进化中心的「知识更新」提议）：只给业务内容，不含任何内部 id。 */
-export interface ScenarioPrefill { title?: string; content?: string; triggers?: string[] }
+/**
+ * 预填：进化中心的「知识更新」提议（origin=proposal）或 Chat 的「总结为分析场景」草稿
+ * （origin=chat）。只给业务内容，不含任何内部 id；主体由服务端收敛到本人可见范围。
+ */
+export interface ScenarioPrefill {
+  title?: string; content?: string; triggers?: string[];
+  /** 适用场景说明 */
+  scenario?: string;
+  /** 预填的主体（object_key，已在本人可见范围内） */
+  subjects?: string[];
+  /** 服务端原文提示（业务文案，不进语言包）：如"未识别到触发词，保存后不会被自动命中" */
+  notes?: string[];
+  /** 业务名对应多个可见主体，服务端不猜：需人工在下方选 */
+  subjectsAmbiguous?: string[];
+  /** 越界被剔除的主体（业务名） */
+  subjectsDropped?: string[];
+  origin?: 'proposal' | 'chat';
+}
 
 interface FormData {
   title: string;
@@ -78,13 +120,15 @@ interface FormData {
   related_tables: string;
   subjects: string[];      // 绑定的主体（本体对象 key）
   subject_all: boolean;    // 不限主体（显式扩权给全部角色）
+  visibility: ScenarioVisibility; // 归属可见性（默认 private，fail-closed）
   priority: number;
   is_active: boolean;
 }
 
 const DEFAULT_FORM: FormData = {
   title: '', triggers: '', scenario: '', report_template: '', content: '',
-  related_tables: '', subjects: [], subject_all: false, priority: 0, is_active: true,
+  related_tables: '', subjects: [], subject_all: false, visibility: 'private',
+  priority: 0, is_active: true,
 };
 
 const NO_TEMPLATE = '__none__';
@@ -126,6 +170,8 @@ export interface ScenarioFormOptions {
   reportTemplates: ReportTemplateOption[];
   reportTemplatesError: string;
   reloadReportTemplates: () => void;
+  /** 能否勾「不限主体」：用户面由服务端按 knowledge:manage/admin 裁决，管理面恒 true */
+  canUseSubjectAll: boolean;
 }
 
 /**
@@ -135,35 +181,49 @@ export interface ScenarioFormOptions {
  * 用户唯一能得出的结论是"本系统没有可绑对象/模板"，于是去别处造一个 —— 而真正
  * 的原因是这次请求失败了。加载态也必须在调用方可见（两个页面都要显式重试按钮）。
  */
-export function useScenarioFormOptions(): ScenarioFormOptions {
+export function useScenarioFormOptions(
+  surface: ScenarioSurface = 'admin', enabled = true,
+): ScenarioFormOptions {
   const { t } = useTranslation('ui');
+  const base = SURFACE_BASE[surface];
   const [subjects, setSubjects] = useState<SubjectOption[]>([]);
   const [subjectsError, setSubjectsError] = useState('');
+  const [canUseSubjectAll, setCanUseSubjectAll] = useState(surface === 'admin');
   const [reportTemplates, setReportTemplates] = useState<ReportTemplateOption[]>([]);
   const [reportTemplatesError, setReportTemplatesError] = useState('');
 
   // 主体清单（本体对象）：与权限判定同一数据源，不另建一份候选
   const reloadSubjects = useCallback(() => {
     setSubjectsError('');
-    client.get('/admin/knowledge/subjects')
-      .then(({ data }) => setSubjects(
-        dedupeSubjects(Array.isArray(data?.items) ? data.items : [])))
+    client.get(`${base}/subjects`)
+      .then(({ data }) => {
+        setSubjects(dedupeSubjects(Array.isArray(data?.items) ? data.items : []));
+        // 「不限主体」是扩权动作：用户面由服务端裁决（can_use_subject_all），
+        // 管理面不返回该字段 = 写口本来就归它管
+        if (typeof data?.can_use_subject_all === 'boolean') {
+          setCanUseSubjectAll(data.can_use_subject_all);
+        }
+      })
       .catch((e: any) => setSubjectsError(e?.response?.data?.detail || t('k_16740df890')));
-  }, [t]);
+  }, [base, t]);
 
   // 报告模板候选走本域接口（配场景的读码就能拿），不走 /reports/templates ——
   // 那要「报告模板」菜单权限，配场景的人不一定有
   const reloadReportTemplates = useCallback(() => {
     setReportTemplatesError('');
-    client.get('/admin/knowledge/report-templates')
+    client.get(`${base}/report-templates`)
       .then(({ data }) => setReportTemplates(Array.isArray(data?.items) ? data.items : []))
       .catch((e: any) => setReportTemplatesError(e?.response?.data?.detail || t('k_56025ae1f0')));
-  }, [t]);
+  }, [base, t]);
 
-  useEffect(() => { reloadSubjects(); }, [reloadSubjects]);
-  useEffect(() => { reloadReportTemplates(); }, [reloadReportTemplates]);
+  // enabled=false = 弹窗还没开（如 Chat 页）：不预拉候选，免得每次进问数页都多打两个请求
+  useEffect(() => { if (enabled) reloadSubjects(); }, [enabled, reloadSubjects]);
+  useEffect(() => { if (enabled) reloadReportTemplates(); }, [enabled, reloadReportTemplates]);
 
-  return { subjects, subjectsError, reloadSubjects, reportTemplates, reportTemplatesError, reloadReportTemplates };
+  return {
+    subjects, subjectsError, reloadSubjects,
+    reportTemplates, reportTemplatesError, reloadReportTemplates, canUseSubjectAll,
+  };
 }
 
 // ── 表单换算 ────────────────────────────────────────────────────────
@@ -178,6 +238,7 @@ function formFromItem(item: ScenarioItem): FormData {
     related_tables: item.related_tables || '',
     subjects: item.metadata?.subjects || [],
     subject_all: !!item.metadata?.subject_all,
+    visibility: normalizeVisibility(item.visibility),
     priority: item.priority,
     is_active: !!item.is_active,
   };
@@ -205,6 +266,8 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   /** 候选清单（由调用方的 useScenarioFormOptions 提供，便于在页面层先就绪） */
   options: ScenarioFormOptions;
+  /** 使用面：user = 用户面端点（/chat/scenarios*），admin = 管理面端点（默认，进化中心用） */
+  surface?: ScenarioSurface;
   /** 非空 = 编辑这个场景（appendMode 时作为已选中的追加目标） */
   item?: ScenarioItem | null;
   /** 追加模式：先选一个已有场景，再把 prefill 追加进去 */
@@ -215,15 +278,17 @@ interface Props {
 }
 
 export default function ScenarioEditorDialog({
-  open, onOpenChange, options, item = null, appendMode = false, prefill = null, onSaved,
+  open, onOpenChange, options, surface = 'admin', item = null, appendMode = false,
+  prefill = null, onSaved,
 }: Props) {
   const { t } = useTranslation('ui');
+  const base = SURFACE_BASE[surface];
   const { subjects, subjectsError, reloadSubjects, reportTemplates, reportTemplatesError, reloadReportTemplates } = options;
 
   const [form, setForm] = useState<FormData>(DEFAULT_FORM);
   const [saving, setSaving] = useState(false);
-  /** 当前要 PUT 的场景 id；空 = 走 POST 新建 */
-  const [targetId, setTargetId] = useState<number | null>(null);
+  /** 当前要 PUT 的场景 id；空 = 走 POST 新建。id 可能是雪花串（用户面回的是字符串），不窄化成 number */
+  const [targetId, setTargetId] = useState<number | string | null>(null);
   const [scenarios, setScenarios] = useState<ScenarioItem[]>([]);
   const [scenariosError, setScenariosError] = useState('');
   const [scenariosLoading, setScenariosLoading] = useState(false);
@@ -247,6 +312,8 @@ export default function ScenarioEditorDialog({
       title: appendMode ? '' : (p?.title || ''),
       triggers: appendMode ? '' : (p?.triggers || []).join(', '),
       content: appendMode ? '' : (p?.content || ''),
+      scenario: appendMode ? '' : (p?.scenario || ''),
+      subjects: appendMode ? [] : (p?.subjects || []),
     });
   }, [open, item, appendMode]);
 
@@ -254,13 +321,13 @@ export default function ScenarioEditorDialog({
   const loadScenarios = useCallback(() => {
     setScenariosLoading(true);
     setScenariosError('');
-    client.get('/admin/knowledge', {
+    client.get(base, {
       params: { workspace_id: 0, knowledge_type: 'quick_path', page: 1, size: 200 },
     })
       .then(({ data }) => setScenarios(Array.isArray(data?.items) ? data.items : []))
       .catch((e: any) => setScenariosError(e?.response?.data?.detail || t('k_d1e29894fa')))
       .finally(() => setScenariosLoading(false));
-  }, [t]);
+  }, [base, t]);
 
   useEffect(() => {
     if (!open || !appendMode) return;
@@ -313,14 +380,16 @@ export default function ScenarioEditorDialog({
         related_tables: form.related_tables,
         priority: form.priority,
         is_active: form.is_active ? 1 : 0,
+        // 可见范围与主体授权是两道门（AND）：这里只声明"谁能看见/选用"
+        visibility: form.visibility,
       };
 
       let savedId = targetId;
       if (targetId != null) {
-        await client.put(`/admin/knowledge/${targetId}`, payload);
+        await client.put(`${base}/${targetId}`, payload);
         toast.success(appendMode && item === null ? t('k_87a9810577') : t('k_1b92092d63'));
       } else {
-        const { data } = await client.post('/admin/knowledge', payload);
+        const { data } = await client.post(base, payload);
         savedId = Number(data?.id) || null;
         toast.success(t('k_2d4c5dcc74'));
       }
@@ -372,10 +441,22 @@ export default function ScenarioEditorDialog({
             </div>
           )}
 
-          {!item && !appendMode && prefill?.content && (
-            <p className="rounded border bg-muted/40 p-2 text-xs text-muted-foreground">
-              {t('k_258d562c38')}
-            </p>
+          {!item && !appendMode && prefill && (prefill.content || prefill.notes?.length) && (
+            <div className="rounded border bg-muted/40 p-2 text-xs text-muted-foreground space-y-1">
+              <p>{prefill.origin === 'chat' ? t('k_c286e27caf') : t('k_258d562c38')}</p>
+              {/* 服务端原文提示（业务文案，不进语言包）：如"未识别到触发词，保存后不会被自动命中" */}
+              {(prefill.notes || []).map((n, i) => <p key={`note-${i}`}>{n}</p>)}
+              {!!prefill.subjectsAmbiguous?.length && (
+                <p className="text-amber-600">
+                  {t('k_f5f6652d87', { p0: prefill.subjectsAmbiguous.join(t('k_b505660a97')) })}
+                </p>
+              )}
+              {!!prefill.subjectsDropped?.length && (
+                <p className="text-amber-600">
+                  {t('k_89869e5697', { p0: prefill.subjectsDropped.join(t('k_b505660a97')) })}
+                </p>
+              )}
+            </div>
           )}
 
           <div>
@@ -444,11 +525,16 @@ export default function ScenarioEditorDialog({
             <Label>{t('k_7584e655d3')}</Label>
             {/* 场景按主体授权：角色对哪个本体对象有数据源权限，才能看到/命中该场景。
                 选择框从主体清单选（显示业务名），不让人手输 object_key。 */}
-            <div className="mt-1 flex items-center gap-2">
-              <Switch checked={form.subject_all}
-                onCheckedChange={v => setForm(f => ({ ...f, subject_all: v, subjects: v ? [] : f.subjects }))} />
-              <Label className="text-xs font-normal">{t('k_51607eff2b')}</Label>
-            </div>
+            {options.canUseSubjectAll ? (
+              <div className="mt-1 flex items-center gap-2">
+                <Switch checked={form.subject_all}
+                  onCheckedChange={v => setForm(f => ({ ...f, subject_all: v, subjects: v ? [] : f.subjects }))} />
+                <Label className="text-xs font-normal">{t('k_51607eff2b')}</Label>
+              </div>
+            ) : (
+              // 普通用户不能勾「不限主体」：那是扩权动作，服务端也会 422 拒
+              <p className="mt-1 text-xs text-muted-foreground">{t('k_5653a5d8bb')}</p>
+            )}
             <p className="text-xs text-muted-foreground mt-1">{t('k_2e63c0d8f5')}</p>
             {!form.subject_all && (
               subjectsError ? (
@@ -478,6 +564,32 @@ export default function ScenarioEditorDialog({
               )
             )}
           </div>
+          {/* 追加模式不出现：追加只拼正文与触发词，不该顺手改掉目标场景的可见范围 */}
+          {!appendMode && (
+            <div>
+              <Label>{t('k_7b52e18fa3')}</Label>
+              <Select value={form.visibility}
+                onValueChange={v => setForm(f => ({ ...f, visibility: normalizeVisibility(v) }))}>
+                <SelectTrigger className="mt-1 w-full" aria-label={t('k_7b52e18fa3')}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="private">{t('k_8db4f5fe26')}</SelectItem>
+                  <SelectItem value="role">{t('k_10713c3eeb')}</SelectItem>
+                  <SelectItem value="public">{t('k_056fca9164')}</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground mt-1">{t('k_100cc22fcc')}</p>
+              {form.visibility === 'public' && (
+                <p className="mt-1 text-xs text-amber-600">{t('k_67619ca5d1')}</p>
+              )}
+              {item?.owner_name && (
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {t('k_40995382c7', { p0: item.owner_name })}
+                </p>
+              )}
+            </div>
+          )}
           <div>
             <Label>{t('k_7c13baa2c0')}</Label>
             <Textarea

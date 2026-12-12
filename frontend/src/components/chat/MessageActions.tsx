@@ -15,7 +15,7 @@
 import { useState } from 'react';
 import {
   Check, ChevronDown, Copy, FileBarChart, FileText, Loader2, MoreHorizontal,
-  SquarePen, ThumbsDown, ThumbsUp,
+  SquarePen, ThumbsDown, ThumbsUp, Workflow,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
@@ -39,17 +39,28 @@ interface Props {
   disabled?: boolean;
   onCreateDoc?: () => void;
   onOpenDoc?: () => void;
-  /** 赞踩（结果准确?）：与复制同一行；value 有值时只展示已反馈标注 */
-  feedback?: { value?: 'up' | 'down'; onUp: () => void; onDown: () => void };
+  /** 赞踩（结果准确?）：与复制同一行；value 有值时展示当前选择，并允许撤回/改判 */
+  feedback?: {
+    value?: 'up' | 'down';
+    onUp: () => void;
+    onDown: () => void;
+    /** 撤回已提交的反馈（不传则菜单里不出现该入口） */
+    onWithdraw?: () => void;
+  };
   /** 存为报告：只在服务端判定本轮 reportable 时给，且收进「更多」菜单 */
   report?: { busy?: boolean; onSave: () => void; label?: string };
+  /**
+   * 总结为分析场景：只要这一轮有答案就给（服务端自己判能不能总结），
+   * 同样收进「更多」菜单 —— 主行只留确定会出现的复制与赞踩。
+   */
+  scene?: { busy?: boolean; onSave: () => void };
 }
 
 const ICON_BTN = 'h-7 w-7 p-0 text-muted-foreground hover:text-foreground';
 
 export default function MessageActions({
   markdown, allowDoc = false, doc, docBusy = false, disabled = false, onCreateDoc, onOpenDoc,
-  feedback, report,
+  feedback, report, scene,
 }: Props) {
   const { t } = useTranslation(['chat', 'common']);
   const [copied, setCopied] = useState<'plain' | 'md' | ''>('');
@@ -114,11 +125,42 @@ export default function MessageActions({
         </DropdownMenu>
       </div>
 
-      {/* 赞踩与复制同一行（不分两端）：点踩不是打分，是打开归因区的入口 */}
+      {/* 赞踩与复制同一行（不分两端）：点踩不是打分，是打开归因区的入口。
+          已反馈不是死标注：菜单里能撤回，也能改判（改成点赞 / 重新填写点踩归因），
+          否则用户误点一次就只能背着这条反馈走到底。 */}
       {feedback && (feedback.value ? (
-        <span className="px-1 text-xs text-muted-foreground">
-          {feedback.value === 'up' ? t('messageActions.feedbackUp') : t('messageActions.feedbackDown')}
-        </span>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost" size="sm"
+              className="h-7 px-1.5 text-xs text-muted-foreground gap-1"
+              aria-label={t('messageActions.feedbackEditAria')}
+              title={t('messageActions.feedbackEditTitle')}
+              disabled={disabled}
+            >
+              <span>{feedback.value === 'up' ? t('messageActions.feedbackUp') : t('messageActions.feedbackDown')}</span>
+              <ChevronDown className="h-3 w-3" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="w-48">
+            {feedback.value === 'up' ? (
+              <DropdownMenuItem onClick={feedback.onDown}>
+                <ThumbsDown className="mr-2 h-4 w-4" />
+                {t('messageActions.switchToDown')}
+              </DropdownMenuItem>
+            ) : (
+              <DropdownMenuItem onClick={feedback.onUp}>
+                <ThumbsUp className="mr-2 h-4 w-4" />
+                {t('messageActions.switchToUp')}
+              </DropdownMenuItem>
+            )}
+            {feedback.onWithdraw && (
+              <DropdownMenuItem onClick={feedback.onWithdraw}>
+                {t('messageActions.withdrawFeedback')}
+              </DropdownMenuItem>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
       ) : (
         <>
           <Button variant="ghost" size="sm" className={ICON_BTN}
@@ -140,7 +182,7 @@ export default function MessageActions({
         </>
       ))}
 
-      {(allowDoc || report) && (
+      {(allowDoc || report || scene) && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button variant="ghost" size="sm" className={`${ICON_BTN} rounded-md`}
@@ -172,6 +214,16 @@ export default function MessageActions({
                   ? <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                   : <FileBarChart className="mr-2 h-4 w-4" />}
                 {report.label || t('messageActions.saveReportDraft')}
+              </DropdownMenuItem>
+            )}
+            {/* 总结为分析场景：草稿由服务端跑一次无工具回合产出（不写库），
+                用户在编辑器里确认内容与可见范围后自己保存。 */}
+            {scene && (
+              <DropdownMenuItem disabled={scene.busy} onClick={scene.onSave}>
+                {scene.busy
+                  ? <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  : <Workflow className="mr-2 h-4 w-4" />}
+                {t('messageActions.saveSceneDraft')}
               </DropdownMenuItem>
             )}
           </DropdownMenuContent>

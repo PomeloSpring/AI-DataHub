@@ -9,6 +9,7 @@
    —— 这类“填了 0 结果等于没填”是配置面最隐蔽的缺陷。
 */
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DatasourceTab } from '../Admin';
@@ -185,5 +186,53 @@ describe('卡片不列连接细节', () => {
     expect(screen.getByDisplayValue('10.0.0.1')).toBeInTheDocument();
     expect(screen.getByDisplayValue('3306')).toBeInTheDocument();
     expect(screen.getByDisplayValue('adh')).toBeInTheDocument();
+  });
+});
+
+// 用户报障 2026-12-01：「新增的站点这里无法选择」。根因是站点候选只在挂载时取一次，
+// 而站点清单就在同页「站点管理」页签里维护——新增后归属选择框拿着过期清单，新站点永远缺席。
+// 这里锁两条刷新路径：打开编辑弹窗即重取、切回数据源页签即重取。
+describe('站点候选不过期（新增站点能被选到）', () => {
+  const cn = { site_code: 'cn', display_name: '中国站点', is_aggregate: 0, sort_order: 10, is_active: 1 };
+  const us = { site_code: 'us', display_name: '美国站点', is_aggregate: 0, sort_order: 20, is_active: 1 };
+
+  /** 挂载数据源页签；返回改站点清单的口子（模拟同页另一页签新增站点） */
+  async function renderWithSites(initial: any[], ds: any = row()) {
+    let payload = { items: initial };
+    vi.mocked(client.get).mockImplementation(async (url: any) => {
+      if (url === '/datasources') return { data: [ds] };
+      if (url === '/datasources/sites') return { data: payload };
+      return { data: [] };
+    });
+    render(<DatasourceTab />);
+    await waitFor(() => expect(screen.getByText('prd-cn')).toBeInTheDocument());
+    return {
+      setSites: (items: any[]) => { payload = { items }; },
+    };
+  }
+
+  it('挂载后新增的站点：打开编辑弹窗即重取候选，能选到新站点', async () => {
+    const harness = await renderWithSites([cn]);
+    harness.setSites([cn, us]);
+    await openEdit('prd-cn');
+    // 归属站点选择框（当前值 = 未站点化，数据库类型框显示 MySQL，不会混）
+    const trigger = screen.getByText('未站点化（平台库/单站部署）').closest('button')!;
+    await userEvent.click(trigger);
+    expect(await screen.findByRole('option', { name: '美国站点' })).toBeInTheDocument();
+  });
+
+  it('切到「站点管理」再切回：卡片站点名立即更新，不停在「未站点化」', async () => {
+    // 数据源归属 us、但清单里还没有 us → 卡片先显式标「未站点化」（不回退成裸 code）
+    const harness = await renderWithSites([cn], row({ site_code: 'us' }));
+    expect(screen.getByText('prd-cn').closest('div.border')!.textContent).toContain('未站点化');
+
+    harness.setSites([cn, us]);
+    // Radix Tabs 在 mousedown 激活页签（fireEvent.click 不派发 mousedown，切不过去）
+    await userEvent.click(screen.getByRole('tab', { name: /站点管理/ }));
+    await userEvent.click(screen.getByRole('tab', { name: /数据源/ }));
+
+    await waitFor(() => {
+      expect(screen.getByText('prd-cn').closest('div.border')!.textContent).toContain('美国站点');
+    });
   });
 });

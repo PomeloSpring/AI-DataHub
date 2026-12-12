@@ -21,10 +21,12 @@ _CONTENT_VIEWABLE = ("ready", "degraded", "legacy")
 # 但正文当初由任务取数产出 —— 让人改它就等于篡改取数结果，因此只读（可删除清理）。
 EDITABLE_SOURCES = ("manual", "conversation")
 # 可在报表中心删除的来源：内容型（含 legacy 存量清理）+ 分析生成（提交式分析、
-# 「用最新数据重新生成」追加的版本 —— 它们不绑任何执行记录，删了就是删这份报表本身）。
-# 唯一定时任务产出（scheduled）不在列：它与执行日志一一对应，删除入口在任务调度，
-# 在报表中心删会割裂「执行记录 ↔ 报表」的对应关系。
-DELETABLE_SOURCES = ("manual", "conversation", "legacy", "analysis")
+# 「用最新数据重新生成」追加的版本 —— 它们不绑任何执行记录，删了就是删这份报表本身）
+# + 定时任务产出（scheduled，2026-12-07 用户拍板放开：任务调度页只删任务与执行日志、
+# 从不删 adh_reports，报告侧再不给入口就成了全站删不掉的东西）。
+# 定时任务报告的删除范围只到「报告行 + 正文对象」：**执行记录（adh_scheduled_logs）一律保留**
+# 在任务调度里，删报告不割裂也不抹掉那次执行的留痕。
+DELETABLE_SOURCES = ("manual", "conversation", "legacy", "analysis", "scheduled")
 
 
 def json_object(value) -> dict:
@@ -142,7 +144,8 @@ def is_editable_report(report: dict) -> bool:
 def deletable(report: dict) -> bool:
     """能否在报表中心删除（属主自检后调用）。
 
-    口径与前端 isDeletableReport 同源：内容型与分析生成可删，唯定时任务产出留给任务调度。
+    口径与前端 isDeletableReport 同源：内容型、分析生成与定时任务产出都可删
+    （定时任务报告只删报告行与正文对象，执行记录保留在任务调度）。
     缺 source_type 的存量行按数据派生处理（沿用快照口径，不放宽到可删）。
     """
     return (report.get("source_type") or "") in DELETABLE_SOURCES
@@ -204,8 +207,12 @@ def can_access_report(report: dict, user: dict = None, token: str = None) -> boo
 
 #: 溯源对外只留可读信息；可复跑配置（AS-BOT / 数据源）属服务端内部标识，不下发（护栏 §7）。
 #: `question_note` 不是新事实而是“这句不是本轮原话”的来源说明：复用问题弹窗要能如实展示它。
+#: `question_edited` / `question_original` / `variables_note` 是**口径变过**的事实：属主确认或改写过
+#: 可变量、任务描述后，界面上必须看得见（no-silent-degradation），否则正文里还写着上一版口径、
+#: 用户无从知道登记口径已经变了。三个都是业务可读文本，不含物理标识。
 _ORIGIN_PUBLIC_KEYS = ("channel", "conversation_id", "conversation_title", "message_uuid",
-                       "question", "question_note")
+                       "question", "question_note", "question_edited",
+                       "question_original", "variables_note")
 
 
 def refreshability(report: dict) -> dict:

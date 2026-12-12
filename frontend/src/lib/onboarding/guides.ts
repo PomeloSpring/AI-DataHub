@@ -144,14 +144,14 @@ export const guideLabel = (id: string, t: Translate): string => t(guideLabelKey(
 /**
  * 路由 → 当前页面上**真实存在引导内容**的模块引导 id（'' = 本页没有引导）。
  * 前缀口径与 App.tsx 的顶级 Route 保持一致: /ws、/ask 归工作空间；首页引导的锚点
- * 只挂在 Home 页，因此仅 '/' 命中 home。
+ * 只挂在 Home 页，因此仅 '/home' 命中 home（根路径 '/' 是进工作空间的入口，不是首页）。
  *
  * 命不中就返回 ''，**不得**回退成 home —— 回退会让弹窗去引导本页根本不存在的入口
  * （锚点不在 DOM 里 = 点到空气），这正是「不在当前页面的内容不要弹窗」要收敛的口径。
  */
 export const guideIdForPath = (pathname: string): string => {
   const on = (prefix: string) => pathname === prefix || pathname.startsWith(`${prefix}/`);
-  if (pathname === '/') return 'home';
+  if (pathname === '/home') return 'home';
   if (on('/system')) return 'system';
   if (on('/data')) return 'data';
   if (on('/ws') || on('/ask') || on('/workspace')) return 'workspace';

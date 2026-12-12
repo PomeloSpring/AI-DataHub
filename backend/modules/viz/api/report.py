@@ -7,7 +7,7 @@
 
 import json
 import logging
-from fastapi import APIRouter, HTTPException, Query, Depends, Request, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Query, Depends, Request, BackgroundTasks, Body
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response, StreamingResponse
 from backend.common.auth import get_current_user, authorize_workspace
@@ -102,6 +102,13 @@ class ReportUpdateRequest(BaseModel):
     format: Optional[str] = None
 
 
+class ReportQuestionRequest(BaseModel):
+    """改这份报告的任务描述（可复跑问题原文）。只带描述本身，不带身份/源/过程。"""
+
+    model_config = ConfigDict(extra="forbid")
+    question: str = ""
+
+
 class ReportTaskFromReportRequest(BaseModel):
     """从报表快捷创建同款 Agent 定时任务。
 
@@ -120,6 +127,15 @@ class ReportTaskFromReportRequest(BaseModel):
     notify_on_success: bool = True
     notify_on_failure: bool = True
     report_template_key: str = ""
+    #: 属主在确认弹窗里选定的可变量口径（`{变量 id: {mode, value}}`）；不传则服务端按
+    #: `analysis_process.require_variables_confirmed` 拦下必须确认的项并回清单（409）。
+    variables: dict = Field(default_factory=dict)
+
+
+class ReportVariablesRequest(BaseModel):
+    """重跑时属主确认的可变量口径（只带选择，不带身份/数据源/问题正文）。"""
+    model_config = ConfigDict(extra="forbid")
+    variables: dict = Field(default_factory=dict)
 
 
 @router.post("", status_code=201)
@@ -253,6 +269,22 @@ def update_report(report_id: int, req: ReportUpdateRequest,
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@router.put("/{report_id}/question")
+def update_report_question(report_id: int, req: ReportQuestionRequest,
+                           user: dict = Depends(get_current_user)):
+    """改这份报告的**任务描述**（可复跑问题）——下次「用最新数据重新生成」/建任务按它执行。
+
+    与正文编辑是两件事：正文不可改的（定时任务/分析来源产出）也能改描述；既定执行过程
+    不随描述改动，响应里的 `process_kept` 由界面如实告知属主。
+    """
+    try:
+        return report_service.update_report_question(report_id, user, question=req.question)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @router.delete("/{report_id}")
 def delete_report(report_id: int,
                   scope: str = Query("version", pattern="^(version|series)$",
@@ -311,8 +343,39 @@ def get_report_content(report_id: int, user: dict = Depends(get_current_user)):
                     headers={"Content-Disposition": f'attachment; filename="report-{report_id}.txt"'})
 
 
+@router.get("/{report_id}/variables")
+def get_report_variables(report_id: int, user: dict = Depends(get_current_user)):
+    """报告登记的可复跑口径里有哪些可变量（确认弹窗的数据源，**只读**）。
+
+    站点候选按属主**当前角色**的授权站点补齐：选择框显示业务名（ui-resource-display），
+    value 用 site_code，不回显数据源 id/host/账号。授权已收回的固定站点要如实告知，
+    否则用户会带着一个取不到数的站点去建定时任务。
+    """
+    try:
+        result = report_service.report_variables(report_id, user)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    from backend.core.site_service import authorized_sites
+    sites = authorized_sites(int(user["user_id"]), int(result.get("workspace_id") or 0))
+    options = [{"value": str(s.get("site_code") or ""), "label": str(s.get("display_name") or "")}
+               for s in sites if str(s.get("site_code") or "")]
+    for var in result.get("variables") or []:
+        if var.get("options_source") != "authorized_sites":
+            continue
+        var.pop("options_source", None)
+        var["options"] = options
+        current = str(var.get("current") or "")
+        if current and not any(o["value"] == current for o in options):
+            var["note"] = (f"当前固定的站点「{current}」已不在你可查范围内，"
+                           "请改选一个可查站点；不改的话每次执行都会取不到数。")
+    return result
+
+
 @router.post("/{report_id}/refresh-stream")
 async def refresh_report_stream(report_id: int, request: Request,
+                                req: Optional[ReportVariablesRequest] = Body(default=None),
                                 user: dict = Depends(get_current_user)):
     """按报表登记的原始问题重新取数：全过程在同一条 SSE 连接里跑完，**离开页面即终止**。
 
@@ -325,7 +388,15 @@ async def refresh_report_stream(report_id: int, request: Request,
     任务产出的报表不在此重跑（前端改走触发所属任务），避免同一报表两个重跑口径。
     """
     try:
-        plan = await run_in_threadpool(report_service.prepare_report_refresh, report_id, user)
+        plan = await run_in_threadpool(
+            report_service.prepare_report_refresh, report_id, user,
+            (req.variables if req else None))
+    except report_service.VariablesNeedConfirm as exc:
+        # 必须由人确认的可变量（写死的时间区间等）：回结构化清单让前端弹确认框，
+        # 不压成一句“请重试”（那会退化成不透明失败）。
+        raise HTTPException(status_code=409, detail={
+            "message": "还有参数需要确认后才能按最新数据重新生成",
+            "variables": exc.variables}) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -341,6 +412,10 @@ def create_task_from_report(report_id: int, req: ReportTaskFromReportRequest,
     """从已有报表快捷创建同款 Agent 定时任务（需 scheduled:manage）。"""
     try:
         return report_service.create_task_from_report(report_id, user, **req.model_dump())
+    except report_service.VariablesNeedConfirm as exc:
+        raise HTTPException(status_code=409, detail={
+            "message": "还有参数需要确认后才能创建定时任务",
+            "variables": exc.variables}) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:

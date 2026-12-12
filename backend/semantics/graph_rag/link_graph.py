@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import deque
 
 logger = logging.getLogger(__name__)
 
@@ -131,3 +132,200 @@ def object_links(keys: list[str] | None = None) -> list[dict]:
         })
     logger.info("[link_graph] object_links: keys=%s -> %d 条关系", sorted(wanted) or "*", len(out))
     return out
+
+
+# ── 多跳业务网络（问答侧「结构理解」通道）───────────────────────────────
+# 与 object_links 的差别：object_links 只回「与给定 key 相邻的关系」，多跳链路要靠
+# 调用方自己拼；这里给一份**可按命名图限定域**的快照 + BFS 遍历/最短路径。
+# 域限定是硬要求：业务本体在 ds:0，系统能力本体在 ds:-1（oxigraph_store.graph_target_for_model），
+# 全命名图扫描会把系统本体的关系混进业务网络（as-bot-system-waker 域边界）。
+
+def load_network(graph_uris: list[str] | None = None) -> dict:
+    """关系网络快照（可按命名图限定域）。
+
+    Args:
+        graph_uris: 命名图 IRI 列表；空 = 全命名图（与 load_link_graph 同口径）。
+
+    Returns:
+        {"edges": {obj_key: [{target, type, cardinality, join_registered}]},
+         "names": {ref_key: obj_key},      # key/业务名/别名 对齐表
+         "labels": {obj_key: [业务名, 别名...]}}
+
+    与 load_link_graph 的两点差异（都是本工具的必要能力，不是口径漂移）：
+    1. `joinExpr` 改为 OPTIONAL —— 语义型关系（路由索引层）没有物理 join，仍属网络边；
+    2. 只回 `join_registered` 布尔，**join 表达式本身留在服务端**（护栏 §7 黑盒）。
+    图不可达/查询失败一律抛 RuntimeError（fail-loud，不回退其他关系源）。
+    """
+    client = _client()
+    uris = [str(u).strip() for u in (graph_uris or []) if str(u or "").strip()]
+    scope = ("VALUES ?g { " + " ".join(f"<{u}>" for u in uris) + " } ") if uris else ""
+    try:
+        labels = client.query(
+            f"SELECT ?s ?o WHERE {{ {scope}GRAPH ?g {{ ?s <{_RDFS_LABEL}> ?o }} }}") or []
+        alts = client.query(
+            f"SELECT ?s ?o WHERE {{ {scope}GRAPH ?g {{ ?s <{_SKOS_ALT}> ?o }} }}") or []
+        links = client.query(
+            "SELECT ?f ?t ?ty ?c ?j WHERE { " + scope + "GRAPH ?g { "
+            "?l a adh:Link ; adh:linkFrom ?f ; adh:linkTo ?t . "
+            "OPTIONAL { ?l adh:joinExpr ?j } "
+            "OPTIONAL { ?l adh:linkType ?ty } "
+            "OPTIONAL { ?l adh:cardinality ?c } } }") or []
+    except Exception as e:  # noqa: BLE001 — 图查询失败必须显式暴露
+        logger.error("[link_graph] load_network 失败（fail-loud）: %s", e)
+        raise RuntimeError(f"知识图谱查询失败，业务网络无法解析（fail-loud）: {e}") from e
+
+    names: dict[str, str] = {}
+    label_map: dict[str, list[str]] = {}
+    for row in labels + alts:
+        key = _iri_key(row.get("s"))
+        if not key:
+            continue
+        value = str(row.get("o") or "").strip()
+        for ref in (key, value):
+            rk = _ref_key(ref)
+            if rk:
+                names.setdefault(rk, key)
+        if value:
+            bucket = label_map.setdefault(key, [])
+            if value not in bucket:
+                bucket.append(value)
+
+    edges: dict[str, list[dict]] = {}
+    for row in links:
+        f_key, t_key = _iri_key(row.get("f")), _iri_key(row.get("t"))
+        if not f_key or not t_key:
+            continue
+        edges.setdefault(f_key, []).append({
+            "target": t_key,
+            "type": str(row.get("ty") or "linked").strip(),
+            "cardinality": str(row.get("c") or "").strip(),
+            # 物理 join 表达式只留服务端；对外只说「这条关系登记了可编译的物理关联」
+            "join_registered": bool(str(row.get("j") or "").strip()),
+        })
+    logger.info("[link_graph] load_network: graphs=%s 对齐名 %d 个, 关系边 %d 条",
+                uris or "*", len(names), sum(len(v) for v in edges.values()))
+    return {"edges": edges, "names": names, "labels": label_map}
+
+
+def traverse_network(starts, *, max_hops: int = 2, max_nodes: int = 60,
+                     graph_uris: list[str] | None = None) -> dict:
+    """从起点对象做多跳邻接展开 + 起点两两最短路径。
+
+    Args:
+        starts: 起点业务名/别名/object key；对齐不上**不改写、不猜**，进 `unresolved`
+                并回抛图上真实存在的候选（ontology-modeling §7 宁缺勿错）。
+        max_hops: 展开跳数上限（调用方按语义层取数能力封顶）。
+        max_nodes: 节点预算；触顶即停并标 `nodes_truncated`（不静默截断）。
+        graph_uris: 命名图限定（见 load_network）。
+
+    Returns:
+        {"resolved": [...], "unresolved": [...], "nodes": [...], "edges": [...],
+         "paths": [...], "coverage": {...}}
+
+    图不可达/查询失败抛 RuntimeError（调用方必须显式报错，不得把空网络说成「没关系」）。
+    """
+    snapshot = load_network(graph_uris)
+    names, edges, labels = snapshot["names"], snapshot["edges"], snapshot["labels"]
+
+    # 邻接按「声明方向 + 遍历方向」双份建：关系是业务事实，遍历需要双向可达
+    adj: dict[str, list[dict]] = {}
+    for src, rows in edges.items():
+        for row in rows:
+            tgt = row["target"]
+            adj.setdefault(src, []).append({**row, "source": src, "target": tgt, "direction": "out"})
+            adj.setdefault(tgt, []).append({**row, "source": tgt, "target": src, "direction": "in"})
+
+    resolved: list[dict] = []
+    unresolved: list[dict] = []
+    for raw in starts or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        key = names.get(_ref_key(text))
+        if key:
+            resolved.append({"input": text, "object_key": key})
+            continue
+        needle = _ref_key(text)
+        cands = sorted({names[ref] for ref in names if needle and (needle in ref or ref in needle)})
+        unresolved.append({
+            "input": text,
+            "candidates": [{"object_key": k, "name": (labels.get(k) or [k])[0]} for k in cands[:5]],
+        })
+
+    node_hop: dict[str, int] = {}
+    trees: list[tuple[str, dict, dict]] = []
+    truncated = False
+    for start in resolved:
+        sk = start["object_key"]
+        dist: dict[str, int] = {sk: 0}
+        parent: dict[str, tuple[str, dict]] = {}
+        queue = deque([sk])
+        while queue:
+            cur = queue.popleft()
+            if dist[cur] >= max_hops:
+                continue
+            for edge in adj.get(cur, []):
+                nxt = edge["target"]
+                if nxt in dist:
+                    continue
+                if len(dist) >= max_nodes:
+                    truncated = True
+                    queue.clear()
+                    break
+                dist[nxt] = dist[cur] + 1
+                parent[nxt] = (cur, edge)
+                queue.append(nxt)
+        trees.append((sk, dist, parent))
+        for key, d in dist.items():
+            if key not in node_hop or d < node_hop[key]:
+                node_hop[key] = d
+
+    paths: list[dict] = []
+    for i in range(len(resolved)):
+        for j in range(i + 1, len(resolved)):
+            sk, dist, parent = trees[i]
+            ok = resolved[j]["object_key"]
+            if ok not in dist:
+                continue
+            hops: list[dict] = []
+            cur = ok
+            while cur != sk:
+                prev, edge = parent[cur]
+                hops.append({
+                    "from": prev, "to": cur,
+                    "type": edge["type"], "cardinality": edge["cardinality"],
+                    "join_registered": edge["join_registered"],
+                    "direction": edge["direction"],
+                })
+                cur = prev
+            hops.reverse()
+            paths.append({"from": sk, "to": ok, "hop_count": len(hops), "hops": hops})
+
+    nodes = [{
+        "object_key": key,
+        "name": (labels.get(key) or [key])[0],
+        "aliases": list((labels.get(key) or [])[1:6]),
+        "hop": node_hop[key],
+    } for key in sorted(node_hop, key=lambda k: (node_hop[k], k))]
+
+    node_set = set(node_hop)
+    out_edges = [{
+        "source": src, "target": row["target"], "type": row["type"],
+        "cardinality": row["cardinality"], "join_registered": row["join_registered"],
+    } for src in sorted(edges) if src in node_set
+        for row in edges[src] if row["target"] in node_set]
+
+    return {
+        "resolved": resolved,
+        "unresolved": unresolved,
+        "nodes": nodes,
+        "edges": out_edges,
+        "paths": paths,
+        "coverage": {
+            "edges_scanned": sum(len(v) for v in edges.values()),
+            "objects_scanned": len(set(names.values())),
+            "max_hops": max_hops,
+            "nodes_returned": len(nodes),
+            "nodes_truncated": truncated,
+        },
+    }

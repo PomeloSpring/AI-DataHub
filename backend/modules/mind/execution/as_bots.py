@@ -8,9 +8,15 @@ AS-BOT 与智能问数是同一载体、不同入口(见 as-bot-system-waker 规
 - adh_as_bots.role_id: 每个角色有且仅有一个 AS-BOT(唯一索引)
 - adh_workspace_as_bots: 工作空间可用 AS-BOT 授权(已废弃,保留兼容)
 
+额外授权(角色 → 非绑定 AS-BOT 的多对多):
+- adh_role_as_bot_grants(role_id, as_bot_key): 把 role_id = NULL 的 AS-BOT(如 Studio
+  系统能力模式)额外授予指定角色。**只在显式传了 as_bot_key 时参与解析**,默认路径
+  (不传 key)绝不读它 —— 否则 Studio bot 有机会顶掉默认问数 bot = 权限放大。
+
 解析规则:
 - 按用户角色直接查 adh_as_bots.role_id(一对一绑定)
 - 角色无 AS-BOT 时返回空列表
+- 显式传 as_bot_key 且角色绑定里未命中时,再查额外授权表;仍未命中即拒(fail-closed)
 
 写动作(原 AS-BOT 动作矩阵/审批通道)已退役: 动作权限由菜单与功能权限码
 (adh_perm_registry + adh_role_perms, 经 perm_link 裁决) + AS-BOT 工具授权直接把关,
@@ -107,6 +113,11 @@ def resolve_as_bots(workspace_id: int, user_role: str = "", as_bot_key: str = ""
     as_bot_key 传入时用于严格校验/收窄(与角色绑定不符即拒绝,fail-closed,定时任务等按存储 key 走此路);
     聊天端不传(空)则不收窄,由 default_as_bot 取当前角色的默认 AS-BOT(前端不再传 asBotId).
 
+    **两条路严格分离**(Studio/Quest 双模式,见 adh_role_as_bot_grants):
+    - 不传 as_bot_key: 只读角色绑定,**绝不读额外授权表** —— 默认解析行为与改造前逐字一致;
+    - 传了 as_bot_key: 角色绑定未命中时再查额外授权表(同样要求 is_active = 1),
+      仍未命中即维持 PermissionError(fail-closed,不回退默认)。
+
     use_cache: 复用角色 id 与 AS-BOT 配置（只存配置事实，见 config_cache 模块边界）。
     live: 只与 use_cache=True 同时生效——走工具级裁决档（5s TTL + `live:` key 前缀），
     供 `check_tool` 使用；不传则为轮次起点档（60s）。两档分 key，撤权检测窗口由调用点决定。
@@ -149,6 +160,45 @@ def _role_ids_of_name(user_role: str, use_cache: bool, live: bool = False) -> li
     return config_cache.get_or_set(f"{config_cache.KEY_ROLE_IDS}name:{user_role}", _load, live=live)
 
 
+def _normalize_rows(rows: list[dict], grant_source: str, include_unavailable: bool) -> list[dict]:
+    """DB 行 → 归一化 AS-BOT 列表(带 grant_source 标记)。
+
+    两条解析路(role 绑定 / 额外授权)共用同一段归一与不可用降级逻辑,只在
+    grant_source 上不同 —— 分成两段复制会让「不可用项怎么记账」出现第二套口径。
+    """
+    result = []
+    for row in rows:
+        try:
+            as_bot = _normalize(row)
+            if include_unavailable:
+                from backend.modules.mind.execution.tool_policy import compile_policy
+                compile_policy(as_bot)
+            as_bot["grant_source"] = grant_source
+            result.append(as_bot)
+        except ValueError as exc:
+            if not include_unavailable:
+                raise
+            logger.warning("AS-BOT 配置不可用: %s: %s", row.get("as_bot_key"), exc)
+            result.append({**{k: row.get(k) for k in ("id", "as_bot_key", "name", "display_name")},
+                           "available": False, "unavailable_reason": str(exc), "models": [],
+                           "grant_source": grant_source})
+    return result
+
+
+def _extra_granted_rows(role_ids: list[int], as_bot_key: str) -> list[dict]:
+    """额外授权表命中行(仅在显式传 as_bot_key 且角色绑定未命中时调用)。"""
+    if not role_ids or not as_bot_key:
+        return []
+    placeholders = ", ".join(["%s"] * len(role_ids))
+    return _query(
+        f"SELECT b.* FROM adh_as_bots b "
+        f"JOIN adh_role_as_bot_grants g ON g.as_bot_key = b.as_bot_key "
+        f"WHERE g.role_id IN ({placeholders}) AND b.as_bot_key = %s AND b.is_active = 1 "
+        f"ORDER BY b.id",
+        (*role_ids, as_bot_key),
+    )
+
+
 def _resolve_uncached(role_ids: list[int], as_bot_key: str, include_unavailable: bool) -> list[dict]:
     """按角色 id 查 AS-BOT 并归一（无缓存原路径，语义与改造前逐行一致）。"""
     placeholders = ", ".join(["%s"] * len(role_ids))
@@ -156,33 +206,63 @@ def _resolve_uncached(role_ids: list[int], as_bot_key: str, include_unavailable:
         f"SELECT * FROM adh_as_bots WHERE role_id IN ({placeholders}) AND is_active = 1 ORDER BY id",
         tuple(role_ids),
     )
-    if not candidates:
-        if as_bot_key:
-            raise PermissionError("当前角色未配置 AS-BOT")
-        return []
 
     # as_bot_key 传入时严格收窄/校验(定时任务等按存储 key fail-closed，未知即拒不回退默认)；
     # 聊天端不传(空)则不收窄，由 default_as_bot 取当前角色的默认 AS-BOT(角色-AS-BOT 一对一)。
-    effective = list(candidates)
-    if as_bot_key:
-        effective = [w for w in effective if w["as_bot_key"] == as_bot_key]
-        if not effective:
-            raise PermissionError("未授权使用所选 AS-BOT")
-    result = []
-    for row in effective:
-        try:
-            as_bot = _normalize(row)
-            if include_unavailable:
-                from backend.modules.mind.execution.tool_policy import compile_policy
-                compile_policy(as_bot)
-            result.append(as_bot)
-        except ValueError as exc:
-            if not include_unavailable:
-                raise
-            logger.warning("AS-BOT 配置不可用: %s: %s", row.get("as_bot_key"), exc)
-            result.append({**{k: row.get(k) for k in ("id", "as_bot_key", "name", "display_name")},
-                           "available": False, "unavailable_reason": str(exc), "models": []})
-    return result
+    if not as_bot_key:
+        return _normalize_rows(candidates, "role", include_unavailable)
+
+    effective = [w for w in candidates if w["as_bot_key"] == as_bot_key]
+    if effective:
+        return _normalize_rows(effective, "role", include_unavailable)
+
+    # 角色绑定未命中 → 再查额外授权表(Studio 模式)。仍未命中一律拒,不回退默认 bot。
+    extra = _extra_granted_rows(role_ids, as_bot_key)
+    if extra:
+        return _normalize_rows(extra, "extra", include_unavailable)
+    if not candidates:
+        raise PermissionError("当前角色未配置 AS-BOT")
+    raise PermissionError("未授权使用所选 AS-BOT")
+
+
+def resolve_selectable_as_bots(workspace_id: int, user_role: str = "", user_id: int = 0,
+                               include_unavailable: bool = True) -> list[dict]:
+    """Chat 端**模式切换器**候选 = 角色绑定 + 额外授权(每项带 grant_source)。
+
+    与 `resolve_as_bots` 的关系必须分清:本函数只给 UI 列举「你能主动切到哪些」,
+    **不参与任何授权裁决** —— 真正能不能用某个 key,仍由 `resolve_as_bots(..., as_bot_key=...)`
+    在每次轮次起点与每次工具调用时 fail-closed 复核。
+
+    不走 config_cache:调用方 `/chat/as-bots` 自带 conversation_cache 档,再叠一层
+    只会让撤权后的清单可见性窗口变成两个 TTL 的较大者。
+    """
+    if user_id:
+        role_ids = _role_ids_of_user(user_id, workspace_id, False, False)
+    elif user_role:
+        role_ids = _role_ids_of_name(user_role, False, False)
+    else:
+        role_ids = []
+    if not role_ids:
+        return []
+
+    placeholders = ", ".join(["%s"] * len(role_ids))
+    role_bound = _query(
+        f"SELECT * FROM adh_as_bots WHERE role_id IN ({placeholders}) AND is_active = 1 ORDER BY id",
+        tuple(role_ids),
+    )
+    extra = _query(
+        f"SELECT b.* FROM adh_as_bots b "
+        f"JOIN adh_role_as_bot_grants g ON g.as_bot_key = b.as_bot_key "
+        f"WHERE g.role_id IN ({placeholders}) AND b.is_active = 1 ORDER BY b.id",
+        tuple(role_ids),
+    )
+    # 同一 key 既角色绑定又额外授权时只留 role 那一份(两路都可达,展示两份会让人
+    # 以为存在两种不同能力),额外授权不得挤进默认候选池。
+    seen = {r["as_bot_key"] for r in role_bound}
+    extra = [r for r in extra if r["as_bot_key"] not in seen]
+
+    return (_normalize_rows(role_bound, "role", include_unavailable)
+            + _normalize_rows(extra, "extra", include_unavailable))
 
 
 def default_as_bot(as_bots: list[dict]) -> Optional[dict]:

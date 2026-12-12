@@ -6,7 +6,7 @@
  * 2. 队列任务：定时执行 / 报告生成 / 同步执行 三类队列执行实例（进度、结果、卡死标记、停止）；
  * 3. 同步任务：数据同步任务定义 + 本体知识库同步水位线。
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from '@/lib/toast';
 import PaginationBar, { DEFAULT_PAGE_SIZE } from '@/components/PaginationBar';
@@ -53,6 +53,18 @@ const RUN_KIND_LABEL: Record<string, string> = {
   dashboard_refresh: t('k_dashboard_refresh_kind'),
 };
 
+/**
+ * 任务类型显示口径（与「任务类型」筛选选项同源，避免两套判据漂移）：
+ * 内置任务与看板刷新任务按 kind 区分，用户定时任务按 task_type（agent / query）。
+ * 历史缺陷：只判 task_type，看板刷新任务（task_type='dashboard_refresh'）落进 else
+ * 分支被显示成「查询任务」，用户按显示理解就以为「看板刷新任务」筛不出来。
+ */
+function taskTypeLabel(task: { kind: string; task_type: string }): string {
+  if (task.kind === 'system_job') return t('k_dcc1aa5622');
+  if (task.kind === 'dashboard_refresh') return t('k_dashboard_refresh_tasks');
+  return task.task_type === 'agent' ? t('k_b96475af63') : t('k_d44ea70a73');
+}
+
 function StatusBadge({ status }: { status: string | null }) {
   const { t } = useTranslation('ui');
   const conf = STATUS_MAP[status || ''] || { label: status || t('k_1622dc9b6b'), className: 'bg-muted text-muted-foreground' };
@@ -81,6 +93,24 @@ function runProgress(run: QueuedRun): string {
     return run.total_count ? tr('k_2d0c716605', { p0: done, p1: run.total_count }) : '—';
   }
   return tr('k_a112f7aa24', { p0: run.rows_read ?? 0, p1: run.rows_written ?? 0 });
+}
+
+/**
+ * 关键词搜索框：停手 delay 后才提交到服务端（防抖），提交时回到第 1 页。
+ * 首次挂载/回写（input === committed）不启动定时器，避免翻页被“弹回”第 1 页。
+ */
+function useKeywordFilter(resetPage: () => void, delay = 300) {
+  const [input, setInput] = useState('');
+  const [committed, setCommitted] = useState('');
+  const resetRef = useRef(resetPage);
+  resetRef.current = resetPage;
+  useEffect(() => {
+    if (input === committed) return;
+    const timer = setTimeout(() => { setCommitted(input); resetRef.current(); }, delay);
+    return () => clearTimeout(timer);
+  }, [input, committed, delay]);
+  const clear = useCallback(() => { setInput(''); setCommitted(''); resetRef.current(); }, []);
+  return { input, setInput, committed, clear };
 }
 
 function StatCard({ icon: Icon, label, value, accent, warn }: {
@@ -155,14 +185,24 @@ export default function TaskMonitor() {
   const { t } = useTranslation('ui');
   const [summary, setSummary] = useState<MonitorSummary | null>(null);
   const [tasks, setTasks] = useState<MonitoredTask[]>([]);
+  const [tasksTotal, setTasksTotal] = useState(0);
   const [taskSource, setTaskSource] = useState<'all' | 'system' | 'user'>('all');
-  const [keyword, setKeyword] = useState('');
+  const [taskStatus, setTaskStatus] = useState<'all' | 'enabled' | 'disabled' | 'stuck'>('all');
+  const [taskType, setTaskType] = useState<'all' | 'system_job' | 'dashboard_refresh' | 'query' | 'agent'>('all');
+  const [taskPage, setTaskPage] = useState(1);
+  const taskKeyword = useKeywordFilter(() => setTaskPage(1));
   const [runs, setRuns] = useState<QueuedRun[]>([]);
   const [runsTotal, setRunsTotal] = useState(0);
   const [runKind, setRunKind] = useState<'all' | 'scheduled' | 'report' | 'sync' | 'dashboard_refresh'>('all');
   const [runStatus, setRunStatus] = useState('active');
   const [runPage, setRunPage] = useState(1);
+  const runKeyword = useKeywordFilter(() => setRunPage(1));
   const [syncTasks, setSyncTasks] = useState<SyncTaskRow[]>([]);
+  const [syncTotal, setSyncTotal] = useState(0);
+  const [syncStatus, setSyncStatus] = useState<'all' | 'active' | 'inactive' | 'running'>('all');
+  const [syncMode, setSyncMode] = useState<'all' | 'full' | 'incremental'>('all');
+  const [syncPage, setSyncPage] = useState(1);
+  const syncKeyword = useKeywordFilter(() => setSyncPage(1));
   const [kbRows, setKbRows] = useState<KbSyncRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(false);
@@ -182,21 +222,39 @@ export default function TaskMonitor() {
     try {
       const [sum, taskRes, runRes, syncRes, kbRes] = await Promise.all([
         fetchMonitorSummary(),
-        listMonitoredTasks({ source: taskSource === 'all' ? undefined : taskSource }),
+        listMonitoredTasks({
+          source: taskSource === 'all' ? undefined : taskSource,
+          status: taskStatus === 'all' ? undefined : taskStatus,
+          task_type: taskType === 'all' ? undefined : taskType,
+          keyword: taskKeyword.committed.trim() || undefined,
+          page: taskPage, page_size: PAGE_SIZE,
+        }),
         listQueuedRuns({
           kind: runKind === 'all' ? undefined : runKind,
           status: runStatus === 'all' ? undefined : runStatus,
+          keyword: runKeyword.committed.trim() || undefined,
           page: runPage, size: PAGE_SIZE,
         }),
-        listMonitoredSyncTasks(),
+        listMonitoredSyncTasks({
+          keyword: syncKeyword.committed.trim() || undefined,
+          status: syncStatus === 'all' ? undefined : syncStatus,
+          sync_mode: syncMode === 'all' ? undefined : syncMode,
+          page: syncPage, page_size: PAGE_SIZE,
+        }),
         listKbSyncState(),
       ]);
       setSummary(sum);
       setTasks(taskRes.items);
+      setTasksTotal(taskRes.total);
       setRuns(runRes.items);
       setRunsTotal(runRes.total);
       setSyncTasks(syncRes.items);
+      setSyncTotal(syncRes.total);
       setKbRows(kbRes.items);
+      // 删改后当前页可能被删空：收敛到上一个有效页重取，不停在空白页
+      if (taskRes.items.length === 0 && taskPage > 1) setTaskPage(taskPage - 1);
+      if (runRes.items.length === 0 && runPage > 1) setRunPage(runPage - 1);
+      if (syncRes.items.length === 0 && syncPage > 1) setSyncPage(syncPage - 1);
       dagApi.listRuns({ page: 1, size: 10 })
         .then(({ data }) => setDagRuns(data.items || []))
         .catch(() => setDagRuns([]));
@@ -205,7 +263,9 @@ export default function TaskMonitor() {
     } finally {
       setLoading(false);
     }
-  }, [taskSource, runKind, runStatus, runPage, PAGE_SIZE]);
+  }, [taskSource, taskStatus, taskType, taskKeyword.committed, taskPage,
+      runKind, runStatus, runKeyword.committed, runPage,
+      syncStatus, syncMode, syncKeyword.committed, syncPage, PAGE_SIZE]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -332,15 +392,36 @@ export default function TaskMonitor() {
     }
   };
 
-  const visibleTasks = tasks.filter(t =>
-    !keyword.trim() ||
-    t.name.toLowerCase().includes(keyword.trim().toLowerCase()) ||
-    (t.description || '').toLowerCase().includes(keyword.trim().toLowerCase()));
+  // 筛选/搜索/分页全部由服务端完成（前端不 filter/slice），这里只算“是否有筛选”以决定空态文案与重置按钮
+  const hasTaskFilter = taskSource !== 'all' || taskStatus !== 'all' || taskType !== 'all'
+    || taskKeyword.input.trim() !== '';
+  const hasRunFilter = runKind !== 'all' || runStatus !== 'active' || runKeyword.input.trim() !== '';
+  const hasSyncFilter = syncStatus !== 'all' || syncMode !== 'all' || syncKeyword.input.trim() !== '';
+
+  const resetTaskFilters = () => {
+    setTaskSource('all');
+    setTaskStatus('all');
+    setTaskType('all');
+    taskKeyword.clear();
+    setTaskPage(1);
+  };
+  const resetRunFilters = () => {
+    setRunKind('all');
+    setRunStatus('active');
+    runKeyword.clear();
+    setRunPage(1);
+  };
+  const resetSyncFilters = () => {
+    setSyncStatus('all');
+    setSyncMode('all');
+    syncKeyword.clear();
+    setSyncPage(1);
+  };
 
   return (
-    <div className="p-6 space-y-6 max-w-7xl mx-auto">
+    <div className="flex h-full min-h-0 flex-col gap-6 p-6 max-w-7xl mx-auto">
       {/* Header */}
-      <div className="flex items-center justify-between flex-wrap gap-3">
+      <div className="flex shrink-0 items-center justify-between flex-wrap gap-3">
         <div>
           <h1 className="text-xl font-bold flex items-center gap-2">
             <ListChecks className="h-5 w-5 text-primary" />
@@ -366,7 +447,7 @@ export default function TaskMonitor() {
 
       {/* Summary */}
       {summary && (
-        <div className="grid grid-cols-2 md:grid-cols-6 gap-4">
+        <div className="grid shrink-0 grid-cols-2 md:grid-cols-6 gap-4">
           <StatCard icon={Timer} label={t("k_1b4617fcc9")} value={summary.scheduled_tasks.active} />
           <StatCard icon={RefreshCw} label={t("k_dashboard_refresh_tasks")} value={summary.dashboard_refresh_tasks?.active || 0} />
           <StatCard icon={Database} label={t("k_286b4866f7")} value={summary.system_jobs.total} />
@@ -376,17 +457,18 @@ export default function TaskMonitor() {
         </div>
       )}
 
-      <Tabs defaultValue="tasks" className="space-y-4">
-        <TabsList>
+      {/* 页头/统计卡/页签固定，仅列表区滚动（分页条作为尾根固定在底部） */}
+      <Tabs defaultValue="tasks" className="flex min-h-0 flex-1 flex-col gap-4">
+        <TabsList className="shrink-0">
           <TabsTrigger value="tasks">{t("k_c97ffbda2e")}</TabsTrigger>
           <TabsTrigger value="runs">{t("k_574104d329")}</TabsTrigger>
           <TabsTrigger value="sync">{t("k_ce42176865")}</TabsTrigger>
         </TabsList>
 
         {/* ── Tab 1: 定时任务 ─────────────────────────────────── */}
-        <TabsContent value="tasks" className="space-y-4">
-          <div className="flex items-center gap-2 flex-wrap">
-            <Select value={taskSource} onValueChange={v => { setTaskSource(v as any); setRunPage(1); }}>
+        <TabsContent value="tasks" className="flex min-h-0 flex-1 flex-col gap-4">
+          <div className="flex shrink-0 items-center gap-2 flex-wrap">
+            <Select value={taskSource} onValueChange={v => { setTaskSource(v as any); setTaskPage(1); }}>
               <SelectTrigger className="w-[160px]"><SelectValue placeholder={t("k_7526ca012d")} /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">{t("k_f8d22fd22e")}</SelectItem>
@@ -394,16 +476,38 @@ export default function TaskMonitor() {
                 <SelectItem value="user">{t("k_9f782e965c")}</SelectItem>
               </SelectContent>
             </Select>
+            <Select value={taskStatus} onValueChange={v => { setTaskStatus(v as any); setTaskPage(1); }}>
+              <SelectTrigger className="w-[160px]"><SelectValue placeholder={t("k_62e951a692")} /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t("k_1a4c26d92d")}</SelectItem>
+                <SelectItem value="enabled">{t("k_d4e9ca3dd4")}</SelectItem>
+                <SelectItem value="disabled">{t("k_6c7dcbb73a")}</SelectItem>
+                <SelectItem value="stuck">{t("k_8b0b572e65")}</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select value={taskType} onValueChange={v => { setTaskType(v as any); setTaskPage(1); }}>
+              <SelectTrigger className="w-[160px]"><SelectValue placeholder={t("k_bb763c9e33")} /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t("k_fa6968d9f0")}</SelectItem>
+                <SelectItem value="system_job">{t("k_dcc1aa5622")}</SelectItem>
+                <SelectItem value="dashboard_refresh">{t("k_dashboard_refresh_tasks")}</SelectItem>
+                <SelectItem value="query">{t("k_d44ea70a73")}</SelectItem>
+                <SelectItem value="agent">{t("k_b96475af63")}</SelectItem>
+              </SelectContent>
+            </Select>
             <div className="relative">
               <Search className="h-4 w-4 absolute left-2.5 top-2.5 text-muted-foreground" />
-              <Input className="pl-8 w-[220px]" placeholder={t("k_36e71ae3b5")} value={keyword}
-                     onChange={e => setKeyword(e.target.value)} />
+              <Input className="pl-8 w-[220px]" placeholder={t("k_36e71ae3b5")} value={taskKeyword.input}
+                     onChange={e => taskKeyword.setInput(e.target.value)} />
             </div>
+            {hasTaskFilter && (
+              <Button variant="ghost" size="sm" onClick={resetTaskFilters}>{t("k_3d81345303")}</Button>
+            )}
           </div>
 
-          <div className="border rounded-lg overflow-hidden">
+          <div className="relative min-h-0 flex-1 overflow-auto rounded-lg border">
             <table className="w-full text-sm">
-              <thead className="bg-muted/50">
+              <thead className="sticky top-0 z-10 bg-muted">
                 <tr>
                   <th className="text-left p-3 font-medium">{t("k_2e30469899")}</th>
                   <th className="text-left p-3 font-medium">{t("k_c63f79e636")}</th>
@@ -416,18 +520,20 @@ export default function TaskMonitor() {
                 </tr>
               </thead>
               <tbody>
-                {loading && visibleTasks.length === 0 ? (
+                {loading && tasks.length === 0 ? (
                   <tr><td colSpan={8} className="p-8 text-center text-muted-foreground">{t('k_26b5bd4947')}</td></tr>
-                ) : visibleTasks.length === 0 ? (
-                  <tr><td colSpan={8} className="p-8 text-center text-muted-foreground">{t("k_15652e6de7")}</td></tr>
-                ) : visibleTasks.map(task => (
+                ) : tasks.length === 0 ? (
+                  <tr><td colSpan={8} className="p-8 text-center text-muted-foreground">
+                    {hasTaskFilter ? t("k_e953193d11") : t("k_15652e6de7")}
+                  </td></tr>
+                ) : tasks.map(task => (
                   <tr key={`${task.kind}-${task.task_id}`}
                       className="border-t hover:bg-muted/30 cursor-pointer"
                       onClick={() => openTaskDetail(task)}>
                     <td className="p-3 max-w-[260px]">
                       <div className="font-medium truncate" title={task.description}>{task.name}</div>
                       <div className="text-xs text-muted-foreground truncate">
-                        {task.task_type === 'system' ? t('k_dcc1aa5622') : task.task_type === 'agent' ? t('k_b96475af63') : t('k_d44ea70a73')}
+                        {taskTypeLabel(task)}
                         {task.ownership === 'unclaimed' && t('k_0d4dbe306d')}
                       </div>
                     </td>
@@ -463,9 +569,12 @@ export default function TaskMonitor() {
                       <div className="flex items-center justify-end gap-1">
                         {task.kind === 'dashboard_refresh' ? (
                           <>
+                            {/* 立即刷新用 RefreshCw，与暂停/恢复的 Play/Pause 区分开：
+                                早先两者都是 Play，任务停用后一行里出现两个一模一样的 ▶（用户无法分辨哪个是跑一次）。 */}
                             <Button variant="ghost" size="sm" title={t('k_dashboard_refresh_trigger')}
-                                    onClick={() => handleTriggerDashboard(task)}><Play className="h-4 w-4" /></Button>
-                            <Button variant="ghost" size="sm" title={task.enabled ? t('k_7da47ee794') : t('k_b88b276e2a')}
+                                    onClick={() => handleTriggerDashboard(task)}><RefreshCw className="h-4 w-4" /></Button>
+                            <Button variant="ghost" size="sm"
+                                    title={task.enabled ? t('k_dashboard_refresh_pause') : t('k_dashboard_refresh_resume')}
                                     onClick={() => handleToggleDashboard(task)}>
                               {task.enabled ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
                             </Button>
@@ -502,11 +611,21 @@ export default function TaskMonitor() {
               </tbody>
             </table>
           </div>
+
+          <PaginationBar
+            className="shrink-0"
+            page={taskPage}
+            pageSize={PAGE_SIZE}
+            total={tasksTotal}
+            busy={loading}
+            onChange={(p: number) => setTaskPage(p)}
+            onPageSizeChange={(n: number) => { setPageSize(n); setTaskPage(1); setRunPage(1); setSyncPage(1); }}
+          />
         </TabsContent>
 
         {/* ── Tab 2: 队列任务 ─────────────────────────────────── */}
-        <TabsContent value="runs" className="space-y-4">
-          <div className="flex items-center gap-2 flex-wrap">
+        <TabsContent value="runs" className="flex min-h-0 flex-1 flex-col gap-4">
+          <div className="flex shrink-0 items-center gap-2 flex-wrap">
             <Select value={runKind} onValueChange={v => { setRunKind(v as any); setRunPage(1); }}>
               <SelectTrigger className="w-[160px]"><SelectValue placeholder={t("k_6ab6c14f48")} /></SelectTrigger>
               <SelectContent>
@@ -531,11 +650,19 @@ export default function TaskMonitor() {
               </SelectContent>
             </Select>
             <span className="text-sm text-muted-foreground">{t('k_1d961ef9b0', { p0: runsTotal })}</span>
+            <div className="relative">
+              <Search className="h-4 w-4 absolute left-2.5 top-2.5 text-muted-foreground" />
+              <Input className="pl-8 w-[220px]" placeholder={t("k_36e71ae3b5")} value={runKeyword.input}
+                     onChange={e => runKeyword.setInput(e.target.value)} />
+            </div>
+            {hasRunFilter && (
+              <Button variant="ghost" size="sm" onClick={resetRunFilters}>{t("k_3d81345303")}</Button>
+            )}
           </div>
 
-          <div className="border rounded-lg overflow-hidden">
+          <div className="relative min-h-0 flex-1 overflow-auto rounded-lg border">
             <table className="w-full text-sm">
-              <thead className="bg-muted/50">
+              <thead className="sticky top-0 z-10 bg-muted">
                 <tr>
                   <th className="text-left p-3 font-medium">{t("k_2e30469899")}</th>
                   <th className="text-left p-3 font-medium">{t("k_cd35413f05")}</th>
@@ -552,7 +679,9 @@ export default function TaskMonitor() {
                 {loading && runs.length === 0 ? (
                   <tr><td colSpan={9} className="p-8 text-center text-muted-foreground">{t('k_26b5bd4947')}</td></tr>
                 ) : runs.length === 0 ? (
-                  <tr><td colSpan={9} className="p-8 text-center text-muted-foreground">{t("k_4bbc49b9ea")}</td></tr>
+                  <tr><td colSpan={9} className="p-8 text-center text-muted-foreground">
+                    {hasRunFilter ? t("k_e953193d11") : t("k_4bbc49b9ea")}
+                  </td></tr>
                 ) : runs.map(run => (
                   <tr key={`${run.kind}-${run.run_id}`}
                       className={`border-t hover:bg-muted/30 cursor-pointer ${run.stuck ? 'bg-red-500/5' : ''}`}
@@ -595,21 +724,50 @@ export default function TaskMonitor() {
           </div>
 
           <PaginationBar
+            className="shrink-0"
             page={runPage}
             pageSize={PAGE_SIZE}
             total={runsTotal}
+            busy={loading}
             onChange={(p: number) => setRunPage(p)}
-            onPageSizeChange={(n: number) => { setPageSize(n); setRunPage(1); }}
+            onPageSizeChange={(n: number) => { setPageSize(n); setTaskPage(1); setRunPage(1); setSyncPage(1); }}
             hideWhenSingle
           />
         </TabsContent>
 
         {/* ── Tab 3: 同步任务 ─────────────────────────────────── */}
-        <TabsContent value="sync" className="space-y-6">
+        <TabsContent value="sync" className="relative min-h-0 flex-1 space-y-6 overflow-auto">
           <section className="space-y-2">
             <h2 className="text-sm font-semibold flex items-center gap-2">
               <Database className="h-4 w-4" />{t('k_6dd36a4c12')}
             </h2>
+            <div className="flex shrink-0 items-center gap-2 flex-wrap">
+              <Select value={syncStatus} onValueChange={v => { setSyncStatus(v as any); setSyncPage(1); }}>
+                <SelectTrigger className="w-[160px]"><SelectValue placeholder={t("k_62e951a692")} /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{t("k_1a4c26d92d")}</SelectItem>
+                  <SelectItem value="active">{t("k_d4e9ca3dd4")}</SelectItem>
+                  <SelectItem value="inactive">{t("k_6c7dcbb73a")}</SelectItem>
+                  <SelectItem value="running">{t("k_7905c153fa")}</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select value={syncMode} onValueChange={v => { setSyncMode(v as any); setSyncPage(1); }}>
+                <SelectTrigger className="w-[160px]"><SelectValue placeholder={t("k_c15748bd6f")} /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">{t("k_778fc8f994")}</SelectItem>
+                  <SelectItem value="full">{t("k_07a5db8b5e")}</SelectItem>
+                  <SelectItem value="incremental">{t("k_6078bac61a")}</SelectItem>
+                </SelectContent>
+              </Select>
+              <div className="relative">
+                <Search className="h-4 w-4 absolute left-2.5 top-2.5 text-muted-foreground" />
+                <Input className="pl-8 w-[220px]" placeholder={t("k_36e71ae3b5")} value={syncKeyword.input}
+                       onChange={e => syncKeyword.setInput(e.target.value)} />
+              </div>
+              {hasSyncFilter && (
+                <Button variant="ghost" size="sm" onClick={resetSyncFilters}>{t("k_3d81345303")}</Button>
+              )}
+            </div>
             <div className="border rounded-lg overflow-hidden">
               <table className="w-full text-sm">
                 <thead className="bg-muted/50">
@@ -624,8 +782,12 @@ export default function TaskMonitor() {
                   </tr>
                 </thead>
                 <tbody>
-                  {syncTasks.length === 0 ? (
-                    <tr><td colSpan={7} className="p-8 text-center text-muted-foreground">{t("k_0e7aa874aa")}</td></tr>
+                  {loading && syncTasks.length === 0 ? (
+                    <tr><td colSpan={7} className="p-8 text-center text-muted-foreground">{t('k_26b5bd4947')}</td></tr>
+                  ) : syncTasks.length === 0 ? (
+                    <tr><td colSpan={7} className="p-8 text-center text-muted-foreground">
+                      {hasSyncFilter ? t("k_e953193d11") : t("k_0e7aa874aa")}
+                    </td></tr>
                   ) : syncTasks.map(task => (
                     <tr key={task.id} className="border-t hover:bg-muted/30 cursor-pointer"
                         onClick={() => openSyncDetail(task)}>
@@ -680,6 +842,16 @@ export default function TaskMonitor() {
                 </tbody>
               </table>
             </div>
+            {/* 本页签含三段内容，整段滚动；分页条 sticky 贴底，列表在视内时始终可见 */}
+            <PaginationBar
+              className="sticky bottom-0 z-10"
+              page={syncPage}
+              pageSize={PAGE_SIZE}
+              total={syncTotal}
+              busy={loading}
+              onChange={(p: number) => setSyncPage(p)}
+              onPageSizeChange={(n: number) => { setPageSize(n); setTaskPage(1); setRunPage(1); setSyncPage(1); }}
+            />
           </section>
 
           <section className="space-y-2">
@@ -778,7 +950,7 @@ export default function TaskMonitor() {
             <div className="space-y-4 text-sm">
               <div className="grid grid-cols-2 gap-3">
                 <div><span className="text-muted-foreground">{t("k_40c038ae23")}</span>
-                  {detailTask.task_type === 'system' ? t('k_dcc1aa5622') : detailTask.task_type === 'agent' ? t('k_b96475af63') : t('k_d44ea70a73')}
+                  {taskTypeLabel(detailTask)}
                 </div>
                 <div><span className="text-muted-foreground">{t("k_baa09a2f5d")}</span>
                   {detailTask.schedule || '—'}

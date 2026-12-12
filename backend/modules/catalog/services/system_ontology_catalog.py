@@ -1,16 +1,18 @@
 """AS-BOT 系统能力本体 · 声明式目录（项目版本发布，非数据驱动）。
 
 系统本体（`adh_ontology_models.kind='system'`）回答的是「平台自身有哪些能力、边界在哪」，
-不是某个业务域的数据语义。它随项目版本维护（`backend/scripts/refresh_system_ontology.py`
-合并落库），不走 AS-BOT 写通道；业务能力变化时**同批**更新本文件，避免本体与代码漂移
+不是某个业务域的数据语义。它随项目版本维护（合并落库由本地运维脚本
+`ops/refresh_system_ontology.py` 完成，该脚本不入库），不走 AS-BOT 写通道；业务能力变化时**同批**更新本文件，避免本体与代码漂移
 （历史问题：`adh_wakers` / `adh_as_bot_approvals` 两张表已不存在，本体仍在描述它们）。
 
 建模纪律：
 - 每个对象只登记**业务可读属性**，物理列名放 `column`（服务端使用，投影只回 `name`）；
   凭据类列（password/hash/token/secret/host/url/api_key/connection）、
   内容正文（sql/content/question/answer/detail）与基础设施地址一律不登记。
-- 行为（actions）只声明 AI 侧真实存在的能力；数据同步/DAG/UDF 不登记可执行行为，
+- 行为（actions）只声明 AI 侧真实存在的能力，且全部 `nature=dynamic`；数据同步/DAG/UDF 不登记可执行行为，
   并在对象描述里显式写明「运维专属，不对 AI 开放」（data-sync-engineering §2）。
+  业务本体里的 `nature=static` 动作是**业务过程描述**（AI 不可执行，只用于理解口径），
+  两者由 `ontology_service.validate_actions` 按 nature 分档校验与上云渲染，不得混用语义。
 - 关系（links）的 target 必须是本目录内对象 key；规则/场景对行为与对象的引用必须可解析
   （`ontology_service.find_m234_issues` 在保存/激活时会校验）。
 - 每个对象都必须在 `CAPABILITY_PERM_CODES` 或 `CAPABILITY_NO_OWN_CODE` 里声明
@@ -39,6 +41,9 @@ def _a(key: str, label: str, effect: str, *, risk: str = "", approval: bool = Fa
         "key": key,
         "label": label,
         "effect": effect,
+        # 系统本体的动作全部对应平台真实能力（function_tools / ontology_tools / 人工入口），
+        # 故一律 nature=dynamic；标 static 会被 validate_actions 拒（capability_runtime 消费不到）。
+        "nature": "dynamic",
         "risk": risk,
         "requires_approval": approval,
         "read_only": read_only,
@@ -78,7 +83,9 @@ OBJECTS: list[dict] = [
     _obj(
         "ontology_model", "本体模型", ["本体", "Ontology"],
         "平台本体建模的唯一事实源（canonical JSON）。按 kind 分 system/business；"
-        "改动先落草案，发布（独立权限码）后才级联重展开对象、重建图谱并同步知识库。",
+        "改动先落草案，发布（独立权限码）后才级联重展开对象、重建图谱并同步知识库。"
+        "发布前自动留一份快照（可回滚，回滚同样只落草案、需再发布）；"
+        "界面可提交顶层/对象级**变更点**（只落草案），导入 YAML 可先预览再落草案。",
         "adh_ontology_models",
         [
             _p("id", "模型ID", "bigint", True),
@@ -117,11 +124,19 @@ OBJECTS: list[dict] = [
             _a("ontology.update_object", "修改本体对象",
                "按业务名局部合并已有对象并保留未提交定义", risk="medium"),
             _a("ontology.publish", "发布本体草案",
-               "确认后发布草案并级联对象表、图谱与知识库", risk="high"),
+               "确认后发布草案并级联对象表、图谱与知识库；发布前自动留快照，"
+               "留底失败即阻断本次发布（不降级成无留底发布）", risk="high"),
             _a("ontology.activate", "激活本体模型",
                "旧 active 归档、本模型生效（含动作/规则/场景投影）", risk="high"),
             _a("ontology.import_yaml", "导入 Palantir YAML",
-               "从 YAML 目录导入本体定义", risk="high"),
+               "把 YAML **文本**导入为草案：不激活、不级联，需独立发布才生效；"
+               "不接受服务器目录路径（AI 不得读服务器目录）", risk="high"),
+            _a("ontology.preview_yaml_import", "预览 YAML 导入",
+               "导入前只看：对象清单、丢弃项、与目标草案的差异与覆盖风险；"
+               "只读，不写库、不动草案", read_only=True),
+            _a("ontology.rollback_snapshot", "回滚到发布前快照",
+               "以快照内容落新草案（不改生效内容、不级联），需再独立发布才生效；"
+               "会丢什么随回执带出，由人看过再决定", risk="high"),
         ],
     ),
     _obj(
@@ -372,6 +387,11 @@ OBJECTS: list[dict] = [
         [
             _l("quality_rule", "produced_by", "N:1", "结果由该规则产出"),
         ],
+        [
+            _a("quality_result.list", "查看质量检核结果",
+               "列出质量检核结果（规则业务名/检核时间/是否通过/总行数/失败行数/通过率/耗时）；"
+               "只含通过率统计，失败明细采样（业务数据行）与规则表达式不在可见范围", read_only=True),
+        ],
     ),
     _obj(
         "dataset", "数据集", ["分析数据集", "DATASET"],
@@ -618,6 +638,11 @@ OBJECTS: list[dict] = [
             _l("report", "renders", "1:N", "该模板渲染出的报表"),
             _l("scheduled_task", "used_by", "N:N", "定时任务按模板生成报告"),
         ],
+        [
+            _a("report_template.list", "查看报告模板",
+               "列出可用的报告版式模板（名称/说明/输出格式/是否内置），含系统内置与本工作空间模板；"
+               "模板正文不在可见范围", read_only=True),
+        ],
     ),
     _obj(
         "dashboard_design", "看板设计草稿", ["仪表盘设计", "DASHBOARD_DESIGN"],
@@ -635,6 +660,11 @@ OBJECTS: list[dict] = [
         [
             _l("conversation", "derived_from", "N:1", "设计会话来源"),
             _l("dashboard", "publishes_to", "1:1", "发布后生成的看板"),
+        ],
+        [
+            _a("dashboard_design.list", "查看看板设计草稿",
+               "列出本人的看板设计草稿（版本/状态/预览过期时间）；"
+               "设计内容与预览结果不在可见范围，发布必须由人在看板设计页完成", read_only=True),
         ],
     ),
     _obj(
@@ -656,6 +686,11 @@ OBJECTS: list[dict] = [
         ],
         [
             _l("dashboard", "styles", "N:N", "看板引用字模/主题包统一渲染"),
+        ],
+        [
+            _a("vis_component.list", "查看字模库",
+               "列出 UI 字模库组件（编码/名称/分类/适用图表类型/上下架）；"
+               "样式配置与缩略图不在可见范围", read_only=True),
         ],
     ),
     _obj(
@@ -942,6 +977,11 @@ OBJECTS: list[dict] = [
         [
             _l("dataset", "applies_to", "N:N", "标准约束的数据集"),
         ],
+        [
+            _a("data_standard.list", "查看数据标准",
+               "列出本工作空间的数据标准（名称/类型/说明/是否启用）；"
+               "校验规则配置（服务端校验用）不在可见范围", read_only=True),
+        ],
     ),
     _obj(
         "lineage_node", "血缘节点", ["血缘", "LINEAGE_NODE"],
@@ -1162,6 +1202,11 @@ OBJECTS: list[dict] = [
         [
             _l("dataset", "materialized_as", "N:1", "查询可沉淀为数据集"),
             _l("user", "owned_by", "N:1", "创建人"),
+        ],
+        [
+            _a("saved_query.list", "查看已保存查询",
+               "列出本人保存的查询/查询数据集（名称/说明/是否数据集）；"
+               "SQL 正文与数据源标识不在可见范围", read_only=True),
         ],
     ),
     _obj(
@@ -1522,10 +1567,11 @@ PERMISSION_PRINCIPLES: list[dict] = [
     {"key": "perm_viewer_write_deny", "type": "permission", "statement": "只读角色不发起任何系统治理动作", "source": "最小权限原则", "applies_to": "role:viewer", "level": "deny"},
     {"key": "perm_capability_own_code", "type": "permission", "statement": "平台每项能力只由它自己的权限码把关：UI 显隐（hasPerm）、HTTP 中间件（api_pattern）、AI 侧（require_write_perm）三处必须同码；子路径用字面量后缀锚定，禁用 /models* 这类宽模式（一行方法集跨 pattern 求笛卡尔积，会连带放行同前缀其它动作）。", "source": "ontology-modeling §9.3", "applies_to": "role:*", "level": "allow", "perm_code": "*"},
     {"key": "perm_ontology_write_codes", "type": "permission", "statement": "本体写动作分码把关：保存草案 ontology:save、发布 ontology:publish、激活/归档/恢复 ontology:activate、生成 ontology:generate、导入 ontology:import；发布是独立动作与独立码，不得被激活码带过。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "ontology:save"},
+    {"key": "perm_ontology_snapshot_preview_codes", "type": "permission", "statement": "本体发布链路的四个附带面各有码：发布前快照清单读归 ontology:read；回滚到快照归 ontology:save（只落草案，需再 ontology:publish 才生效）；YAML 导入预览归 ontology:import（只读，不写库、不动草案）；顶层与对象级变更点（PATCH）归 ontology:save（只落草案）。预览与回滚均无 AI 工具，只能由人在界面完成，模型不得声称已代做；导入本体 YAML 本身（ontology:import）只落草案，不激活不级联。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "ontology:save"},
     {"key": "perm_graph_write_graph_manage", "type": "permission", "statement": "重建/同步命名图与原生 SPARQL（/api/graph/query 可按语句 form 执行 update）归 graph:manage；读图 GET 归 graph:read；裸三元组写入 POST /api/graph/{nodes,relations} 当前无本体域码（仅管理员）。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "graph:manage"},
     {"key": "perm_kb_sync_kb_manage", "type": "permission", "statement": "模型→知识库同步（kb-sync）与挂接知识库归 kb:manage；kb:read 只读，知识库动作不得挂在 ontology:activate 上。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "kb:manage"},
-    {"key": "perm_union_no_isolation", "type": "permission", "statement": "角色持多码按并集放行：catalog:read / catalog:manage 的 /api/catalog* 覆盖整个本体前缀，收回 ontology:* 码并不等于收回能力；建只读本体角色前必须先收窄 catalog 码（并给数据产品独立码）。", "source": "ontology-modeling §9.4", "applies_to": "role:*", "level": "allow", "perm_code": "catalog:read"},
-    {"key": "perm_no_code_is_admin_only", "type": "permission", "statement": "下面这些路径不匹配任何权限码，中间件 fail-closed（403），实际只有管理员旁路可达：运维/管理端点 /api/admin/terms*、/api/admin/metadata*、/api/admin/table-info*、/api/admin/relations* 写面、/api/admin/sync*、/api/admin/execution-layers*、/api/admin/cache*、/api/admin/menu-tree* 写面、/api/admin/brand 写面、/api/admin/release-notes*、/api/task-monitor*、/api/model-train*、POST /api/graph/{nodes,relations}，这些路由另由 require_admin 依赖把门（不是靠码）。新增能力必须登记权限码，不得把 admin 旁路当默认授权。", "source": "ontology-modeling §9.4 / api_permission fail-closed", "applies_to": "role:*", "level": "deny"},
+    {"key": "perm_union_no_isolation", "type": "permission", "statement": "角色持多码按并集放行，宽模式会让收码不等于收能力：历史缺陷是 catalog:manage 的 /api/catalog* 覆盖整个本体前缀；2026-11-28 已收窄（迁移 perm_wide_pattern_narrow_migration.sql），catalog:manage 只管 /api/catalog/data-products* 与 /api/admin/metadata*，本体端点全部归 ontology:*/kb:manage 专属码——收回本体码即收回能力。新增宽前缀 pattern 前必须先证明不会连带放行同前缀其它专属动作。", "source": "ontology-modeling §9.4", "applies_to": "role:*", "level": "allow", "perm_code": "catalog:read"},
+    {"key": "perm_no_code_is_admin_only", "type": "permission", "statement": "下面这些路径不匹配任何权限码，中间件 fail-closed（403），实际只有管理员旁路可达：运维/管理端点 /api/admin/terms*、/api/admin/table-info*、/api/admin/relations* 写面、/api/admin/sync*、/api/admin/execution-layers*、/api/admin/cache*、/api/admin/menu-tree* 写面、/api/admin/brand 写面、/api/admin/release-notes*、/api/task-monitor*、/api/model-train*、POST /api/graph/{nodes,relations}，这些路由另由 require_admin 依赖把门（不是靠码）。原列在无码清单的 /api/admin/metadata 管理端点已归 catalog:manage 把关（2026-11-28 迁移收窄），不得重新列回。新增能力必须登记权限码，不得把 admin 旁路当默认授权。", "source": "ontology-modeling §9.4 / api_permission fail-closed", "applies_to": "role:*", "level": "deny"},
     {"key": "perm_self_service_owner_only", "type": "permission", "statement": "个人自助面不按权限码拦，而由中间件白名单 + 路由层属主校验把关（只看自己的数据）：/api/assets*（个人资产）、/api/release-notes* 读（公告与已读状态）、/api/memory*（用户记忆）、/api/workspace-assets/*（空间文件）、/api/chat/session-file*（会话文件）、/api/users/me*；个人资产菜单显隐仍用 asset:read。给这些面另设域码等于与属主校验重复裁决，不采用。", "source": "ontology-modeling §9.2 / api_permission _SELF_ROUTE_PATTERNS", "applies_to": "role:*", "level": "allow"},
     {"key": "perm_ai_channel_two_consumers", "type": "permission", "statement": "AI 可调用级别只有两类消费方：功能工具登记（ai_action_key）与执行期权限码把关（perm_link.PERM_GATED_ACTION_PERMS）；两者皆无即 none（配了不生效，不得当能力广告）。", "source": "as-bot-system-waker §3", "applies_to": "ai:as_bot", "level": "deny"},
 ]
@@ -1747,6 +1793,10 @@ def validate_catalog(objects: list[dict] | None = None) -> list[str]:
         okey = str(o.get("key") or "")
         for a in (o.get("actions") or []):
             action_keys.append(str(a.get("key") or ""))
+            # 系统本体只登记平台真实能力：动作必须 nature=dynamic（static 是业务过程描述，
+            # 写在系统本体里会让 capability_runtime 消费不到这份契约）。
+            if str(a.get("nature") or "") != "dynamic":
+                errors.append(f"动作 {a.get('key')} 必须 nature=dynamic（系统本体只登记平台真实能力）")
         for link in (o.get("links") or []):
             tgt = str(link.get("target") or "")
             if tgt and tgt not in key_set:

@@ -150,6 +150,25 @@ function withChartNotice(
   };
 }
 
+/** 从 data_cache JSON 里取参数落地诊断。
+ *
+ * 整板刷新在 worker 里跑，浏览器拿不到当次响应；服务端已把 `unbound_params` / `param_notes`
+ * 随首屏缓存一起落库（`_paging_extra`），这里读回来才能在图卡上亮出“参数没给值、正按
+ * 数据集默认口径出数”的角标 —— 否则整板刷新后图全 0 也只是“成功”（no-silent-degradation）。
+ */
+function diagOfCache(raw: string | null | undefined): ChartParamDiagnostic {
+  if (!raw) return { unbound: [], notes: [] };
+  try {
+    const data = JSON.parse(raw);
+    return {
+      unbound: Array.isArray(data?.unbound_params) ? data.unbound_params : [],
+      notes: Array.isArray(data?.param_notes) ? data.param_notes : [],
+    };
+  } catch {
+    return { unbound: [], notes: [] };
+  }
+}
+
 /** 从查询池回传的失败负载里取服务端给用户的文案（axios `error.response.data.detail`）。
  *
  * `chartQueryPool.run()` 永不 reject，HTTP 4xx 是以 `{ok:false, reason:'error', error}` 回传的；
@@ -189,6 +208,18 @@ interface DashboardState {
   pageParamValues: Record<string, any>;
   refreshing: boolean;
   refreshingChartIds: Set<number>;
+  /**
+   * 整板**服务端**刷新进行中的看板 id（顶栏「刷新数据」→ 后端异步任务）。
+   * 任务在服务端跑、不再逐图发浏览器请求，若图面毫无反应，用户会以为"点了没反应"
+   * —— 图表卡片的单独刷新按钮据此同步转动（反馈是状态展示，不是逐图查询）。
+   */
+  refreshingBoardIds: Set<number>;
+  /**
+   * 整板刷新中**本图已拿到本次结果**的 chartId（worker 逐图写缓存，页面轮询落进度）。
+   * 图面据此撤掉"正在刷新"蒙层：谁先跑完谁先显示，而不是整板跑完一起换。
+   * 发起新一轮整板刷新时清空（进度从零开始）。
+   */
+  boardRefreshedIds: Set<number>;
   /**
    * 实时取数覆盖层（chartId -> data_cache JSON）。
    * 图表数据有四个渲染面（编辑器 / 看板浏览页 / 大屏播放 / 弹窗页），后三者把 GET
@@ -244,6 +275,16 @@ interface DashboardState {
   resetParams: (dashboardId?: number) => Promise<boolean>;
   refreshCharts: (dashboardId?: number, charts?: DashboardChart[]) => Promise<boolean>;
   refreshSingleChart: (chartId: number, extra?: ChartRefreshExtra) => Promise<boolean>;
+  /** 顶栏整板刷新的置位/清除：图面据此显示"正在刷新"，与服务端任务同起同落 */
+  setBoardRefreshing: (dashboardId: number, on: boolean) => void;
+  /**
+   * 整板刷新的**渐进式落图**：把 worker 已写完缓存的图先挂到实时覆盖层。
+   *
+   * 整板刷新是服务端任务（逐图取数、逐图写缓存），过去页面只在 run 终态重载一次载荷，
+   * 25 张图 40~60 秒的等待里图面一动不动，用户以为卡死（2026-12-07 反馈）。
+   * 这里按 run 进度把已完成的图先画出来；终态重载后由 adoptDashboard 统一采纳并清覆盖层。
+   */
+  applyBoardRefreshCharts: (dashboardId: number, charts: Array<{ id: number; data_cache?: string | null }>) => void;
   /** 退出页面 / 切换看板时调用：未执行的图表查询直接丢弃，执行中的直接中止 */
   cancelChartRefresh: () => void;
 }
@@ -305,6 +346,8 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
   pageParamValues: {},
   refreshing: false,
   refreshingChartIds: new Set(),
+  refreshingBoardIds: new Set(),
+  boardRefreshedIds: new Set(),
   chartCache: {},
   paramDiagnostics: {},
 
@@ -316,7 +359,8 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
       listFilters: {},
       currentId: null, currentWorkspaceId: 0, loading: false, error: null,
       globalFilters: {}, crossFilters: [], paramValues: {}, pageParams: [], pageParamValues: {}, refreshing: false,
-      refreshingChartIds: new Set(), chartCache: {}, paramDiagnostics: {} });
+      refreshingChartIds: new Set(), refreshingBoardIds: new Set(), boardRefreshedIds: new Set(),
+      chartCache: {}, paramDiagnostics: {} });
   },
 
   loadDashboards: async (workspaceId?: number) => {
@@ -526,11 +570,24 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
   adoptDashboard: (dashboard) => {
     if (!dashboard?.id) return;
     const normalized = normalizeDashboard(dashboard);
-    set(state => ({
-      dashboards: state.dashboards.some(d => d.id === normalized.id)
-        ? state.dashboards.map(d => (d.id === normalized.id ? normalized : d))
-        : [...state.dashboards, normalized],
-    }));
+    // 新载荷里的 data_cache 是**落库口径**（刚打开看板 / 整板刷新刚写完）：
+    // 这块板图上的临时查询覆盖层必须随之作废，否则覆盖层继续盖住新数据——
+    // 用户点了「刷新」看到的还是上一次临时查询的结果（看起来刷新没生效）。
+    const ids = new Set(normalized.charts.map(c => c.id));
+    set(state => {
+      // 诊断同样按本板重建：落库口径是唯一权威，上一轮临时查询留下的角标
+      // （含“取数未完成”notice）不得继续挂在刚刷完的图上
+      const paramDiagnostics = { ...state.paramDiagnostics };
+      for (const c of normalized.charts) paramDiagnostics[c.id] = diagOfCache(c.data_cache);
+      return {
+        dashboards: state.dashboards.some(d => d.id === normalized.id)
+          ? state.dashboards.map(d => (d.id === normalized.id ? normalized : d))
+          : [...state.dashboards, normalized],
+        chartCache: Object.fromEntries(
+          Object.entries(state.chartCache).filter(([k]) => !ids.has(Number(k)))),
+        paramDiagnostics,
+      };
+    });
     // 登记为当前看板：参数栏(DashboardRuntimeParams)、查询按钮、导出控件都以 currentId 为上下文。
     // 浏览页/大屏此前不登记，导致参数栏整块不渲染、控件按钮点了没反应。
     get().setCurrent(normalized.id);
@@ -642,6 +699,45 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
     set({ refreshing: false, refreshingChartIds: new Set() });
   },
 
+  setBoardRefreshing: (dashboardId, on) => {
+    const id = Number(dashboardId) || 0;
+    if (!id) return;
+    set(state => {
+      const ids = new Set(state.refreshingBoardIds);
+      if (on) ids.add(id); else ids.delete(id);
+      // 新一轮整板刷新从"零进度"开始：上一轮已完成的图不得继续免蒙层
+      return on
+        ? { refreshingBoardIds: ids, boardRefreshedIds: new Set<number>() }
+        : { refreshingBoardIds: ids };
+    });
+  },
+
+  applyBoardRefreshCharts: (dashboardId, charts) => {
+    const board = get().dashboards.find(d => d.id === Number(dashboardId));
+    // 只认本板图表（防御：缓存/路由串板时不得把别的看板数据塞进覆盖层）；
+    // 看板尚未登记进 store 时不做白名单，服务端已按 dashboard_id 筛过
+    const allow = board ? new Set(board.charts.map(c => c.id)) : null;
+    const finished = (charts || []).filter(c => c && Number(c.id) > 0
+      && typeof c.data_cache === 'string' && !!c.data_cache
+      && (!allow || allow.has(Number(c.id))));
+    if (!finished.length) return;
+    set(state => {
+      const chartCache = { ...state.chartCache };
+      const boardRefreshedIds = new Set(state.boardRefreshedIds);
+      const paramDiagnostics = { ...state.paramDiagnostics };
+      for (const c of finished) {
+        const id = Number(c.id);
+        chartCache[id] = c.data_cache as string;
+        // 记为"本次整板刷新已完成"：图面立刻撤掉刷新蒙层，谁先跑完谁先显示
+        boardRefreshedIds.add(id);
+        // 诊断随覆盖层一起换：整板刷新同样可能“取数成功但参数没绑上”，
+        // 不写它图卡上就看不到“正按数据集默认口径出数”的角标
+        paramDiagnostics[id] = diagOfCache(c.data_cache as string);
+      }
+      return { chartCache, boardRefreshedIds, paramDiagnostics };
+    });
+  },
+
   refreshSingleChart: async (chartId, extra?) => {
     const dashId = Number(extra?.dashboardId) || get().currentId || 0;
     if (!dashId) {
@@ -708,16 +804,14 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
           unbound: Array.isArray(data.unbound_params) ? data.unbound_params : [],
           notes: Array.isArray(data.param_notes) ? data.param_notes : [],
         };
-        // 写两处：覆盖层让任何渲染面（浏览页/大屏/弹窗页）即时看到新数据，
-        // dashboards 条目维持编辑器口径（保存/重载仍以 store 为源）。
+        // 只写实时覆盖层：参数栏/控件上的「查询」是**用户临时查询**（服务端 persist_cache=False），
+        // 不得回写 `dashboards[].charts[].data_cache` —— 那会把临时参数的结果带进看板数据（
+        // 被编辑器保存时还可能落库），并把「更新于」/首屏缓存污染成临时口径。
+        // 任何渲染面（浏览页/大屏/弹窗页/编辑器试跑）统一读 chartCache 覆盖层看即时结果。
         set(state => ({
           chartCache: { ...state.chartCache, [chartId]: json },
           // 无诊断也要清掉上一次的结果，否则改完参数后旧警告会一直挂着像"还没生效"
           paramDiagnostics: { ...state.paramDiagnostics, [chartId]: diag },
-          dashboards: state.dashboards.map(d => d.id !== dashId ? d : ({
-            ...d,
-            charts: d.charts.map(c => c.id === chartId ? { ...c, data_cache: json } : c),
-          })),
         }));
         return true;
       } else if (data?.error) {

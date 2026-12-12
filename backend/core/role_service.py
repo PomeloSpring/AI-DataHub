@@ -39,6 +39,10 @@ def _gen_id():
 # 复制角色时逐表复制的角色级授权（表名 → 除 id/role_id 外的业务列）。
 # **不含 adh_user_roles**：一键复制是“快速造角色”，绑定用户不是角色配置的一部分，
 # 由管理员在「绑定用户」里另行指派（产品口径：复制不带人）。
+# **不含 adh_role_table_access / adh_role_column_access**：两张表已退役（冻结）——
+# 表级/列级控制统一由 RLS 策略承担（`adh_rls_policies(policy_type='table'|'column'|'both')`
+# + `adh_rls_column_policies`），有 HTTP 写入口且 fail-closed；旧表无写入口、语义与 RLS 相反
+# （空 = 不限制），已无任何读路径，详见 `docker/mysql/role_table_column_access_retire_migration.sql`。
 _ROLE_COPY_TABLES = {
     "adh_role_perms": ("perm_code",),
     "adh_role_datasource_access": ("datasource_id",),
@@ -46,8 +50,6 @@ _ROLE_COPY_TABLES = {
     "adh_role_dashboard_access": ("dashboard_id",),
     "adh_role_rls_policies": ("policy_id",),
     "adh_role_attributes": ("workspace_id", "attr_key", "attr_value"),
-    "adh_role_table_access": ("datasource_id", "table_name", "access_type"),
-    "adh_role_column_access": ("datasource_id", "table_name", "column_name", "access_type", "mask_pattern"),
 }
 
 
@@ -200,7 +202,7 @@ class RoleService:
         """一键复制角色（连同 AS-BOT 配置）：快速创建同配置的新角色。
 
         复制范围 = 角色本体 + 全部角色级授权（权限码/数据源/数据集/看板/数据安全策略/
-        数据范围属性/表级/列级）+ 关联 AS-BOT 配置（提示词/persona/工具/知识库/模型/执行层）。
+        数据范围属性）+ 关联 AS-BOT 配置（提示词/persona/工具/知识库/模型/执行层）。
         **不复制绑定用户**（adh_user_roles），新角色需重命名（name 全局唯一，同为新 AS-BOT 的
         as_bot_key）。AS-BOT 的提示词/简介/persona/i18n 里提及原角色名处同步替换为新名称，
         替换次数随返回值显式回报（prompt_renamed），不静默改写（no-silent-degradation）。
@@ -246,8 +248,6 @@ class RoleService:
                     "dashboards": copied["adh_role_dashboard_access"],
                     "rls_policies": copied["adh_role_rls_policies"],
                     "attributes": copied["adh_role_attributes"],
-                    "tables": copied["adh_role_table_access"],
-                    "columns": copied["adh_role_column_access"],
                 },
                 "as_bot_copied": as_bot["copied"],
                 "prompt_renamed": as_bot["renamed"],
@@ -397,7 +397,7 @@ class RoleService:
                 cur.execute("DELETE FROM adh_as_bots WHERE role_id = %s", (role_id,))
                 logger.info(f"Deleted AS-BOT for role '{role.get('name')}' (role_id={role_id})")
                 # 全部角色级授权一并清（与 _ROLE_COPY_TABLES 同一份清单）：历史缺陷是
-                # 只删 6 张，adh_role_perms/rls_policies/table/column 会留孤儿行。
+                # 只删 6 张，adh_role_perms/rls_policies 会留孤儿行。
                 for table in _ROLE_COPY_TABLES:
                     cur.execute(f"DELETE FROM {table} WHERE role_id = %s", (role_id,))
                 cur.execute("DELETE FROM adh_user_roles WHERE role_id = %s", (role_id,))
@@ -803,9 +803,13 @@ class RoleService:
                                use_cache: bool = False, live: bool = False) -> dict:
         """用户经角色持有的权限码及其 AI 可调用级别。
 
-        Returns ``{perm_code: {"ai_access", "label", "ai_note"}}`` —— 供
+        Returns ``{perm_code: {"ai_access", "label", "ai_note", "menu_key"}}`` —— 供
         ``tool_policy.compile_policy`` 做功能能力继承判定（AS-BOT 自动继承，
         AS-BOT 仅做减法）。
+
+        ``menu_key`` 是该权限点自己声明的菜单归属（``adh_perm_registry.menu_key``），
+        供 ``perm_link.menu_gate`` 做菜单功能权限裁剪；菜单行的门控事实另由
+        :meth:`get_menu_ai_gates` 取（两者分开：一个是 N 条权限点、一个是 60 行菜单）。
 
         口径与其它数据权限路径一致：走 ``adh_user_roles``（唯一真值源，无 workspace
         维度——工作空间角色已下线），不走 JWT 里的 ``user_role`` 列缓存。
@@ -816,7 +820,8 @@ class RoleService:
 
         use_cache: **仅缓存读路径**（``tool_policy.resolve_policy`` 预检/领取/工具裁决一路）可传，
         同一角色多用户逐轮重复读同一行配置属纯浪费。缓存写入口必须同批失效：
-        用户角色绑定、角色权限码、权限点 ai_access、角色本身（改名/删除，见 rbac_service），
+        用户角色绑定、角色权限码、权限点 ai_access、角色本身（改名/删除，见本模块
+        `update_role` / `delete_role`），
         均走 `_invalidate_as_bot_config`。
 
         live: 与 use_cache=True 同时生效——走**工具级裁决档**（短 TTL + `live:` key 前缀），
@@ -837,7 +842,7 @@ class RoleService:
         try:
             with conn.cursor() as cur:
                 cur.execute(
-                    """SELECT DISTINCT p.perm_code, p.ai_access, p.label, p.ai_note
+                    """SELECT DISTINCT p.perm_code, p.ai_access, p.label, p.ai_note, p.menu_key
                        FROM adh_user_roles ur
                        JOIN adh_role_perms rp ON rp.role_id = ur.role_id
                        JOIN adh_perm_registry p ON p.perm_code = rp.perm_code
@@ -850,6 +855,43 @@ class RoleService:
                         "ai_access": r.get("ai_access") or "none",
                         "label": r.get("label") or r["perm_code"],
                         "ai_note": r.get("ai_note") or "",
+                        "menu_key": r.get("menu_key") or "",
+                    }
+                    for r in cur.fetchall()
+                }
+        finally:
+            conn.close()
+
+    def get_menu_ai_gates(self, use_cache: bool = False, live: bool = False) -> dict:
+        """菜单登记表的 AI 门控事实（``perm_link.menu_gate`` 的唯一真值源）。
+
+        Returns ``{menu_key: {"label", "perm_code", "ai_access", "is_active"}}``。
+        **含停用行**：停用与「未登记」是两种不同的拒绝原因（前者提示菜单已下架，
+        后者 fail-closed 提示登记缺失），合并就分不清了。
+
+        菜单登记只走幂等迁移 SQL（无运行时写入口），所以缓存失效不靠写入口主动清，
+        靠两档 TTL 自然过期（轮次档 60s / 工具级 live 档 5s）。
+        """
+        from backend.common import as_bot_config_cache
+        if not use_cache:
+            return self._query_menu_ai_gates()
+        return as_bot_config_cache.get_or_set(
+            as_bot_config_cache.KEY_MENU_GATES, self._query_menu_ai_gates, live=live)
+
+    @staticmethod
+    def _query_menu_ai_gates() -> dict:
+        conn = get_metadata_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT menu_key, label, perm_code, ai_access, is_active FROM adh_menu_registry"
+                )
+                return {
+                    r["menu_key"]: {
+                        "label": r.get("label") or r["menu_key"],
+                        "perm_code": r.get("perm_code") or "",
+                        "ai_access": r.get("ai_access") or "none",
+                        "is_active": bool(r.get("is_active")),
                     }
                     for r in cur.fetchall()
                 }
@@ -1025,136 +1067,6 @@ class RoleService:
                 return cur.fetchall()
         finally:
             conn.close()
-
-    # ── Table Access ───────────────────────────────────────────────
-
-    def get_role_tables(self, role_id: int) -> list:
-        """Get tables a role can access."""
-        conn = get_metadata_conn()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT * FROM adh_role_table_access WHERE role_id = %s ORDER BY datasource_id, table_name",
-                    (role_id,)
-                )
-                return cur.fetchall()
-        finally:
-            conn.close()
-
-    def set_role_tables(self, role_id: int, tables: list) -> bool:
-        """Replace all table access for a role.
-
-        Each table dict: {datasource_id, table_name, access_type}
-        """
-        conn = get_metadata_conn()
-        try:
-            with conn.cursor() as cur, _txn(cur):
-                cur.execute("DELETE FROM adh_role_table_access WHERE role_id = %s", (role_id,))
-                for t in tables:
-                    cur.execute(
-                        """INSERT INTO adh_role_table_access
-                           (id, role_id, datasource_id, table_name, access_type)
-                           VALUES (%s, %s, %s, %s, %s)""",
-                        (_gen_id(), role_id, t.get("datasource_id", 0),
-                         t["table_name"], t.get("access_type", "read"))
-                    )
-                return True
-        finally:
-            conn.close()
-
-    def get_user_allowed_tables(self, user_id: int, datasource_id: int, workspace_id: int = 0) -> list:
-        """Get table names a user can access for a specific datasource.
-
-        Returns list of table_names. Empty list means no restriction (all allowed).
-        """
-        conn = get_metadata_conn()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT DISTINCT rta.table_name
-                       FROM adh_user_roles ur
-                       JOIN adh_role_table_access rta ON rta.role_id = ur.role_id
-                       WHERE ur.user_id = %s
-                         AND (rta.datasource_id = %s OR rta.datasource_id = 0)
-                        """,
-                    (user_id, datasource_id)
-                )
-                return [r["table_name"] for r in cur.fetchall()]
-        finally:
-            conn.close()
-
-    # ── Column Access ──────────────────────────────────────────────
-
-    def get_role_columns(self, role_id: int) -> list:
-        """Get column permissions for a role."""
-        conn = get_metadata_conn()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT * FROM adh_role_column_access WHERE role_id = %s ORDER BY datasource_id, table_name, column_name",
-                    (role_id,)
-                )
-                return cur.fetchall()
-        finally:
-            conn.close()
-
-    def set_role_columns(self, role_id: int, columns: list) -> bool:
-        """Replace all column access for a role.
-
-        Each column dict: {datasource_id, table_name, column_name, access_type, mask_pattern}
-        """
-        conn = get_metadata_conn()
-        try:
-            with conn.cursor() as cur, _txn(cur):
-                cur.execute("DELETE FROM adh_role_column_access WHERE role_id = %s", (role_id,))
-                for c in columns:
-                    cur.execute(
-                        """INSERT INTO adh_role_column_access
-                           (id, role_id, datasource_id, table_name, column_name, access_type, mask_pattern)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                        (_gen_id(), role_id, c.get("datasource_id", 0),
-                         c["table_name"], c["column_name"],
-                         c.get("access_type", "visible"), c.get("mask_pattern", ""))
-                    )
-                return True
-        finally:
-            conn.close()
-
-    def get_user_column_restrictions(self, user_id: int, datasource_id: int,
-                                      table_name: str, workspace_id: int = 0) -> dict:
-        """Get column restrictions for a user on a specific table.
-
-        Returns:
-            {
-                "hidden_columns": ["salary", "ssn"],
-                "masked_columns": {"phone": "partial"},
-            }
-            Empty lists = no restrictions (all columns visible).
-        """
-        hidden = []
-        masked = {}
-        conn = get_metadata_conn()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT rca.column_name, rca.access_type, rca.mask_pattern
-                       FROM adh_user_roles ur
-                       JOIN adh_role_column_access rca ON rca.role_id = ur.role_id
-                       WHERE ur.user_id = %s
-                         AND (rca.datasource_id = %s OR rca.datasource_id = 0)
-                         AND rca.table_name = %s
-                        """,
-                    (user_id, datasource_id, table_name)
-                )
-                for r in cur.fetchall():
-                    if r["access_type"] == "hidden":
-                        if r["column_name"] not in hidden:
-                            hidden.append(r["column_name"])
-                    elif r["access_type"] == "masked":
-                        masked[r["column_name"]] = r.get("mask_pattern") or "partial"
-        finally:
-            conn.close()
-        return {"hidden_columns": hidden, "masked_columns": masked}
 
 
 # Singleton instance

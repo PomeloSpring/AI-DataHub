@@ -40,7 +40,8 @@ vi.mock('@/api/report', () => ({
   listReportTemplates: vi.fn(() => Promise.resolve([])),
   fetchReportTemplateSkeleton: vi.fn(), saveReportAsTemplate: vi.fn(),
   isEditableReport: () => true, isDeletableReport: () => true,
-  EDITABLE_SOURCES: ['manual', 'conversation'], DELETABLE_SOURCES: ['manual', 'conversation', 'legacy', 'analysis'],
+  EDITABLE_SOURCES: ['manual', 'conversation'],
+  DELETABLE_SOURCES: ['manual', 'conversation', 'legacy', 'analysis', 'scheduled'],
 }))
 vi.mock('@/api/scheduledTask', () => ({ triggerScheduledTask: vi.fn() }))
 vi.mock('@/lib/toast', () => ({
@@ -97,7 +98,7 @@ describe('正文走对象存储直链', () => {
     const { getReportDetail } = await import('@/api/report')
     vi.mocked(getReportDetail).mockResolvedValueOnce({
       ...summary, content_url: '',
-      access_warning: '报告正文尚未迁移到对象存储，请运行 backend/scripts/migrate_report_content_to_oss.py',
+      access_warning: '报告正文尚未迁移到对象存储，请由运维执行 ops/migrate_report_content_to_oss.py（本地运维脚本，不随仓库分发）',
     } as never)
     renderPage()
     await waitFor(() => expect(

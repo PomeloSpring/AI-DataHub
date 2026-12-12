@@ -34,7 +34,7 @@ const renderLogin = () => render(<MemoryRouter initialEntries={['/login']}>
   <Path />
   <Routes>
     <Route path="/login" element={<Login />} />
-    <Route path="/" element={<div>首页</div>} />
+    <Route path="/home" element={<div>首页</div>} />
     <Route path="/workspace" element={<WorkspaceEntry module="workspace" />} />
     <Route path="/ws/:workspaceId/chat" element={<div>智能问数</div>} />
     <Route path="/ws/:workspaceId/dashboards" element={<div>工作空间看板清单</div>} />
@@ -113,7 +113,7 @@ describe('登录成功后的落点', () => {
     await fillAndSubmit();
     await waitFor(() => expect(pathOf(screen.getByTestId('path'))).toBe('/workspace'));
     expect(await screen.findByText('暂无可访问的工作空间，请联系管理员分配权限')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: '返回首页' })).toHaveAttribute('href', '/');
+    expect(screen.getByRole('link', { name: '返回首页' })).toHaveAttribute('href', '/home');
   });
 
   it('登录失败留在登录页并提示原因，不做跳转', async () => {

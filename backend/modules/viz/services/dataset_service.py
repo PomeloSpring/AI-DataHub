@@ -26,6 +26,7 @@ ES 不再是独立的定义类型（内置通道已随阶段三退役）：ES �
 - 可见性由角色授权裁决(adh_role_dataset_access): admin 全可见, 其余 fail-closed。
 """
 from __future__ import annotations
+from backend.common.role_names import is_admin_role
 
 import json
 import logging
@@ -285,7 +286,7 @@ def default_visibility(identity: dict) -> str:
     其余人建的是**个人产物**（chat/Playground 渠道同理），默认只给属主（private），
     要给同角色用必须走显式共享（`set_dataset_sharing`），不得靠补授角色“顺带”共享。
     """
-    return "workspace" if str(identity.get("role") or "") == "admin" else "private"
+    return "workspace" if is_admin_role(identity.get("role")) else "private"
 
 
 def dataset_visible_to(ds: dict, identity: dict,
@@ -304,7 +305,7 @@ def dataset_visible_to(ds: dict, identity: dict,
     user_id = int(identity.get("user_id") or 0)
     if not user_id:
         return False
-    if str(identity.get("role") or "") == "admin":
+    if is_admin_role(identity.get("role")):
         return True
     if int(ds.get("owner_id") or 0) == user_id:
         return True
@@ -695,7 +696,7 @@ def _list_sql(identity: dict, *, keyword: str = "", datasource_id: int = 0,
     # 可见性唯一裁决（与 dataset_visible_to 同口径）：admin 全可见；
     # 其余 = 属主（含 private 个人产物）∪ 角色授权（仅 workspace 行）。
     allowed_ids: set = set()
-    if user_role != "admin":
+    if not is_admin_role(user_role):
         allowed_ids = {int(v) for v in role_service.get_user_allowed_datasets(user_id)}
         ph = ",".join(["%s"] * len(allowed_ids)) if allowed_ids else ""
         where += (" AND (d.owner_id = %s OR (d.visibility = 'workspace'"
@@ -774,7 +775,7 @@ def _hydrate_dataset_rows(rows: list[dict], *, identity: dict, allowed_ids: set,
         r["visibility_label"] = VISIBILITY_LABELS[r["visibility"]]
         r["owner_name"] = str(r.get("owner_name") or "") or "未知创建者"
         r["editable"] = bool(
-            user_role == "admin" or int(r.get("owner_id") or 0) == user_id)
+            is_admin_role(user_role) or int(r.get("owner_id") or 0) == user_id)
         r["is_owner"] = int(r.get("owner_id") or 0) == user_id
         # 与裁决函数同口径兜底（SQL 已过滤；这里挡住可见性列缺失的旧库行被误展示）
         if not dataset_visible_to(r, identity, allowed_ids=allowed_ids):
@@ -1296,7 +1297,7 @@ def delete_dataset(dataset_id: int, identity: dict) -> dict:
 
 
 def _require_editor(ds: dict, identity: dict):
-    if identity.get("role") == "admin":
+    if is_admin_role(identity.get("role")):
         return
     if int(ds.get("owner_id") or 0) != int(identity.get("user_id") or 0):
         raise ValueError("仅创建者或管理员可编辑/删除该数据集")
@@ -1340,7 +1341,7 @@ def dataset_sharing(dataset_id: int, identity: dict) -> dict:
         "visibility": normalize_visibility(ds.get("visibility")),
         "visibility_label": VISIBILITY_LABELS[normalize_visibility(ds.get("visibility"))],
         "owner_name": owner_name_of(owner_id),
-        "is_owner": (str(identity.get("role") or "") == "admin"
+        "is_owner": (is_admin_role(identity.get("role"))
                      or owner_id == int(identity.get("user_id") or 0)),
         "roles": _dataset_role_grants(dataset_id),
         "references": refs,

@@ -15,6 +15,7 @@ Usage:
     # Returns: {"session_user_id": "123", "session_role": "viewer", ...}
 """
 
+from backend.common.role_names import is_admin_role
 import logging
 from typing import Optional
 
@@ -52,7 +53,7 @@ def build_session_properties(user_context: Optional[dict] = None) -> dict:
         props["session_role"] = str(role)
 
         # Admin bypass — skip all RLS policies
-        if role == "admin":
+        if is_admin_role(role):
             props["rls_policy_ignore"] = "true"
 
     # Workspace ID — used for multi-tenant RLS

@@ -1,15 +1,15 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import ContentLayout from '../ContentLayout';
+import ContentLayout, { CONTENT_MENU_ITEMS } from '../ContentLayout';
 import { TooltipProvider } from '../ui/tooltip';
 import client from '@/api/client';
 import { usePermissionStore } from '@/stores/permissionStore';
 import { useAuthStore } from '@/stores/authStore';
+import { CONTENT_MENU_ENTRIES } from '@/lib/menuRegistry';
 
 vi.mock('@/api/client', () => ({ default: { get: vi.fn(), put: vi.fn(), post: vi.fn(), delete: vi.fn() } }));
 // 页面主体与本页用例无关（侧栏显隐才是被测面），挂占位避免拉真实页面依赖
-vi.mock('@/pages/content/ContentHome', () => ({ default: () => <div>内容首页</div> }));
 vi.mock('@/pages/content/ContentManage', () => ({ default: () => <div>内容管理主体</div> }));
 vi.mock('@/pages/content/MyDrafts', () => ({ default: () => <div>我的草稿主体</div> }));
 
@@ -65,10 +65,11 @@ describe('ContentLayout 侧栏：审核发布已并入内容管理', () => {
   it('待审角标挂在内容管理上，且只有审核权的人才会去拉队列', async () => {
     grant(['article:review'], ['content:manage']);
     renderLayout();
-    const item = await waitFor(() => screen.getByText('内容管理').closest('button')!);
-    expect(item).toHaveTextContent('3');
-    await waitFor(() => expect(client.get).toHaveBeenCalledWith('/content/reviews/pending',
-      expect.objectContaining({ params: { page: 1, page_size: 1 } })));
+    // 角标来自异步拉取（动态 import + 请求），必须等它落地再断言 —— 同步断言会在
+    // 角标还是 0 时就下结论（历史上这条就是这么红的）。
+    await waitFor(() => expect(screen.getByText('内容管理').closest('button')).toHaveTextContent('3'));
+    expect(client.get).toHaveBeenCalledWith('/content/reviews/pending',
+      expect.objectContaining({ params: { page: 1, page_size: 1 } }));
   });
 
   it('没有审核权时不拉待审队列，也不给角标（不能拿菜单 key 当条件白跑一次）', async () => {
@@ -77,5 +78,16 @@ describe('ContentLayout 侧栏：审核发布已并入内容管理', () => {
     await waitFor(() => expect(screen.getByText('内容管理')).toBeInTheDocument());
     expect(vi.mocked(client.get).mock.calls.some(([url]) => url === '/content/reviews/pending')).toBe(false);
     expect(screen.getByText('内容管理').closest('button')).not.toHaveTextContent(/\d/);
+  });
+});
+
+describe('全局落点清单与内容中心侧栏逐项一致', () => {
+  it('顺序 / 路由 / menu_key 必须与 lib/menuRegistry 一致（漂移会让兜底落到错页）', () => {
+    const fromSidebar = CONTENT_MENU_ITEMS.flatMap(item => (
+      item.key ? [{ menuKey: item.menu!, path: item.key, hidden: false }] : []
+    ));
+    expect(fromSidebar).toEqual(
+      CONTENT_MENU_ENTRIES.map(e => ({ menuKey: e.menuKey, path: e.path, hidden: !!e.hidden })),
+    );
   });
 });

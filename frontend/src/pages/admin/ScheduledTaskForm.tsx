@@ -14,17 +14,23 @@ import {
 } from '@/components/ui/select';
 import { DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { toast } from '@/lib/toast';
-import { Plus, Trash2, Copy, RefreshCw, Webhook } from 'lucide-react';
+import { Plus, Trash2, Copy, RefreshCw, Webhook, ArrowUp, ArrowDown } from 'lucide-react';
 import CronInput from '@/components/CronInput';
+import { Badge } from '@/components/ui/badge';
 import {
   createScheduledTask,
   updateScheduledTask,
   regenerateWebhookToken,
   listNotificationChannels,
+  listSkillOptions,
   type ScheduledTask,
   type ScheduledTaskCreateRequest,
   type TaskQuestion,
   type NotificationChannel,
+  type ProcessStep,
+  type ProcessIntent,
+  type SkillOption,
+  type AnalysisProcess,
 } from '@/api/scheduledTask';
 import { useVisLibrary } from '@/hooks/useVisLibrary';
 
@@ -33,6 +39,96 @@ import { useWorkspaceStore } from '@/stores/workspaceStore';
 interface Props {
   task: ScheduledTask | null;
   onClose: (refresh?: boolean) => void;
+}
+
+// ── 既定执行过程（固化内容）的表单草稿 ────────────────────────────────
+// 形状的唯一真值源在服务端 core.analysis_process；这里只负责「可读可改」，
+// 不重复实现字段白名单 —— 禁固化字段（SQL / 内部标识）由服务端 sanitize 显式拒，
+// 两套清单必然漂移（漂移方向就是"固化进去一个物理列名"）。
+const COMMON_INTENT_KEYS = ['object', 'metrics', 'dimensions', 'time_window', 'time_grain', 'limit', 'site'] as const;
+const MAX_STEPS = 12;
+const MAX_SKILLS = 8;
+
+// 服务端 scheduled_task_service.TASK_CONFIG_INTERNAL_KEYS 的镜像：这些键落库后没人读，
+// 表单保存时不带回去（服务端也会剥，这里只是不在 UI 往返里再暴露一次）。
+const INTERNAL_TASK_CONFIG_KEYS = [
+  'as_bot_key', 'waker_key', 'datasource_id', 'datasource_ids',
+  'agent_name', 'agent_names', 'mcp_server_id', 'mcp_server_ids',
+];
+
+export interface StepDraft {
+  tool: string;
+  object: string;
+  metrics: string;
+  dimensions: string;
+  time_window: string;
+  time_grain: string;
+  limit: string;
+  site: string;
+  /** 其余意图字段（filters/having/order/params…）的 JSON 对象文本；空 = 无 */
+  extra: string;
+}
+
+const asText = (value: unknown): string => (value === undefined || value === null ? '' : String(value));
+
+/** 逗号/顿号/分号分隔的业务名清单 → 数组（只去空白，不猜语义） */
+export function splitList(text: string): string[] {
+  return text.split(/[,，、;；]/).map(s => s.trim()).filter(Boolean);
+}
+
+export function stepToDraft(step: ProcessStep): StepDraft {
+  const intent = (step?.intent || {}) as Record<string, unknown>;
+  const extra: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(intent)) {
+    if (!(COMMON_INTENT_KEYS as readonly string[]).includes(key)) extra[key] = value;
+  }
+  return {
+    tool: step?.tool || 'run_semantic_query',
+    object: asText(intent.object),
+    metrics: Array.isArray(intent.metrics) ? intent.metrics.map(asText).join('、') : asText(intent.metrics),
+    dimensions: Array.isArray(intent.dimensions) ? intent.dimensions.map(asText).join('、') : asText(intent.dimensions),
+    time_window: asText(intent.time_window),
+    time_grain: asText(intent.time_grain),
+    limit: asText(intent.limit),
+    site: asText(intent.site),
+    extra: Object.keys(extra).length ? JSON.stringify(extra, null, 2) : '',
+  };
+}
+
+/** 草稿 → 步骤；不合法就回原因（不静默丢字段） */
+export function draftToStep(draft: StepDraft): { step: ProcessStep } | { error: string } {
+  const intent: Record<string, unknown> = {};
+  if (draft.object.trim()) intent.object = draft.object.trim();
+  const metrics = splitList(draft.metrics);
+  if (metrics.length) intent.metrics = metrics;
+  const dimensions = splitList(draft.dimensions);
+  if (dimensions.length) intent.dimensions = dimensions;
+  if (draft.time_window.trim()) intent.time_window = draft.time_window.trim();
+  if (draft.time_grain.trim()) intent.time_grain = draft.time_grain.trim();
+  if (draft.limit.trim()) {
+    const limit = Number(draft.limit);
+    if (!Number.isFinite(limit) || limit <= 0) return { error: 'limit 必须是正整数' };
+    intent.limit = Math.floor(limit);
+  }
+  if (draft.site.trim()) intent.site = draft.site.trim();
+  if (draft.extra.trim()) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(draft.extra);
+    } catch {
+      return { error: '其它字段不是合法 JSON' };
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { error: '其它字段必须是 JSON 对象' };
+    }
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      // 常用字段以表单为准，避免两处各改一半
+      if ((COMMON_INTENT_KEYS as readonly string[]).includes(key)) continue;
+      intent[key] = value;
+    }
+  }
+  if (!intent.object) return { error: '每一步都要填业务对象名（如「订单」）' };
+  return { step: { tool: draft.tool || 'run_semantic_query', intent: intent as ProcessIntent } };
 }
 
 export default function ScheduledTaskForm({ task, onClose }: Props) {
@@ -67,6 +163,15 @@ export default function ScheduledTaskForm({ task, onClose }: Props) {
   const [isActive, setIsActive] = useState(true);
   const [saving, setSaving] = useState(false);
 
+  // 既定执行过程（固化内容）：只有已固化的任务才可看可改，手工新建的任务不固化
+  const [hadProcess, setHadProcess] = useState(false);
+  const [processSkills, setProcessSkills] = useState<string[]>([]);
+  const [stepDrafts, setStepDrafts] = useState<StepDraft[]>([]);
+  const [processMeta, setProcessMeta] = useState({ sql_steps: 0, incomplete: false, steps_omitted: 0 });
+  const [skillOptions, setSkillOptions] = useState<SkillOption[]>([]);
+  const [boundSkills, setBoundSkills] = useState<string[]>([]);
+  const [skillReason, setSkillReason] = useState('');
+
   // ── Dropdown data ─────────────────────────────────────────────
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const { items: visItems } = useVisLibrary(true);
@@ -86,6 +191,16 @@ export default function ScheduledTaskForm({ task, onClose }: Props) {
     const cfg = task.task_config || {};
     setQuestions(cfg.questions || []);
     setContext(cfg.context || '');
+    // 固化过程原样回显（不改写、不补全）：过程是「属主当初看到的那一次」的复跑依据
+    const proc = cfg.process;
+    setHadProcess(!!proc);
+    setProcessSkills(proc?.skills ?? []);
+    setStepDrafts((proc?.steps ?? []).map(stepToDraft));
+    setProcessMeta({
+      sql_steps: proc?.sql_steps ?? 0,
+      incomplete: !!proc?.incomplete,
+      steps_omitted: proc?.steps_omitted ?? 0,
+    });
     setCronExpression(task.cron_expression || '');
     const tt = task.trigger_type;
     setTriggerType(tt === 'webhook' || tt === 'both' ? tt : 'cron');
@@ -115,6 +230,63 @@ export default function ScheduledTaskForm({ task, onClose }: Props) {
     setQuestions(updated);
   };
 
+  // ── 既定执行过程的编辑辅助 ───────────────────────────────────
+  const updateDraft = (index: number, field: keyof StepDraft, value: string) => {
+    setStepDrafts(prev => prev.map((d, i) => (i === index ? { ...d, [field]: value } : d)));
+  };
+
+  const addStep = () => {
+    setStepDrafts(prev => (prev.length >= MAX_STEPS ? prev : [
+      ...prev,
+      { tool: 'run_semantic_query', object: '', metrics: '', dimensions: '', time_window: '', time_grain: '', limit: '', site: '', extra: '' },
+    ]));
+  };
+
+  const removeStep = (index: number) => {
+    setStepDrafts(prev => prev.filter((_, i) => i !== index));
+  };
+
+  const moveStep = (index: number, delta: number) => {
+    setStepDrafts(prev => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  };
+
+  const toggleSkill = (name: string, checked: boolean) => {
+    setProcessSkills(prev => {
+      if (checked) return prev.includes(name) ? prev : [...prev, name].slice(0, MAX_SKILLS);
+      return prev.filter(s => s !== name);
+    });
+  };
+
+  /** 取消固化：清空后保存即不写 process 键，任务回到通用口径（与 chat 同一套渐进披露） */
+  const clearProcess = () => {
+    setProcessSkills([]);
+    setStepDrafts([]);
+    setProcessMeta(prev => ({ ...prev, sql_steps: 0, steps_omitted: 0, incomplete: false }));
+  };
+
+  // 技能候选按当前用户角色实时解析（任务不持有 AS-BOT）；没有候选时把原因写给人看
+  useEffect(() => {
+    if (!task) return;
+    let cancelled = false;
+    listSkillOptions(workspaceId)
+      .then(res => {
+        if (cancelled) return;
+        setSkillOptions(res.items || []);
+        setBoundSkills(res.bound || []);
+        setSkillReason(res.reason || '');
+      })
+      .catch(() => {
+        if (!cancelled) setSkillReason(t('schedule.form.processSkillLoadFailed'));
+      });
+    return () => { cancelled = true; };
+  }, [task, workspaceId, t]);
+
   // ── Submit ────────────────────────────────────────────────────
   const handleSubmit = async () => {
     if (!name.trim()) { toast.error(t('schedule.form.nameRequired')); return; }
@@ -128,8 +300,38 @@ export default function ScheduledTaskForm({ task, onClose }: Props) {
       toast.error(t('schedule.form.questionRequired')); return;
     }
 
-    const taskConfig: any = { questions };
+    // PUT 是整体覆盖 task_config：只写表单字段会把表单没覆盖的键（site_code、固化的 process…）
+    // 一起静默抹掉（历史缺陷）。所以以既有配置为底，只覆盖表单字段；
+    // 但内部标识一律不带回去——服务端 sanitize 也会剥（scheduled_task_service.TASK_CONFIG_INTERNAL_KEYS），
+    // 让它们在 UI 往返里出现等于让用户看见/改到他不该管的东西。
+    const taskConfig: any = { ...(task?.task_config ?? {}) };
+    for (const key of INTERNAL_TASK_CONFIG_KEYS) delete taskConfig[key];
+    taskConfig.questions = questions;
     if (context.trim()) taskConfig.context = context.trim();
+    else delete taskConfig.context;
+
+    if (hadProcess) {
+      const steps: ProcessStep[] = [];
+      for (let i = 0; i < stepDrafts.length; i++) {
+        const result = draftToStep(stepDrafts[i]);
+        if ('error' in result) {
+          toast.error(`${t('schedule.form.processStepInvalid', { index: i + 1 })}：${result.error}`);
+          return;
+        }
+        steps.push(result.step);
+      }
+      const process: AnalysisProcess = {
+        version: 1,
+        skills: processSkills,
+        steps,
+        sql_steps: processMeta.sql_steps,
+        incomplete: processMeta.incomplete,
+        steps_omitted: processMeta.steps_omitted,
+      };
+      // 全空 = 取消固化：不写 process 键（与「从未固化」同形，消费侧走通用口径）
+      if (!process.skills.length && !process.steps.length && !process.sql_steps) delete taskConfig.process;
+      else taskConfig.process = process;
+    }
 
     const req: ScheduledTaskCreateRequest = {
       name: name.trim(),
@@ -241,6 +443,153 @@ export default function ScheduledTaskForm({ task, onClose }: Props) {
           rows={2}
         />
       </div>
+
+      {/* ── 既定执行过程（固化内容）───────────────────────────────
+          只有已固化的任务才展开：手工新建的任务不固化（过程由会话事实派生，
+          不在任务页凭空造一份）；未固化时只说明现状，不给一个空表单让人以为能配。 */}
+      {isEdit && (
+        <div className="space-y-3 rounded-lg border p-3" data-testid="process-section">
+          <div className="flex items-center justify-between gap-2">
+            <Label>{t('schedule.form.processTitle')}</Label>
+            {hadProcess && (
+              <Button variant="ghost" size="sm" onClick={clearProcess} data-testid="process-clear">
+                {t('schedule.form.processClear')}
+              </Button>
+            )}
+          </div>
+          <p className="text-xs text-muted-foreground leading-5">{t('schedule.form.processNote')}</p>
+
+          {!hadProcess ? (
+            <p className="text-xs text-muted-foreground" data-testid="process-none">
+              {t('schedule.form.processNone')}
+            </p>
+          ) : (
+            <>
+              {/* 技能：从角色 AS-BOT 绑定的清单里选（选项显示可读名，不手输技能名） */}
+              <div className="space-y-1.5">
+                <Label className="text-sm">{t('schedule.form.processSkills')}</Label>
+                {skillReason && (
+                  <p className="text-xs text-destructive" data-testid="skill-reason">{skillReason}</p>
+                )}
+                <div className="space-y-1">
+                  {skillOptions.map(opt => (
+                    <label key={opt.name} className="flex items-start gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        className="mt-1"
+                        checked={processSkills.includes(opt.name)}
+                        onChange={e => toggleSkill(opt.name, e.target.checked)}
+                      />
+                      <span className="min-w-0">
+                        <span className="font-medium">{opt.display_name}</span>
+                        <span className="ml-1 text-xs text-muted-foreground">（{opt.name}）</span>
+                        {opt.description && (
+                          <span className="block text-xs text-muted-foreground">{opt.description}</span>
+                        )}
+                      </span>
+                    </label>
+                  ))}
+                  {/* 过程点名但候选里没有的技能：分两类显式标出，不静默消失 */}
+                  {processSkills.filter(s => !skillOptions.some(o => o.name === s)).map(s => (
+                    <div key={s} className="flex items-center gap-2 text-sm" data-testid={`process-skill-extra-${s}`}>
+                      <Badge variant={boundSkills.includes(s) ? 'outline' : 'destructive'}>
+                        {boundSkills.includes(s)
+                          ? t('schedule.form.processSkillNoBody')
+                          : t('schedule.form.processSkillUnbound')}
+                      </Badge>
+                      <span className="font-mono text-xs">{s}</span>
+                      <Button variant="ghost" size="sm" onClick={() => toggleSkill(s, false)}>
+                        {t('common:action.delete')}
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 步骤：业务名可改；写错/查不到/无权限的后果由使用者承担（执行时会显式失败） */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <Label className="text-sm">{t('schedule.form.processSteps')}</Label>
+                  <Button variant="outline" size="sm" onClick={addStep} disabled={stepDrafts.length >= MAX_STEPS}>
+                    <Plus className="w-3 h-3 mr-1" />{t('common:action.add')}
+                  </Button>
+                </div>
+                {stepDrafts.length === 0 && (
+                  <p className="text-xs text-muted-foreground">{t('schedule.form.processNoSteps')}</p>
+                )}
+                {stepDrafts.map((draft, idx) => (
+                  <div key={idx} className="border rounded-lg p-3 space-y-2" data-testid={`process-step-${idx}`}>
+                    <div className="flex items-center justify-between gap-2">
+                      <Badge variant="outline" className="font-mono text-xs">{draft.tool}</Badge>
+                      <div className="flex items-center gap-1">
+                        <Button variant="ghost" size="sm" disabled={idx === 0} onClick={() => moveStep(idx, -1)}>
+                          <ArrowUp className="w-3 h-3" />
+                        </Button>
+                        <Button variant="ghost" size="sm" disabled={idx === stepDrafts.length - 1} onClick={() => moveStep(idx, 1)}>
+                          <ArrowDown className="w-3 h-3" />
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => removeStep(idx)}>
+                          <Trash2 className="w-4 h-4 text-destructive" />
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 min-w-0">
+                      <div className="space-y-1 min-w-0">
+                        <Label className="text-xs">{t('schedule.form.processObject')} *</Label>
+                        <Input value={draft.object} onChange={e => updateDraft(idx, 'object', e.target.value)}
+                          placeholder={t('schedule.form.processObjectPlaceholder')} />
+                      </div>
+                      <div className="space-y-1 min-w-0">
+                        <Label className="text-xs">{t('schedule.form.processSite')}</Label>
+                        <Input value={draft.site} onChange={e => updateDraft(idx, 'site', e.target.value)} />
+                      </div>
+                      <div className="space-y-1 min-w-0">
+                        <Label className="text-xs">{t('schedule.form.processMetrics')}</Label>
+                        <Input value={draft.metrics} onChange={e => updateDraft(idx, 'metrics', e.target.value)}
+                          placeholder={t('schedule.form.processListHint')} />
+                      </div>
+                      <div className="space-y-1 min-w-0">
+                        <Label className="text-xs">{t('schedule.form.processDimensions')}</Label>
+                        <Input value={draft.dimensions} onChange={e => updateDraft(idx, 'dimensions', e.target.value)}
+                          placeholder={t('schedule.form.processListHint')} />
+                      </div>
+                      <div className="space-y-1 min-w-0">
+                        <Label className="text-xs">{t('schedule.form.processTimeWindow')}</Label>
+                        <Input value={draft.time_window} onChange={e => updateDraft(idx, 'time_window', e.target.value)}
+                          placeholder="7d / 30d / 1M" />
+                      </div>
+                      <div className="space-y-1 min-w-0">
+                        <Label className="text-xs">{t('schedule.form.processTimeGrain')}</Label>
+                        <Input value={draft.time_grain} onChange={e => updateDraft(idx, 'time_grain', e.target.value)}
+                          placeholder="day / week / month" />
+                      </div>
+                      <div className="space-y-1 min-w-0">
+                        <Label className="text-xs">{t('schedule.form.processLimit')}</Label>
+                        <Input value={draft.limit} onChange={e => updateDraft(idx, 'limit', e.target.value)}
+                          inputMode="numeric" />
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">{t('schedule.form.processExtra')}</Label>
+                      <Textarea value={draft.extra} onChange={e => updateDraft(idx, 'extra', e.target.value)}
+                        rows={2} className="font-mono text-xs"
+                        placeholder='{"filters": [{"field": "国家", "op": "=", "value": "中国"}]}' />
+                      <p className="text-xs text-muted-foreground">{t('schedule.form.processExtraHint')}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <p className="text-xs text-muted-foreground">
+                {t('schedule.form.processMeta', { sql: processMeta.sql_steps, omitted: processMeta.steps_omitted })}
+              </p>
+              {processMeta.incomplete && (
+                <p className="text-xs text-muted-foreground">{t('schedule.form.processIncomplete')}</p>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {/* ── Trigger Type ──────────────────────────────────────── */}
       <div className="space-y-1.5">

@@ -25,7 +25,7 @@ save_ontology_draft 提交；工具本身**不调用任何 LLM**（归纳属 AS-
 import asyncio
 import json
 import logging
-from typing import Annotated, Optional
+from typing import Annotated, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -36,24 +36,18 @@ def _text(data, is_error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": text}], **({"isError": True} if is_error else {})}
 
 
-def _link_view(link) -> dict | None:
+def _link_view(link, maps=None) -> dict | None:
     """关系对 LLM 的**业务投影**：`join`（含物理表/列的表达式）一律剥离。
 
+    实现收口到 ontology_view.link_view（单一真值源）：业务投影路径（scoped_metadata）
+    与本原生路径必须给同一份关系视图，两套各写一份必然漂移。
     历史缺陷（2026-11-25）：读接口完全不回关系，模型以为对象没有关系，
     改对象时凭印象重建 → 把 13/6 条关系与全部物理列一起抹掉。
     关系必须可见（目标对象 key/类型/基数），但物理 join 不下发。
     """
-    if not isinstance(link, dict):
-        return None
-    target = str(link.get("target") or "").strip()
-    if not target:
-        return None
-    out: dict = {"target": target, "type": str(link.get("type") or "references")}
-    for f in ("cardinality", "display_name", "description"):
-        v = str(link.get(f) or "").strip()
-        if v:
-            out[f] = v
-    return out
+    from backend.modules.mind.execution.sdk_tools import ontology_view as ov
+
+    return ov.link_view(link, maps) or None
 
 
 def _object_exists(model_id: int, object_key: str) -> bool:
@@ -94,10 +88,31 @@ async def search_ontology(args):
             ontology_service.search_objects, keyword, datasource_id=datasource_id, limit=limit
         )
         from backend.modules.mind.execution.sdk_tools.semantic_tools import _prop_view, _public_aliases
+        from backend.modules.mind.execution.sdk_tools import ontology_view as ov
+        from backend.modules.mind.execution.sdk_tools.catalog_tools import MAX_TOOL_PAYLOAD_CHARS
+        try:
+            layers = ov.normalize_layers(args.get("layers"))
+        except ValueError as e:
+            return _text({"error": str(e)}, is_error=True)
+
+        # 顶层规则在 doc 的 rules[] 里，而 hits 只带单个对象 → 按 model_id 取回所属模型 doc。
+        # 不取 doc 就只能回 rule_count=0，那是**假事实**（把「没读到」说成「本体没登记」）。
+        docs: dict = {}
+        for mid in sorted({int(h.get("model_id") or 0) for h in hits if h.get("model_id")}):
+            model = await asyncio.to_thread(ontology_service.get_model, mid)
+            if not model:
+                continue
+            try:
+                docs[mid] = json.loads(model.get("json_content") or "{}") or {}
+            except (json.JSONDecodeError, TypeError):
+                docs[mid] = {}
 
         results = []
         for h in hits:
             obj = h.get("object") or {}
+            doc = docs.get(int(h.get("model_id") or 0)) or {}
+            maps = ov.label_maps(doc)
+            index = ov.rule_index(doc)
             raw_props = obj.get("properties") or []
             item = {
                 "object_key": h.get("object_key"),
@@ -105,32 +120,42 @@ async def search_ontology(args):
                 "aliases": _public_aliases(h.get("aliases"), obj.get("primary_table") or h.get("primary_table")),
                 "description": h.get("description"),
                 "property_count": len(raw_props),
+                "link_count": len([l for l in (obj.get("links") or []) if isinstance(l, dict)]),
+                **ov.object_dynamic_counts(obj, doc, index),
             }
             if object_key_want and str(h.get("object_key") or "") == object_key_want:
                 item["properties"] = [v for v in (_prop_view(p) for p in raw_props) if v]
                 if raw_props and not item["properties"]:
                     item["properties_note"] = "该对象已登记属性但缺失业务名，无法投影；不得据此认为对象没有字段"
+                item["links"] = ov.object_links(obj, maps)
+                item.update(ov.object_dynamic_view(obj, doc, maps, index))
             results.append(item)
         if object_key_want:
             results = [r for r in results if str(r.get("object_key") or "") == object_key_want]
             if not results:
                 return _text({"error": f"对象 {object_key_want} 不在检索结果中"}, is_error=True)
-        return _text({
+        # 原生路径生产不可达（compat 恒走业务投影），但直接调用/测试可达：同样过预算，
+        # 不留一条无上限的返回通道
+        return _text(ov.fit_ontology_view({
             "results": results,
             "total": len(results),
             "properties_note": "" if object_key_want else (
                 "属性未展开：传 object_key=<对象 key> 获取业务属性清单（业务名/类型/枚举，不含物理列）；"
                 "属性为空≠对象没有字段。"),
-        })
+            "dynamic_note": ov.dynamic_note(bool(object_key_want), None, False,
+                                            can_model_level=False),
+        }, MAX_TOOL_PAYLOAD_CHARS, "search_ontology", rows_key="results", layers=layers))
     except Exception as e:
         logger.error("search_ontology error: %s", e)
         return _text({"error": str(e)}, is_error=True)
 
 
 async def get_ontology_model(args):
-    """获取本体模型详情（对象摘要 + 按需展开对象业务属性）."""
+    """获取本体模型详情（对象摘要 + 按需展开对象业务属性/关系/动态行为层）."""
     try:
         from backend.modules.catalog.services import ontology_service
+        from backend.modules.mind.execution.sdk_tools import ontology_view as ov
+        from backend.modules.mind.execution.sdk_tools.catalog_tools import MAX_TOOL_PAYLOAD_CHARS
 
         model_id = int(args.get("model_id", 0))
         if not model_id:
@@ -143,7 +168,7 @@ async def get_ontology_model(args):
         # 返回摘要而非完整 JSON, 避免过大
         doc = {}
         try:
-            doc = json.loads(model.get("json_content") or "{}")
+            doc = json.loads(model.get("json_content") or "{}") or {}
         except (json.JSONDecodeError, TypeError):
             pass
 
@@ -152,6 +177,18 @@ async def get_ontology_model(args):
         from backend.modules.mind.execution.sdk_tools.semantic_tools import _prop_view
 
         object_key_want = str(args.get("object_key") or "").strip()
+        include_model_level = ov.truthy(args.get("include_model_level"))
+        scenario_key_want = str(args.get("scenario_key") or "").strip()
+        try:
+            layers = ov.normalize_layers(args.get("layers"))
+        except ValueError as e:
+            return _text({"error": str(e)}, is_error=True)
+        if layers and scenario_key_want:
+            return _text({"error": "layers 只筛选对象级层，与 scenario_key 互斥："
+                                   "要单个场景的步骤顺序请去掉 layers"}, is_error=True)
+        maps = ov.label_maps(doc)
+        index = ov.rule_index(doc)
+        ml_counts = ov.model_level_counts(doc)
         summary: list[dict] = []
         for obj in doc.get("objects", []):
             key = obj.get("key") or obj.get("class")
@@ -163,23 +200,26 @@ async def get_ontology_model(args):
                 "description": (obj.get("description") or "")[:200],
                 "property_count": len(props),
                 "link_count": len(links),
+                **ov.object_dynamic_counts(obj, doc, index),
+                **ov.object_extra_view(obj),
             }
             if object_key_want and str(key or "") == object_key_want:
                 item["properties"] = [v for v in (_prop_view(p) for p in props) if v]
-                item["links"] = [v for v in (_link_view(l) for l in links) if v]
+                item["links"] = [v for v in (_link_view(l, maps) for l in links) if v]
                 if props and not item["properties"]:
                     item["properties_note"] = "该对象已登记属性但缺失业务名，无法投影；不得据此认为对象没有字段"
                 item["physical_note"] = (
                     "属性物理列与关系 join 表达式属内部标识，读接口不下发；修改时也**不必**提交它们——"
                     "update_ontology_object 局部合并会保留未提交的属性/关系/列绑定；"
                     "新增关系由服务端按两表同名业务列推导单跳 join，多列同名时用 links[].join_on=<业务属性名> 指名")
+                item.update(ov.object_dynamic_view(obj, doc, maps, index))
             summary.append(item)
         if object_key_want:
             summary = [s for s in summary if str(s.get("key") or "") == object_key_want]
             if not summary:
                 return _text({"error": f"对象 {object_key_want} 不在模型 {model_id} 中"}, is_error=True)
 
-        return _text({
+        out = {
             "id": model["id"],
             "name": model.get("name"),
             "status": model.get("status"),
@@ -188,12 +228,36 @@ async def get_ontology_model(args):
             "properties_note": "" if object_key_want else (
                 "对象属性/关系未展开：传 object_key=<对象 key> 获取该对象的业务属性与关系清单"
                 "（业务名/类型/枚举/关系目标，不含物理列与 join 表达式）。属性为空≠对象没有字段。"),
+            "dynamic_note": ov.dynamic_note(bool(object_key_want), ml_counts, include_model_level),
             "edit_note": ("修改已有对象用 update_ontology_object（只提交要改的字段，服务端按业务名局部合并，"
                           "未提交的属性/关系/列绑定保留）；新增用 add_ontology_objects。"
                           "**不得**拿本摘要重建整份 JSON 调 save_ontology_model（会被护栏阻断）。"),
             "created_at": model.get("created_at"),
             "updated_at": model.get("updated_at"),
-        })
+        }
+        if include_model_level:
+            # object_key 一起传下去：全量场景的 flow 骨架实测 15,423 字符（预算 15,000），
+            # 不收窄就只剩标题——收窄到该对象相关的场景才装得下真 flow 骨架。
+            ml = ov.model_level_view(doc, object_key_want)
+            if ml:
+                out["model_level"] = ml
+            else:
+                out["model_level_note"] = "该模型没有顶层规则/场景任务流/权限原则（不是未下发）。"
+        elif ml_counts:
+            out["model_level_counts"] = ml_counts
+        if scenario_key_want:
+            # 场景不归属任何对象（uses_objects 只是引用），模型级压缩档拿不到 flow 全文
+            sv = ov.scenario_by_key(doc, scenario_key_want, maps)
+            if not sv:
+                return _text({"error": f"场景 {scenario_key_want} 不在模型 {model_id} 中"
+                                       f"（先传 include_model_level=true 看 scenarios[].key 清单）"},
+                             is_error=True)
+            out["scenario"] = sv
+        # 原生路径生产不可达（compat 恒走业务投影），但直接调用/测试可达：同样过预算，
+        # 不留一条无上限的返回通道
+        out = ov.fit_ontology_view(out, MAX_TOOL_PAYLOAD_CHARS, "get_ontology_model",
+                                   rows_key="objects_summary", layers=layers)
+        return _text(out)
     except Exception as e:
         logger.error("get_ontology_model error: %s", e)
         return _text({"error": str(e)}, is_error=True)
@@ -403,14 +467,30 @@ async def save_ontology_draft(args):
         return _text({"error": str(e)}, is_error=True)
 
     warnings = model.get("generation_warnings") or []
+    join_missing = model.get("links_without_join") or []
+    join_derived = model.get("links_join_derived") or []
+    nameless = model.get("properties_without_business_name") or []
+    issues: list = list(warnings)
+    issues += [f"关系「{ident}」未推出单跳 join（{why}）：该关系不进 SQL，跨对象取数用不到；"
+               "可补 join_on=<业务属性名> 重提交，或在建模页手工补 join"
+               for ident, why in join_missing]
+    if nameless:
+        issues.append(
+            f"有 {len(nameless)} 个属性缺业务中文名（{', '.join(nameless[:5])}"
+            f"{' 等' if len(nameless) > 5 else ''}）：缺业务名的属性不上云、不进用户提示，"
+            "等于把物理列名泄露出去；请补 name 后重提交")
     return _text({
         "success": True,
         "model_id": model["id"],
         "object_count": model.get("object_count", 0),
         "merged": len(warnings),
-        "warnings": warnings,
-        "note": ("草案已落库；系统本体如需生效请继续调用 activate_ontology_model，"
-                 "业务源草案请用户在建模页检查后激活"),
+        "links_join_derived": join_derived,
+        "warnings": issues,
+        "note": ("草案已落库（独立草案模型，未生效）。转正请调用 activate_ontology_model——"
+                 "本工具落的是 status='draft' 的独立模型行，publish_ontology_model 只作用于"
+                 "已有生效模型上的草案列，对它无效。注意：激活前对象绑定的物理表必须已登记为"
+                 "数据产品，否则激活会被门禁硬阻断（先在数据产品页登记）。"
+                 "系统本体不由本链路生成，不得对系统本体调用激活。"),
     })
 
 
@@ -655,9 +735,24 @@ async def publish_ontology_model(args):
         result = await asyncio.to_thread(_run)
     except ValueError as e:
         return _text({"error": str(e)}, is_error=True)
+    except Exception as e:  # noqa: BLE001
+        # 发布前快照留底失败（SnapshotError）等非校验类失败：不得当成功，也不得把栈泄给模型；
+        # 细节进服务端日志，只回可操作文案。
+        from backend.modules.catalog.services.ontology_snapshots import SnapshotError
+        if not isinstance(e, SnapshotError):
+            raise
+        logger.error("[ontology_tools] publish model=%s 快照留底失败: %s", model_id, e)
+        return _text({
+            "error": f"发布已阻断：{e}",
+            "model_id": model_id,
+            "note": "发布前留底失败，本次**未发布**（生效版未改动）；请先修复后重试",
+        }, is_error=True)
+    snap = result.get("snapshot") or {}
     return _text({"success": True, "model_id": result.get("id"),
                   "object_count": result.get("object_count"),
-                  "note": "已发布生效，并完成级联（对象表/图谱/知识库）"})
+                  "snapshot_id": snap.get("snapshot_id"),
+                  "note": "已发布生效，并完成级联（对象表/图谱/知识库）；"
+                          "发布前已自动留快照，可在版本管理里回滚（回滚只落草案）"})
 
 
 async def activate_ontology_model(args):
@@ -685,29 +780,51 @@ async def activate_ontology_model(args):
 
 
 async def import_ontology_yaml(args):
-    """导入 Palantir YAML — 菜单与功能权限码把关后直执行。
+    """导入 Palantir YAML — **只落草案**（不激活、不级联），权限码把关后直执行。
 
-    与 generate/save_ontology_draft 同源：目标由服务端按会话绑定注入，**不接受 LLM 传数据源标识**；
-    业务源需「生成本体模型」任务会话绑定（权限码 ontology:import 把关，无码即拒）。
+    与 generate/save_ontology_draft 同源：目标由服务端按会话绑定注入，**不接受 LLM 传
+    数据源标识**；系统本体域固定 datasource_id=0。
+    **不接受 dir**：AI 不得读服务器目录（service 层白名单只挡越权，AI 根本不该有这个
+    能力）；要导入就把 YAML 文本放进 content。
     """
     from backend.modules.mind.execution.sdk_tools.context import get_execution_context
 
     ctx = get_execution_context()
     _reject_datasource_arg(args)
-    _require_write_perm("ontology:import", "导入本体 YAML")
-    datasource_id = 0  # 系统本体域固定值，服务端注入
+    try:
+        _require_write_perm("ontology:import", "导入本体 YAML")
+    except PermissionError as e:
+        return _text({"error": str(e)}, is_error=True)
+    if args.get("dir"):
+        return _text({"error": "该工具不接受 dir（不能读服务器目录）；"
+                              "请把 YAML 文本放进 content"}, is_error=True)
+    content = str(args.get("content") or "")
+    if not content.strip():
+        return _text({"error": "content 必填：Palantir Ontology YAML 文本"}, is_error=True)
 
     def _run():
         from backend.modules.catalog.services import ontology_yaml_import
-        return ontology_yaml_import.import_palantir_yaml(
-            dir_path=args.get("dir"),
-            datasource_id=datasource_id,
-            created_by=ctx.username if ctx else "",
-            rebuild_graph=True,
-        )
+        return ontology_yaml_import.import_palantir_content(
+            content=content, datasource_id=0, mode="draft",
+            model_id=int(args.get("model_id") or 0),
+            created_by=ctx.username if ctx else "")
 
-    result = await asyncio.to_thread(_run)
-    return _text({"success": True, "model_id": result.get("model_id")})
+    try:
+        result = await asyncio.to_thread(_run)
+    except ValueError as e:  # 含 OntologyImportError（解析失败/护栏超限/冲突）
+        return _text({"error": str(e), "report": getattr(e, "report", {})},
+                     is_error=True)
+    return _text({
+        "success": True,
+        "model_id": result.get("model_id"),
+        "draft_pending": result.get("draft_pending"),
+        "object_count": result.get("object_count"),
+        "link_count": result.get("link_count"),
+        "report": result.get("report"),
+        "warnings": result.get("warnings"),
+        "destructive": result.get("destructive"),
+        "note": "已存为草案，未生效；需在建模页审阅后发布（publish）才级联到对象表/图谱/知识库",
+    })
 
 
 def _reject_datasource_arg(args):
@@ -945,18 +1062,30 @@ TOOL_SPECS = [
     {
         "name": "search_ontology",
         "action_key": "ontology.search",
+        # label 是动作的中文业务名：注册表是唯一真值源，capability_contracts 派生契约、
+        # 系统能力本体 actions[].label、图谱 Action/FlowStep 节点与上云文档都读它。
+        # 缺了它会被兜底成 action_key（英文），AS-BOT 与用户看到的是 `ontology.search` 而不是「搜索本体对象」。
+        "label": "搜索本体对象",
         "perm_code": "ontology:read",
         "object_key": "ontology_model",
         "description": (
-            "Search ontology objects by keyword. Returns matching object classes, "
-            "their display names, aliases and descriptions. Pass object_key to expand "
-            "that object's business properties (name/type/enum); a non-empty "
-            "property_count with no properties means the projection failed, not that "
-            "the object has no fields."
+            "Search ontology objects by keyword. Returns matching object classes, their "
+            "display names, aliases and descriptions, plus link_count and "
+            "action/state_machine/rule/edge_case counts (0 means the object really has none). "
+            "Pass object_key to expand that object's business properties (name/type/enum), its "
+            "relations (target/type/cardinality) AND its behaviour layer (actions with "
+            "nature/channel/perm_code, state machines, rules governing it, edge cases). "
+            "Physical columns and join expressions are never returned. A non-empty "
+            "property_count with no properties means the projection failed, not that the "
+            "object has no fields. For model-level rules / scenarios use get_ontology_model. "
+            "When the drill-down exceeds the payload budget you get a budget bill instead of "
+            "partial data — re-call with the `layers` it suggests (never answer from half the "
+            "ontology, and never fall back to knowledge_search)."
         ),
         "schema": {
             "keyword": Annotated[str, "Search keyword, e.g. '订单' or 'Shipment'"],
             "object_key": Annotated[Optional[str], "Optional exact object key to expand its properties"],
+            "layers": Annotated[Optional[List[str]], "Optional subset of object-level layers to return when object_key is given: properties/links/actions/state_machines/rules/edge_cases/notes/derived_metrics/dimensions/route. Omit for all."],
             "datasource_id": Annotated[Optional[int], "Filter by datasource (0 or omit = all)"],
             "limit": Annotated[Optional[int], "Max results (default 10, max 20)"],
         },
@@ -966,19 +1095,32 @@ TOOL_SPECS = [
     {
         "name": "get_ontology_model",
         "action_key": "ontology.get_model",
+        "label": "查看本体模型",
         "perm_code": "ontology:read",
         "object_key": "ontology_model",
         "description": (
-            "Get details of a specific ontology model by ID. Returns model metadata "
-            "and a summary of its objects (key, display_name, property_count, link_count). "
-            "Pass object_key to get that object's business properties (name/type/enum) AND "
-            "its relations (target/type/cardinality). Physical columns and join expressions are "
-            "internal and never returned. To EDIT an object use update_ontology_object with only "
-            "the fields to change — do NOT rebuild the whole JSON from this summary."
+            "Get details of a specific ontology model by ID. Returns model metadata and a "
+            "summary of its objects (key, display_name, property_count, link_count, plus "
+            "action/state_machine/rule/edge_case counts — 0 means really none). Pass "
+            "object_key to get that object's business properties (name/type/enum), its "
+            "relations (target/type/cardinality) AND its behaviour layer (actions with "
+            "nature/channel/perm_code, state machines, rules governing it, edge cases). "
+            "Pass include_model_level=true for model-level rules / scenarios (task flows) / "
+            "permission principles; pass scenario_key for one scenario's full step order "
+            "(flow[].channel tells you whether AI may run that step). Physical columns and "
+            "join expressions are internal and never returned. To EDIT an object use "
+            "update_ontology_object with only the fields to change — do NOT rebuild the "
+            "whole JSON from this summary. When the drill-down exceeds the payload budget "
+            "you get a budget bill instead of partial data — re-call with the `layers` it "
+            "suggests (never answer from half the ontology, and never fall back to "
+            "knowledge_search)."
         ),
         "schema": {
             "model_id": Annotated[int, "The ontology model ID"],
-            "object_key": Annotated[Optional[str], "Optional object key to expand its properties"],
+            "object_key": Annotated[Optional[str], "Optional object key to expand its properties, relations and behaviour layer"],
+            "layers": Annotated[Optional[List[str]], "Optional subset of object-level layers to return: properties/links/actions/state_machines/rules/edge_cases/notes/derived_metrics/dimensions/route. Omit for all. Mutually exclusive with scenario_key."],
+            "include_model_level": Annotated[Optional[bool], "Also return model-level rules / scenarios (task flows) / permission principles (large; use when you need rule text or scenario step order)"],
+            "scenario_key": Annotated[Optional[str], "Return one scenario's full task flow by key (get keys via include_model_level=true)"],
         },
         "handler": get_ontology_model,
         "readonly": True,
@@ -986,6 +1128,7 @@ TOOL_SPECS = [
     {
         "name": "list_ontology_models",
         "action_key": "ontology.list_models",
+        "label": "列出本体模型",
         "perm_code": "ontology:read",
         "object_key": "ontology_model",
         "description": (
@@ -1002,6 +1145,7 @@ TOOL_SPECS = [
     {
         "name": "get_metadata_summary",
         "action_key": "ontology.metadata_summary",
+        "label": "查看元数据摘要",
         "perm_code": "ontology:read",
         "object_key": "ontology_model",
         "description": (
@@ -1018,6 +1162,7 @@ TOOL_SPECS = [
     {
         "name": "generate_ontology_draft",
         "action_key": "ontology.generate_material",
+        "label": "获取本体归纳素材",
         "perm_code": "ontology:generate",
         "object_key": "ontology_model",
         "description": (
@@ -1037,6 +1182,7 @@ TOOL_SPECS = [
     {
         "name": "save_ontology_draft",
         "action_key": "ontology.save_draft",
+        "label": "保存归纳草案",
         "perm_code": "ontology:generate",
         "object_key": "ontology_model",
         "description": (
@@ -1057,6 +1203,7 @@ TOOL_SPECS = [
     {
         "name": "save_ontology_model",
         "action_key": "ontology.save_model",
+        "label": "保存本体模型",
         "perm_code": "ontology:save",
         "object_key": "ontology_model",
         "description": (
@@ -1078,6 +1225,7 @@ TOOL_SPECS = [
     {
         "name": "activate_ontology_model",
         "action_key": "ontology.activate",
+        "label": "激活本体模型",
         "perm_code": "ontology:activate",
         "object_key": "ontology_model",
         "description": (
@@ -1093,13 +1241,19 @@ TOOL_SPECS = [
     {
         "name": "import_ontology_yaml",
         "action_key": "ontology.import_yaml",
+        "label": "导入 Palantir YAML",
         "perm_code": "ontology:import",
         "object_key": "ontology_model",
         "description": (
-            "Import Palantir Ontology YAML files as an active ontology model."
+            "把 Palantir Ontology YAML **文本**导入为**草案**（不激活、不级联），发布是独立一步。"
+            "传 content（多文档用 --- 分隔）；带 model_id 则覆盖该模型的草案，不带则新建一个草案模型。"
+            "**不接受 dir**（AI 不得读服务器目录）。需要 ontology:import 权限。"
+            "想先看会改成什么再导入，用建模页的导入预览（只读，AI 无此工具）。"
         ),
         "schema": {
-            "dir": Annotated[Optional[str], "Directory path (default: ontology/)"],
+            "content": Annotated[str, "Palantir Ontology YAML text (multi-doc via ---)"],
+            "model_id": Annotated[Optional[int],
+                                  "Overwrite the draft of this model; omit to create a new draft model"],
         },
         "handler": import_ontology_yaml,
         "readonly": False,
@@ -1107,6 +1261,7 @@ TOOL_SPECS = [
     {
         "name": "add_ontology_objects",
         "action_key": "ontology.create_object",
+        "label": "新增本体对象",
         "perm_code": "ontology:create",
         "object_key": "ontology_model",
         "description": (
@@ -1129,6 +1284,7 @@ TOOL_SPECS = [
     {
         "name": "update_ontology_object",
         "action_key": "ontology.update_object",
+        "label": "修改本体对象",
         "perm_code": "ontology:save",
         "object_key": "ontology_model",
         "description": (
@@ -1157,6 +1313,7 @@ TOOL_SPECS = [
     {
         "name": "publish_ontology_model",
         "action_key": "ontology.publish",
+        "label": "发布本体草案",
         "perm_code": "ontology:publish",
         "object_key": "ontology_model",
         "description": (
@@ -1164,6 +1321,9 @@ TOOL_SPECS = [
             "**发布前必须先用 ask_user 向用户确认**：不带 confirmed=true 调用只会返回"
             "确认提示，拿到用户同意后再带 confirmed=true 重新调用。"
             "需要 ontology:publish 权限。生效版在草案写入后被他人改动时会拒发布（不覆盖他人工作）。"
+            "发布前自动留一份快照（回执带 snapshot_id）；留底失败会**阻断本次发布**——"
+            "生效版未被改动，修复后重试即可，不要把这种失败说成已发布。"
+            "回滚到某份快照需在建模页版本管理里由人完成（AI 无回滚工具）。"
         ),
         "schema": {
             "model_id": Annotated[int, "目标本体模型 ID"],
@@ -1175,6 +1335,7 @@ TOOL_SPECS = [
     {
         "name": "save_metric",
         "action_key": "dict.save_metric",
+        "label": "保存指标",
         "perm_code": "ontology:save",
         "object_key": "metric",
         "description": (
@@ -1207,6 +1368,7 @@ TOOL_SPECS = [
     {
         "name": "save_dimension",
         "action_key": "dict.save_dimension",
+        "label": "保存维度",
         "perm_code": "ontology:save",
         "object_key": "dimension",
         "description": (
@@ -1214,7 +1376,7 @@ TOOL_SPECS = [
             "必填：display_name(业务名)、bound_object_key(归属对象)；"
             "强烈建议传 property_name：对象属性的**业务中文名**（如 创建时间），"
             "服务端会从本体属性解析出物理列（物理列不得手敲；名字对不上会回抛该对象可用属性名让你选）。"
-            "可选：category(时间/属性/状态等)、name_en、aliases、value_labels(枚举 码→业务标签)、description。"
+            "可选：category(时间/属性/状态等)、name_en、aliases、value_labels(枚举码→业务标签)、description。"
             "不接受数据源参数；图谱/知识库级联由用户在建模页显式触发。"
         ),
         "schema": {

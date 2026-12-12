@@ -621,10 +621,18 @@
   }
 }
 
-/* Scrollbar styling */
+/* Scrollbar styling
+   颜色走主题中性色的 alpha：原先的 hsl(var(--muted)) 在浅色主题里与 --secondary 同值
+   （亮度 93%~97%，见各主题变量块），而弹窗底是 bg-card（白）—— 两者同色就是
+   “滚动条看不见、和背景融为一体”的根因。--muted-foreground 在九套主题里都是中调，
+   配 alpha 后深浅主题都可辨。
+   形状做成内缩胶囊：3px 透明边框 + background-clip 让出边缘，配合全圆角，
+   滚到轨道两端时不会压在 rounded-2xl 弹窗的圆角上（“滚动条超出弹窗”那一半成因）。
+   主题可以另写颜色，但不得另写 border-radius（见下方各主题段与本目录
+   styles/__tests__/scrollbarCss.test.ts 的静态契约）。 */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 10px;
+  height: 10px;
 }
 
 ::-webkit-scrollbar-track {
@@ -632,13 +640,25 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: hsl(var(--muted));
-  border-radius: 3px;
+  background: hsl(var(--muted-foreground) / 0.35);
+  border: 3px solid transparent;
+  border-radius: 9999px;
+  background-clip: content-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: hsl(var(--muted-foreground));
+  background: hsl(var(--muted-foreground) / 0.55);
+  background-clip: content-box;
 }
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* 不得改设标准 scrollbar-color / scrollbar-width：只要计算值不是 auto，浏览器就会
+   忽略整个 ::-webkit-scrollbar 家族（且两属性可继承，写在 html 上会波及全站），
+   上面的内缩胶囊与主题口径会一次性失效。Firefox 91+ 本身就支持 ::-webkit-scrollbar，
+   颜色口径同样生效，不需要另写一套兜底。 */
 
 
 /* Animation utilities */
@@ -910,6 +930,11 @@
 .chart-cell:hover .chart-refresh-btn {
   opacity: 1;
 }
+/* 刷新进行中：按钮必须脱离 hover 常显——鼠标不在卡片上时看不到转动，
+   用户就无法确认这张图正在刷新（单图刷新与整板服务端刷新同用） */
+.chart-refresh-btn.is-active {
+  opacity: 1;
+}
 .chart-refresh-btn:hover {
   background: hsl(var(--primary) / 0.15);
   color: hsl(var(--primary));
@@ -1105,9 +1130,9 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover {
   background: hsl(var(--primary) / 0.12);
   border: 1px solid hsl(var(--primary) / 0.2);
 }
+/* 颜色可按主题调；形状（内缩胶囊）一律由文件头部的全局定义，主题不得另写 border-radius */
 .glass ::-webkit-scrollbar-thumb {
   background: hsl(var(--muted-foreground) / 0.3);
-  border-radius: 4px;
 }
 .glass ::-webkit-scrollbar-thumb:hover {
   background: hsl(var(--muted-foreground) / 0.5);
@@ -1344,13 +1369,12 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover {
   border-right: 1px solid hsl(180 100% 50% / 0.1);
 }
 
-/* Scrollbar with cyan accent */
+/* Scrollbar with cyan accent（只调颜色；形状由全局定义，不得另写 border-radius） */
 .ainative ::-webkit-scrollbar-thumb {
   background: linear-gradient(180deg,
     hsl(180 100% 50% / 0.3) 0%,
     hsl(270 80% 60% / 0.3) 100%
   );
-  border-radius: 4px;
 }
 
 .ainative ::-webkit-scrollbar-thumb:hover {
@@ -1696,10 +1720,9 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover {
   border-right: 1px solid hsl(185 20% 90%);
 }
 
-/* Scrollbar with teal accent */
+/* Scrollbar with teal accent（只调颜色；形状由全局定义，不得另写 border-radius） */
 .medical ::-webkit-scrollbar-thumb {
   background: hsl(186 80% 40% / 0.2);
-  border-radius: 4px;
 }
 
 .medical ::-webkit-scrollbar-thumb:hover {
@@ -2053,23 +2076,14 @@ input[type="datetime-local"]::-webkit-calendar-picker-indicator:hover {
    DATAFOUNDRY THEME — 克制优雅风格
    ============================================ */
 
-/* macOS-style overlay scrollbar — hidden by default, visible on hover */
-.datafoundry ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
-}
-
-.datafoundry ::-webkit-scrollbar-track {
-  background: transparent;
-}
-
+/* 滚动条：只保留主题色口径，尺寸/形状交给全局（拿 6px 轨道装 3px 内缩边框会把滚动条压到 0 宽，
+   原先的 rgb(13 13 13 / .16) 又只适配浅色底，dark 模式下几乎看不见） */
 .datafoundry ::-webkit-scrollbar-thumb {
-  background: rgb(13 13 13 / 0.16);
-  border-radius: 3px;
+  background: hsl(var(--muted-foreground) / 0.3);
 }
 
 .datafoundry ::-webkit-scrollbar-thumb:hover {
-  background: rgb(13 13 13 / 0.28);
+  background: hsl(var(--muted-foreground) / 0.5);
 }
 
 /* Dashboard canvas — clean, minimal */

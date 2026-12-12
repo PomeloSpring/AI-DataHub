@@ -1,4 +1,4 @@
-<!-- ---
+---
 trigger: always_on
 description: FDE 迭代方法论（Forward Deployed Engineer）。本项目按 Palantir FDE 方式演进：eval 是本体的 CI、一切变更走 AS-BOT 直执行回路（菜单与功能权限码把关）、失败数据驱动建模 backlog；新增/调整 Chat、检索、本体能力时务必遵循。
 ---
@@ -27,7 +27,7 @@ description: FDE 迭代方法论（Forward Deployed Engineer）。本项目按 P
 ## 3. 失败数据驱动建模 backlog（自进化闭环）
 - 解析失败/模糊被拒的业务词经 `evolution_service.record_parse_fail_terms` 落入**候选真源** `adh_evolution_candidates`（planner `unresolved_terms`，best-effort 永不影响取数主链路）；旧 `adh_alias_suggestions` 仅冻结历史（搬迁已完成），不得再当真源读写；**建模待办由失败数据生成，不靠拍脑袋堆别名**。
 - 候选/提议处置统一走 `POST /api/evolution/{candidates,proposals}/{id}/decisions`（`evolution_decision_service`：版本仲裁 + 幂等账本 + 领域写入，HTTP/AI 同一条决策链）；进化 API 的旧 `/alias` `/metric-draft` `/dimension-draft` `/to-term` `/reject` `/applied` 等动作端点已退役，不得再引用。收编别名写回字典行 aliases（`metrics_service.update_*`）或 active 模型对象 aliases（`merge_object_scalars` 落草案，发布独立）；字典草稿落 `is_active=0` 待人工启用。闭环 = 落入 → 决策(eval 佐证) → 回写 → 重评。
-- 反复"未绑定走旁路/找不到对象"的对象缺口，应转化为本体建模项而不是检索侧 hack；巡检 `backend/scripts/check_alias_projection.py` 输出派生物漂移报告。
+- 反复"未绑定走旁路/找不到对象"的对象缺口，应转化为本体建模项而不是检索侧 hack；巡检 `ops/check_alias_projection.py` 输出派生物漂移报告。
 
 ## 4. Fail-safe 与降级守则
 - 观测/队列/同步类改动**不得影响取数主链路**：全部 try/except 降级 + debug/warning，观测未开启即全链路 no-op（护栏 §9）。
@@ -43,4 +43,4 @@ description: FDE 迭代方法论（Forward Deployed Engineer）。本项目按 P
 - eval：`venv/bin/python -m backend.eval.runner`（`--suite compile|retrieval|llm` 选集，`--json` 供 CI，`--no-persist` 只跑不落库）
 - 建模回归：见 `ontology-modeling.md` §8
 - 护城河三件套：`tests/test_data_moat_enforcement.py` `tests/test_permission_enforcer.py` `tests/test_permission_e2e.py`
-- 代码重启方生效：**web 单进程**（`backend/app/main.py`，绑 8001-8007/8012 全部契约端口，datamind/datacatalog 等旧分服务口径已退役）+ celery-worker/beat（uvicorn 无 --reload） -->
+- 代码重启方生效：**web 单进程**（`backend/app/main.py`，绑 8001-8007/8012 全部契约端口，datamind/datacatalog 等旧分服务口径已退役）+ celery-worker/beat（uvicorn 无 --reload）

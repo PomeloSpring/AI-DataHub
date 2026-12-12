@@ -113,6 +113,8 @@ interface AsBot {
   permission_mode: string;
   is_active: boolean;
   is_builtin?: number;
+  /** 1:1 绑定的角色 ID；NULL/缺省 = 模式型 AS-BOT（不绑角色，靠「额外授权」授予角色） */
+  role_id?: number | null;
 }
 
 /** 功能能力项（A 维度）：从角色权限码继承，AS-BOT 只能做减法 */
@@ -156,16 +158,21 @@ export default function AsBotManager() {
   const [form, setForm] = useState<AsBot>(emptyAsBot());
   // 列表默认不平铺能力标签，点开「能力详情」才展开（避免刷屏）
   const [expandedId, setExpandedId] = useState<number | null>(null);
+  // 角色清单：把 role_id 映射成业务名（不裸显 id）；角色级额外授权：模式型 AS-BOT 展示已授权角色
+  const [roles, setRoles] = useState<any[]>([]);
+  const [grants, setGrants] = useState<any[]>([]);
 
   const load = async () => {
     setLoading(true);
     try {
-      const [wRes, mcpRes, kbRes, skillRes, catalogRes] = await Promise.all([
+      const [wRes, mcpRes, kbRes, skillRes, catalogRes, roleRes, grantRes] = await Promise.all([
         client.get('/admin/as-bots/'),
         client.get('/admin/mcp-servers'),
         client.get('/knowledge-bases'),
         client.get('/admin/skills'),
         client.get('/admin/as-bots/tools/catalog'),
+        client.get('/admin/as-bots/roles'),
+        client.get('/admin/as-bots/role-grants'),
       ]);
       // 工具目录是渲染主数据，契约不符必须 fail-loud（勿把 undefined 传进状态致渲染崩溃）
       const groups = catalogRes.data?.groups;
@@ -174,6 +181,8 @@ export default function AsBotManager() {
       setStandardTools(Array.isArray(catalogRes.data?.standard) ? catalogRes.data.standard : []);
       setFunctionActions(catalogRes.data?.functions?.items || []);
       setAsBots(Array.isArray(wRes.data) ? wRes.data.map((r: any) => normalizeAsBot(r, groups)) : []);
+      setRoles(Array.isArray(roleRes.data) ? roleRes.data : []);
+      setGrants(Array.isArray(grantRes.data?.grants) ? grantRes.data.grants : []);
       setMcpServers(Array.isArray(mcpRes.data) ? mcpRes.data : []);
       setKnowledgeBases(Array.isArray(kbRes.data) ? kbRes.data.filter((k: any) => k.status === 'active') : []);
       setSkillOptions(Array.isArray(skillRes.data) ? skillRes.data : []);
@@ -216,6 +225,17 @@ export default function AsBotManager() {
     return srv ? (srv.label || srv.name) : tr('k_a728b202b8', { p0: id });
   };
   const kbName = (id: number) => knowledgeBases.find((k) => k.id === id)?.name || `#${id}`;
+  // 角色显示业务名（ui-resource-display：不得把裸 id 当名称）；查不到给可读标注，id 仅留 title 供排查
+  const roleLabel = (id?: number | null) => {
+    if (id == null) return '';
+    const r = roles.find((x) => x.id === Number(id));
+    return r ? (r.display_name || r.name) : tr('k_bd53a9ee19', { p0: id });
+  };
+  // 模式型 AS-BOT 已额外授权给哪些角色（同样显示业务名）
+  const grantedRoleLabels = (asBotKey: string) =>
+    grants
+      .filter((g) => g.as_bot_key === asBotKey)
+      .map((g) => g.role_display_name || g.role_name || tr('k_bd53a9ee19', { p0: g.role_id }));
   // 展示用中文标签(目录里缺标签时回退原始 key, 不丢信息; key 放 title 供排查)
   const groupLabel = (g: string) => toolGroups.find((x) => x.group === g)?.label || g;
   const toolLabel = (g: string, t: string) =>
@@ -282,6 +302,84 @@ export default function AsBotManager() {
   // 可选执行层：只列 cli 型（AS-BOT 安全执行链只接受 mode=sdk 的 cli 层）
   const cliLayers = layers.filter((x: any) => x.layer_type === 'cli');
 
+  // 按「绑定方式」分两列：角色绑定（随角色自动创建、问数模式默认生效）与
+  // 模式型（不绑角色，靠额外授权按需授予角色，如 Studio 开发模式）。
+  const roleBots = asBots.filter((w) => w.role_id != null);
+  const modeBots = asBots.filter((w) => w.role_id == null);
+
+  const renderRow = (w: AsBot) => {
+    const expanded = expandedId === w.id;
+    const capabilityCount =
+      Object.values(w.tools?.mcp || {}).reduce((n, names) => n + (names?.length || 0), 0) +
+      (w.tools?.standard || []).length +
+      (w.mcp_server_ids?.length || 0) +
+      (w.knowledge_base_ids?.length || 0) +
+      (w.skills || []).length;
+    const granted = w.role_id == null ? grantedRoleLabels(w.as_bot_key) : [];
+    return (
+      <div key={w.id} className="p-3 hover:bg-muted/30">
+        <div className="flex items-center justify-between">
+          <div className="space-y-0.5 min-w-0">
+            <div className="font-medium text-sm flex items-center gap-2 flex-wrap">
+              {w.display_name || w.name}
+              <span className="text-xs text-muted-foreground">({w.name})</span>
+              {!!w.is_builtin && <Badge variant="secondary" className="text-xs"><Lock className="h-2.5 w-2.5 mr-0.5 inline" />{t("k_ae8da0a608")}</Badge>}
+              {w.chart_enabled && <Badge variant="outline" className="text-xs">{t("k_a66b71e29e")}</Badge>}
+              {!w.is_active && <span className="text-xs text-destructive">{t("k_0fe5a98e9f")}</span>}
+            </div>
+            <div className="text-xs text-muted-foreground truncate">{w.description}</div>
+            {w.role_id != null ? (
+              <div className="text-xs text-muted-foreground">{tr('k_14b77550c6', { p0: roleLabel(w.role_id) })}</div>
+            ) : granted.length ? (
+              <div className="text-xs text-muted-foreground">{tr('k_0ef492657d', { p0: granted.join('、') })}</div>
+            ) : (
+              <div className="text-xs text-amber-600">{tr('k_bcc298afaa')}</div>
+            )}
+            <button
+              type="button"
+              className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground mt-0.5"
+              onClick={() => setExpandedId(expanded ? null : w.id)}
+              aria-expanded={expanded}
+            >
+              {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+              {tr('k_7ae5790d48')}{capabilityCount} {tr('k_a667e2db51')}{' '}</button>
+          </div>
+          <div className="flex gap-1 flex-shrink-0">
+            {(w.is_builtin && !isAdmin) ? (
+              <Button size="sm" variant="ghost" onClick={() => openEdit(w)} title={t('k_144b972c2f')}><Eye className="h-4 w-4" /></Button>
+            ) : (
+              <Button size="sm" variant="ghost" onClick={() => openEdit(w)}><Pencil className="h-4 w-4" /></Button>
+            )}
+          </div>
+        </div>
+        {expanded && (
+          <div className="flex gap-1.5 mt-2 flex-wrap">
+            {Object.entries(w.tools?.mcp || {}).flatMap(([g, names]) =>
+              (names || []).map((t) => (
+                <span key={`${g}.${t}`} title={`${g}·${t}`} className="text-xs bg-blue-50 text-blue-600 px-1.5 py-0.5 rounded">{groupLabel(g)}·{toolLabel(g, t)}</span>
+              ))
+            )}
+            {(w.tools?.standard || []).map((t) => (
+              <span key={t} title={t} className="text-xs bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded">{standardLabel(t)}</span>
+            ))}
+            {w.mcp_server_ids?.map((id) => (
+              <span key={`m${id}`} className="text-xs bg-green-50 text-green-600 px-1.5 py-0.5 rounded">MCP: {mcpName(id)}</span>
+            ))}
+            {w.knowledge_base_ids?.map((id) => (
+              <span key={`k${id}`} className="text-xs bg-indigo-50 text-indigo-600 px-1.5 py-0.5 rounded">{t('k_9e2924f64f', { p0: kbName(id) })}</span>
+            ))}
+            {(w.skills || []).map((sk) => (
+              <span key={`s${sk}`} className="text-xs bg-purple-50 text-purple-600 px-1.5 py-0.5 rounded">{t('k_60529dd5f9', { p0: sk })}</span>
+            ))}
+            {capabilityCount === 0 && (
+              <span className="text-xs text-muted-foreground">{t("k_28fc8a5ff0")}</span>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="p-6 space-y-4">
       <div className="flex items-center justify-between">
@@ -298,74 +396,50 @@ export default function AsBotManager() {
 
         {/* ── AS-BOT 列表 ── */}
         <TabsContent value="asBots" className="mt-4">
-          <div className="border border-border rounded-xl divide-y divide-border">
-            {asBots.map((w) => {
-              const expanded = expandedId === w.id;
-              const capabilityCount =
-                Object.values(w.tools?.mcp || {}).reduce((n, names) => n + (names?.length || 0), 0) +
-                (w.tools?.standard || []).length +
-                (w.mcp_server_ids?.length || 0) +
-                (w.knowledge_base_ids?.length || 0) +
-                (w.skills || []).length;
-              return (
-                <div key={w.id} className="p-3 hover:bg-muted/30">
-                  <div className="flex items-center justify-between">
-                    <div className="space-y-0.5 min-w-0">
-                      <div className="font-medium text-sm flex items-center gap-2 flex-wrap">
-                        {w.display_name || w.name}
-                        <span className="text-xs text-muted-foreground">({w.name})</span>
-                        {!!w.is_builtin && <Badge variant="secondary" className="text-xs"><Lock className="h-2.5 w-2.5 mr-0.5 inline" />{t("k_ae8da0a608")}</Badge>}
-                        {w.chart_enabled && <Badge variant="outline" className="text-xs">{t("k_a66b71e29e")}</Badge>}
-                        {!w.is_active && <span className="text-xs text-destructive">{t("k_0fe5a98e9f")}</span>}
-                      </div>
-                      <div className="text-xs text-muted-foreground truncate">{w.description}</div>
-                      <button
-                        type="button"
-                        className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground mt-0.5"
-                        onClick={() => setExpandedId(expanded ? null : w.id)}
-                        aria-expanded={expanded}
-                      >
-                        {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                        {tr('k_7ae5790d48')}{capabilityCount} {tr('k_a667e2db51')}{' '}</button>
-                    </div>
-                    <div className="flex gap-1 flex-shrink-0">
-                      {(w.is_builtin && !isAdmin) ? (
-                        <Button size="sm" variant="ghost" onClick={() => openEdit(w)} title={t('k_144b972c2f')}><Eye className="h-4 w-4" /></Button>
-                      ) : (
-                        <Button size="sm" variant="ghost" onClick={() => openEdit(w)}><Pencil className="h-4 w-4" /></Button>
-                      )}
-                    </div>
-                  </div>
-                  {expanded && (
-                    <div className="flex gap-1.5 mt-2 flex-wrap">
-                      {Object.entries(w.tools?.mcp || {}).flatMap(([g, names]) =>
-                        (names || []).map((t) => (
-                          <span key={`${g}.${t}`} title={`${g}·${t}`} className="text-xs bg-blue-50 text-blue-600 px-1.5 py-0.5 rounded">{groupLabel(g)}·{toolLabel(g, t)}</span>
-                        ))
-                      )}
-                      {(w.tools?.standard || []).map((t) => (
-                        <span key={t} title={t} className="text-xs bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded">{standardLabel(t)}</span>
-                      ))}
-                      {w.mcp_server_ids?.map((id) => (
-                        <span key={`m${id}`} className="text-xs bg-green-50 text-green-600 px-1.5 py-0.5 rounded">MCP: {mcpName(id)}</span>
-                      ))}
-                      {w.knowledge_base_ids?.map((id) => (
-                        <span key={`k${id}`} className="text-xs bg-indigo-50 text-indigo-600 px-1.5 py-0.5 rounded">{t('k_9e2924f64f', { p0: kbName(id) })}</span>
-                      ))}
-                      {(w.skills || []).map((sk) => (
-                        <span key={`s${sk}`} className="text-xs bg-purple-50 text-purple-600 px-1.5 py-0.5 rounded">{t('k_60529dd5f9', { p0: sk })}</span>
-                      ))}
-                      {capabilityCount === 0 && (
-                        <span className="text-xs text-muted-foreground">{t("k_28fc8a5ff0")}</span>
-                      )}
-                    </div>
-                  )}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+            {/* 左列：角色绑定（问数模式默认生效） */}
+            <section className="border border-border rounded-xl">
+              <div className="px-3 py-2.5 border-b border-border">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-semibold">{t('k_49831f4b10')}</h2>
+                  <Badge variant="secondary" className="text-xs">{roleBots.length}</Badge>
                 </div>
-              );
-            })}
-            {!loading && asBots.length === 0 && (
-              <div className="text-sm text-muted-foreground text-center py-12">{t("k_95955874e7")}</div>
-            )}
+                <p className="text-xs text-muted-foreground mt-0.5">{t('k_d883caf412')}</p>
+              </div>
+              <div className="divide-y divide-border">
+                {roleBots.map(renderRow)}
+                {!loading && roleBots.length === 0 && (
+                  <div className="text-sm text-muted-foreground text-center py-8">{t('k_afb959a869')}</div>
+                )}
+              </div>
+            </section>
+
+            {/* 右列：模式型（额外授权；未来其他 agent 的 AS-BOT 也落这里） */}
+            <section className="border border-border rounded-xl">
+              <div className="px-3 py-2.5 border-b border-border flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-sm font-semibold">{t('k_336b4029e0')}</h2>
+                    <Badge variant="secondary" className="text-xs">{modeBots.length}</Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground mt-0.5">{t('k_47b03bf5f8')}</p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="flex-shrink-0"
+                  onClick={() => { setEditing(null); setForm(emptyAsBot()); setFormOpen(true); }}
+                >
+                  {t('k_6dec7178fa')}
+                </Button>
+              </div>
+              <div className="divide-y divide-border">
+                {modeBots.map(renderRow)}
+                {!loading && modeBots.length === 0 && (
+                  <div className="text-sm text-muted-foreground text-center py-8">{t('k_6e9b941cd2')}</div>
+                )}
+              </div>
+            </section>
           </div>
         </TabsContent>
       </Tabs>

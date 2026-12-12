@@ -56,8 +56,6 @@ class TestAdminAccess:
         """Admin role is subject to datasource access permissions."""
         mock_role.get_user_roles.return_value = [{"id": 1, "name": "admin"}]
         mock_role.get_user_allowed_datasources.return_value = [1, 2]  # Only DS 1, 2
-        mock_role.get_user_allowed_tables.return_value = []
-        mock_role.get_user_column_restrictions.return_value = {"hidden_columns": [], "masked_columns": {}}
         mock_rls.get_effective_policies.return_value = {"row_filter": "", "hidden_columns": [], "masked_columns": {}, "policies_applied": []}
 
         # Admin can access allowed datasource
@@ -75,8 +73,6 @@ class TestAdminAccess:
         """Admin sees all columns without masking."""
         mock_role.get_user_roles.return_value = [{"id": 1, "name": "admin"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # fail-closed：空=拒绝，须显式授权
-        mock_role.get_user_allowed_tables.return_value = []
-        mock_role.get_user_column_restrictions.return_value = {"hidden_columns": [], "masked_columns": {}}
         mock_rls.get_effective_policies.return_value = {"row_filter": "", "hidden_columns": [], "masked_columns": {}, "policies_applied": []}
 
         result = enforcer.check_access(
@@ -97,12 +93,11 @@ class TestZhangsanEastChina:
         """zhangsan can access datasource 1 in 华东 workspace."""
         mock_role.get_user_roles.return_value = [{"id": 100, "name": "region_analyst"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # 显式授权 DS1（fail-closed：空=拒绝，不再是 No restriction）
-        mock_role.get_user_allowed_tables.return_value = []
-        mock_role.get_user_column_restrictions.return_value = {"hidden_columns": [], "masked_columns": {"phone": "partial"}}
+        # 列级限制只来自 RLS 列策略（+ 敏感基线）
         mock_rls.get_effective_policies.return_value = {
             "row_filter": "region = '华东'",
             "hidden_columns": [],
-            "masked_columns": {},
+            "masked_columns": {"phone": "partial"},
             "policies_applied": [7001],
         }
 
@@ -120,8 +115,6 @@ class TestZhangsanEastChina:
         """zhangsan's SQL should have row filter injected."""
         mock_role.get_user_roles.return_value = [{"id": 100, "name": "region_analyst"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # fail-closed：空=拒绝，须显式授权
-        mock_role.get_user_allowed_tables.return_value = []
-        mock_role.get_user_column_restrictions.return_value = {"hidden_columns": [], "masked_columns": {}}
         mock_rls.get_effective_policies.return_value = {
             "row_filter": "region = '华东'",
             "hidden_columns": [],
@@ -143,11 +136,15 @@ class TestLisiSouthChina:
     @patch("backend.core.role_service.role_service")
     @patch("backend.core.rls_service.rls_service")
     def test_lisi_can_only_see_orders(self, mock_rls, mock_role, enforcer):
-        mock_rls.get_role_table_whitelist.return_value = None  # 未绑表策略 → 表级不限制
-        """lisi can only access orders table, not users or products."""
+        """lisi can only access orders table, not users or products.
+
+        表级只认 RLS 白名单单源（adh_role_table_access 已退役，旧的 fail-open 第二套不再存在）。
+        """
+        mock_rls.get_role_table_whitelist.return_value = {"orders"}  # 清单外即拒
         mock_role.get_user_roles.return_value = [{"id": 200, "name": "data_viewer"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # fail-closed：空=拒绝，须显式授权
-        mock_role.get_user_allowed_tables.return_value = ["orders"]  # Only orders
+        mock_rls.get_effective_policies.return_value = {
+            "row_filter": "", "hidden_columns": [], "masked_columns": {}, "policies_applied": []}
 
         # Can access orders
         result = enforcer.check_access(
@@ -156,12 +153,11 @@ class TestLisiSouthChina:
         assert result.allowed is True
 
         # Cannot access users
-        mock_role.get_user_allowed_tables.return_value = ["orders"]
         result = enforcer.check_access(
             user_id=11, workspace_id=200, datasource_id=1, table_name="users"
         )
         assert result.allowed is False
-        assert "无权访问表" in result.reason
+        assert "白名单" in result.reason
 
     @patch("backend.core.role_service.role_service")
     @patch("backend.core.rls_service.rls_service")
@@ -170,14 +166,10 @@ class TestLisiSouthChina:
         """lisi should have salary hidden and phone masked."""
         mock_role.get_user_roles.return_value = [{"id": 200, "name": "data_viewer"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # fail-closed：空=拒绝，须显式授权
-        mock_role.get_user_allowed_tables.return_value = []
-        mock_role.get_user_column_restrictions.return_value = {
-            "hidden_columns": ["amount"],
-            "masked_columns": {},
-        }
+        # 列级限制只来自 RLS 列策略（+ 敏感基线）
         mock_rls.get_effective_policies.return_value = {
             "row_filter": "region = '华南'",
-            "hidden_columns": ["salary"],
+            "hidden_columns": ["amount", "salary"],
             "masked_columns": {"phone": "partial", "email": "partial"},
             "policies_applied": [7003, 7004],
         }
@@ -186,7 +178,7 @@ class TestLisiSouthChina:
             user_id=11, workspace_id=200, datasource_id=1, table_name="orders"
         )
         assert result.allowed is True
-        assert "amount" in result.hidden_columns  # From role column access
+        assert "amount" in result.hidden_columns  # From RLS column policy
         assert "salary" in result.hidden_columns  # From RLS column policy
         assert result.masked_columns.get("phone") == "partial"
         assert result.masked_columns.get("email") == "partial"
@@ -235,8 +227,6 @@ class TestWorkspaceIsolation:
         """华东 workspace should filter to 华东 data only."""
         mock_role.get_user_roles.return_value = [{"id": 100, "name": "region_analyst"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # fail-closed：空=拒绝，须显式授权
-        mock_role.get_user_allowed_tables.return_value = []
-        mock_role.get_user_column_restrictions.return_value = {"hidden_columns": [], "masked_columns": {}}
         mock_rls.get_effective_policies.return_value = {
             "row_filter": "region = '华东'",
             "hidden_columns": [],
@@ -257,8 +247,6 @@ class TestWorkspaceIsolation:
         """华南 workspace should filter to 华南 data only."""
         mock_role.get_user_roles.return_value = [{"id": 200, "name": "data_viewer"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # fail-closed：空=拒绝，须显式授权
-        mock_role.get_user_allowed_tables.return_value = []
-        mock_role.get_user_column_restrictions.return_value = {"hidden_columns": [], "masked_columns": {}}
         mock_rls.get_effective_policies.return_value = {
             "row_filter": "region = '华南'",
             "hidden_columns": ["salary"],
@@ -280,8 +268,6 @@ class TestWorkspaceIsolation:
         """全国 workspace should have no row filter."""
         mock_role.get_user_roles.return_value = [{"id": 300, "name": "full_analyst"}]
         mock_role.get_user_allowed_datasources.return_value = [1]  # fail-closed：空=拒绝，须显式授权
-        mock_role.get_user_allowed_tables.return_value = []
-        mock_role.get_user_column_restrictions.return_value = {"hidden_columns": [], "masked_columns": {}}
         mock_rls.get_effective_policies.return_value = {
             "row_filter": "",
             "hidden_columns": [],

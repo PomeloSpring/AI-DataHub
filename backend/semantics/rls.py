@@ -192,19 +192,36 @@ def _as_masked(inner_sql: str, mask_type: str, out_name: str,
     return exp.Alias(this=expr, alias=exp.to_identifier(str(out_name), quoted=True))
 
 
+# 装饰性空白：括号/逗号/分号是定界符，两侧空白不携带语义。归一后
+# `FROM (\n正文\n)` ≡ `FROM (正文)`、`a , b` ≡ `a,b`。
+_DECORATION_WS_RE = re.compile(r"\s*([(),;])\s*")
+
+
+def _canonical_sql(sql: str) -> str:
+    """归一化口径：折叠空白 + 小写 + 去掉定界符两侧空白。"""
+    s = re.sub(r"\s+", " ", str(sql or "")).strip().lower()
+    return _DECORATION_WS_RE.sub(r"\1", s)
+
+
 def renderer_faithful(sql: str, dialect: str = "mysql") -> bool:
-    """sqlglot 将 SQL 原样重渲染后是否仍等价（只允许空白/大小写差异）。
+    """sqlglot 将 SQL 原样重渲染后是否仍等价（只容忍装饰差异）。
 
     AST 改写必然整句重渲染，而渲染器会把同义写法改成目标引擎不认的形式
     （实测 SLS：`to_unixtime(now() - INTERVAL '7 days')` 被渲染成
     `TO_UNIXTIME(CURRENT_TIMESTAMP - INTERVAL '7 DAYS')` 后报 UndefinedFunction）。
     不保真就不能进 AST 改写（执行口与 Playground 展示同一口径），而不是赌解析器。
+
+    “装饰差异”的边界（`_canonical_sql`）：大小写、连续空白、以及定界符 `(` `)` `,` `;`
+    两侧的空白。**必须容忍这一档**：数据集编译器自身的包裹形状就是
+    `SELECT * FROM (\n正文\n) AS _ds_base`，渲染回来是 `FROM (正文)`，只差括号后那个换行；
+    把它当“不保真”会让**每一条**包装型数据集的列级 mask 都退化到结果侧兜底（弱化，
+    护栏 §7 要的是源头脱敏）。真正的语义改写是标识符/结构变化（函数名替换、限定条件
+    重排），归一化后依旧不等，仍被拦在 AST 改写之外。
     """
     if not sql or not _HAS_SQLGLOT:
         return False
-    norm = lambda s: re.sub(r"\s+", " ", str(s or "")).strip().lower()  # noqa: E731
     try:
-        return norm(sqlglot.parse_one(sql, dialect=dialect).sql(dialect=dialect)) == norm(sql)
+        return _canonical_sql(sqlglot.parse_one(sql, dialect=dialect).sql(dialect=dialect)) == _canonical_sql(sql)
     except Exception:  # noqa: BLE001 — 解不动即不保真
         return False
 

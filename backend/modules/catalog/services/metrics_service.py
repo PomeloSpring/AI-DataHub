@@ -10,6 +10,7 @@ from typing import Optional
 from backend.common.db import DBConnection
 from backend.modules.catalog.services import metric_formula as _metric_formula
 from backend.modules.catalog.services import physical_ref as _physical_ref
+from backend.semantics.dialect import function_call_name as _function_call_name
 
 from backend.modules.catalog.services.ontology_service import object_identity_key  # noqa: F401
 
@@ -691,31 +692,61 @@ _SQL_NON_COLUMN = {
 
 
 def _formula_columns(formula: str) -> set:
-    """保守抽出 formula 里引用的列名（已限定在归属对象表上，故取裸列名即可）。"""
+    """保守抽出 formula 里引用的列名（已限定在归属对象表上）。
+
+    带点 token 有两种身份（同 `physical_ref` 口径）：列名本体含点（ES 的
+    `serialNumber.keyword`、SLS 的 `view.url`）或表限定写法 `t.col`。前者必须按
+    **完整名**参与校验，否则 ES 对象的所有列都只剩尾段 `.keyword`，任何引用具体
+    字段的公式都会被判成“引用了不存在的列”（字典无法迁移到 ES 对象）。
+    故点号链同时收集完整名与尾段：完整名对齐对象列，尾段兼容表限定写法。
+
+    只剥**单引号**字符串字面量：双引号在 ES/SLS/ANSI 方言里是**标识符**
+    （实测 ES 公式形如 `COUNT(DISTINCT "serialNumber.keyword")`）。把双引号串
+    一并剥掉会让 ES/SLS 口径里的列引用全部抓不到，校验形同虚设（静默放行错列）；
+    若确有方言把双引号当字符串，宁让调用方改用单引号（宁缺勿错）。
+    """
     import re
-    text = re.sub(r"'[^']*'|\"[^\"]*\"", " ", str(formula or ""))   # 去字符串字面量
+    text = re.sub(r"'[^']*'", " ", str(formula or ""))   # 去字符串字面量（单引号）
     cols = set()
+    rest = text
     for m in re.finditer(r"([A-Za-z_][\w$]*)\s*\.\s*([A-Za-z_][\w$]*)", text):
-        cols.add(m.group(2).lower())          # t.col → col
-    for tok in re.findall(r"[A-Za-z_][\w$]*", text):
+        cols.add(f"{m.group(1)}.{m.group(2)}".lower())   # 列名本体含点（ES/SLS）
+        cols.add(m.group(2).lower())                    # t.col → col（表限定写法）
+        rest = rest.replace(m.group(0), " ", 1)
+    for tok in re.findall(r"[A-Za-z_][\w$]*", rest):
         if tok.lower() not in _SQL_NON_COLUMN:
             cols.add(tok.lower())
     return cols
 
 
 def _object_property_columns(object_key: str) -> tuple[str, list[str]]:
-    """归属对象的物理列名清单（来自 canonical doc 的 properties[].column）。"""
+    """归属对象的物理列名清单（来自 canonical doc 的 properties[].column）。
+
+    带点列名保留完整名，同时保留尾段（与 `_formula_columns` 同口径）：ES 属性列都是
+    `xxx.keyword`，只取尾段会让对象列集退化成单个 `keyword`，公式校验形同虚设。
+    """
     from backend.modules.catalog.services.ontology_service import object_identity_key
     ik = object_identity_key(str(object_key or "").strip())
     cols: list[str] = []
+    seen: set = set()
+
+    def _add(c: str) -> None:
+        key = c.lower()
+        if c and key not in seen:
+            seen.add(key)
+            cols.append(c)
+
     for doc in _iter_active_docs():
         for o in doc.get("objects") or []:
             if object_identity_key(o.get("key") or o.get("object_key") or "") != ik:
                 continue
             for p in o.get("properties") or []:
-                col = str(p.get("column") or "").split(".")[-1].strip()
-                if col and col.lower() not in [c.lower() for c in cols]:
-                    cols.append(col)
+                col = str(p.get("column") or "").strip()
+                if not col:
+                    continue
+                _add(col)
+                if "." in col:
+                    _add(col.split(".")[-1])
     return ik, cols
 
 
@@ -784,11 +815,17 @@ def update_metric(metric_id: int, data: dict, *, connection=None) -> bool:
     """
     with _write_connection(connection) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id FROM adh_metrics WHERE id = %s", (metric_id,))
-            if not cur.fetchone():
+            cur.execute("SELECT id, formula FROM adh_metrics WHERE id = %s", (metric_id,))
+            row = cur.fetchone()
+            if not row:
                 return False
             if data.get("bound_object_key"):
                 _require_object_keys(cur, [data.get("bound_object_key")])
+                # 改归属时必须连公式一起校（与 create 同口径）：只改 bound_object_key 不改公式
+                # 会让口径挂在实体不相符的对象上，取数恒 0 —— 错数比无答案危害大。
+                _require_formula_matches_object(
+                    str(data.get("bound_object_key") or ""),
+                    str(data.get("expression") or data.get("formula") or row.get("formula") or ""))
 
             fields = []
             params = []
@@ -809,6 +846,21 @@ def update_metric(metric_id: int, data: dict, *, connection=None) -> bool:
             # 改了没生效也不报错，比报错更坏（no-silent-degradation）。
             if "expression" in data or "formula" in data:
                 mapped["formula"] = data.get("expression") or data.get("formula") or ""
+            if "formula_dialects" in data:
+                # 按引擎/方言族的公式变体（semantics.dialect.pick_variant 消费）：
+                # 同一指标在 MySQL/ES 等引擎上口径写法不同时，靠它分引擎登记；
+                # 值为 null 表示“本引擎显式不支持”，planner 会跳过而不是拿别的写法凑合。
+                fd = data.get("formula_dialects")
+                if fd in (None, ""):
+                    mapped["formula_dialects"] = None
+                elif isinstance(fd, str):
+                    try:
+                        json.loads(fd)
+                    except ValueError as e:
+                        raise ValueError(f"formula_dialects 不是合法 JSON: {e}") from e
+                    mapped["formula_dialects"] = fd
+                else:
+                    mapped["formula_dialects"] = json.dumps(fd, ensure_ascii=False)
             if "is_active" in mapped:
                 # 状态列归一为 0/1：停用 = 不参与语义检索与取数（与 AS-BOT 未发布同义）。
                 # 空值/非法值显式拒，不得默默当 0 把口径下线（也不得当“未传”让调用方以为改了）。
@@ -818,7 +870,8 @@ def update_metric(metric_id: int, data: dict, *, connection=None) -> bool:
                 mapped["is_active"] = flag
             for key in ("name", "name_en", "formula", "agg_type", "unit", "description",
                         "category", "target_table", "target_column", "bound_object_key",
-                        "formula_dsl", "is_active", "default_agg", "certified", "owner"):
+                        "formula_dsl", "formula_dialects", "is_active", "default_agg",
+                        "certified", "owner"):
                 if key in mapped:
                     fields.append(f"{key} = %s")
                     params.append(mapped[key])
@@ -1265,11 +1318,110 @@ def create_dimension(data: dict, *, connection=None) -> dict:
     return {"id": row_id, "success": True}
 
 
+# ── 维度表达式（JSON 对象维度扩展）──────────────────────────────────────
+# target_column 允许登记白名单函数表达式（如 `json_extract_scalar(osInfo,'$.cpu')`）：
+# JSON 对象列的可分析维度由表达式提炼——站点平铺索引已更新但历史数据没索引，
+# 计算只能先走 JSON 函数（2026-11-28 拍板）。表达式不是列名，落库前必须在写入门禁
+# 挡下注入与治理绕过（宁拒勿错，不给 no-silent-degradation 留口子）：
+#   函数白名单 → 字符集白名单 → 结构（恰好一个调用、括号/字面量闭合）
+#   → 基列实存（列元数据缺失沿用既有 unverified 口径放行）→ 基列非敏感（fail-closed）。
+_DIM_EXPR_FUNCS = frozenset({"json_extract_scalar", "json_extract"})
+# 允许字符：函数名/列名/JSON 路径字面量/括号方括号/空白；`;`、`--`、`/*`、反引号、
+# 运算符一律不在集合内 → 整串拒（多语句/注释/拼接注入在字符层就出不去）。
+_DIM_EXPR_CHARS_RE = re.compile(r"[A-Za-z0-9_$.\"'(),\[\]\s]*\Z")
+# 首个实参（基列）：`func(<base>, ...)`，基列可带引号/点（SLS 嵌套列名本体）。
+_DIM_EXPR_BASE_RE = re.compile(r"^\s*[A-Za-z_]\w*\s*\(\s*([A-Za-z_][\w.$]*)")
+
+
+def _dim_expression_structure_error(expr: str) -> str:
+    """表达式结构校验：返回错误原因，空串=通过。
+
+    要求整串**恰好是一个函数调用**：首 `(` 与末 `)` 配对、深度不为负、字符串字面量
+    闭合、闭合后不得再有内容（挡 `json_extract_scalar(a,'x') OR 1=1` 这类尾部拼接）。
+    """
+    s = str(expr or "").strip()
+    depth = 0
+    quote = ""
+    for i, ch in enumerate(s):
+        if quote:
+            if ch == quote:
+                quote = ""
+            continue
+        if ch in "'\"":
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return "括号不配对"
+            if depth == 0 and i != len(s) - 1:
+                return "只允许单个函数调用（调用结束后不得有其它内容）"
+    if quote:
+        return "字符串字面量未闭合"
+    if depth != 0:
+        return "括号不配对"
+    return ""
+
+
+def _reject_sensitive_expression_base(base: str, table: str, ds: int) -> None:
+    """表达式基列命中敏感策略（block/mask）→ 拒绝登记（fail-closed）。
+
+    列级脱敏按**物理列名**匹配生效；表达式维度的输出是派生值，按列名的敏感裁决
+    匹配不到它 —— 登记了等于“可查询却不脱敏”的治理缺口，必须在写入时就拒。
+    策略读不到同样拒（不知道哪些列被封就不开口，与 enforcer 同口径）。
+    字典不按 workspace 分域，任一 workspace 的敏感规则都参与裁决（从严）。
+    """
+    from backend.common.db import execute_query
+    try:
+        rows = execute_query(
+            "SELECT column_name FROM adh_sensitive_fields "
+            "WHERE datasource_id IN (%s, 0) AND table_name IN (%s, '')",
+            (ds, table))
+    except Exception as e:  # noqa: BLE001 — 策略不可用时 fail-closed：宁拒勿开口
+        raise ValueError(
+            f"敏感字段策略暂不可用，无法核验表达式基列「{base}」，已拒绝写入（{e}）") from e
+    hit = next((str(r.get("column_name") or "") for r in rows or []
+                if str(r.get("column_name") or "").lower() == base.lower()), "")
+    if hit:
+        raise ValueError(
+            f"维度表达式的基列「{base}」已登记为敏感字段，已拒绝写入："
+            "表达式输出会绕过按物理列名的脱敏裁决；"
+            "请改用非敏感列，或先到「敏感数据」页调整该列策略")
+
+
+def _validate_dim_expression(col: str, table: str, ds: int, known: set) -> None:
+    """白名单表达式落库前校验；违规抛 ValueError（fail-loud，文案含原因）。"""
+    func = _function_call_name(col)
+    if func not in _DIM_EXPR_FUNCS:
+        raise ValueError(
+            f"维度表达式使用了白名单之外的函数「{func or col}」，已拒绝写入。"
+            f"当前仅支持: {', '.join(sorted(_DIM_EXPR_FUNCS))}")
+    if not _DIM_EXPR_CHARS_RE.match(str(col).strip()):
+        raise ValueError(
+            "维度表达式含非法字符（只允许字母/数字/下划线/点/引号/括号/方括号/空白），"
+            "已拒绝写入（防多语句与注入）")
+    err = _dim_expression_structure_error(col)
+    if err:
+        raise ValueError(f"维度表达式结构不合法（{err}），已拒绝写入")
+    m = _DIM_EXPR_BASE_RE.match(str(col))
+    base = (m.group(1) if m else "").strip("'\"")
+    if not base:
+        raise ValueError("维度表达式缺少基列参数，已拒绝写入")
+    if known and base.lower() not in {str(c).lower() for c in known}:
+        raise ValueError(
+            f"维度表达式的基列「{base}」在表「{table}」的实存列中不存在，已拒绝写入"
+            "（请核对列名，或先在「表 & 字段」同步该数据源这张表的列元数据）")
+    _reject_sensitive_expression_base(base, table, ds)
+
+
 def _normalize_dim_physical_binding(row: dict, payload: dict) -> None:
     """维度物理锚点（target_table/target_column）写入前的实存裁决与归一。
 
     放开白名单不等于放弃治理：错列一旦落库，planner 按 target_table 能加载到该维度、
     却生成引用不存在列的 SQL（错数比无答案危害大）。因此：
+    - **函数调用表达式**（`json_extract_scalar(...)` 等 JSON 提取）→ 走 `_validate_dim_expression`
+      白名单校验后原样落库（它不是列名，不走列身份裁决）；
     - `bad`（该表实存列里没有此列）→ `ValueError` 显式拒绝并给可诊断原因（宁阻断勿落错映射）；
     - `unverified`（目标源列元数据未同步，如跳站部署源）→ 放行并保留完整写法（不丢路径段）；
     - `ok` → 按裁决归一（「表.列」写法剥前缀、嵌套列名保留完整名）。
@@ -1295,6 +1447,12 @@ def _normalize_dim_physical_binding(row: dict, payload: dict) -> None:
             "请同时填写物理表，或先给该维度指定归属对象（由部署绑定层提供表）")
     ds = int(bds or row.get("datasource_id") or 0)
     known = _physical_ref.columns_of_table(ds, table)
+    if _function_call_name(col):
+        # 表达式维度（JSON 提取）：白名单校验通过后原样落库，不走列身份裁决
+        _validate_dim_expression(col, table, ds, known)
+        payload["target_table"] = table
+        payload["target_column"] = col
+        return
     ok_table, ok_col, verdict = _physical_ref.resolve_column_ref(col, table, known)
     if verdict == "bad":
         raise ValueError(
