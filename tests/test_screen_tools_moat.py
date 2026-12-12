@@ -70,7 +70,10 @@ def box(monkeypatch):
            "groups": {"groups": [], "items": {}},
            # 看板组合工具：组/成员/角色按业务名解析的数据 + 服务层写入记录
            "group_rows": [], "role_rows": [], "board_rows": [], "visible_groups": [],
-           "is_admin": False, "group_writes": [], "group_missing": False}
+           "is_admin": False, "group_writes": [], "group_missing": False,
+           # 数据集复用判定（2026-12-12 拍板口径）的桩数据；默认无既有数据集 = 每次都新建
+           "ds_rows": [], "ds_rows_by_keyword": {}, "ds_full": {}, "ds_scopes": {},
+           "ds_scope_errors": (), "ds_fields": {}, "ds_calls": []}
     names: dict = {}
 
     monkeypatch.setattr(auth_mod, "get_user_by_id",
@@ -118,7 +121,8 @@ def box(monkeypatch):
         did = NEW_DS + len(names)
         names[did] = payload["name"]
         box["datasets"].append({"id": did, "origin": origin, **payload})
-        return {"id": did, "name": payload["name"]}
+        # 非 admin 新建 = 个人产物（private），与 dataset_service.default_visibility 同口径
+        return {"id": did, "name": payload["name"], "visibility": "private"}
 
     def query_dataset(ds_id, params, identity):
         box["dataset_queries"].append((int(ds_id), dict(params)))
@@ -126,8 +130,33 @@ def box(monkeypatch):
         rows = [] if empty else [{"c": 1}, {"c": 2}]
         return {"columns": ["c"], "rows": rows, "row_count": len(rows), "unpaged": True}
 
+    def list_datasets(identity, keyword="", datasource_id=0, **k):
+        """可见性 ∧ 可用源的唯一裁决替身：只按行上登记的可用源复现服务端筛选。"""
+        box["ds_calls"].append({"keyword": str(keyword or ""),
+                                "datasource_id": int(datasource_id or 0)})
+        rows = box["ds_rows_by_keyword"].get(str(keyword or ""), box["ds_rows"])
+        if int(datasource_id or 0):
+            rows = [r for r in rows if int(datasource_id) in {
+                int(s) for s in (r.get("usable_sources") or [r.get("datasource_id")])}]
+        return [dict(r) for r in rows]
+
+    def get_dataset(dataset_id):
+        return dict(box["ds_full"].get(int(dataset_id)) or {})
+
+    def list_scopes(dataset_id):
+        if int(dataset_id) in {int(v) for v in box["ds_scope_errors"]}:
+            raise RuntimeError("adh_dataset_scopes 读取失败")
+        return list(box["ds_scopes"].get(int(dataset_id)) or [])
+
+    def resolve_fields(ds, datasource_id=None, *, memo=None):
+        return list(box["ds_fields"].get(int(ds.get("id") or 0)) or [])
+
     monkeypatch.setattr(ds_mod, "create_dataset", create_dataset)
     monkeypatch.setattr(ds_mod, "query_dataset", query_dataset)
+    monkeypatch.setattr(ds_mod, "list_datasets", list_datasets)
+    monkeypatch.setattr(ds_mod, "get_dataset", get_dataset)
+    monkeypatch.setattr(ds_mod, "list_scopes", list_scopes)
+    monkeypatch.setattr(ds_mod, "resolve_fields", resolve_fields)
 
     class _DS:
         def create_dashboard(self, payload, user_id):
@@ -234,13 +263,189 @@ def test_create_screen_materializes_semantic_dataset(box):
     assert box["chart_identity"]["user_id"] == 7   # 数据集闸门拿得到 uid
 
 
-def test_create_screen_reuses_equivalent_dataset(monkeypatch, box):
-    monkeypatch.setattr(screen_tools, "_find_reusable_dataset",
-                        lambda *a, **k: {"id": 88, "name": "既有数据集合", "reused": True})
+# ── 数据集复用（2026-12-12 拍板口径）───────────────────────────────────
+# 自动复用 = 可见 ∧ 同对象 ∧ 本次源在可用范围内 ∧ 纯语义型 ∧ 未配行级范围 ∧ 字段齐备；
+# 任何一条不满足都**只回候选、不自动挂**，并把原因带出去（no-silent-degradation）。
+
+def _ds_row(**kw):
+    row = {"id": 88, "name": "订单营收集", "object_key": "订单", "source_type": "semantic",
+           "datasource_id": DS_IDS[0], "owner_id": 7, "owner_name": "tester",
+           "datasource_name": "中国站源", "visibility": "workspace"}
+    row.update(kw)
+    return row
+
+
+def _ds_full(**kw):
+    # 纯语义集的 sql_bodies 存成 "{}"（create_dataset 写入兜底）——不得被当成"带正文"
+    full = {"id": 88, "name": "订单营收集", "object_key": "订单", "source_type": "semantic",
+            "datasource_id": DS_IDS[0], "owner_id": 7, "visibility": "workspace",
+            "sql_query": "", "sql_bodies": "{}", "field_config": "[]"}
+    full.update(kw)
+    return full
+
+
+_REVENUE_FIELDS = [{"field": "营收", "label": "revenue", "role": "measure", "aliases": []},
+                   {"field": "区域", "label": "region", "role": "dimension", "aliases": []}]
+
+
+def _receipt(res: dict) -> dict:
+    return json.loads(_text_of(res))["datasets"][0]
+
+
+def test_create_screen_reuses_dataset_when_object_fields_and_source_match(box):
+    box["ds_rows"] = [_ds_row()]
+    box["ds_full"] = {88: _ds_full()}
+    box["ds_fields"] = {88: _REVENUE_FIELDS}
     res = asyncio.run(screen_tools.create_data_screen(_one_widget()))
     assert not _is_err(res), _text_of(res)
-    assert box["datasets"] == []                   # 同意图不重复造资产
+
+    assert box["datasets"] == []                     # 同对象+字段齐备+源在范围内 → 不重复造资产
     assert box["charts"][0]["source_id"] == 88
+    receipt = _receipt(res)
+    assert receipt["reused"] is True and "复用既有数据集" in receipt["reuse_note"]
+    assert "口径仍由本次意图决定" in receipt["reuse_note"]
+    assert "share_note" not in receipt               # 自己的数据集不触发共享副作用说明
+    # 「源在范围内」交给唯一裁决点（list_datasets），工具层不另造第二套判断
+    assert box["ds_calls"][0] == {"keyword": "订单", "datasource_id": DS_IDS[0]}
+    # 复用不得改写该数据集
+    assert not any("adh_datasets" in sql for sql, _ in box["writes"])
+
+
+def test_create_screen_reuses_other_users_dataset_and_discloses_share_side_effect(box):
+    """允许复用他人可见数据集，但共享看板会把它追加授权给本板角色——必须当面说清。"""
+    box["ds_rows"] = [_ds_row(owner_id=8, owner_name="同事")]
+    box["ds_full"] = {88: _ds_full(owner_id=8)}
+    box["ds_fields"] = {88: _REVENUE_FIELDS}
+    res = asyncio.run(screen_tools.create_data_screen(_one_widget()))
+    assert not _is_err(res), _text_of(res)
+    assert box["datasets"] == [] and box["charts"][0]["source_id"] == 88
+    receipt = _receipt(res)
+    assert receipt["reused"] is True
+    assert "追加授权" in receipt["share_note"]
+
+
+def test_create_screen_does_not_reuse_when_fields_missing(box):
+    box["ds_rows"] = [_ds_row()]
+    box["ds_full"] = {88: _ds_full()}
+    box["ds_fields"] = {88: [{"field": "区域", "label": "region", "role": "dimension"}]}
+    res = asyncio.run(screen_tools.create_data_screen(_one_widget()))
+    assert not _is_err(res), _text_of(res)
+    assert len(box["datasets"]) == 1 and box["charts"][0]["source_id"] == NEW_DS
+    receipt = _receipt(res)
+    assert receipt["reused"] is False
+    cand = receipt["candidates"][0]
+    assert cand["name"] == "订单营收集" and "缺字段：营收" in cand["reason"]
+    assert "id" not in cand and "sql_query" not in cand     # 候选只回业务名（护栏 §7）
+    assert "不会自动挂" in receipt["candidates_note"]
+
+
+def test_create_screen_does_not_reuse_dataset_with_preset_sql(box):
+    box["ds_rows"] = [_ds_row(source_type="both")]
+    box["ds_full"] = {88: _ds_full(source_type="both", sql_query="SELECT 1")}
+    box["ds_fields"] = {88: _REVENUE_FIELDS}
+    res = asyncio.run(screen_tools.create_data_screen(_one_widget()))
+    assert box["charts"][0]["source_id"] == NEW_DS
+    assert "预制 SQL" in _receipt(res)["candidates"][0]["reason"]
+
+
+def test_create_screen_does_not_reuse_dataset_with_row_scope(box):
+    """配了行级范围的数据集复用后会把结果静默收窄到别人的范围（错数）→ 只能回候选。"""
+    box["ds_rows"] = [_ds_row()]
+    box["ds_full"] = {88: _ds_full()}
+    box["ds_fields"] = {88: _REVENUE_FIELDS}
+    box["ds_scopes"] = {88: [{"id": 1, "subject_type": "role", "subject_id": 3, "filters": []}]}
+    res = asyncio.run(screen_tools.create_data_screen(_one_widget()))
+    assert box["charts"][0]["source_id"] == NEW_DS
+    assert "行级范围" in _receipt(res)["candidates"][0]["reason"]
+
+
+def test_create_screen_scope_read_failure_blocks_reuse_loudly(box):
+    """行级范围读不到 ≠ 没有范围：判据拿不到就不复用，且原因不得写成“缺字段”。"""
+    box["ds_rows"] = [_ds_row()]
+    box["ds_full"] = {88: _ds_full()}
+    box["ds_fields"] = {88: _REVENUE_FIELDS}
+    box["ds_scope_errors"] = (88,)
+    res = asyncio.run(screen_tools.create_data_screen(_one_widget()))
+    assert box["charts"][0]["source_id"] == NEW_DS
+    reason = _receipt(res)["candidates"][0]["reason"]
+    assert "读取失败" in reason and "缺字段" not in reason
+
+
+def test_create_screen_empty_field_declaration_blocks_reuse(box):
+    """字段声明为空（字典不可用/该对象在本源无字典行）时不得宣称“字段齐备”。"""
+    box["ds_rows"] = [_ds_row()]
+    box["ds_full"] = {88: _ds_full()}
+    box["ds_fields"] = {88: []}
+    res = asyncio.run(screen_tools.create_data_screen(_one_widget()))
+    assert box["charts"][0]["source_id"] == NEW_DS
+    reason = _receipt(res)["candidates"][0]["reason"]
+    assert "字段声明为空" in reason
+
+
+def test_create_screen_does_not_reuse_when_source_out_of_usable_range(box):
+    """本次源不在该数据集可用范围内 → 不复用（且不靠工具层自己判，只靠唯一裁决点的筛选）。"""
+    box["ds_rows"] = [_ds_row(datasource_id=DS_IDS[1], usable_sources=[DS_IDS[1]])]
+    box["ds_full"] = {88: _ds_full(datasource_id=DS_IDS[1])}
+    box["ds_fields"] = {88: _REVENUE_FIELDS}
+    res = asyncio.run(screen_tools.create_data_screen(_one_widget()))
+    assert box["charts"][0]["source_id"] == NEW_DS
+    assert _receipt(res)["reused"] is False
+
+
+def test_create_screen_does_not_reuse_cross_source_dataset(box):
+    """源在可用范围内但不是它的执行源：取数口会按执行源定源 → 静默取到别的站/库，不复用。"""
+    box["ds_rows"] = [_ds_row(datasource_id=DS_IDS[1],
+                              usable_sources=[DS_IDS[0], DS_IDS[1]])]
+    box["ds_full"] = {88: _ds_full(datasource_id=DS_IDS[1])}
+    box["ds_fields"] = {88: _REVENUE_FIELDS}
+    res = asyncio.run(screen_tools.create_data_screen(_one_widget()))
+    assert box["charts"][0]["source_id"] == NEW_DS
+    assert "执行数据源与本次不同" in _receipt(res)["candidates"][0]["reason"]
+
+
+def test_create_screen_name_similar_dataset_is_candidate_only(box):
+    """仅名称/描述相似 → 只回候选，永不自动挂（相似 ≠ 口径相同）。"""
+    box["ds_rows_by_keyword"] = {"营收趋势": [_ds_row(id=99, name="营收趋势月报", object_key="客户")]}
+    box["ds_full"] = {99: _ds_full(id=99, name="营收趋势月报", object_key="客户")}
+    box["ds_fields"] = {99: _REVENUE_FIELDS}
+    res = asyncio.run(screen_tools.create_data_screen(_one_widget()))
+    assert not _is_err(res), _text_of(res)
+    assert box["charts"][0]["source_id"] == NEW_DS       # 相似不自动挂
+    cand = _receipt(res)["candidates"][0]
+    assert cand["name"] == "营收趋势月报" and "不自动挂" in cand["reason"]
+
+
+def test_create_screen_detail_read_failure_blocks_reuse(box):
+    """清单行已剥掉 sql_query/sql_bodies：详情取不到就不能当“无正文/无范围”去复用。"""
+    box["ds_rows"] = [_ds_row()]
+    box["ds_full"] = {}                                   # get_dataset 回空
+    box["ds_fields"] = {88: _REVENUE_FIELDS}
+    res = asyncio.run(screen_tools.create_data_screen(_one_widget()))
+    assert box["charts"][0]["source_id"] == NEW_DS
+    assert "详情读取失败" in _receipt(res)["candidates"][0]["reason"]
+
+
+def test_has_preset_sql_treats_empty_json_bodies_as_no_body():
+    """历史回归：`sql_bodies` 存成 "{}" 时若按真值判断，所有数据集都会被判成带正文。"""
+    assert screen_tools._has_preset_sql({"sql_query": "", "sql_bodies": "{}"}) is False
+    assert screen_tools._has_preset_sql({"sql_query": "", "sql_bodies": None}) is False
+    assert screen_tools._has_preset_sql({"sql_query": "SELECT 1"}) is True
+    assert screen_tools._has_preset_sql({"sql_bodies": '{"mysql": "SELECT 1"}'}) is True
+    assert screen_tools._has_preset_sql({"sql_bodies": "脏值"}) is True   # 解析不了按有正文
+
+
+def test_missing_fields_requires_role_match_and_same_object_prefix():
+    index = screen_tools._field_role_index([{"field": "营收", "role": "measure"}])
+    assert screen_tools._missing_fields(
+        {"measure": ["营收"], "dimension": [], "any": []}, index, "订单") == []
+    # 指标当维度用 → role 对不上，不复用
+    assert screen_tools._missing_fields(
+        {"measure": [], "dimension": ["营收"], "any": []}, index, "订单") == ["营收"]
+    # 限定名只放宽到本对象的前缀：别对象的同名限定名不算命中（宁可不复用也不错挂）
+    assert screen_tools._missing_fields(
+        {"measure": ["订单.营收"], "dimension": [], "any": []}, index, "订单") == []
+    assert screen_tools._missing_fields(
+        {"measure": ["客户.营收"], "dimension": [], "any": []}, index, "订单") == ["客户.营收"]
 
 
 def test_create_screen_chart_persist_error_is_classified_and_rolls_back(monkeypatch, box):
