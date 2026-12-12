@@ -466,13 +466,20 @@ def _list_data_standards(args):
 
 
 def _list_vis_components(args):
-    """UI 字模库清单：编码/名称/分类/适用图表类型/上下架。不含样式配置与缩略图。"""
+    """UI 字模库清单：编码/名称/分类/适用图表类型。只列**在用**字模，不含样式配置与缩略图。
+
+    状态谓词与 ``vis_library_service._build_filters`` 同口径（fail-closed）：
+    下架（is_active=0）与禁用（is_enabled=0）的字模一律不外发。历史缺陷：本工具只按
+    workspace 过滤，把管理员已停用的主题包（如 tp_tech）也发给了模型 —— 禁用=停用但保留、
+    一律不可被选用，AI 拿到清单就会当成可选项推给用户，等于从另一条通道绕过禁用。
+    """
     ident = _identity()
     if not ident:
         return _text({"error": "无法确认调用者身份"}, is_error=True)
     limit, offset = _limit(args), _offset(args)
     ws = int(ident.get("workspace_id") or 0)
-    where = "FROM adh_vis_components WHERE workspace_id IN (0, %s)"
+    where = ("FROM adh_vis_components WHERE workspace_id IN (0, %s) "
+             "AND is_active = 1 AND is_enabled = 1")
     total = _count(f"SELECT COUNT(*) AS n {where}", (ws,))
     rows = _select(
         "SELECT id, code, name, category, chart_type, description, source, "
@@ -480,7 +487,9 @@ def _list_vis_components(args):
         f"{where} ORDER BY category, sort_order, id LIMIT %s OFFSET %s", (ws, limit, offset))
     return _text({"components": [_iso(r, "created_at", "updated_at") for r in rows],
                   **_page_meta(rows, total, limit, offset),
-                  "note": "样式配置与缩略图不在 AI 可见范围内；图表与控件样式分两个命名空间，"
+                  "note": "只含**在用**字模：已下架或已禁用的字模不会出现在清单里（不可选用），"
+                          "因此不要把「清单里没有」当成「库里没有」。"
+                          "样式配置与缩略图不在 AI 可见范围内；图表与控件样式分两个命名空间，"
                           "字模的 chart_type 必须是真实存在的图型。" + _PAGE_NOTE})
 
 
@@ -2354,7 +2363,8 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
     "vis_component.list": {
         "tool_name": "list_vis_components",
         "label": "查看字模库",
-        "description": "列出 UI 字模库组件（编码/名称/分类/适用图表类型/上下架）。不含样式配置与缩略图。",
+        "description": "列出 UI 字模库**在用**组件（编码/名称/分类/适用图表类型）。"
+                       "已下架或已禁用的字模不在清单里（不可选用）；不含样式配置与缩略图。",
         "perm_code": "vis:read", "object_key": "vis_component", "read_only": True,
         "schema": {"type": "object", "properties": {
             "limit": {"type": "integer", "description": "返回条数上限，默认 50，最大 200"},

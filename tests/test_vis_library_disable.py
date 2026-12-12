@@ -151,6 +151,30 @@ def test_get_vis_component_rejects_disabled(monkeypatch):
     assert "不可使用" in text and "禁用" in text
 
 
+def test_platform_function_list_excludes_disabled(monkeypatch):
+    """AI 平台功能工具 list_vis_components 也不得把禁用/下架字模发给模型。
+
+    历史缺陷：该动作自己拼 SQL，只按 workspace 过滤、没有状态谓词，于是管理员已停用的
+    主题包（tp_tech 等）仍出现在 AI 拿到的「可用字模」清单里 —— 等于从另一条通道绕过禁用。
+    COUNT 与清单必须同一 WHERE 口径（total 才是真总数）。
+    """
+    ft = importlib.import_module("backend.modules.mind.execution.function_tools")
+    seen = []
+
+    def fake_select(sql, params=()):
+        seen.append(sql)
+        return [{"n": 0}] if "COUNT(*)" in sql else []
+
+    monkeypatch.setattr(ft, "_identity", lambda: {"user_id": 1, "workspace_id": 0})
+    monkeypatch.setattr(ft, "_select", fake_select)
+
+    ft._list_vis_components({})
+    assert len(seen) == 2, "COUNT 与清单各一条 SQL"
+    for sql in seen:
+        assert "is_active = 1" in sql, "下架字模仍会外发"
+        assert "is_enabled = 1" in sql, "禁用字模仍会外发"
+
+
 def test_disabled_report_template_is_not_usable(monkeypatch):
     """禁用报告模板后定时任务不能照用那份版式（禁用=不可使用，对所有分类一致）。"""
     row = {"id": 9, "code": "rt_monthly", "name": "月度经营模板", "category": "report_template",
