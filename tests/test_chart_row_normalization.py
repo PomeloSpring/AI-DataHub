@@ -19,6 +19,7 @@ from unittest import mock
 
 dash = importlib.import_module("backend.modules.viz.services.dashboard_service")
 ds_svc = importlib.import_module("backend.modules.viz.services.dataset_service")
+rds = importlib.import_module("backend.modules.viz.services.report_document_service")
 
 
 class TestChartCacheNormalization(unittest.TestCase):
@@ -94,6 +95,44 @@ class TestQueryDatasetNormalization(unittest.TestCase):
         rows = [{"订单完成率": 0.008}]
         result = self._run(rows, ["订单完成率"])
         self.assertEqual(result["rows"], rows)
+
+
+class TestNumpyScalarNormalization(unittest.TestCase):
+    """numpy 标量不能被兜底 `str()` 写成字符串（与 Decimal 同一类缺陷）。
+
+    `df_to_columns_rows` 走 `to_json` + `json.loads` 本就 JSON 安全，但不经 DataFrame 的通道
+    （语义执行、原生游标 fetchall）可能直接带出 numpy 标量：`np.int64` / `np.bool_` **不是**
+    `int` / `bool` 的子类，会落到兜底 `str()` → 整数指标写成 `"5"`，前端按首行取值类型
+    认不出数值列（KPI 卡渲染失败）。
+    """
+
+    def setUp(self):
+        try:
+            import numpy as np
+        except ImportError:  # 环境无 numpy 时本组前提不成立
+            self.skipTest("numpy 不可用")
+        self.np = np
+
+    def _cache(self, columns, rows):
+        chart = {"chart_type": "big_number_trend", "config": "{}", "name": "t", "id": 1}
+        return json.loads(dash._chart_cache_json(chart, columns, rows))
+
+    def test_numpy_scalars_land_as_native_json_types(self):
+        np = self.np
+        row = self._cache(
+            ["数量", "比率", "是否"],
+            [{"数量": np.int64(5), "比率": np.float64(0.008), "是否": np.bool_(True)}],
+        )["rows"][0]
+        self.assertIsInstance(row["数量"], int)
+        self.assertEqual(row["数量"], 5)
+        self.assertIsInstance(row["比率"], float)
+        self.assertAlmostEqual(row["比率"], 0.008)
+        self.assertIs(row["是否"], True)
+
+    def test_normalize_returns_native_types_not_numpy_objects(self):
+        np = self.np
+        _, rows = rds.normalize_chart_rows(["数量"], [{"数量": np.int64(5)}])
+        self.assertIs(type(rows[0]["数量"]), int)
 
 
 if __name__ == "__main__":
