@@ -424,11 +424,12 @@ def _sync_remote_metadata(ds_id: int, row: dict) -> dict:
     try:
         tables = _remote_fetch_tables(row)
         if not tables:
-            # 空清单在直连语义下=库真空（会删光登记），对网关更可能是白名单没配对。
+            # 空清单在直连语义下=库真空（会删光登记）；对网关意味着默认库名配错或库真真空
+            # （网关白名单为空=默认库全表，不再因"白名单没配对"产生空清单）。
             # 宁可拒收让用户去查网关配置，也不冒清空 catalog 的险。
             raise ValueError(
                 "网关 metadata 通道未返回任何表：请确认远端库非空，"
-                "且网关侧已开启该源的 metadata 授权与表白名单")
+                "且库名与网关侧登记的默认库一致")
         return _apply_sync(ds_id, dst_conn, tables,
                            lambda t: _remote_fetch_columns(row, t))
     finally:
