@@ -2243,6 +2243,16 @@ def query_dataset(dataset_id: int, params: dict, identity: dict) -> dict:
         result = _query_semantic(ds, params, scopes, identity)
     else:
         raise ValueError("数据集缺少执行定义: 请配置执行 SQL 或绑定本体对象")
+    # 类型归一（Decimal→float、时间→字符串）：三条通道（SQL / 语义 / ES）在这里**收口**，
+    # 与 Chat 图表卡同一实现（`report_document_service.normalize_chart_rows`）。
+    # 为什么必须做：取数链路的序列化层次随引擎与依赖版本而变，DECIMAL 落到结果里可能是
+    # Decimal 对象、也可能是 float；不归一就会把 Decimal 原样交给 JSON —— 写进
+    # `adh_charts.data_cache` 时它只能变成字符串（"0.0080"），前端按**首行取值类型**识别
+    # 数值列，字符串形态认不出 Y 轴，KPI 卡直接渲染失败（线上「订单完成率」即此形态）。
+    # 归一无损：只改类型不改取值；且必须在校验/落缓存之前做（校验对象 = 前端将拿到的形状）。
+    from backend.modules.viz.services.report_document_service import normalize_chart_rows
+    result["columns"], result["rows"] = normalize_chart_rows(
+        result.get("columns") or [], result.get("rows") or [])
     # 对外只回生效源**业务名**（看板/报表/Chat 可诊断"这次跑的哪个源"），不回 id
     result.pop("datasource_id", None)
     result["datasource"] = effective_source_name(effective)

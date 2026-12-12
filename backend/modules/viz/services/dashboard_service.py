@@ -484,6 +484,12 @@ def _resolve_chart_page(chart: dict, page_size, page_num) -> tuple["int | None",
 
 def _chart_cache_json(chart: dict, columns, rows, extra: dict | None = None) -> str:
     """取数结果 → 要写进 data_cache 的 JSON（行限 + 字节兜底，单一实现）。"""
+    # 类型归一（Decimal→float、时间→字符串）必须在序列化之前：Decimal 不是 JSON 类型，
+    # 不同通道/依赖版本下它要么让 json.dumps 抛 TypeError、要么被写成字符串 "0.0080" ——
+    # 前端按首行取值类型识别数值列，字符串形态认不出 Y 轴（KPI 卡渲染失败）。
+    # 与 Chat 图表卡 / 数据集取数入口同一实现；归一无损（只改类型不改取值）且幂等。
+    from backend.modules.viz.services.report_document_service import normalize_chart_rows
+    columns, rows = normalize_chart_rows(list(columns or []), list(rows or []))
     cfg = _json_loads_safe(chart.get("config")) or {}
     kept = list(rows or [])
     cap = _cache_row_cap(str(chart.get("chart_type") or ""), cfg)
