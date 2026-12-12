@@ -145,7 +145,7 @@ def list_bases() -> list[dict]:
     把"本批没做"伪装成"没有数据"）。
     """
     rows = execute_query(
-        "SELECT name, description, kb_type, status, source_config, qmind_notebook_id "
+        "SELECT name, description, kb_type, status, source_config, qmind_notebook_id, is_content_kb "
         "FROM adh_knowledge_bases ORDER BY name") or []
     out = []
     for r in rows:
@@ -172,8 +172,32 @@ def list_bases() -> list[dict]:
         out.append({"name": r["name"], "description": r.get("description") or "",
                     "kb_type": r.get("kb_type") or "", "status": r.get("status") or "",
                     "supports_docs": bool(supports and nb), "can_edit": bool(supports and nb and str(r.get("status")) == "active"),
+                    # 内容知识库标记（迁移 content_kb_managed_migration.sql）：内容中心稿件只同步进
+                    # 这类库，Studio「知识库」面板也只列归属它的条目。缺列时按 0 处理（fail-closed
+                    # —— 迁移没跑到就一个库都不认，而不是把全部库当内容知识库）。
+                    "is_content_kb": bool(int(r.get("is_content_kb") or 0)),
                     "reason": reason})
     return out
+
+
+#: 一个内容知识库都没标记时的**统一说明**（Studio 面板与 `@` 目标共用同一句，
+#: 两处各写一句必然飘）。空清单是如实结果，不许回退成「全部库都算」。
+NO_CONTENT_KB_NOTE = ("还没有标记内容知识库：内容中心的稿件无处可同步，这里因此没有任何条目。"
+                      "请管理员确认迁移 content_kb_managed_migration.sql 已执行，"
+                      "并核对该库已被标记为内容知识库。")
+
+
+def content_kb_names() -> list[str]:
+    """内容知识库的业务名清单（``is_content_kb=1``）。
+
+    同步目标收窄与 Studio 面板的归属判据都取这一份，不在各处各写一条 SQL
+    （两处各写一份必然飘）。空清单是**如实结果**：迁移没跑、或管理员把标记撤了，
+    调用方必须据此显式说明「还没有标记内容知识库」（:data:`NO_CONTENT_KB_NOTE`），
+    不得回退成「全部库都算」。
+    """
+    rows = execute_query(
+        "SELECT name FROM adh_knowledge_bases WHERE is_content_kb=1 ORDER BY name") or []
+    return [str(r.get("name") or "") for r in rows if str(r.get("name") or "")]
 
 
 # ── 写入能力边界 ──────────────────────────────────────────────

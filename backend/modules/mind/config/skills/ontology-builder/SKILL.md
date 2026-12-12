@@ -4,6 +4,7 @@ intent: 本体建模
 display_name: 本体构建
 description: 协助用户构建和管理本体模型，包括对象定义、关系建模、属性设计、YAML导入等全流程本体建模能力。
 category: ontology
+starter: "帮我把「订单」相关的表建成本体：先看有哪些候选表和字段，给出对象、属性与关系的草案，我确认后再保存。"
 requires_any: [generate_ontology_draft, save_ontology_draft, save_ontology_model, import_ontology_yaml, activate_ontology_model, publish_ontology_model, add_ontology_objects, update_ontology_object]
 triggers: [本体, 建模, 语义模型, 对象定义, 关系建模, 属性设计, yaml 导入, 激活模型, 发布草案, 发布本体, 图谱构建, 指标字典, 维度字典, save_metric, save_dimension]
 display_name_en: "Ontology Builder"

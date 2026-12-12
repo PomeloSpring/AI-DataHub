@@ -383,6 +383,7 @@
   },
   "profile": {
     "title": "个人设置",
+    "dialogDesc": "管理账号资料、云空间偏好、界面动效与登录密码",
     "backHome": "返回主页",
     "account": {
       "title": "账号信息",

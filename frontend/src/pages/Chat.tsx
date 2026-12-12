@@ -7,6 +7,7 @@ import {
   MoreHorizontal, Pencil, Check, Cpu,
   Loader2, Maximize2, Minimize2, Paperclip, FileText, Box, FolderOpen,
   Globe, AlertTriangle, Sparkles, Terminal, ListChecks, Archive, Square, Workflow,
+  Search, Wrench, Boxes, PanelLeftClose,
 } from 'lucide-react';
 import { toast } from '@/lib/toast';
 import { Button } from '@/components/ui/button';
@@ -22,6 +23,8 @@ import { TOUR } from '@/lib/onboarding/guides';
 import { useChatStore } from '../stores/chatStore';
 import type { AttachmentInfo, PendingAttachment, CloudFileRef, ChatReportDraft } from '../stores/chatStore';
 import { ATTACH_MAX_FILES, validateLocalAttachment, filesFromClipboard } from '../stores/chatStore';
+import { setThemeOverride } from '../stores/themeStore';
+import { useChatModeStore } from '../stores/chatModeStore';
 import Model3DViewer from '../components/chat/Model3DViewer';
 import ConversationSidePanel from '../components/chat/ConversationSidePanel';
 import ReportDraftEditor from '../components/chat/ReportDraftEditor';
@@ -34,8 +37,8 @@ import ChatMessageItem, { attUrl } from '../components/chat/ChatMessageItem';
 import WaitingIndicator from '../components/chat/WaitingIndicator';
 import SlashCommandMenu, {
   slashQueryOf, stripSlashToken, useSlashMenu, recordSlashUsage,
-  slashTriggerHint, slashTriggerNote,
-  type SlashItem, type SlashOptionsPayload,
+  slashTriggerHint, slashTriggerNote, CAPABILITY_KEY_PREFIX,
+  type SlashItem, type SlashOptionsPayload, type SlashSkillOption,
 } from '../components/chat/SlashCommandMenu';
 import MessageActions from '../components/chat/MessageActions';
 import TurnNavigator, { jumpToTurnAnchor } from '../components/chat/TurnNavigator';
@@ -48,6 +51,17 @@ import CloudFileMenu, {
   mentionTriggerHint,
   type CloudFileItem,
 } from '../components/chat/CloudFileMenu';
+import StudioTargetMenu, {
+  studioQueryOf, stripStudioToken, applyStudioKind, studioTriggerHint,
+  MAX_STUDIO_TARGETS,
+  type StudioQuery, type StudioTarget, type StudioTargetItem, type StudioTargetKind,
+} from '../components/chat/StudioTargetMenu';
+import StudioCapabilityPanel, {
+  studioDetailPath, type StudioPanelItem,
+} from '../components/chat/StudioCapabilityPanel';
+import StudioSkillCards from '../components/chat/StudioSkillCards';
+// 「知识库」面板的逐条「编辑」复用内容中心的编辑器，不另造第二套（两套必飘）
+import ArticleEditor from './content/ArticleEditor';
 import client from '../api/client';
 // 首页/阅读页带问题跳入问数页的一次性契约（与首页共用同一份实现，不各写一套 sessionStorage 键）
 import { consumeStashedQuestion, type StashedQuestion } from './home/shared';
@@ -63,8 +77,28 @@ const CATEGORY_LABEL_KEYS: Record<string, 'page.category.image' | 'page.category
   image: 'page.category.image', table: 'page.category.table', document: 'page.category.document', model3d: 'page.category.model3d',
 };
 
-/** 右侧栏展开偏好的 localStorage 键（个人视图偏好，不进账号配置） */
+/**
+ * 右侧栏展开偏好的 localStorage 键（个人视图偏好，不进账号配置）。
+ * **按模式分键**：问数沿用既有键（默认收起，用户拍板）；Studio 是开发态，产物面板默认展开，
+ * 只有用户显式收过才记住收起 —— 两套偏好互不覆盖。
+ */
 const SIDE_PANEL_KEY = 'chat.sidePanel.open';
+const SIDE_PANEL_KEY_STUDIO = 'chat.sidePanel.open.studio';
+
+/** 读展开偏好：问数默认收起（存了 '1' 才展开），Studio 默认展开（存了 '0' 才收起）。 */
+const readSidePanelPref = (studio: boolean): boolean => {
+  try {
+    const raw = localStorage.getItem(studio ? SIDE_PANEL_KEY_STUDIO : SIDE_PANEL_KEY);
+    return studio ? raw !== '0' : raw === '1';
+  } catch {
+    // 隐私模式读不到：按各模式默认值走（Studio 展开、问数收起）
+    return studio;
+  }
+};
+
+/** 对话历史折叠偏好按模式分键存：问数与 Studio 各记各的，切模式不互相覆盖 */
+const CONV_COLLAPSED_KEY_QUERY = 'chat.convCollapsed.query';
+const CONV_COLLAPSED_KEY_STUDIO = 'chat.convCollapsed.studio';
 
 /**
  * 首页带入的待自动发送问题最多等多久。上下文（工作空间/站点/AS-BOT）正常情况下几百毫秒就定形，
@@ -121,6 +155,23 @@ export default function Chat() {
   // `/` 选中的分析场景 id（与候选同源下发）：服务端按主体权限裁决后强制注入查询方案
   const [pickedScenes, setPickedScenes] = useState<string[]>([]);
   const [pickedCommand, setPickedCommand] = useState('');
+  // Studio `@` 目标资源：两段式（先选类型 → 输入名称关键字搜索），服务端契约层同样拒绝全量列表
+  const [studioQuery, setStudioQuery] = useState<StudioQuery | null>(null);
+  const [studioKinds, setStudioKinds] = useState<StudioTargetKind[]>([]);
+  // 类型展示名（目标 chip 用）：`@` 类型菜单与能力清单面板都会带回 —— 不管目标从哪条路选进来，
+  // chip 都显示业务名而不是裸 kind key（ui-resource-display）。
+  const [studioKindLabels, setStudioKindLabels] = useState<Record<string, string>>({});
+  const [studioItems, setStudioItems] = useState<StudioTargetItem[]>([]);
+  const [studioTotal, setStudioTotal] = useState(0);
+  const [studioTruncated, setStudioTruncated] = useState(false);
+  const [studioNotes, setStudioNotes] = useState<string[]>([]);
+  const [studioLoading, setStudioLoading] = useState(false);
+  const [studioError, setStudioError] = useState('');
+  const [studioRow, setStudioRow] = useState(0);
+  // 已选中的目标（随请求体上送；服务端按可见性复验并取权威 name，前端递的 name 不可信）
+  const [studioTargets, setStudioTargets] = useState<StudioTarget[]>([]);
+  // 对话历史折叠态（问数与 Studio 各存一份偏好）
+  const [convCollapsed, setConvCollapsed] = useState(false);
   const [renamingId, setRenamingId] = useState<number | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [focusMode, setFocusMode] = useState(false);
@@ -128,12 +179,7 @@ export default function Chat() {
   // 历史附件文件已随会话清理(session-file 404/无路径)的标记,键含会话与位置
   const [brokenAtts, setBrokenAtts] = useState<Record<string, boolean>>({});
   const [preview3d, setPreview3d] = useState<AttachmentInfo | null>(null);
-  // 会话右侧栏（产物 + 关键知识）：用户拍板默认收起，偏好跨会话记住。
-  const [sidePanelOpen, setSidePanelOpen] = useState(() => localStorage.getItem(SIDE_PANEL_KEY) === '1');
-  const toggleSidePanel = () => setSidePanelOpen(prev => {
-    localStorage.setItem(SIDE_PANEL_KEY, prev ? '0' : '1');
-    return !prev;
-  });
+  // 会话右侧栏（产物 + 关键知识）的展开偏好按模式分键存，声明在 extraMode 判定之后（初值要读对模式的键）
   // 会话产物落盘后递增（侧栏文件清单只靠 conversationId 变化会漏掉同会话新产物）
   const [filesRefreshKey, setFilesRefreshKey] = useState(0);
   // 会话历史批量管理：批量模式开关 + 已勾选项 + 确认弹框与进行中标记。
@@ -242,6 +288,119 @@ export default function Chat() {
     setBatchMode(false); setSelectedIds([]); setBatchConfirm(false);
   }, [selectedWorkspaceId]);
 
+  // 模式切换器（Query 问数 / Studio 等额外授权模式）：
+  // 只有存在**额外授权**（grant_source === 'extra'）的可用 AS-BOT 时才渲染 —— 没有 Studio
+  // 授权的角色看不到任何切换器，单模式用户无感知（页面外观也保持零变化）。
+  // Query 固定指向角色 1:1 绑定的那个 AS-BOT；每个额外授权项一个 Tab（标签用它的 display_name）。
+  // 位置说明：模式判定必须早于 `/`、`@` 面板（它们按模式换候选面），所以放在状态区之后、
+  // 而不是跟着输入卡片一起声明 —— 两处各算一遍必然漂移。
+  const modeTabs = useMemo(() => {
+    const usable = asBots.filter(w => w.available !== false);
+    const extras = usable.filter(w => w.grant_source === 'extra');
+    if (!extras.length) return null;
+    const roleBound = usable.filter(w => (w.grant_source || 'role') === 'role');
+    const tabs: Array<{ key: string; label: string; hint: string; kind: 'query' | 'extra' }> = [];
+    if (roleBound.length) {
+      const quest = roleBound.find(w => w.is_default) || roleBound[0];
+      tabs.push({ key: quest.as_bot_key, label: t('page.modeQuery'), hint: quest.description || '', kind: 'query' });
+    }
+    extras.forEach((w) => {
+      tabs.push({
+        key: w.as_bot_key,
+        label: w.display_name || w.name || w.as_bot_key,
+        hint: w.description || '',
+        kind: 'extra',
+      });
+    });
+    return tabs.length > 1 ? tabs : null;
+  }, [asBots, t]);
+
+  // 当前所处模式：**只由切换器判定** —— 没有额外授权就没有"第二种模式"，外观零变化；
+  // 选中 key 落在 Tab 之外（会话绑定的 bot 已不可用等）时按 Query 处理，不猜成 Studio。
+  const activeModeTab = useMemo(() => {
+    if (!modeTabs) return null;
+    const key = selectedAsBotKey || modeTabs[0].key;
+    return modeTabs.find(tab => tab.key === key) || null;
+  }, [modeTabs, selectedAsBotKey]);
+  const extraMode = activeModeTab?.kind === 'extra';
+
+  // 会话右侧栏（产物 + 关键知识）：偏好按模式分键存（问数默认收起 / Studio 默认展开），
+  // 所以声明必须落在 extraMode 之后 —— 初值要读对模式的键，切模式时再读回该模式的偏好。
+  const sidePanelKey = extraMode ? SIDE_PANEL_KEY_STUDIO : SIDE_PANEL_KEY;
+  const [sidePanelOpen, setSidePanelOpen] = useState(() => readSidePanelPref(extraMode));
+  useEffect(() => { setSidePanelOpen(readSidePanelPref(extraMode)); }, [extraMode]);
+  const toggleSidePanel = () => setSidePanelOpen(prev => {
+    const next = !prev;
+    try { localStorage.setItem(sidePanelKey, next ? '1' : '0'); } catch {
+      // 隐私模式/配额写不进去：本次展开照常生效，只是不跨刷新记住
+    }
+    return next;
+  });
+  /** 产物刚生成时主动展开一次（藏在收起的侧栏里等于没告知） */
+  const openSidePanel = () => setSidePanelOpen(prev => {
+    if (prev) return prev;
+    try { localStorage.setItem(sidePanelKey, '1'); } catch { /* 同上：本次照常生效 */ }
+    return true;
+  });
+
+  // Studio 侧栏当前选中的系统能力（菜单码）：最左侧菜单点的那一项，这里只读不重算
+  // （判定留在导航唯一一处，两处各算一遍必然漂移）。
+  const studioCapability = useChatModeStore(s => s.capability);
+  const setStudioCapability = useChatModeStore(s => s.setCapability);
+  // 内容条目就地编辑：编辑器只挂载在打开时（关着也挂会每次进页面都白拉一次栏目/标签）
+  const [articleEditorOpen, setArticleEditorOpen] = useState(false);
+  const [editingArticleSlug, setEditingArticleSlug] = useState('');
+  // 保存成功后刷新清单当前页：改动必须立刻反映在面板上，否则用户会以为没存上
+  const [studioPanelRefresh, setStudioPanelRefresh] = useState(0);
+
+  /** 清单面板的「对话」：把这一条挂成本轮目标（技能走技能 chip，其余走 `@` 目标 chip） */
+  const pickStudioPanelItem = (kind: string, item: StudioPanelItem, label: string) => {
+    if (label) setStudioKindLabels(prev => (prev[kind] ? prev : { ...prev, [kind]: label }));
+    if (kind === 'skill') {
+      const name = String(item.id);
+      if (pickedSkills.includes(name)) return;
+      if (pickedSkills.length >= MAX_PINNED_SKILLS) {
+        toast.error(t('page.skillLimit', { max: MAX_PINNED_SKILLS }));
+        return;
+      }
+      setPickedSkills(prev => [...prev, name]);
+      return;
+    }
+    if (studioTargets.some(x => x.kind === kind && String(x.id) === String(item.id))) return;
+    if (studioTargets.length >= MAX_STUDIO_TARGETS) {
+      toast.error(t('page.studioTargetLimit', { max: MAX_STUDIO_TARGETS }));
+      return;
+    }
+    setStudioTargets(prev => [...prev, { kind, id: item.id, name: item.name }]);
+  };
+
+  /** 空态技能卡片：把该技能的预制对话模板填进输入框（**不自动发送** —— 模板是给人改的） */
+  const fillSkillTemplate = (skill: SlashSkillOption) => {
+    const starter = (skill.starter || '').trim();
+    // 没配模板的卡片已置灰；这里再兜一层，绝不把空串写进输入框
+    if (!starter) return;
+    setInput(starter);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
+  /** 清单面板的「详情」：只在真有逐条深链时面板才给按钮（没有深链的类型不渲染该按钮） */
+  const openStudioDetail = (kind: string, item: StudioPanelItem) => {
+    const path = studioDetailPath(kind, item, selectedWorkspaceId);
+    if (path) navigate(path);
+  };
+
+  /** 清单面板的「编辑」（内容条目）：就地打开内容编辑器，不跳页 */
+  const openStudioArticleEditor = (_kind: string, item: StudioPanelItem) => {
+    const slug = String(item.slug || '');
+    // 没有 slug 就打不开：显式告知，不给一个点了没反应的按钮
+    if (!slug) {
+      toast.error(t('studioPanels.editNoSlug'));
+      return;
+    }
+    setEditingArticleSlug(slug);
+    setArticleEditorOpen(true);
+  };
+
   // `/` 候选清单（技能/定时任务/指令）：服务端按当前生效 AS-BOT 与属主任务解析，
   // 加载失败要可见（否则用户会以为“没有技能可用”而不是“没拉到”）。
   useEffect(() => {
@@ -265,6 +424,11 @@ export default function Chat() {
           // 只下发可见集而不报隐去数，用户会把“没列出来”当成“没配场景”。
           scenes: data?.scenes || [],
           scenes_hidden: data?.scenes_hidden || 0,
+          // Studio 用的能力候选：服务端按实时策略裁剪；失败/被裁掉的条数都如实带回，
+          // 前端必须显式提示（一个都不列又不说明 = 用户以为"没有能力"）
+          capabilities: data?.capabilities || [],
+          capabilities_hidden: data?.capabilities_hidden || 0,
+          capabilities_error: data?.capabilities_error || '',
         });
       })
       .catch((e: any) => {
@@ -275,7 +439,8 @@ export default function Chat() {
     return () => { cancelled = true; };
   }, [selectedWorkspaceId, selectedDsId, selectedSiteCode, selectedAsBotKey]);
 
-  const slashMenu = useSlashMenu(slashOptions, slashQuery);
+  // `/` 面板按模式换类别：Studio 下是「能力 / 技能 / 指令」（场景与定时任务不属 Studio 口径）
+  const slashMenu = useSlashMenu(slashOptions, slashQuery, extraMode ? 'studio' : 'query');
   const slashOpen = slashQuery !== null;
   // Esc 的优先级要靠 ref 判：输入框的 keydown 先跑（React 挂在容器上），但同批
   // 里 state 还没提交，全局监听看到的是“面板还开着”——那时只该退出选择，
@@ -286,6 +451,116 @@ export default function Chat() {
   const mentionMenu = useCloudFileMenu(mentionPayload, mentionQuery, cloudRefs);
   // 两个面板不同时开：`@` 片段命中时不再顶出 `/` 面板（同一光标位只有一个正在输入的片段）
   const mentionOpen = mentionQuery !== null && !slashOpen;
+
+  // Studio 下 `@` 是目标资源面板（两段式：先选类型 → 输入名称关键字搜索，不展开全量）
+  const studioOpen = extraMode && studioQuery !== null && !slashOpen;
+  // 阶段 1 的类型菜单按已输入的类型名收窄；一个都没命中就退回全量（不显示成“没有可选类型”）
+  const studioKindList = useMemo(() => {
+    const kw = studioQuery?.kind ? '' : (studioQuery?.keyword || '').trim().toLowerCase();
+    if (!kw) return studioKinds;
+    const hit = studioKinds.filter(k => k.label.toLowerCase().includes(kw) || k.kind.toLowerCase().includes(kw));
+    return hit.length ? hit : studioKinds;
+  }, [studioKinds, studioQuery?.kind, studioQuery?.keyword]);
+  // 键盘导航只在**可用**类型间走（灰显项不可达，避免高亮停在点不动的行上）
+  const studioKindRows = studioKindList.map((k, i) => (k.available ? i : -1)).filter(i => i >= 0);
+
+  // 对话历史折叠偏好按模式读回（两套键各记各的）
+  useEffect(() => {
+    setConvCollapsed(localStorage.getItem(extraMode ? CONV_COLLAPSED_KEY_STUDIO : CONV_COLLAPSED_KEY_QUERY) === '1');
+    // 切模式是上下文变化：移动端抽屉态必须一起收掉。留着的话，折叠偏好一生效
+    // （桌面端没有任何 md 覆盖）它就变成 absolute 浮层，直接盖在主区上；浮层底色还是
+    // 半透明的（同一元素上 bg-muted/30 在 CSS 里排在 bg-background 之后，会把它盖成 30%），
+    // 底下主区的标题与输入框文字会透上来叠字 —— 截图里的“顶栏按钮压标题/输入框两行字”就是它。
+    setConversationsOpen(false);
+  }, [extraMode]);
+  const applyConvCollapsed = (next: boolean) => {
+    setConvCollapsed(next);
+    try {
+      localStorage.setItem(extraMode ? CONV_COLLAPSED_KEY_STUDIO : CONV_COLLAPSED_KEY_QUERY, next ? '1' : '0');
+    } catch {
+      // 隐私模式/配额写不进去：本次折叠照常生效，只是不跨刷新记住
+    }
+  };
+
+  // 离开 Studio：清掉目标面板状态（问数下 `@` 是文件引用，不能带着 Studio 的半截状态）
+  useEffect(() => {
+    if (extraMode) return;
+    setStudioQuery(null);
+    setStudioTargets([]);
+    setStudioKinds([]);
+    setStudioKindLabels({});
+    setStudioItems([]);
+    setStudioError('');
+  }, [extraMode]);
+
+  // 类型清单：面板一开就要有，**即使已经直接把类型名打了出来**（`@看板`）也必须拉。
+  // 原因：阶段 2 的标题、选中后的 chip 都要用业务 label，缺了清单就会退化成裸 kind key（ui-resource-display）。
+  // 服务端按域读权限码裁决，不可用类型如实带原因（不静默少返）。
+  useEffect(() => {
+    if (!studioOpen) return;
+    const phase1 = !studioQuery?.kind;   // 阶段 2 的高亮归首条由行归零 effect 管，别被类型行覆盖
+    let cancelled = false;
+    setStudioLoading(true);
+    setStudioError('');
+    client.get('/chat/studio-targets', {
+      params: { workspace_id: selectedWorkspaceId || 0, as_bot_key: selectedAsBotKey || '' },
+    })
+      .then(({ data }) => {
+        if (cancelled) return;
+        const kinds: StudioTargetKind[] = data?.kinds || [];
+        setStudioKinds(kinds);
+        setStudioKindLabels(prev => ({ ...prev, ...Object.fromEntries(kinds.map(k => [k.kind, k.label])) }));
+        if (phase1) {
+          const first = kinds.findIndex(k => k.available);
+          setStudioRow(first >= 0 ? first : 0);
+        }
+      })
+      .catch((e: any) => {
+        if (cancelled) return;
+        setStudioKinds([]);
+        // 加载失败必须可见（不能静默成“你没有可选的资源”）
+        setStudioError(e?.response?.data?.detail || t('studioTargets.searchFailed', { hint: studioTriggerHint() }));
+      })
+      .finally(() => { if (!cancelled) setStudioLoading(false); });
+    return () => { cancelled = true; };
+  }, [studioOpen, studioQuery?.kind, selectedWorkspaceId, selectedAsBotKey]);
+
+  // 阶段 2：按名称关键字搜索。关键字为空**不检索、不列全量**（与服务端 400 契约一致）
+  useEffect(() => {
+    const kind = studioQuery?.kind || '';
+    const keyword = studioQuery?.keyword || '';
+    if (!studioOpen || !kind) return;
+    if (!keyword) {
+      setStudioItems([]); setStudioTotal(0); setStudioTruncated(false); setStudioNotes([]); setStudioError('');
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setStudioLoading(true);
+      setStudioError('');
+      client.get('/chat/studio-targets', {
+        params: { workspace_id: selectedWorkspaceId || 0, kind, q: keyword, as_bot_key: selectedAsBotKey || '', limit: 20 },
+      })
+        .then(({ data }) => {
+          if (cancelled) return;
+          setStudioItems(data?.items || []);
+          setStudioTotal(Number(data?.total || 0));
+          setStudioTruncated(!!data?.truncated);
+          setStudioNotes(data?.notes || []);
+        })
+        .catch((e: any) => {
+          if (cancelled) return;
+          setStudioItems([]); setStudioTotal(0); setStudioTruncated(false); setStudioNotes([]);
+          // 检索失败必须可见（不能静默成“没有匹配的资源”）
+          setStudioError(e?.response?.data?.detail || t('studioTargets.searchFailed', { hint: studioTriggerHint() }));
+        })
+        .finally(() => { if (!cancelled) setStudioLoading(false); });
+    }, 250);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [studioOpen, studioQuery?.kind, studioQuery?.keyword, selectedWorkspaceId, selectedAsBotKey]);
+
+  // 类型/关键字变了 → 高亮归首条
+  useEffect(() => { setStudioRow(0); }, [studioQuery?.kind, studioQuery?.keyword]);
 
   // `@` 检索防抖 250ms：文件名过滤在服务端按 LIKE 做（本地不再实现一套匹配口径），
   // 带上 currentConvId 才能把本会话已有产物也列进候选。
@@ -736,17 +1011,102 @@ export default function Chat() {
     requestAnimationFrame(() => inputRef.current?.focus());
   };
 
+  // Studio `@` 面板的高亮移动：阶段 1 在可用类型间走，阶段 2 在命中项间走
+  const moveStudioRow = (delta: number) => {
+    if (!studioQuery?.kind) {
+      if (!studioKindRows.length) return;
+      const pos = Math.max(0, studioKindRows.indexOf(studioRow));
+      setStudioRow(studioKindRows[(pos + delta + studioKindRows.length) % studioKindRows.length]);
+      return;
+    }
+    if (!studioItems.length) return;
+    setStudioRow(r => (r + delta + studioItems.length) % studioItems.length);
+  };
+
+  // 阶段 1 选定类型：把输入片段改写成 `@<类型> `，光标落在其后等用户打关键字
+  const pickStudioKind = (k: StudioTargetKind) => {
+    const el = inputRef.current;
+    const caret = el?.selectionStart ?? input.length;
+    const [next, pos] = applyStudioKind(input, caret, k.kind);
+    setInput(next);
+    setStudioItems([]); setStudioTotal(0); setStudioTruncated(false); setStudioNotes([]); setStudioError('');
+    // 输入框是被程序改写的，不会再触发 onChange → 面板状态必须在这里同步重算
+    setStudioQuery(studioQueryOf(next, pos));
+    requestAnimationFrame(() => {
+      const node = inputRef.current;
+      if (!node) return;
+      node.focus();
+      node.setSelectionRange?.(pos, pos);
+    });
+  };
+
+  // 阶段 2 选定条目：摘掉 `@类型 关键字` 片段，目标挂成 chip（凭据随请求体上送，正文不留名字）
+  const pickStudioItem = (item: StudioTargetItem) => {
+    const kind = studioQuery?.kind || '';
+    const el = inputRef.current;
+    const caret = el?.selectionStart ?? input.length;
+    setInput(stripStudioToken(input, caret).replace(/^\s+/, ''));
+    if (kind && !studioTargets.some(t => t.kind === kind && String(t.id) === String(item.id))) {
+      if (studioTargets.length >= MAX_STUDIO_TARGETS) {
+        toast.error(t('page.studioTargetLimit', { max: MAX_STUDIO_TARGETS }));
+      } else {
+        setStudioTargets(prev => [...prev, { kind, id: item.id, name: item.name }]);
+      }
+    }
+    setStudioQuery(null);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
   const handleSlashInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const v = e.target.value;
     const caret = e.target.selectionStart ?? v.length;
     setInput(v);
+    // 检索词变了就重算清单，高亮由 useSlashMenu 归回首条
+    if (extraMode) {
+      // Studio：`@` 是目标资源两段式（不再引用文件）；`/` 是能力面板
+      const sq = studioQueryOf(v, caret);
+      setStudioQuery(sq);
+      setMentionQuery(null);
+      setSlashQuery(sq !== null ? null : slashQueryOf(v, caret));
+      return;
+    }
     const mq = mentionQueryOf(v, caret);
     setMentionQuery(mq);
-    // 检索词变了就重算清单，高亮由 useSlashMenu 归回首条
+    // 两个面板不同时开：`@` 片段命中时不再顶出 `/` 面板
     setSlashQuery(mq !== null ? null : slashQueryOf(v, caret));
+    setStudioQuery(null);
   };
 
   const handleSlashInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (studioOpen) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        moveStudioRow(e.key === 'ArrowDown' ? 1 : -1);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        // 阶段 1 选类型、阶段 2 选条目；没有可选项时只收面板（不把半截 `@类型 关键字` 当问题发出去）
+        if (!studioQuery?.kind) {
+          const k = studioKindList[studioRow];
+          if (k?.available) pickStudioKind(k); else setStudioQuery(null);
+        } else {
+          const item = studioItems[studioRow];
+          if (item) pickStudioItem(item); else setStudioQuery(null);
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        // 与 `/` 面板同口径：关面板 + 摘掉正在输入的片段（只关面板的话残留的 @ 会把面板顶回来）
+        const el = inputRef.current;
+        const caret = el?.selectionStart ?? input.length;
+        const stripped = stripStudioToken(input, caret);
+        if (stripped !== input) setInput(stripped);
+        setStudioQuery(null);
+        return;
+      }
+    }
     if (slashOpen) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -830,6 +1190,7 @@ export default function Chat() {
       ...(pickedScenes.length ? { scenes: pickedScenes } : {}),
       ...(pickedCommand ? { command: pickedCommand } : {}),
       ...(cloudRefs.length ? { cloudFiles: cloudRefs } : {}),
+      ...(studioTargets.length ? { studioTargets } : {}),
     };
     if (Object.keys(opts).length) {
       sendMessage(questionText, undefined, attachments, opts);
@@ -845,6 +1206,8 @@ export default function Chat() {
     setSlashQuery(null);
     setCloudRefs([]);
     setMentionQuery(null);
+    setStudioTargets([]);
+    setStudioQuery(null);
   };
 
   // 点踩后的提单区：类别必选、内容必填（否则审核人无法行动，也会让垃圾反馈占待办位）；
@@ -1132,12 +1495,7 @@ export default function Chat() {
         return;
       }
       setDraftEditorIdx(idx);
-      setSidePanelOpen(prev => {
-        // 产物刚生成却藏在收起的侧栏里等于没告知：未展开时自动展开一次
-        if (prev) return prev;
-        localStorage.setItem(SIDE_PANEL_KEY, '1');
-        return true;
-      });
+      openSidePanel();
     } catch (e: any) {
       // 服务端给的是可解释原因（“该回合是问答不是分析结果”等），必须原样告知
       toast.error(e?.response?.data?.detail || t('page.reportDraftCreateFailed'));
@@ -1284,29 +1642,34 @@ export default function Chat() {
     [asBots, selectedAsBotKey],
   );
 
-  // 模式切换器（Quest 问数 / Studio 系统能力）：
-  // 只有存在**额外授权**（grant_source === 'extra'）的可用 AS-BOT 时才渲染 —— 没有 Studio
-  // 授权的角色看不到任何切换器，单模式用户无感知。
-  // Quest 固定指向角色 1:1 绑定的那个 AS-BOT；每个额外授权项一个 Tab（标签用它的 name）。
-  const modeTabs = useMemo(() => {
-    const usable = asBots.filter(w => w.available !== false);
-    const extras = usable.filter(w => w.grant_source === 'extra');
-    if (!extras.length) return null;
-    const roleBound = usable.filter(w => (w.grant_source || 'role') === 'role');
-    const tabs: Array<{ key: string; label: string; hint: string }> = [];
-    if (roleBound.length) {
-      const quest = roleBound.find(w => w.is_default) || roleBound[0];
-      tabs.push({ key: quest.as_bot_key, label: t('page.modeQuest'), hint: quest.description || '' });
+  // Studio 等额外授权模式整页换成 Studio 外壳（IDEA 式厚重感，不只是顶栏一条色带）：
+  // 临时覆盖表面主题，**不改用户保存的主题**；切回 Query 或离开本页即恢复。覆盖收在
+  // themeStore 唯一入口（见 setThemeOverride），布局重挂 / 用户在顶栏切主题都不会把它冲掉。
+  useEffect(() => {
+    setThemeOverride(extraMode ? 'studio' : null);
+    return () => setThemeOverride(null);
+  }, [extraMode]);
+
+  // 模式共享给最左侧导航（WorkspaceLayout 按模式换一整套侧栏）。判定仍只在这里做，
+  // 导航只读不重算 —— 两处各算一遍必然漂移。
+  const setChatMode = useChatModeStore(s => s.setMode);
+  useEffect(() => {
+    const nextKey = extraMode ? (selectedAsBotKey || '') : '';
+    const prev = useChatModeStore.getState();
+    // 作用域没变就不动（挂载时也一样）：否则会多打一次列表请求。
+    if (prev.extraMode === extraMode && prev.asBotKey === nextKey) return;
+    setChatMode(extraMode, nextKey);
+    // 模式换了 → 会话历史作用域跟着换（Studio 只列当前 AS-BOT 的会话，问数列其余的）。
+    // 先清空旧清单：不等新清单回来，列表里不留上一模式的会话。
+    if (useChatStore.getState().selectedWorkspaceId) {
+      useChatStore.setState({ conversations: [], convTotal: 0, convHasMore: false, convNextOffset: 0 });
+      void loadConversations();
     }
-    extras.forEach((w) => {
-      tabs.push({
-        key: w.as_bot_key,
-        label: w.display_name || w.name || w.as_bot_key,
-        hint: w.description || '',
-      });
-    });
-    return tabs.length > 1 ? tabs : null;
-  }, [asBots, t]);
+  }, [extraMode, selectedAsBotKey, setChatMode, loadConversations]);
+  // 离开 Chat 页就退回问数模式：否则在别的页（如看板）侧栏会停在 Studio 那套。
+  // 依赖只有稳定的 action，所以只在卸载时跑；不放在上面的 effect 里，否则换 AS-BOT
+  // 时 cleanup 会先把模式打回 false 再设回去，侧栏闪一下。
+  useEffect(() => () => { setChatMode(false, ''); }, [setChatMode]);
 
   const assistantName = currentAsBot?.display_name || currentAsBot?.name || t('page.defaultAssistantName');
   const urlWsNum = Number(urlWorkspaceId);
@@ -1324,11 +1687,13 @@ export default function Chat() {
   // 宽度口径 = **可用宽度的 75%**（按百分比而不是像素上限）：像素上限在窄窗口（常见
   // 1280~1440 CSS px）等于没约束，看上去“改了等于没改”。再叠一个像素上限，
   // 防止超宽屏把正文拉成一行几百字。
-  // 侧栏**真的在页面上渲染**的口径（唯一裁决点）：展开偏好 + 有会话消息可摘。
-  // 正文列放开全宽的前提是“右侧那段留白已被侧栏接管”，而新会话空态根本不渲染侧栏——
-  // 直接用 sidePanelOpen 判宽度就会出现“点一下文件夹，欢迎页/输入卡片被拉满屏、侧栏却没出现”。
+  // 侧栏**真的在页面上渲染**的口径（唯一裁决点）：展开偏好 + 有东西可看。
+  // 问数下新会话空态没有产物也没有知识可摘，侧栏不渲染；Studio 是开发态，空态也把面板摊开
+  // （用户拍板：Studio 产物面板默认打开），所以空态放宽只对 extraMode 生效。
+  // 正文列放开全宽的前提是“右侧那段留白已被侧栏接管”——直接用 sidePanelOpen 判宽度就会出现
+  // “点一下文件夹，欢迎页/输入卡片被拉满屏、侧栏却没出现”。
   // 宽度、侧栏渲染、入口按钮三处一律读这一个标志，不得各写各的条件。
-  const sidePanelShown = sidePanelOpen && messages.length > 0;
+  const sidePanelShown = sidePanelOpen && (messages.length > 0 || extraMode);
   const CHAT_COLUMN_W = sidePanelShown
     ? 'w-full min-w-0 max-w-[1400px]'   // 右侧那段留白已被侧栏接管，正文列再守 75% 就是双重留白
     : 'w-[90%] min-w-0 max-w-[1400px]';
@@ -1353,7 +1718,11 @@ export default function Chat() {
         onRetry={retryTurn}
         onSwitchModel={openModelPicker}
       />
-      <div className="relative rounded-2xl border border-border/70 bg-card shadow-sm transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/10">
+      <div className={`relative rounded-2xl border bg-card shadow-sm transition-colors focus-within:ring-2 ${
+        extraMode
+          ? 'border-amber-500/40 focus-within:border-amber-500 focus-within:ring-amber-500/15'
+          : 'border-border/70 focus-within:border-primary/50 focus-within:ring-primary/10'
+      }`}>
         {/* Pending attachments preview bar */}
         {pendingAtts.length > 0 && (
           <div className="flex items-center gap-2 px-3 pt-3 flex-wrap">
@@ -1404,6 +1773,22 @@ export default function Chat() {
           </div>
         )}
 
+        {/* Studio `@` 选中的目标资源 chip：显示业务名与类型展示名（id 只放 title 供排查） */}
+        {studioTargets.length > 0 && (
+          <div className="flex items-center gap-1.5 px-3 pt-3 flex-wrap">
+            {studioTargets.map(tg => (
+              <Badge key={`${tg.kind}:${tg.id}`} variant="secondary" className="gap-1 pr-1 text-xs" title={String(tg.id)}>
+                <Boxes className="h-3 w-3" />
+                {studioKindLabels[tg.kind] || studioKinds.find(k => k.kind === tg.kind)?.label || tg.kind}：{tg.name}
+                <button className="hover:text-destructive" title={t('page.removeStudioTargetTitle')}
+                  onClick={() => setStudioTargets(prev => prev.filter(x => !(x.kind === tg.kind && String(x.id) === String(tg.id))))}>
+                  <X className="h-3 w-3" />
+                </button>
+              </Badge>
+            ))}
+          </div>
+        )}
+
         {/* 已选技能 / 场景 / 指令 chip：发送前就能看清本轮要用什么，不对着空输入框猜 */}
         {(pickedSkills.length > 0 || pickedScenes.length > 0 || pickedCommand) && (
           <div className="flex items-center gap-1.5 px-3 pt-3 flex-wrap">
@@ -1429,8 +1814,11 @@ export default function Chat() {
             ))}
             {pickedCommand && (
               <Badge variant="secondary" className="gap-1 pr-1 text-xs">
-                <Terminal className="h-3 w-3" />
-                {slashOptions?.commands.find(c => c.key === pickedCommand)?.label || pickedCommand}
+                {pickedCommand.startsWith(CAPABILITY_KEY_PREFIX) ? <Wrench className="h-3 w-3" /> : <Terminal className="h-3 w-3" />}
+                {/* 能力项的 label 在 capabilities 里（不在 commands）：只查 commands 会退化成裸 key */}
+                {slashOptions?.commands.find(c => c.key === pickedCommand)?.label
+                  || slashOptions?.capabilities?.find(c => c.key === pickedCommand)?.label
+                  || pickedCommand}
                 <button className="hover:text-destructive" title={t('page.removeCommandTitle')}
                   onClick={() => setPickedCommand('')}>
                   <X className="h-3 w-3" />
@@ -1455,7 +1843,11 @@ export default function Chat() {
             value={input}
             onChange={handleSlashInputChange}
             onPaste={handlePaste}
-            placeholder={stopping ? t('page.inputStopping') : t('page.inputPlaceholder')}
+            placeholder={stopping
+              ? t('page.inputStopping')
+              : extraMode
+                ? t('page.inputPlaceholderExtra', { name: activeModeTab?.label || '' })
+                : t('page.inputPlaceholder')}
             className="h-11 border-0 bg-transparent px-3 text-[15px] shadow-none focus-visible:ring-0 focus-visible:ring-offset-0"
             disabled={stopping}
             onKeyDown={handleSlashInputKeyDown}
@@ -1478,12 +1870,13 @@ export default function Chat() {
             aria-label={sidePanelShown ? t('page.sidePanelCollapse') : t('page.sidePanelExpand')}
             title={sidePanelShown
               ? t('page.sidePanelCollapseTitle')
-              : messages.length > 0
+              : (messages.length > 0 || extraMode)
                 ? t('page.sidePanelExpandTitle')
                 : t('page.sidePanelEmptyTitle')}
-            // 空态没有产物/关键知识可摘，侧栏不渲染：与其给一颗点了只会把正文列拉宽、
+            // 问数空态没有产物/关键知识可摘，侧栏不渲染：与其给一颗点了只会把正文列拉宽、
             // 画面却什么都不发生的按钮，不如显式禁用并把原因写在 title 里。
-            disabled={messages.length === 0}
+            // Studio 空态照样渲染侧栏（产物面板默认打开），所以不禁用。
+            disabled={messages.length === 0 && !extraMode}
             onClick={toggleSidePanel}>
             <FolderOpen className="h-4 w-4" />
           </Button>
@@ -1491,7 +1884,9 @@ export default function Chat() {
             title={slashTriggerNote()}
             className="ml-1 hidden min-w-0 truncate text-xs text-muted-foreground/70 sm:block"
           >
-            {t('slash.inputHint', { slash: slashTriggerHint(), mention: mentionTriggerHint() })}
+            {extraMode
+              ? t('slash.inputHintStudio', { slash: slashTriggerHint(), mention: studioTriggerHint() })
+              : t('slash.inputHint', { slash: slashTriggerHint(), mention: mentionTriggerHint() })}
           </span>
           <span className="flex-1" />
           {/* 上下文占用：平时只是右下角一条微进度条（不展示百分比数字），数值/明细与手动压缩收在点击浮层里
@@ -1540,6 +1935,25 @@ export default function Chat() {
           />
         )}
 
+        {/* Studio `@` 目标资源面板：先选类型、再按名称搜索（不展开全量清单） */}
+        {studioOpen && (
+          <StudioTargetMenu
+            kind={studioQuery?.kind || ''}
+            kinds={studioKindList}
+            items={studioItems}
+            total={studioTotal}
+            truncated={studioTruncated}
+            keyword={studioQuery?.keyword || ''}
+            activeIndex={studioRow}
+            loading={studioLoading}
+            error={studioError}
+            notes={studioNotes}
+            onHover={setStudioRow}
+            onPickKind={pickStudioKind}
+            onPickItem={pickStudioItem}
+          />
+        )}
+
         {/* `/` 候选面板：锚在卡片上方、与卡片同宽 */}
         {slashOpen && (
           <SlashCommandMenu
@@ -1551,6 +1965,11 @@ export default function Chat() {
             sceneNote={(slashOptions?.scenes_hidden || 0) > 0
               ? t('page.scenesHiddenNote', { count: slashOptions?.scenes_hidden })
               : undefined}
+            // 能力清单加载失败 / 因权限被裁掉的条数都要说出来（不静默少返）
+            capabilityNote={slashOptions?.capabilities_error
+              || ((slashOptions?.capabilities_hidden || 0) > 0
+                ? t('page.capabilitiesHiddenNote', { count: slashOptions?.capabilities_hidden })
+                : undefined)}
             onHover={slashMenu.setRow}
             onTabChange={slashMenu.gotoTab}
             onPick={pickSlashItem}
@@ -1566,11 +1985,17 @@ export default function Chat() {
       {conversationsOpen && <button className="absolute inset-0 z-20 bg-black/30 md:hidden" aria-label={t('page.closeConvListAria')} onClick={() => setConversationsOpen(false)} />}
       {/* 左侧会话列表在全屏（专注）模式下照样保留：切会话是高频动作，
           全屏要的是“不被外壳干扰”，不是把历史入口藏掉 */}
-      <div aria-label={t('page.convListAria')} data-tour={TOUR.chatSessions} className={`${conversationsOpen ? 'absolute inset-y-0 left-0 z-30 flex bg-background' : 'hidden'} md:relative md:flex md:z-10 w-[240px] flex-shrink-0 flex-col border-r bg-muted/30`}>
+      {/* 折叠时只加 hidden、不卸载：会话列表的滚动监听与分页续载都绑在同一个 DOM 上 */}
+      <div aria-label={t('page.convListAria')} data-tour={TOUR.chatSessions} className={`${conversationsOpen ? 'absolute inset-y-0 left-0 z-30 flex bg-background' : 'hidden'} ${convCollapsed ? 'md:hidden' : 'md:relative md:flex md:z-10'} w-[240px] flex-shrink-0 flex-col border-r md:bg-muted/30`}>
         <div className="flex items-center gap-2 p-3 border-b">
           <Button className="flex-1" size="sm" onClick={() => { startNewConversation(); setConversationsOpen(false); exitBatch(); }}>
             <Plus className="h-4 w-4 mr-2" />
             {t('page.newConversation')}
+          </Button>
+          <Button variant="ghost" size="icon" className="hidden h-8 w-8 shrink-0 md:inline-flex"
+            aria-label={t('page.convCollapseAria')} title={t('page.convCollapseTitle')}
+            onClick={() => { applyConvCollapsed(true); setConversationsOpen(false); }}>
+            <PanelLeftClose className="h-4 w-4" />
           </Button>
           <Button variant={batchMode ? 'default' : 'outline'} size="icon" className="h-8 w-8 shrink-0"
             aria-pressed={batchMode}
@@ -1727,26 +2152,82 @@ export default function Chat() {
         )}
       </div>
 
+      {/* Studio 系统能力清单：最左侧菜单点了某项能力后列在这里（只列条目）。
+          与会话历史同层级、各自独立滚动；关掉即回到主区空态的「技能卡片」。 */}
+      {extraMode && studioCapability && (
+        <StudioCapabilityPanel
+          capability={studioCapability}
+          workspaceId={selectedWorkspaceId}
+          asBotKey={selectedAsBotKey || ''}
+          pickedKeys={[
+            ...studioTargets.map(x => `${x.kind}:${x.id}`),
+            ...pickedSkills.map(name => `skill:${name}`),
+          ]}
+          onPick={pickStudioPanelItem}
+          onOpenDetail={openStudioDetail}
+          onEdit={openStudioArticleEditor}
+          refreshToken={studioPanelRefresh}
+          onClose={() => setStudioCapability('')}
+        />
+      )}
+
+      {/* 内容条目就地编辑：保存成功后刷新清单当前页（改动要立刻反映在面板上） */}
+      {articleEditorOpen && (
+        <ArticleEditor
+          open={articleEditorOpen}
+          slug={editingArticleSlug || undefined}
+          onOpenChange={setArticleEditorOpen}
+          onSaved={() => setStudioPanelRefresh(k => k + 1)}
+        />
+      )}
+
       {/* Main chat area */}
       <div className="min-w-0 flex-1 flex flex-col overflow-hidden">
+        {/* 模式色带：仅额外授权模式（Studio 等）铺一条强调色，问数模式不渲染 ——
+            顶栏 / 输入卡片 / 欢迎语同走 extraMode 口径，不得各写各的判定。 */}
+        {extraMode && (
+          <div aria-hidden className="h-0.5 w-full flex-shrink-0 bg-gradient-to-r from-amber-500 via-amber-400/60 to-transparent" />
+        )}
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 overflow-x-auto px-3 md:px-6 py-3 border-b flex-shrink-0">
+        <div className={`flex items-center justify-between gap-3 overflow-x-auto px-3 md:px-6 py-3 border-b flex-shrink-0 ${extraMode ? 'border-amber-500/30 bg-amber-500/[0.06]' : ''}`}>
           <div className="flex shrink-0 items-center gap-2">
-            <Button className="md:hidden" variant="ghost" size="icon" aria-label={t('page.openConvListAria')} onClick={() => setConversationsOpen(true)}><MessageSquare className="h-4 w-4" /></Button>
+            <Button className={convCollapsed ? '' : 'md:hidden'} variant="ghost" size="icon" aria-label={convCollapsed ? t('page.convExpandAria') : t('page.openConvListAria')} title={convCollapsed ? t('page.convExpandTitle') : undefined} onClick={() => { if (convCollapsed) applyConvCollapsed(false); setConversationsOpen(true); }}><MessageSquare className="h-4 w-4" /></Button>
             <Bot className="h-6 w-6 text-primary" />
             <h1 className="text-lg font-bold">{independent ? t('page.workspaceTitle') : t('menu:workspace.chat')}</h1>
+            {/* 当前模式徽标：切换器在右侧，但"我现在在哪个模式"必须一眼可辨（会话中尤甚）。 */}
+            {activeModeTab && (
+              <Badge
+                variant="outline"
+                data-chat-mode={activeModeTab.kind}
+                title={activeModeTab.hint || undefined}
+                className={`gap-1.5 px-2 py-0.5 text-xs font-medium ${
+                  extraMode
+                    ? 'border-amber-500/50 bg-amber-500/10 text-amber-400'
+                    : 'border-primary/30 bg-primary/5 text-primary'
+                }`}
+              >
+                {extraMode ? <Wrench className="h-3 w-3" /> : <Search className="h-3 w-3" />}
+                {activeModeTab.label}
+                <span className="hidden lg:inline text-[11px] opacity-80">
+                  · {t(extraMode ? 'page.modeExtraHint' : 'page.modeQueryHint')}
+                </span>
+              </Badge>
+            )}
           </div>
           <div ref={modelPickerRef} className="flex items-center gap-2" data-tour={TOUR.chatModel}>
-            {/* 模式切换器（Quest 问数 / Studio 系统能力）：无额外授权时不渲染。
-                切换即新开会话（会话与 AS-BOT 一一绑定，后端对中途换 bot 恒 409）。 */}
+            {/* 模式切换器（Query 问数 / Studio 等额外授权模式）：无额外授权时不渲染。
+                切换即新开会话（会话与 AS-BOT 一一绑定，后端对中途换 bot 恒 409）。
+                形态 = 胶囊分段 + 图标：选中态按模式分色（问数走主题主色，额外授权走琥珀），
+                不靠"哪个字更亮"这种单一线索。 */}
             {modeTabs && (
               <div
-                className="inline-flex h-8 items-center rounded-md border bg-muted/40 p-0.5"
+                className="inline-flex h-9 items-center gap-0.5 rounded-full border bg-muted/40 p-1"
                 role="tablist"
                 aria-label={t('page.modeSwitchAria')}
               >
                 {modeTabs.map((tab) => {
                   const active = (selectedAsBotKey || modeTabs[0].key) === tab.key;
+                  const Icon = tab.kind === 'extra' ? Wrench : Search;
                   return (
                     <button
                       key={tab.key}
@@ -1755,12 +2236,15 @@ export default function Chat() {
                       aria-selected={active}
                       title={tab.hint || undefined}
                       onClick={() => setSelectedAsBotKey(tab.key)}
-                      className={`h-7 rounded px-3 text-xs font-medium transition-colors ${
+                      className={`inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
                         active
-                          ? 'bg-primary text-primary-foreground'
-                          : 'text-muted-foreground hover:text-foreground'
+                          ? (tab.kind === 'extra'
+                              ? 'bg-amber-500 text-amber-950 shadow-sm'
+                              : 'bg-primary text-primary-foreground shadow-sm')
+                          : 'text-muted-foreground hover:bg-muted hover:text-foreground'
                       }`}
                     >
+                      <Icon className="h-3.5 w-3.5" />
                       {tab.label}
                     </button>
                   );
@@ -1872,10 +2356,23 @@ export default function Chat() {
           <div className="flex flex-1 min-h-0 flex-col justify-center px-6">
             <div className={`${CHAT_COLUMN} flex flex-col gap-10`} data-chat-column>
             <div className="flex flex-col items-center gap-4">
-              <BotAvatar size={52} />
+              <BotAvatar size={52} className={extraMode ? 'rounded-full ring-2 ring-amber-500/40 ring-offset-2 ring-offset-background' : undefined} />
               <p className="text-[26px] font-semibold">{t('page.welcome', { name: assistantName })}</p>
-              <p className="text-[15px] text-muted-foreground">{t('page.welcomeSub')}</p>
+              <p className="text-[15px] text-muted-foreground">
+                {extraMode ? t('page.welcomeSubExtra', { name: activeModeTab?.label || assistantName }) : t('page.welcomeSub')}
+              </p>
             </div>
+            {/* Studio 空态给「技能卡片」：点一张卡把它的预制对话模板填进输入框。
+                系统能力清单已由最左侧菜单承担（用户 2026-12-12 口径），主区不再重复铺一遍；
+                选中某项能力后由清单列接管，卡片收起（关掉清单列即回到这里）。 */}
+            {extraMode && !studioCapability && (
+              <StudioSkillCards
+                skills={slashOptions?.skills || []}
+                loading={!slashOptions && !slashError}
+                error={slashError}
+                onPick={fillSkillTemplate}
+              />
+            )}
             {chatComposer}
             </div>
           </div>

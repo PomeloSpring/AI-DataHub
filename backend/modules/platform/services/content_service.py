@@ -774,10 +774,27 @@ def _kb_sync_of(row: dict) -> dict | None:
     }
 
 
+def _kb_owned_predicate(kb_names: list[str]) -> tuple[str, list]:
+    """「归属这些知识库」的 SQL 片段 + 参数（清单筛选与发送时按 id 复验共用同一份）。
+
+    归属判据 = 该条目在 ``adh_content_kb_sync`` 的**最新一行** kb_name 命中，与 ``_SELECT``
+    的最新行 JOIN 同源。这里必须用 EXISTS 而不是 ``s.kb_name=``：COUNT 用的 base 不含
+    那个 JOIN，引用 s 会报未知列（历史缺陷：内容管理页 500 的同一类写法）。
+    不限定 state：最新一次同步失败的那篇仍归属该库 —— 面板要显示失败原因，
+    静默丢掉会让人以为条目没了。
+    """
+    marks = ",".join(["%s"] * len(kb_names))
+    sql = ("EXISTS (SELECT 1 FROM adh_content_kb_sync s3 WHERE s3.article_id=a.id "
+           "AND s3.id=(SELECT s4.id FROM adh_content_kb_sync s4 "
+           "WHERE s4.article_id=a.id ORDER BY s4.id DESC LIMIT 1) "
+           f"AND s3.kb_name IN ({marks}))")
+    return sql, list(kb_names)
+
+
 def list_articles(*, category: str = "", exclude_category: str = "", kind: str = "",
                   tag: str = "", q: str = "", status: str = "", mine: str = "",
                   can_edit: bool = False, sort: str = "latest", expired: bool = False,
-                  lang: str = "",
+                  lang: str = "", kb_names: list[str] | None = None,
                   page: int = 1, page_size: int = 12) -> dict:
     """分页清单。默认只回门户可见内容；草稿只有可编辑者按 status 显式筛才回。
 
@@ -788,6 +805,10 @@ def list_articles(*, category: str = "", exclude_category: str = "", kind: str =
 
     ``expired``：只看「到期复核」的稿（与 :func:`pending_reviews` 的 review_expired
     同一谓词，不另写一份时口径）。
+
+    ``kb_names``：只看**归属这些知识库**的条目（Studio「知识库」面板与 `@` 目标用）。
+    ``None`` = 不过滤（内容管理页照常看全量）；传空列表 = 一个库都不认，回空页而不是
+    全量（fail-closed，调用方负责把「还没有标记内容知识库」说给用户听）。
     """
     page = max(1, int(page or 1))
     page_size = min(50, max(1, int(page_size or 12)))
@@ -836,6 +857,14 @@ def list_articles(*, category: str = "", exclude_category: str = "", kind: str =
     if q:
         where.append("(a.title LIKE %s OR a.summary LIKE %s)")
         params.extend([f"%{q}%", f"%{q}%"])
+    if kb_names is not None:
+        names = [str(n or "").strip() for n in kb_names if str(n or "").strip()]
+        if not names:
+            # 空清单是「一个库都不认」，不是「不过滤」：回空页而不是全量（fail-closed）。
+            return {"items": [], "total": 0, "page": page, "page_size": page_size}
+        sql, extra = _kb_owned_predicate(names)
+        where.append(sql)
+        params.extend(extra)
     if mine and can_edit:
         where.append("a.created_by=%s"); params.append(mine)
 
@@ -859,6 +888,38 @@ def list_articles(*, category: str = "", exclude_category: str = "", kind: str =
     _attach_translations(items)
     return {"items": items, "total": total,
             "page": page, "page_size": page_size}
+
+
+def articles_by_ids(ids, *, kb_names: list[str] | None = None) -> list[dict]:
+    """按 id 批量取**门户可见**的条目（Studio 发送时复验目标用）。
+
+    与 :func:`list_articles` 同一套判据（``LIVE_WHERE`` + 归属最新一行），不另写一份：
+    查不到就是查不到，调用方据此显式拒（挂错目标比报错危害大）。
+    ``kb_names`` 传空列表同样 fail-closed 回空，不回退成「不过滤」。
+    """
+    keys: list[int] = []
+    for raw in ids or []:
+        try:
+            keys.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    if not keys:
+        return []
+    marks = ",".join(["%s"] * len(keys))
+    # 状态值必须参数化（与 list_articles 的 `a.status<>%s` 同口径）：直接把它拼进 SQL
+    # 会让 MySQL 把 'draft' 当列名解析，真机报 Unknown column 'draft' in 'where clause'
+    # （2026-12-12 真机冒烟抓到的 500；桩库替身不执行 SQL，单测全绿也盖不住）。
+    where = [f"a.id IN ({marks})", LIVE_WHERE, "a.status<>%s"]
+    params: list = list(keys) + [STATUS_DRAFT]
+    if kb_names is not None:
+        names = [str(n or "").strip() for n in kb_names if str(n or "").strip()]
+        if not names:
+            return []
+        sql, extra = _kb_owned_predicate(names)
+        where.append(sql)
+        params.extend(extra)
+    rows = execute_query(_SELECT + f" WHERE {' AND '.join(where)}", tuple(params)) or []
+    return [_article_out(r) for r in rows]
 
 
 def get_article(*, slug: str = "", article_id: int = 0, can_edit: bool = False,

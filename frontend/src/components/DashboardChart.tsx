@@ -9,7 +9,7 @@ import {
   Flower2, Target, Cloud, Map, List, ListChecks, Sliders,
   Search, RotateCcw, Download, Trophy, Play, Pause,
 } from 'lucide-react';
-import { useThemeStore, IS_DARK } from '../stores/themeStore';
+import { useEffectiveTheme, IS_DARK } from '../stores/themeStore';
 import { Label } from '@/components/ui/label';
 import { useDashboardStore } from '../stores/dashboardStore';
 import ModalPage from './ModalPage';
@@ -1893,7 +1893,8 @@ function reasonOf(e: unknown): string {
 function DashboardChartInner({ chartType, data, config, style, loading, chartId, dashboardId, chartName, visual, draft = false, onDrill, motionAnimate }: Props) {
   const { t } = useTranslation('ui');
   // 依赖 theme(主题 id)而非 isDark: 同明暗主题切换(dark→tech)也需重建图表以读取新令牌色
-  const theme = useThemeStore(s => s.theme);
+  // 读**生效主题**而非用户保存的主题: Studio 等模式整页临时换肤时，图表明暗/令牌色必须跟页面一致
+  const theme = useEffectiveTheme();
   const isDark = visual?.mode ? visual.mode === 'dark' : IS_DARK[theme];
   const refreshing = useDashboardStore(s => chartId != null && s.refreshingChartIds.has(chartId));
   // 整板服务端刷新（顶栏「刷新数据」）进行中：本板每张图的单独刷新按钮同步转起来。

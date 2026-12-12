@@ -174,6 +174,7 @@ class ChatService:
         selected_scenes: Optional[list] = None,
         slash_command: str = "",
         chat_mode: str = "",
+        studio_targets: Optional[list] = None,
     ):
         """Stream a query through the qoder execution layer (agent dispatch).
 
@@ -184,6 +185,9 @@ class ChatService:
             服务端已登记的指令，见 slash_commands）；它们只影响提示词组装，不影响权限裁决。
         chat_mode: 输入框快速入口（analysis / knowledge，见 slash_commands.MODES）：只决定
             本轮主路展开哪份作业细则，不是权限开关，也不屏蔽另一条路的能力。
+        studio_targets: Studio `@` 选中的具体目标资源（已在 API 入口按可见性复验并取权威
+            name，见 studio_targets.resolve）；只写进提示词的「本轮用户指定的目标资源」段，
+            不改变任何权限裁决 —— 模型能不能操作它仍由工具侧权限码裁决。
         site_code: 会话查询站点(adh_sites.site_code)——只影响默认取数范围，
         不改变任何权限裁决（可查站点仍由角色数据源授权唯一裁决）。
         pipeline_mode: 仅接受 "agent"/空;quick 单发管道已退役,其他值显式报错。
@@ -243,6 +247,7 @@ class ChatService:
                 selected_scenes=selected_scenes,
                 slash_command=slash_command,
                 chat_mode=chat_mode,
+                studio_targets=studio_targets,
             )
             try:
                 async for event in stream:
@@ -289,6 +294,7 @@ class ChatService:
         selected_scenes: Optional[list] = None,
         slash_command: str = "",
         chat_mode: str = "",
+        studio_targets: Optional[list] = None,
     ):
         """Agent 模式执行层派发.
 
@@ -377,6 +383,9 @@ class ChatService:
                     # 问答模式（深度分析/快速问答）：只带 key，由 secure_sdk 同源翻译为
                     # 作业要求与对应剧本名（避免两套措辞漂移）；不进工具入参/LLM 直接视野。
                     ("chat_mode", str(chat_mode or "")),
+                    # Studio `@` 选中的具体目标资源（已在 API 入口按可见性复验并取权威 name）：
+                    # 只影响提示词的「本轮用户指定的目标资源」段，不参与任何权限裁决。
+                    ("studio_targets", list(studio_targets or [])),
                     # 使用者当前界面语言（Accept-Language）：服务端内部键，只决定回复叙述语言
                     # （见 backend/common/i18n 与 prompt_composer 的「回复语言」段），不参与任何
                     # 权限裁决。无头/不支持时为空串 = 没有界面语言，由提问语言/默认语言兜底。

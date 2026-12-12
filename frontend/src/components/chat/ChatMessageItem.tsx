@@ -17,7 +17,7 @@
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  User, FileText, Box, Workflow, Sparkles, Terminal, Trash,
+  User, FileText, Box, Boxes, Workflow, Sparkles, Terminal, Trash,
   X, RefreshCw, BarChart3, Table, ClipboardList, Code,
   Download, Save, Lightbulb, TrendingUp, Clock, Zap, CheckCircle,
 } from 'lucide-react';
@@ -42,6 +42,7 @@ import WaitingIndicator from './WaitingIndicator';
 import MessageActions from './MessageActions';
 import DocCard from './DocCard';
 import { IntentGateBadge } from './IntentGateBadge';
+import { kindLabelOf } from './StudioTargetMenu';
 import type { SlashOptionsPayload } from './SlashCommandMenu';
 import { hasModelStats } from '../../stores/chatStore';
 import type { AttachmentInfo, ChatMessage } from '../../stores/chatStore';
@@ -257,6 +258,20 @@ export default function ChatMessageItem({
                     {slashOptions?.commands.find(c => c.key === msg.command)?.label || msg.command}
                   </span>
                 )}
+              </div>
+            )}
+            {/* 本轮 Studio `@` 指定的目标资源：发送后输入框 chip 立即清空，不记在消息上
+                用户既看不到“这轮指定了谁”，也无从核对模型有没有照做（目标只进提示词，
+                不进答案）—— 与上面的场景/技能 chip 同一口径。id 只放 title 供排查 */}
+            {(msg.studioTargets?.length || 0) > 0 && (
+              <div className="flex flex-wrap gap-1.5 mb-1.5">
+                {(msg.studioTargets || []).map(tg => (
+                  <span key={`${tg.kind}:${tg.id}`} title={String(tg.id)}
+                    className="inline-flex items-center gap-1 rounded bg-white/20 px-1.5 py-0.5 text-[11px]">
+                    <Boxes className="h-3 w-3" />
+                    {kindLabelOf(tg.kind)}：{tg.name}
+                  </span>
+                ))}
               </div>
             )}
             {msg.content}

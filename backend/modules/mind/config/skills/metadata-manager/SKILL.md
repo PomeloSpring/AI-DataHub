@@ -4,6 +4,7 @@ intent: 元数据与表结构
 display_name: 元数据管理
 description: 系统能力面的元数据子域：查系统登记的元数据（数据源/表/列/类型/注释/术语/指标）、看表结构、查血缘，以及「元数据更新后本体缺什么」的对比口径。属系统能力总纲下的子域，细则在首次调用本域工具时送达。
 category: metadata
+starter: "列出当前数据源里的表和字段，并按现有元数据告诉我：本体还缺哪些需要补充。"
 requires_any: [search_metadata, get_table_schema]
 triggers: [元数据, 表结构, 字段, 列, 数据源, 有哪些表, 建表, schema, 表清单, 同步状态, 术语, 数据字典, 元数据更新, 表新增, 新增字段, 字段变更, 本体缺什么, 补充本体, 对比元数据]
 display_name_en: "Metadata Manager"

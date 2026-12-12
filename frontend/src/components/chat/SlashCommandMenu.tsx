@@ -14,11 +14,20 @@
 // 授权数据源覆盖范围内就不候选（与提示词注入同一判定）。因权限被隐去的条数由 `sceneNote`
 // 如实告知，不能让人以为“没配场景”。空栏仍灰显不可点、不计入 ←→ 步数（不当死开关）。
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Sparkles, Clock, Terminal, Layers } from 'lucide-react';
+import { Sparkles, Clock, Terminal, Layers, Wrench } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 
-export interface SlashSkillOption { name: string; display_name: string; description: string }
+export interface SlashSkillOption {
+  name: string; display_name: string; description: string;
+  /** 卡片上的一句短描述（服务端 frontmatter 的 `intent`）；长 `description` 不占版面 */
+  intent?: string;
+  /**
+   * 预制对话模板（服务端 SKILL.md frontmatter 的 `starter`）：Studio 空态技能卡片点一下
+   * 就把它填进输入框。缺省/空串 = 该技能没配模板（卡片如实置灰并写明原因，不编造一句）。
+   */
+  starter?: string;
+}
 export interface SlashTaskOption { id: number; name: string; question: string; cron_expression: string }
 /**
  * 指令候选：kind 区分两类语义（与服务端 slash_commands.COMMANDS 同源）。
@@ -31,6 +40,11 @@ export interface SlashCommandOption {
 }
 /** 场景候选（知识管理·分析场景）：服务端已按主体权限过滤；key = 场景 id，选中后随请求上送。 */
 export interface SlashSceneOption { key: string; name: string; description: string }
+/**
+ * 能力候选（Studio 专用）：服务端按 `tool_policy.resolve_policy` 实时裁剪后的平台功能动作。
+ * key = `capability:<action_key>`，选中后作为 `slash_command` 上送。
+ */
+export interface SlashCapabilityOption { key: string; label: string; description: string; read_only: boolean }
 /** 快速入口（与服务端 slash_commands.MODES 同 key）：由输入卡片底行渲染，不进 `/` 分栏。 */
 export interface SlashModeOption { key: string; label: string; description: string }
 export interface SlashOptionsPayload {
@@ -41,29 +55,49 @@ export interface SlashOptionsPayload {
   scenes?: SlashSceneOption[];
   /** 因主体无权限/未绑主体而被隐去的场景数（要告诉用户，不静默少返） */
   scenes_hidden?: number;
+  /** Studio 用的能力候选（query 模式不消费） */
+  capabilities?: SlashCapabilityOption[];
+  /** 因权限被裁掉的能力数（要告诉用户，不静默少返） */
+  capabilities_hidden?: number;
+  /** 能力候选加载失败的原因（非空时必须显式提示，不得当成“没有能力”） */
+  capabilities_error?: string;
 }
 
-/** 内容类别（场景/技能/定时任务/指令）；recent 是跨类别的「最近使用」视图，不是新能力。 */
-export type SlashKind = 'scene' | 'skill' | 'task' | 'command';
+/** 内容类别（场景/能力/技能/定时任务/指令）；recent 是跨类别的「最近使用」视图，不是新能力。 */
+export type SlashKind = 'scene' | 'capability' | 'skill' | 'task' | 'command';
 export type SlashGroupId = 'recent' | SlashKind;
+/**
+ * 面板作用域：问数（query）与 Studio 看到的**不是同一批类别**。
+ * - query：场景 / 技能 / 定时任务 / 指令（问数定位，复用已有口径）；
+ * - studio：能力 / 技能 / 指令 —— Studio 面向的是平台系统能力，「场景」「定时任务」
+ *   在这个模式下不是用户要点的东西（场景是问数的查询方案，定时任务属调度域），
+ *   换成服务端实时裁剪出的能力清单。
+ */
+export type SlashScope = 'query' | 'studio';
 
 export type SlashItem =
   | { kind: 'scene'; id: string; label: string; description: string; scene: string }
   | { kind: 'skill'; id: string; label: string; description: string; name: string }
   | { kind: 'task'; id: string; label: string; description: string; question: string }
-  | { kind: 'command'; id: string; label: string; description: string; command: string; action: string };
+  | { kind: 'command'; id: string; label: string; description: string; command: string; action: string }
+  // 能力项的选中结果与指令同形（都是 slash_command 上送），故带 command/action 两字段；
+  // action 恒为空：能力一律走模型，不存在“选中即执行”的客户端动作。
+  | { kind: 'capability'; id: string; label: string; description: string; command: string; action: string };
 
 export interface SlashGroup { id: SlashGroupId; labelKey: SlashGroupLabelKey; items: SlashItem[] }
 
-type SlashGroupLabelKey = 'slash.groupRecent' | 'slash.groupScene' | 'slash.groupSkill' | 'slash.groupTask' | 'slash.groupCommand';
+type SlashGroupLabelKey = 'slash.groupRecent' | 'slash.groupScene' | 'slash.groupCapability' | 'slash.groupSkill' | 'slash.groupTask' | 'slash.groupCommand';
 
 /** 分栏标题只存 key：文案在渲染期经 t() 取（模块顶层常量会冻结语言） */
 const GROUP_LABEL_KEYS: Record<SlashGroupId, SlashGroupLabelKey> = {
-  recent: 'slash.groupRecent', scene: 'slash.groupScene', skill: 'slash.groupSkill', task: 'slash.groupTask', command: 'slash.groupCommand',
+  recent: 'slash.groupRecent', scene: 'slash.groupScene', capability: 'slash.groupCapability',
+  skill: 'slash.groupSkill', task: 'slash.groupTask', command: 'slash.groupCommand',
 };
 /** 固定类别（无论有无候选都出栏位，用户看到的结构不随配置漂移）+ 最近使用打头。 */
-const FIXED_GROUPS: SlashKind[] = ['scene', 'skill', 'task', 'command'];
-const GROUP_ORDER: SlashGroupId[] = ['recent', 'scene', 'skill', 'task', 'command'];
+const FIXED_GROUPS_BY_SCOPE: Record<SlashScope, SlashKind[]> = {
+  query: ['scene', 'skill', 'task', 'command'],
+  studio: ['capability', 'skill', 'command'],
+};
 /** 「最近使用」栏只给一眼看完的量：太长就失去"快捷"的意义。 */
 const RECENT_LIMIT = 8;
 
@@ -72,6 +106,7 @@ const RECENT_LIMIT = 8;
 const SCOPE_ALIASES: Record<string, SlashGroupId> = {
   recent: 'recent', '\u6700\u8fd1': 'recent', '\u6700\u8fd1\u4f7f\u7528': 'recent',
   scene: 'scene', scenes: 'scene', '\u573a\u666f': 'scene',
+  capability: 'capability', capabilities: 'capability', '\u80fd\u529b': 'capability',
   skill: 'skill', skills: 'skill', '\u6280\u80fd': 'skill',
   command: 'command', commands: 'command', '\u6307\u4ee4': 'command', '\u547d\u4ee4': 'command',
   task: 'task', tasks: 'task', '\u4efb\u52a1': 'task', '\u5b9a\u65f6\u4efb\u52a1': 'task',
@@ -86,6 +121,12 @@ export const scopeHint = (): string => i18n.t('chat:slash.scopeHint');
  * 拼音皆如此），全角模式下是「／」。只认半角 `/` 就等于要求用户每次用快捷检索前先切一次
  * 输入法——这是本功能最常见的流失点，故三者同权。
  */
+/**
+ * 能力项 key 前缀（与服务端 `slash_commands.CAPABILITY_PREFIX` 同值）。
+ * 页面用它区分「本轮指令是能力项还是普通指令」（如 chip 图标与 label 查表），不在别处再写一遍字面量。
+ */
+export const CAPABILITY_KEY_PREFIX = 'capability:';
+
 export const SLASH_TRIGGERS = ['/', '、', '／'];
 /** 写给用户看的触发符写法（与 SLASH_TRIGGERS 同源，别处不得再各自硬编码 '/'）；调用期取当前语言 */
 export const slashTriggerHint = (): string => i18n.t('chat:slash.triggerHint');
@@ -202,10 +243,12 @@ export function buildSlashGroups(
   options: SlashOptionsPayload | null,
   query: string,
   usage: SlashUsage = {},
+  scope: SlashScope = 'query',
 ): SlashGroup[] {
   if (!options) return [];
-  const { scope, keyword: q } = parseSlashQuery(query);
+  const { scope: wanted, keyword: q } = parseSlashQuery(query);
   const hit = (...texts: string[]) => !q || texts.some(t => (t || '').toLowerCase().includes(q));
+  const fixed = FIXED_GROUPS_BY_SCOPE[scope] || FIXED_GROUPS_BY_SCOPE.query;
 
   // 场景行 id 用 key，但 key 缺失时退回业务名：同组撞 React key 会渲染出重复行，
   // 且那些多出来的节点 Esc 也关不掉（reconciliation 认不了它们）——历史缺陷。
@@ -222,10 +265,16 @@ export function buildSlashGroups(
   const command: SlashItem[] = options.commands.filter(c => hit(c.label, c.key, c.description))
     .map(c => ({ kind: 'command' as const, id: `command:${c.key}`, label: c.label,
                  description: c.description, command: c.key, action: c.action || '' }));
+  // 能力项 id 直接用服务端 key（已带 `capability:` 前缀，与其它类别的前缀不撞）。
+  const capability: SlashItem[] = (options.capabilities || []).filter(c => hit(c.label, c.key, c.description))
+    .map(c => ({ kind: 'capability' as const, id: c.key, label: c.label,
+                 description: c.description, command: c.key, action: '' }));
 
-  const byKind: Record<SlashKind, SlashItem[]> = { scene, skill, task, command };
+  const byKind: Record<SlashKind, SlashItem[]> = { scene, capability, skill, task, command };
+  // 「最近使用」同样受作用域约束：问数下不列能力项、Studio 下不列场景/任务，
+  // 否则切模式后会在另一个模式的最近栏里看到点不到的东西。
   const pool = new Map<string, SlashItem>();
-  (Object.keys(byKind) as SlashKind[]).forEach(k => byKind[k].forEach(it => pool.set(it.id, it)));
+  fixed.forEach(k => byKind[k].forEach(it => pool.set(it.id, it)));
 
   const recent: SlashItem[] = Object.keys(usage)
     .sort((a, b) => (usage[b].lastAt - usage[a].lastAt) || (a < b ? -1 : 1))
@@ -236,15 +285,19 @@ export function buildSlashGroups(
   const groups: SlashGroup[] = [];
   if (recent.length) groups.push({ id: 'recent', labelKey: GROUP_LABEL_KEYS.recent, items: recent });
   // 固定栏位无论有无候选都出栏（空栏由组件灰显），避免“配了才多一个标签”的结构漂移
-  FIXED_GROUPS.forEach(k => groups.push({ id: k, labelKey: GROUP_LABEL_KEYS[k], items: sortByUsage(byKind[k], usage) }));
-  const shown = scope ? groups.filter(g => g.id === scope) : groups;
-  return GROUP_ORDER
+  fixed.forEach(k => groups.push({ id: k, labelKey: GROUP_LABEL_KEYS[k], items: sortByUsage(byKind[k], usage) }));
+  // 类别前缀只对**本作用域真实存在的栏**生效：Studio 下打 `/场景` 不应该凭空多出一栏
+  const shown = wanted && (wanted === 'recent' || fixed.includes(wanted as SlashKind))
+    ? groups.filter(g => g.id === wanted)
+    : groups;
+  const order: SlashGroupId[] = ['recent', ...fixed];
+  return order
     .map(id => shown.find(g => g.id === id))
     .filter((g): g is SlashGroup => !!g);
 }
 
 const ICONS: Record<SlashKind, typeof Sparkles> = {
-  scene: Layers, skill: Sparkles, task: Clock, command: Terminal,
+  scene: Layers, capability: Wrench, skill: Sparkles, task: Clock, command: Terminal,
 };
 
 /**
@@ -254,13 +307,13 @@ const ICONS: Record<SlashKind, typeof Sparkles> = {
  * 类别可能消失（如 `/技能` 只剩一栏）——夹回有效范围必须由同一处负责。
  * 空栏（如还没接数据源的「场景」）不参与导航：按 ←→ 不会停在一个没有内容的栏上。
  */
-export function useSlashMenu(options: SlashOptionsPayload | null, query: string | null) {
+export function useSlashMenu(options: SlashOptionsPayload | null, query: string | null, scope: SlashScope = 'query') {
   const [tab, setTab] = useState(0);
   const [row, setRow] = useState(0);
   // 使用度随面板打开重算（选中即关闭，下次打开就能看到新的置顶与「最近使用」）
   const groups = useMemo(
-    () => buildSlashGroups(options, query ?? '', loadSlashUsage()),
-    [options, query],
+    () => buildSlashGroups(options, query ?? '', loadSlashUsage(), scope),
+    [options, query, scope],
   );
   /** 可导航的栏位下标（有候选才算），空栏只占位不可达 */
   const enabled = groups
@@ -275,6 +328,12 @@ export function useSlashMenu(options: SlashOptionsPayload | null, query: string 
     setRow(0);
     if (query === null) setTab(0);
   }, [query]);
+
+  // 作用域变了（问数 ⇄ Studio）：类别结构不同，必须回首栏，否则会停在一个已不存在的下标上
+  useEffect(() => {
+    setTab(0);
+    setRow(0);
+  }, [scope]);
 
   const moveRow = (delta: number) => {
     if (!items.length) return;
@@ -326,7 +385,7 @@ function Key({ children }: { children: ReactNode }) {
   );
 }
 
-export default function SlashCommandMenu({ groups, tab, activeIndex, onHover, onTabChange, onPick, error, query, sceneNote }: {
+export default function SlashCommandMenu({ groups, tab, activeIndex, onHover, onTabChange, onPick, error, query, sceneNote, capabilityNote }: {
   groups: SlashGroup[];
   /** 当前类别下标（←→ 由调用方翻页，高亮由本组件的 tab 状态驱动） */
   tab: number;
@@ -339,6 +398,8 @@ export default function SlashCommandMenu({ groups, tab, activeIndex, onHover, on
   query?: string;
   /** 场景栏的补充说明（如“另有 N 个场景因主体无权限未列出”），不静默少返 */
   sceneNote?: string;
+  /** 能力栏的补充说明（如“另有 N 项能力因权限未列出”/加载失败原因），不静默少返 */
+  capabilityNote?: string;
 }) {
   const { t } = useTranslation('chat');
   // 定位壳只负责锚位（卡片正上方、与卡片同宽）；限高交给 ScrollList，
@@ -394,6 +455,9 @@ export default function SlashCommandMenu({ groups, tab, activeIndex, onHover, on
         <div className="py-0.5">
           {active.id === 'scene' && sceneNote && (
             <p className="px-3.5 pb-1 text-[11px] text-muted-foreground/90">{sceneNote}</p>
+          )}
+          {active.id === 'capability' && capabilityNote && (
+            <p className="px-3.5 pb-1 text-[11px] text-muted-foreground/90">{capabilityNote}</p>
           )}
           {active.items.map((item, i) => {
             const Icon = ICONS[item.kind];

@@ -66,7 +66,7 @@ def box(monkeypatch):
            "empty_titles": ("空图",), "reuse": None, "deleted": [],
            # 板级工具（list/update/delete_data_screen）的桩数据
            "board": None, "dash_update": [], "chart_deleted": [], "layout_updates": [],
-           "visible": (9001,), "own_boards": [], "list_rows": [],
+           "visible": (9001,), "own_boards": [], "list_rows": [], "queries": [],
            "groups": {"groups": [], "items": {}},
            # 看板组合工具：组/成员/角色按业务名解析的数据 + 服务层写入记录
            "group_rows": [], "role_rows": [], "board_rows": [], "visible_groups": [],
@@ -89,13 +89,14 @@ def box(monkeypatch):
                             ctx.datasource_id if ctx else None))
 
     def fake_query(sql, params=None, fetchone=False):
+        box["queries"].append((sql, list(params or [])))
         if "FROM adh_user_roles" in sql:
             return [{"role_id": r} for r in box["roles"]]
         if "FROM adh_datasets WHERE name" in sql:
             return None
         if "FROM adh_datasets" in sql:
             return []                    # 复用探测：默认无既有数据集
-        if "FROM adh_dashboards WHERE workspace_id" in sql:
+        if "FROM adh_dashboards WHERE owner_id" in sql:
             return list(box["own_boards"])       # 本人属主看板（list_data_screens 并集）
         if "FROM adh_dashboards d" in sql:
             return list(box["list_rows"])        # 看板清单主查询
@@ -571,6 +572,20 @@ def test_list_data_screens_empty_grant_says_why(box):
     payload = json.loads(_text_of(res))
     assert payload["count"] == 0 and payload["dashboards"] == []
     assert "未获授任何看板" in payload["note"] and "create_data_screen" in payload["note"]
+
+
+def test_list_data_screens_not_scoped_by_workspace(box):
+    """看板不按工作空间归属：清单不得再带 workspace 谓词（历史缺陷：admin 68 块只回 1 块）。"""
+    box["visible"] = (9001,)
+    box["own_boards"] = [{"id": 9002}]
+    box["list_rows"] = []
+    asyncio.run(screen_tools.list_data_screens({}))
+    board_sqls = [s for s, _ in box["queries"] if "FROM adh_dashboards" in s]
+    assert board_sqls, "应发出看板清单查询"
+    assert all("workspace_id" not in s for s in board_sqls), board_sqls
+    # 属主子查询只按可信身份收窄（会话工作空间 = 1，不得出现在参数里）
+    own_sql, own_params = next((s, p) for s, p in box["queries"] if "WHERE owner_id" in s)
+    assert own_params == [7]
 
 
 def test_update_data_screen_keeps_human_page_layout_in_filters(box):

@@ -385,6 +385,7 @@
   },
   "profile": {
     "title": "Profile",
+    "dialogDesc": "Manage your account details, cloud preferences, motion and password",
     "backHome": "Back to home",
     "account": {
       "title": "Account",

@@ -2564,6 +2564,9 @@ async def list_data_screens(args: dict) -> dict:
     """按业务名定位看板（改板/删板前的第一步）。
 
     清单范围 = 角色授权的可看集 ∪ 本人属主的看板（可写面）；admin 为全量。
+    **不按工作空间裁** —— 看板已不按工作空间归属（`role_service.list_dashboard_catalog` 口径），
+    遗留的 `d.workspace_id=%s` 会把 admin 的清单砍成只剩本工作空间那几块，与 Studio 面板
+    列出的清单不一致（历史缺陷：面板 68 块、这里只回 1 块）。
     **这里不裁决权限**：能不能改/删仍由 `check_dashboard_editable` 在写链路上判（唯一裁决点），
     本工具只回 editable 供模型如实告知用户，绝不拿它当第二套判断。
     """
@@ -2577,7 +2580,6 @@ async def list_data_screens(args: dict) -> dict:
     user_id = int((ctx.user_id if ctx else 0) or 0)
     if not user_id:
         return _error("当前执行上下文没有可信用户身份，无法列出看板清单（护栏 §2：身份只信服务端）")
-    workspace_id = int((ctx.workspace_id if ctx else 0) or 0)
     keyword = str(args.get("keyword") or "").strip()
     try:
         limit = int(args.get("limit") or 50)
@@ -2585,13 +2587,12 @@ async def list_data_screens(args: dict) -> dict:
         return _error(f"limit 需要整数，收到 {str(args.get('limit'))[:20]}")
     limit = max(1, min(limit, 100))
 
-    visible = visible_dashboard_ids(user_id, str(getattr(ctx, "user_role", "") or ""), workspace_id)
+    visible = visible_dashboard_ids(user_id, str(getattr(ctx, "user_role", "") or ""))
     note = ""
     scope_ids: set[int] | None = None
     if visible is not None:
         own = {int(r["id"]) for r in (execute_query(
-            "SELECT id FROM adh_dashboards WHERE workspace_id=%s AND owner_id=%s",
-            (workspace_id, user_id)) or [])}
+            "SELECT id FROM adh_dashboards WHERE owner_id=%s", (user_id,)) or [])}
         scope_ids = set(visible) | own
         if not scope_ids:
             # 空授权是 fail-closed 的事实，不是"没有数据"：必须说清来路（建板会自动授权给本人角色）
@@ -2602,8 +2603,8 @@ async def list_data_screens(args: dict) -> dict:
                          "改别人的板需该板属主或管理员操作，或由管理员在角色权限里授予看板可见权。"),
             })
 
-    where = ["d.workspace_id=%s"]
-    params: list = [workspace_id]
+    where: list = []
+    params: list = []
     if scope_ids is not None:
         marks = ",".join(["%s"] * len(scope_ids))
         where.append(f"d.id IN ({marks})")
@@ -2612,11 +2613,12 @@ async def list_data_screens(args: dict) -> dict:
         escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         where.append("(d.name LIKE %s OR d.description LIKE %s)")
         params.extend([f"%{escaped}%", f"%{escaped}%"])
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
     params.append(limit)
     rows = execute_query(
         "SELECT d.id, d.name, d.description, d.`status`, d.updated_at, d.owner_id, "
         "(SELECT COUNT(*) FROM adh_charts c WHERE c.dashboard_id = d.id) AS chart_count "
-        "FROM adh_dashboards d WHERE " + " AND ".join(where) +
+        "FROM adh_dashboards d" + clause +
         " ORDER BY d.updated_at DESC, d.id DESC LIMIT %s", params) or []
 
     structure = _groups_structure()

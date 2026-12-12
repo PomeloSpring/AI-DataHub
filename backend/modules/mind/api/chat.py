@@ -29,12 +29,17 @@ router = APIRouter()
 # ── 会话缓存辅助 ────────────────────────────────────────────────────────
 
 def _conv_list_key(user_id: int, workspace_id: int, as_bot_key: str,
-                   limit: int = 0, offset: int = 0) -> str:
+                   limit: int = 0, offset: int = 0,
+                   exclude_extra_granted: bool = False) -> str:
     """列表缓存键必须带分页口径：漏了会把「第一页 20 条」当整份缓存住，翻页永远读不到旧页。
+
+    也必须带历史作用域（`exclude_extra_granted`）：问数与 Studio 看到的不是同一份列表，
+    漏了会把问数的那份当成 Studio 的（反之亦然）。
 
     前缀 `list:{user_id}:` 是失效锚点（`_invalidate_conv_cache` 按前缀清），后缀只加不改前缀。
     """
-    return f"list:{user_id}:{workspace_id}:{as_bot_key}|{int(limit)}|{int(offset)}"
+    return (f"list:{user_id}:{workspace_id}:{as_bot_key}"
+            f"|{int(limit)}|{int(offset)}|{int(bool(exclude_extra_granted))}")
 
 
 def _conv_detail_key(conv_id: int, msg_limit: int = 0, before_seq: int = -1) -> str:
@@ -82,6 +87,10 @@ class SendMessageRequest(BaseModel):
     # 输入框快速入口（slash_commands.MODES：analysis / knowledge）：只决定本轮主路走哪份
     # 作业细则，不是权限开关，也不屏蔽另一条路的能力（数据分析照样可以检索知识库）。
     chat_mode: Optional[str] = ""
+    # Studio `@` 选中的具体目标资源 [{kind, id, name}]（看板/数据集/知识库/本体对象）。
+    # 发送时服务端按可见性**重新查一遍**并取权威 name（前端递来的 name 不可信，
+    # 它会进提示词，伪造名字等于让模型认错对象）；查不到即 400，不静默丢掉目标。
+    studio_targets: Optional[list[dict]] = []
 
 
 def _assert_slash_command(key: str) -> None:
@@ -104,6 +113,38 @@ def _assert_slash_command(key: str) -> None:
             detail=f"「{label}」是会话操作：在 / 面板里选中即执行，不作为本轮指令下发")
 
 
+def _assert_capability_allowed(key: str, policy) -> None:
+    """能力项（`capability:<action_key>`）入口复验，fail-closed。
+
+    `/` 面板的能力清单是**上一刻**的策略快照；面板打开到点下发送之间，角色授权 / 菜单
+    门控 / AS-BOT 可能已经变了。这里用本轮 preflight 解析出的**同一份** policy 再核一次，
+    不一致就 403 并把裁剪原因给用户 —— 而不是让模型去调一个必被 `check_tool` 拒的工具
+    （用户看到的是「选了没生效」）。不另造第二套裁决：`policy.allowed` 就是运行时真值。
+    """
+    if not key:
+        return
+    from backend.modules.mind.execution import slash_commands
+
+    if not slash_commands.is_capability_key(key):
+        return
+    from backend.modules.mind.execution.function_tools import qualified_tool_name
+
+    action_key = slash_commands.capability_action(key)
+    spec = slash_commands.capability_spec(key) or {}
+    label = spec.get("label") or action_key
+    qualified = qualified_tool_name(action_key)
+    if policy is None:
+        raise HTTPException(status_code=403,
+                            detail=f"能力「{label}」仅在 Agent 执行模式下可用")
+    if qualified in set(policy.allowed or ()):
+        return
+    reason = str((policy.unavailable or {}).get(qualified) or "当前角色未授权该能力")
+    code = str((policy.unavailable_codes or {}).get(qualified) or "")
+    raise HTTPException(
+        status_code=403,
+        detail=f"能力「{label}」本次不可用：{reason}" + (f"（reason_code={code}）" if code else ""))
+
+
 def _assert_chat_mode(mode: str) -> None:
     """未知问答模式同样显式拒（不静默回落默认模式）。"""
     if not mode:
@@ -115,6 +156,30 @@ def _assert_chat_mode(mode: str) -> None:
         names = "、".join(m["label"] for m in slash_commands.list_modes())
         raise HTTPException(status_code=400,
                             detail=f"未知的问答入口「{mode}」，请重新选择（可选：{names}）")
+
+
+def _resolve_studio_targets(raw: Optional[list[dict]], user: UserInfo, *,
+                            workspace_id: int = 0, as_bot_key: str = "") -> list[dict]:
+    """Studio `@` 目标资源的发送时复验（**两条发送入口共用**，不得各自实现一遍）。
+
+    前端递来的 name 会进提示词，伪造名字等于让模型认错对象：这里按可见性重查一遍并取
+    服务端权威 name。查不到 / 越权一律显式拒（403 / 400），**不静默丢掉目标**。
+
+    历史缺陷（2026-12 修复）：`/api/pipeline/send/stream` 的请求模型没声明 `studio_targets`，
+    pydantic 把前端上送的目标整段吞掉 —— 用户看着输入框上方的目标 chip，模型却自己
+    `list_ontology_models` 去找别的资源，而前端毫无察觉（典型的静默降级）。
+    """
+    if not raw:
+        return []
+    from backend.modules.mind.execution import studio_targets as studio_target_service
+
+    try:
+        return studio_target_service.resolve(
+            raw, user=user, workspace_id=workspace_id, as_bot_key=as_bot_key)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 # ── Chat Send (Streaming) ────────────────────────────────────────────
@@ -139,6 +204,10 @@ async def chat_send_stream(
     _assert_chat_mode(req.chat_mode or "")
     # preflight 已经解析过一次生效策略，直接透传给漏斗（不重复查权限/工具配置）
     policy = await run_in_threadpool(preflight_request, req, user)
+    _assert_capability_allowed(req.slash_command or "", policy)
+    studio_targets = _resolve_studio_targets(
+        req.studio_targets, user, workspace_id=req.workspace_id or 0,
+        as_bot_key=req.as_bot_key or "")
     service = ChatService()
     return StreamingResponse(
         service.stream_query(
@@ -165,6 +234,7 @@ async def chat_send_stream(
             selected_scenes=list(req.selected_scenes or []),
             slash_command=req.slash_command or "",
             chat_mode=req.chat_mode or "",
+            studio_targets=studio_targets,
             policy=policy,
         ),
         media_type="text/event-stream",
@@ -286,7 +356,12 @@ def list_chat_slash_options(
             "", ("display_name", "description"))
         skills.append({"name": s.get("name"),
                        "display_name": row["display_name"],
-                       "description": row["description"]})
+                       "description": row["description"],
+                       # 卡片上的一句短描述（frontmatter 的 `intent`）；长 description 不占版面
+                       "intent": str(s.get("intent") or "").strip(),
+                       # 预制对话模板（SKILL.md frontmatter 的 `starter`）：Studio 空态技能卡片
+                       # 点一下就把它填进输入框。没配就如实给空串，前端据此置灰并写明原因。
+                       "starter": str(s.get("starter") or "").strip()})
 
     tasks: list[dict] = []
     try:
@@ -317,23 +392,48 @@ def list_chat_slash_options(
         raise HTTPException(status_code=503,
                             detail="定时任务候选加载失败，请重试（技能与指令仍可用）") from None
 
+    # 能力候选（Studio `/` 面板）与系统能力面判定共用**同一次**策略解析：两者都是
+    # 「当前角色 × 菜单功能权限 × AS-BOT」这同一个事实，解析两次就可能漂移。
+    # 能力清单加载失败时 fail-closed（一个都不列）但**如实告知**（capabilities_error），
+    # 不把「查不到」伪装成「你没有能力」。
+    capabilities: list[dict] = []
+    capabilities_hidden = 0
+    capabilities_error = ""
+    _scope = False
+    try:
+        from backend.modules.mind.execution.function_tools import (
+            FUNCTION_ACTION_SPECS, qualified_tool_name)
+        from backend.modules.mind.execution.models import ExecutionContext
+        from backend.modules.mind.execution.tool_policy import is_system_scope, resolve_policy
+
+        _ctx = ExecutionContext(user_id=user["user_id"], user_role=user.get("role") or "",
+                                workspace_id=int(workspace_id or 0),
+                                extra={"as_bot_key": as_bot_key or ""})
+        _policy = resolve_policy(_ctx)
+        _scope = is_system_scope(_policy)
+        _allowed = set(_policy.allowed or ())
+        for action_key, spec in FUNCTION_ACTION_SPECS.items():
+            if qualified_tool_name(action_key) not in _allowed:
+                continue
+            capabilities.append({
+                "key": f"{slash_commands.CAPABILITY_PREFIX}{action_key}",
+                "label": spec.get("label") or action_key,
+                "description": spec.get("description") or "",
+                "read_only": bool(spec.get("read_only")),
+            })
+        # 被裁掉的能力数如实告知（与 scenes_hidden 同语义）：不静默少返。
+        capabilities_hidden = len(_policy.unavailable or {})
+    except Exception as e:  # noqa: BLE001
+        logger.warning("slash-options 能力候选加载失败（场景候选按无系统能力处理）: %s", e)
+        capabilities_error = "能力候选加载失败，请重试"
+
     # 分析场景候选：与运行时注入同一主体判定（不能只过滤展示层）
     scenes: list[dict] = []
     scenes_hidden = 0
     try:
         from backend.core import scenario_access
-        from backend.modules.mind.execution.models import ExecutionContext
         from backend.modules.mind.execution.quick_paths import list_visible_paths
-        from backend.modules.mind.execution.tool_policy import is_system_scope, resolve_policy
 
-        _ctx = ExecutionContext(user_id=user["user_id"], user_role=user.get("role") or "",
-                               workspace_id=int(workspace_id or 0),
-                               extra={"as_bot_key": as_bot_key or ""})
-        try:
-            _scope = is_system_scope(resolve_policy(_ctx))
-        except Exception:  # noqa: BLE001 — 拿不到策略就按无系统能力处理（fail-closed）
-            logger.warning("slash-options 系统能力面判定失败，本轮场景候选不包系统主体场景")
-            _scope = False
         allowed_subjects = scenario_access.visible_subject_keys(
             int(user["user_id"]), int(workspace_id or 0),
             role=user.get("role") or "", system_scope=_scope)
@@ -347,7 +447,85 @@ def list_chat_slash_options(
 
     return {"skills": skills, "tasks": tasks, "commands": slash_commands.list_commands(),
             "modes": slash_commands.list_modes(), "scenes": scenes,
-            "scenes_hidden": scenes_hidden}
+            "scenes_hidden": scenes_hidden,
+            "capabilities": capabilities, "capabilities_hidden": capabilities_hidden,
+            "capabilities_error": capabilities_error}
+
+
+# ── Studio 输入框「@」目标资源（先选类型 → 输入名称搜索，不展开全量）─────────────
+
+@router.get("/studio-targets")
+def list_chat_studio_targets(
+    workspace_id: int = Query(0, description="Workspace ID"),
+    kind: str = Query("", description="目标类型；留空只返回类型菜单"),
+    q: str = Query("", description="名称关键字；带 kind 时必填（不提供全量列表）"),
+    as_bot_key: str = Query("", description="会话已选 AS-BOT（决定系统本体对象是否可见）"),
+    limit: int = Query(20, description="单次返回上限，服务端夹死 1~50"),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Studio `@` 的两段式目标选择。
+
+    * `kind` 留空 → 返回类型菜单（`[{kind,label,available,reason}]`）：不可用的类型
+      **如实列出并给原因**，不静默少返；
+    * `kind` + `q` → 按名称关键字搜索（`q` 为空直接 400 —— 这是「不要全部列表展开」的
+      契约层强制，不提供不带关键字的全量旁路）。
+
+    可见性一律复用各资源自己的唯一裁决点（看板/数据集/知识库/本体对象），再叠一道
+    域读权限码门；越权 403、参数错 400，均显式拒。
+    """
+    from backend.modules.mind.execution import studio_targets as studio_target_service
+
+    authorize_workspace(user, workspace_id)
+    if not kind:
+        return {"kinds": studio_target_service.list_kinds(user, int(workspace_id or 0))}
+    try:
+        return studio_target_service.search(
+            kind, q, user=user, workspace_id=int(workspace_id or 0),
+            as_bot_key=as_bot_key or "", limit=limit)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+# ── Studio 能力清单面板（选一个系统能力 → 浏览条目，服务端真分页）─────────────
+
+@router.get("/studio-panel")
+def list_chat_studio_panel(
+    workspace_id: int = Query(0, description="Workspace ID"),
+    capability: str = Query("", description="系统能力菜单码；留空返回五项全景"),
+    q: str = Query("", description="名称关键字（可空：面板是显式浏览面，允许无关键字翻页）"),
+    as_bot_key: str = Query("", description="会话已选 AS-BOT（决定技能清单与系统本体对象可见性）"),
+    kind: str = Query("", description="子类型（仅多子类型能力如「语义资产」需要；留空取第一个可用子类型）"),
+    page: int = Query(1, description="页码，从 1 开始"),
+    page_size: int = Query(20, description="每页条数，服务端夹死 1~50"),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Studio 左侧「系统能力」清单面板。
+
+    * `capability` 留空 → 五项全景（可用性 + 条目总数）；单项失败如实标 `error`；
+    * `capability` 有值 → 该能力的条目清单（服务端真分页；与 `@` 不同，**允许无关键字**）。
+
+    可见性复用各资源自己的唯一裁决点，再叠一道与侧栏菜单**同一个** perm_code 复核；
+    越权 403、未知能力 400，均显式拒。
+    """
+    from backend.modules.mind.execution import studio_panels
+
+    authorize_workspace(user, workspace_id)
+    if not capability:
+        return {"capabilities": studio_panels.overview(
+            user=user, workspace_id=int(workspace_id or 0), as_bot_key=as_bot_key or "")}
+    try:
+        return studio_panels.browse(
+            capability, user=user, workspace_id=int(workspace_id or 0),
+            as_bot_key=as_bot_key or "", page=page, page_size=page_size, q=q,
+            # 直接调函数（用例/内部调用）时 kind 可能是 Query 默认对象而非 str：归一后再传，
+            # 否则会被当成「未知子类型」误拒成 400
+            kind=kind if isinstance(kind, str) else "")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 # ── 会话上下文用量 / 手动压缩 / 并发容量 ──────────────────────
@@ -760,6 +938,10 @@ def list_conversations(
     limit: Annotated[int, Query(ge=0, le=200,
                                 description="分页窗口大小；0=旧行为（一次回最近 50 条的裸数组）")] = 0,
     offset: Annotated[int, Query(ge=0, description="分页起点，仅在传了 limit 时生效")] = 0,
+    # 默认值必须是普通 bool（不能写 `= Query(False, ...)`）：Query 实例恒为真，
+    # 直接调用本函数时（测试/内部调用）会把「不传」当成「传了 True」。
+    exclude_extra_granted: Annotated[bool, Query(
+        description="问数侧历史：排除只能靠额外授权用到的 AS-BOT（Studio）的会话")] = False,
     user: UserInfo = Depends(get_current_user),
 ):
     """List user's conversations, optionally filtered by workspace and AS-BOT.
@@ -771,12 +953,20 @@ def list_conversations(
     - 传 ``limit``（Chat 会话历史滚动加载）：返回信封
       ``{items, total, limit, offset, has_more}``，前端据此决定是否继续往下滚。
 
+    历史作用域（Query 问数 / Studio 系统能力开发各看各的）：
+    - ``as_bot_key``：精确过滤某个 AS-BOT 的会话（Studio 侧用它）。
+    - ``exclude_extra_granted=True``：排除「只能靠额外授权用到的」AS-BOT 的会话。
+      **未绑定 as_bot_key 的老会话（NULL/空串）必须留在问数侧** —— 它们本来就不是
+      Studio 的会话，按 key 精确过滤会让人换过角色后的历史凭空消失。
+      默认 False：既有调用方（AS-BOT 面板等）的 SQL 与结果零变化。
+
     排序钉死 ``updated_at DESC, id DESC``：只按 updated_at 排时同秒并列的行序由引擎自定，
     OFFSET 翻页会跨页重行/漏行（会话列表恰好大量同秒写入）。
     """
     paged = limit > 0
     cache_key = _conv_list_key(user["user_id"], workspace_id, as_bot_key,
-                               limit if paged else 0, offset if paged else 0)
+                               limit if paged else 0, offset if paged else 0,
+                               exclude_extra_granted)
     cached = conversation_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -795,6 +985,17 @@ def list_conversations(
             if as_bot_key:
                 where.append("as_bot_key = %s")
                 params.append(as_bot_key)
+            elif exclude_extra_granted:
+                # 问数侧历史：只把「只能靠额外授权用到的」AS-BOT 的会话排除掉。
+                # key 清单由服务端解析（授权表命中 − 角色绑定命中），不让前端传 ——
+                # 前端清单与列表首屏并发加载，传 key 会出现「先把 Studio 会话画进问数
+                # 历史再抽走」的闪现。解析失败直接抛（fail-loud），不静默列全部。
+                from backend.modules.mind.execution import as_bots as as_bot_resolver
+                extra_keys = as_bot_resolver.extra_only_keys(user["user_id"], workspace_id)
+                if extra_keys:
+                    placeholders = ", ".join(["%s"] * len(extra_keys))
+                    where.append(f"(as_bot_key IS NULL OR as_bot_key NOT IN ({placeholders}))")
+                    params.extend(extra_keys)
             where_sql = " AND ".join(where)
             total = 0
             if paged:

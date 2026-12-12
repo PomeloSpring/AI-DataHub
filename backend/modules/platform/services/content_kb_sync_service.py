@@ -1,6 +1,9 @@
 """内容中心 → 知识库语料同步 — 把已发布的门户内容推成 AS-BOT 可检索的文档。
 
 需求（用户 2026-11-05）：内容管理要能同步到知识库，并且**可以选择目标知识库**。
+用户 2026-12-12 收窄：知识库以内容管理为主体，稿件**只**同步进内容知识库
+（``adh_knowledge_bases.is_content_kb=1``）—— 系统知识库是本体派生语料，混入会让
+AS-BOT 检索口径混乱；非内容知识库一律显式拒，不静默跳过。
 
 四条口径，都是"做错就会污染 AI 答案"的那类，必须写在这里而不是靠调用方自觉：
 
@@ -194,6 +197,14 @@ def sync_to_kb(article_ident: str, kb_name: str, *, parent_id: str = "", actor: 
     target = bases[kb_name]
     if not target.get("supports_docs") or not target.get("can_edit"):
         raise SyncError(f"不能同步到「{kb_name}」：{target.get('reason') or '该库当前不可写'}", 409)
+    # 目标库必须是内容知识库（标记列单一真源见 kb_docs_service.content_kb_names）。
+    # 放在可用性校验之后：先把「库不存在/不可写」说清楚，再说「不是内容知识库」。
+    if not target.get("is_content_kb"):
+        content = " / ".join(kb.content_kb_names()) or "（还没有标记内容知识库）"
+        raise SyncError(
+            f"内容中心的稿件只同步到内容知识库，「{kb_name}」不是内容知识库。"
+            "系统知识库是本体派生语料，把门户稿件混进去会让 AS-BOT 检索口径混乱。"
+            f"当前的内容知识库：{content}", 409)
 
     title = doc_title_for(str(art.get("slug") or ""))
     text = render_corpus(art, revision_id=live_rev, version=int(art.get("version") or 1))

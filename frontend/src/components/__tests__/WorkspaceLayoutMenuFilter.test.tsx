@@ -7,6 +7,7 @@ import client from '@/api/client';
 import { usePermissionStore } from '@/stores/permissionStore';
 import { useAuthStore } from '@/stores/authStore';
 import { useWorkspaceStore, type Workspace } from '@/stores/workspaceStore';
+import { useChatModeStore } from '@/stores/chatModeStore';
 import { WORKSPACE_ID_PLACEHOLDER, WORKSPACE_MENU_ENTRIES } from '@/lib/menuRegistry';
 
 vi.mock('@/api/client', () => ({ default: { get: vi.fn(), put: vi.fn(), post: vi.fn(), delete: vi.fn() } }));
@@ -41,6 +42,8 @@ beforeEach(() => {
   }));
   useAuthStore.setState({ user: { id: 1, username: 'test', role: 'viewer' } as any });
   useWorkspaceStore.setState({ loaded: true, workspaces: [ws], currentWorkspaceId: 7 } as any);
+  // 模式是跨组件共享态：不在用例间复位会互相污染（Studio 侧栏泄漏到问数用例里）
+  useChatModeStore.setState({ extraMode: false, asBotKey: '', capability: '' });
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -188,6 +191,102 @@ describe('工作空间切换下拉的入口取舍', () => {
     const names = (await screen.findAllByRole('menuitem')).map(i => i.textContent);
     expect(names).toEqual([expect.stringContaining('空间 7'), expect.stringContaining('空间 8')]);
     expect(screen.queryByText('新建工作空间')).not.toBeInTheDocument();
+  });
+});
+
+describe('Studio 模式侧栏：系统能力五项，复用系统能力已有菜单显隐', () => {
+  /* Studio 是开发模式：侧栏列的是「你能开发哪些系统能力」，显隐**复用各能力已有的菜单登记**
+     （data:ontology / system:dashboards / data:datasets / system:knowledge-base / system:skills），
+     不另立 studio:* 菜单、不新增权限点。能不能进 Studio 只看有没有 Studio AS-BOT 授权；
+     进去能看到哪几项，由「角色权限 → 系统能力菜单」的既有映射决定。
+     五项共用 Chat 路由，高亮只能按选中的能力判。
+     「语义资产」（用户 2026-12-12 口径）= 本体 + 指标 + 维度，显隐取 data:ontology ∪ data:metrics。 */
+
+  it('换成系统能力五项，问数侧栏不再出现', () => {
+    useChatModeStore.setState({ extraMode: true, asBotKey: 'studio', capability: '' });
+    usePermissionStore.setState({ loaded: true, unrestricted: true, perms: null, allowedMenus: null });
+    renderLayout();
+    for (const label of ['看板', '数据集', '语义资产', '知识库', '技能']) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
+    expect(screen.queryByText('本体')).not.toBeInTheDocument();
+    expect(screen.queryByText('智能问数')).not.toBeInTheDocument();
+    expect(screen.queryByText('报告中心')).not.toBeInTheDocument();
+    expect(screen.queryByText('任务调度')).not.toBeInTheDocument();
+  });
+
+  it('顺序：看板 → 数据集 → 语义资产 → 知识库 → 技能（语义资产排在数据集下面）', () => {
+    useChatModeStore.setState({ extraMode: true, asBotKey: 'studio', capability: '' });
+    usePermissionStore.setState({ loaded: true, unrestricted: true, perms: null, allowedMenus: null });
+    renderLayout();
+    const labels = screen.getAllByRole('button').map(b => b.textContent?.trim());
+    const at = (t: string) => labels.indexOf(t);
+    expect(at('看板')).toBeGreaterThanOrEqual(0);
+    expect(at('看板')).toBeLessThan(at('数据集'));
+    expect(at('数据集')).toBeLessThan(at('语义资产'));
+    expect(at('语义资产')).toBeLessThan(at('知识库'));
+    expect(at('知识库')).toBeLessThan(at('技能'));
+  });
+
+  it('按系统能力菜单显隐（角色没有该能力菜单就看不到）', () => {
+    useChatModeStore.setState({ extraMode: true, asBotKey: 'studio', capability: '' });
+    usePermissionStore.setState({
+      loaded: true, unrestricted: false,
+      allowedMenus: ['data:ontology', 'system:dashboards'],
+      perms: ['ontology:read', 'dashboard:read'],
+    });
+    renderLayout();
+    expect(screen.getByText('语义资产')).toBeInTheDocument();
+    expect(screen.getByText('看板')).toBeInTheDocument();
+    expect(screen.queryByText('数据集')).not.toBeInTheDocument();
+    expect(screen.queryByText('知识库')).not.toBeInTheDocument();
+    expect(screen.queryByText('技能')).not.toBeInTheDocument();
+  });
+
+  it('语义资产按两个菜单码取并集：只看得到指标的角色也能进这个入口', () => {
+    useChatModeStore.setState({ extraMode: true, asBotKey: 'studio', capability: '' });
+    // 只持 metrics:read（菜单码 data:metrics）→ 入口仍可见，选中的是主码 data:ontology
+    usePermissionStore.setState({
+      loaded: true, unrestricted: false,
+      allowedMenus: ['data:metrics'], perms: ['metrics:read'],
+    });
+    const view = renderLayout();
+    expect(screen.getByText('语义资产')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('语义资产').closest('button')!);
+    expect(useChatModeStore.getState().capability).toBe('data:ontology');
+    view.unmount();
+
+    // 两个码都没有 → 入口不出现（不拿别的码凑数）
+    usePermissionStore.setState({
+      loaded: true, unrestricted: false,
+      allowedMenus: ['system:dashboards'], perms: ['dashboard:read'],
+    });
+    renderLayout();
+    expect(screen.queryByText('语义资产')).not.toBeInTheDocument();
+    expect(screen.getByText('看板')).toBeInTheDocument();
+  });
+
+  it('五项都落在 Chat 路由，但选中的是能力而不是路径', () => {
+    useChatModeStore.setState({ extraMode: true, asBotKey: 'studio', capability: '' });
+    usePermissionStore.setState({ loaded: true, unrestricted: true, perms: null, allowedMenus: null });
+    renderLayout();
+    fireEvent.click(screen.getByText('知识库').closest('button')!);
+    expect(screen.getByTestId('path')).toHaveTextContent('/ws/7/chat');
+    expect(useChatModeStore.getState().capability).toBe('system:knowledge-base');
+  });
+
+  it('Studio 模式不因缺 workspace 菜单被落点守卫赶出 Chat 页', () => {
+    /* Studio 的准入是「有没有 Studio AS-BOT 授权」，不归路由菜单裁决：只有系统能力菜单
+       的角色本来就该待在 Chat 页，守卫再按路由侧栏判一遍会把人赶走（回归：path 变 /home）。 */
+    useChatModeStore.setState({ extraMode: true, asBotKey: 'studio', capability: '' });
+    usePermissionStore.setState({
+      loaded: true, unrestricted: false,
+      allowedMenus: ['data:ontology'], perms: ['ontology:read'],
+    });
+    renderLayout('/ws/7/chat');
+    expect(screen.getByTestId('path')).toHaveTextContent('/ws/7/chat');
+    expect(screen.getByText('语义资产')).toBeInTheDocument();
+    expect(screen.getByText('对话主体')).toBeInTheDocument();
   });
 });
 

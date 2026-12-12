@@ -331,17 +331,25 @@ def _check_source(value, allowed_sources):
 def _assert_dashboard_access(ctx, name: str, args: dict, system_scope: bool) -> dict:
     """看板类工具的目标定位 + 内容级把关 —— 与人侧 REST 同一个裁决点，不另造第二套。
 
-    定位：显式 dashboard_id 优先；只给看板业务名时在**当前工作空间**内解析（唯一命中才继续，
-    歧义回候选清单，绝不猜）。写类工具（改板/改图/删板）按 `check_dashboard_editable`
-    裁决 = admin 或看板属主；角色授权只授予「可看」，不含改写与删除。
-    读工具 `get_data_screen` 沿用「属主或已共享」口径（可看性由角色授权在查看链路裁决）。
+    定位：显式 dashboard_id 优先；只给看板业务名时按业务名解析（唯一命中才继续，
+    歧义回候选清单，绝不猜）。**不按工作空间裁** —— 看板已不按工作空间归属
+    （`role_service.list_dashboard_catalog` 口径），遗留的 workspace 相等门会让清单里
+    列得出的看板在 AI 通道上「改不了」（历史缺陷：面板列 68 块、工具只认 1 块）。
+    写类工具（改板/改图/删板）按 `check_dashboard_editable` 裁决 = admin 或看板属主；
+    角色授权只授予「可看」，不含改写与删除。
+    读工具 `get_data_screen` 按「角色可见集（admin 全可见）或属主」裁决，与查看链路
+    唯一入口 `check_dashboard_visible` 同源。
     """
-    row = _resolve_dashboard_target(ctx, args)
+    writable = name in _DASHBOARD_WRITE_TOOLS
+    row = _resolve_dashboard_target(ctx, args, writable=writable)
     dashboard_id = int(row["id"])
     if name == "get_data_screen":
-        if int(row.get("owner_id") or 0) != int(ctx.user_id or 0) and not row.get("is_public"):
-            raise PermissionError("未授权访问该大屏")
-    elif name in _DASHBOARD_WRITE_TOOLS:
+        from backend.modules.viz.services.dashboard_service import check_dashboard_visible
+        if not (int(row.get("owner_id") or 0) == int(ctx.user_id or 0)
+                or check_dashboard_visible(dashboard_id, int(ctx.user_id or 0),
+                                           ctx.user_role or "")):
+            raise PermissionError("未授权访问该大屏（不在当前账号的可见清单里）")
+    elif writable:
         from backend.modules.viz.services.dashboard_service import check_dashboard_editable
         if not check_dashboard_editable(dashboard_id, int(ctx.user_id or 0), ctx.user_role or ""):
             raise PermissionError("仅看板属主或管理员可修改或删除该看板（角色授予的可见权不含写）")
@@ -349,33 +357,57 @@ def _assert_dashboard_access(ctx, name: str, args: dict, system_scope: bool) -> 
     return {**args, "dashboard_id": dashboard_id}
 
 
-def _resolve_dashboard_target(ctx, args: dict) -> dict:
-    cols = "id, name, owner_id, workspace_id, is_public"
+def _resolve_dashboard_target(ctx, args: dict, *, writable: bool = False) -> dict:
+    cols = "id, name, owner_id, is_public"
     did = int(args.get("dashboard_id") or 0)
     if did:
         row = execute_query(f"SELECT {cols} FROM adh_dashboards WHERE id=%s", (did,), fetchone=True)
         if not row:
             raise ResourceScopeError("要操作的看板不存在（可能已被删除），请用 list_data_screens 核对清单")
     else:
-        row = _find_dashboard_by_name(ctx, str(args.get("name") or "").strip())
-    if int(row.get("workspace_id") or 0) != int(ctx.workspace_id or 0):
-        raise PermissionError("大屏不存在或不属于当前工作空间")
+        row = _find_dashboard_by_name(ctx, str(args.get("name") or "").strip(), writable=writable)
     return row
 
 
-def _find_dashboard_by_name(ctx, ref: str) -> dict:
-    """按业务名在当前工作空间定位看板：精确名唯一命中才继续，否则回候选清单（不猜、不静默取首个）。"""
+def _find_dashboard_by_name(ctx, ref: str, *, writable: bool = False) -> dict:
+    """按业务名定位看板：精确名唯一命中才继续，否则回候选清单（不猜、不静默取首个）。
+
+    候选范围与该工具的裁决**同源**（不按工作空间裁 —— 看板已不按工作空间归属）：
+    写类工具 = admin 全量 / 本人属主（`operable_dashboard_owner`，与 Studio 面板同一裁决）；
+    读工具 = 角色可见集 ∪ 本人属主。范围外的看板名字不得进候选文案（不向模型泄露他人看板名）。
+    """
     if not ref:
         raise ResourceScopeError("请提供看板名称（name）或 dashboard_id 其一；不知道是哪块板时先用 list_data_screens 查清单")
     escaped = ref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    conds = ["(name=%s OR name LIKE %s)"]
+    params: list = [ref, f"%{escaped}%"]
+    uid = int(ctx.user_id or 0)
+    if writable:
+        from backend.modules.viz.services.dashboard_service import operable_dashboard_owner
+        owner = operable_dashboard_owner(uid, ctx.user_role or "")
+        if owner is not None:
+            conds.append("owner_id=%s")
+            params.append(owner)
+    else:
+        from backend.modules.viz.services.dashboard_service import visible_dashboard_ids
+        visible = visible_dashboard_ids(uid, ctx.user_role or "")
+        if visible is not None:
+            if visible:
+                marks = ",".join(["%s"] * len(visible))
+                conds.append(f"(id IN ({marks}) OR owner_id=%s)")
+                params.extend(sorted(int(i) for i in visible))
+                params.append(uid)
+            else:
+                conds.append("owner_id=%s")          # 空授权：只剩本人属主（fail-closed）
+                params.append(uid)
     rows = execute_query(
-        "SELECT id, name, owner_id, workspace_id, is_public FROM adh_dashboards "
-        "WHERE workspace_id=%s AND (name=%s OR name LIKE %s) ORDER BY name LIMIT 11",
-        (int(ctx.workspace_id or 0), ref, f"%{escaped}%")) or []
+        "SELECT id, name, owner_id, is_public FROM adh_dashboards WHERE " + " AND ".join(conds)
+        + " ORDER BY name LIMIT 11", tuple(params)) or []
     hits = [r for r in rows if (r.get("name") or "") == ref] or rows
     if not hits:
         raise ResourceScopeError(
-            f"当前工作空间没有名为「{ref}」的看板；请先用 list_data_screens 查看可修改的看板清单")
+            f"没有名为「{ref}」的{'可修改' if writable else '可查看'}看板；"
+            "请先用 list_data_screens 查看清单")
     if len(hits) > 1:
         shown = "、".join(f"「{r.get('name') or r['id']}」" for r in hits[:10])
         more = "…（另有更多同名/近似看板）" if len(hits) > 10 else ""

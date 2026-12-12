@@ -30,6 +30,7 @@ import { SidebarMenuSkeleton } from './SidebarMenuSkeleton';
 import { pruneEmptySections } from '@/lib/menuUtils';
 import ThemeMenuItems from './ThemeMenuItems';
 import LanguageMenu from './LanguageMenu';
+import ProfileDialog from './ProfileDialog';
 import { useTranslation } from 'react-i18next';
 
 /** 将路由 key 转换为 menu_key: '/system/models' → 'system:models' */
@@ -89,6 +90,8 @@ export default function SystemLayout() {
   const [collapsed, setCollapsed] = useState(false);
   const menuAccess = useMenuAccess();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  // 个人设置走弹窗（不 navigate）：整页跳 /system/profile 会把当前页换掉
+  const [profileOpen, setProfileOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const { user, logout } = useAuthStore();
@@ -287,7 +290,7 @@ export default function SystemLayout() {
                   <Compass className="h-4 w-4 mr-2" />
                   {tMenu('userMenu.guide')}
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => navigate('/system/profile')}>
+                <DropdownMenuItem onClick={() => setProfileOpen(true)}>
                   <UserCircle className="h-4 w-4 mr-2" />
                   {tMenu('userMenu.profile')}
                 </DropdownMenuItem>
@@ -311,6 +314,7 @@ export default function SystemLayout() {
           <ModuleMenuOutlet verdict={guard} />
         </main>
       </div>
+      <ProfileDialog open={profileOpen} onOpenChange={setProfileOpen} />
       <AsBotPanel />
     </div>
   );

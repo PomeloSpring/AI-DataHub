@@ -7,6 +7,7 @@ import { render, screen, fireEvent, waitFor, cleanup, act } from '@testing-libra
 import { MemoryRouter } from 'react-router-dom'
 import Chat from '../Chat'
 import { useChatStore, CONV_PAGE_SIZE } from '../../stores/chatStore'
+import { useChatModeStore } from '../../stores/chatModeStore'
 
 vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn(), info: vi.fn() } }))
 
@@ -39,6 +40,8 @@ const listRequests = () => mockClient.get.mock.calls
 describe('会话历史滚动加载', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    // 模式作用域归零：模式切换会重拉首屏，本用例只锁续载（首屏请求不在这里触发）
+    useChatModeStore.setState({ extraMode: false, asBotKey: '', capability: '' })
     // 续载固定回第二页 [3,4] 且到底
     mockClient.get.mockImplementation((url: string) => {
       if (url === '/chat/conversations') {
@@ -75,7 +78,7 @@ describe('会话历史滚动加载', () => {
     fireEvent.click(screen.getByRole('button', { name: '加载更多会话' }))
 
     await waitFor(() => expect(screen.getByText('会话4')).toBeInTheDocument())
-    expect(listRequests()[0]).toEqual({ workspace_id: 7, limit: CONV_PAGE_SIZE, offset: 2 })
+    expect(listRequests()[0]).toEqual({ workspace_id: 7, exclude_extra_granted: true, limit: CONV_PAGE_SIZE, offset: 2 })
     // 到底：按钮消失（不给点了没反应的死开关），计数如实报出已加载 / 总数
     expect(screen.queryByRole('button', { name: '加载更多会话' })).toBeNull()
     // 计数沉在滚动区之外（不跟会话一起滚走），静止时不显示——显示时机见下一条用例
@@ -118,6 +121,6 @@ describe('会话历史滚动加载', () => {
     fireEvent.scroll(viewport)
 
     await waitFor(() => expect(screen.getByText('会话3')).toBeInTheDocument())
-    expect(listRequests()[0]).toEqual({ workspace_id: 7, limit: CONV_PAGE_SIZE, offset: 2 })
+    expect(listRequests()[0]).toEqual({ workspace_id: 7, exclude_extra_granted: true, limit: CONV_PAGE_SIZE, offset: 2 })
   })
 })

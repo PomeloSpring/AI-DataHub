@@ -46,6 +46,10 @@ class PipelineExecuteRequest(BaseModel):
     slash_command: Optional[str] = ""
     # 输入框快速入口（analysis / knowledge），与 /api/chat 同一口径
     chat_mode: Optional[str] = ""
+    # Studio `@` 选中的具体目标资源 [{kind, id, name}]（看板/数据集/知识库/本体/本体对象）。
+    # 与 /api/chat 同一口径，两条入口不得漂移：发送时服务端按可见性**重新查一遍**并取
+    # 权威 name（前端递来的 name 会进提示词，不可信）；查不到即 400，不静默丢掉目标。
+    studio_targets: Optional[list[dict]] = []
 
 
 # ── Pipeline Execute ─────────────────────────────────────────────────
@@ -94,10 +98,16 @@ async def _pipeline_stream(
     request: Request,
     user: UserInfo,
 ):
+    from backend.modules.mind.api.chat import _resolve_studio_targets
     from backend.modules.mind.execution.session_workspace import preflight_request
     from starlette.concurrency import run_in_threadpool
     # preflight 已解析过一次生效策略，透传给 ChatService 里的前置漏斗，避开重复解析
     policy = await run_in_threadpool(preflight_request, req, user)
+    # Studio `@` 目标复验（与 /api/chat 同一顺序：先 preflight 再复验），必须在开流**之前**
+    # 做完：403/400 要以 HTTP 错误回到用户，而不是变成“发出去了但模型不知道你指定了哪个对象”。
+    studio_targets = _resolve_studio_targets(
+        req.studio_targets, user, workspace_id=req.workspace_id or 0,
+        as_bot_key=req.as_bot_key or "")
     question = req.question
     history = req.history or []
     datasource_id = req.datasource_id or 0
@@ -155,6 +165,7 @@ async def _pipeline_stream(
                 selected_scenes=list(req.selected_scenes or []),
                 slash_command=req.slash_command or "",
                 chat_mode=req.chat_mode or "",
+                studio_targets=list(studio_targets or []),
                 policy=policy,
             )
             try:

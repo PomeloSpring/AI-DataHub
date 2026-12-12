@@ -3,7 +3,8 @@ import { useNavigate, useLocation, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   MessageSquare, LogOut, Menu, ChevronLeft, ChevronRight, X, ChevronDown, Palette, Folder,
-  UserCircle, Brain, Check, ArrowRight, Clock, Archive, ChartNoAxesCombined, Trash2, Compass
+  UserCircle, Brain, Check, ArrowRight, Clock, Archive, ChartNoAxesCombined, Trash2, Compass,
+  Boxes, Database, BookOpen, Wrench,
 } from 'lucide-react';
 import * as LucideIcons from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -32,6 +33,8 @@ import { WorkspaceDeleteDialog } from './WorkspaceDeleteDialog';
 import { workspaceLandingPath } from './WorkspaceRoute';
 import ThemeMenuItems from './ThemeMenuItems';
 import LanguageMenu from './LanguageMenu';
+import ProfileDialog from './ProfileDialog';
+import { useChatModeStore } from '../stores/chatModeStore';
 
 /** 将路由 key 转换为 menu_key: '/ws/3/chat' → 'workspace:chat' */
 export function toMenuKey(routeKey: string): string {
@@ -62,6 +65,44 @@ export function workspaceMenuItems(
     { key: `/ws/${workspaceId}/assets`, icon: Archive, label: tMenu('workspace.assets') },
     { section: tMenu('section.automation') },
     { key: `/ws/${workspaceId}/scheduled`, icon: Clock, label: tMenu('workspace.scheduled') },
+  ];
+}
+
+/**
+ * Studio 模式的侧栏清单：系统能力五项（看板 / 数据集 / 语义资产 / 知识库 / 技能）。
+ *
+ * 与问数侧栏的区别不只是内容 —— Studio 是**开发模式**，所以：
+ * - 每一项带**显式 `menuKey`**，直接复用该系统能力**已有的菜单登记**
+ *   （`data:ontology` / `system:dashboards` / `data:datasets` / `system:knowledge-base` /
+ *   `system:skills`）。不另立 `studio:*` 菜单、不新增权限点：能不能进 Studio 只看
+ *   有没有 Studio AS-BOT 额外授权（由 Chat 的模式切换器判定），进去能看到哪几项
+ *   完全由「角色权限 → 系统能力菜单」这套既有映射决定。
+ * - 它们都落在同一个 Chat 路由上，用 `toMenuKey` 从路由派生会全部变成 `workspace:chat`，
+ *   既显隐不准也无法区分高亮，所以必须显式给 menuKey。
+ * - 显隐 = `menuAccess.allowed(menuKey)`，与其它菜单同一真值源
+ *   （`/roles/current/permissions` 下发的 menus，主码路 ∪ 归属路）。
+ * - 不进 `lib/menuRegistry` 的全局落点清单：落点守卫按路由判，而 Studio 五项共用
+ *   Chat 路由，拿它们当落点会把人送进同一个页。
+ *
+ * 「语义资产」是唯一带 `menuKeys`（多码并集）的一项（用户 2026-12-12 口径）：它把
+ * 本体 + 指标 + 维度三类语义口径资产归到一项，面板内按子类型切换、各按自己的码裁决。
+ * 显隐取 `data:ontology` ∪ `data:metrics` —— 只持其中一类码的角色也得能进这个入口
+ * （否则「只看得到指标」的人连面板都点不开）；**选中/高亮仍用主码 `data:ontology`**，
+ * 它是面板请求的 capability 码，服务端会落到该角色第一个可用的子类型。
+ */
+export function studioMenuItems(workspaceId: string | number | undefined, tMenu: (key: string) => string) {
+  const chatPath = `/ws/${workspaceId}/chat`;
+  return [
+    { section: tMenu('section.studioCapabilities') },
+    { key: chatPath, menuKey: 'system:dashboards', icon: ChartNoAxesCombined, label: tMenu('studio.dashboards') },
+    { key: chatPath, menuKey: 'data:datasets', icon: Database, label: tMenu('studio.datasets') },
+    // 排在「数据集」之下（用户口径）；两个菜单码任一可见即渲染这一项
+    {
+      key: chatPath, menuKey: 'data:ontology', menuKeys: ['data:ontology', 'data:metrics'],
+      icon: Boxes, label: tMenu('studio.semantic'),
+    },
+    { key: chatPath, menuKey: 'system:knowledge-base', icon: BookOpen, label: tMenu('studio.knowledge') },
+    { key: chatPath, menuKey: 'system:skills', icon: Wrench, label: tMenu('studio.skills') },
   ];
 }
 
@@ -226,6 +267,8 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
   const independent = module !== 'workspace';
   const [collapsed, setCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  // 个人设置走弹窗（不 navigate）：整页跳 /profile 会把手头的问数会话/看板换掉
+  const [profileOpen, setProfileOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const { workspaceId } = useParams();
@@ -249,25 +292,42 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
   // 权限清单未就绪时不渲染真实菜单（isMenuAllowed 未加载时 fail-open，
   // 会把无权限的分组先画出来再抽走 → 菜单闪一下消失），改为同高骨架
   const menuAccess = useMenuAccess();
+  // 当前是不是 Studio（额外授权）模式 —— 由 Chat 页的切换器写入，这里只读不重算
+  const { extraMode, capability, setCapability } = useChatModeStore();
   // 菜单文案多语言：label 在渲染期从 menu 语言包取（切语言即时重渲染）。
   // key 与 adh_menu_registry.menu_key 一一对应（冒号落点号，见 i18n.menuI18nKey）；
   // 显隐反查仍用原 menu_key（toMenuKey + 权限码口径不动）。
+  const tMenuFn = tMenu as unknown as (key: string) => string;
+  // 落点守卫恒用**路由**侧栏：它按路由判「当前路径命中哪个菜单项」与「第一个可进项」，
+  // 与模式无关；Studio 五项共用 Chat 路由，不能拿来当落点。
+  const routeMenuItems = useMemo(() => workspaceMenuItems(workspaceId, tMenuFn), [tMenuFn, workspaceId]);
+  // 侧栏渲染按模式：Studio 换成系统能力五项（显隐走各自显式 menuKey）。
   // 完整菜单清单（守卫按它判「当前路径命中哪个菜单项」与「第一个可进项」），
   // 渲染用的 menuItems 再按权限过滤 —— 守卫不能只看过滤后的清单，否则无权限页无从判被拒。
   const allMenuItems = useMemo(
-    () => workspaceMenuItems(workspaceId, tMenu as unknown as (key: string) => string),
-    [tMenu, workspaceId],
+    () => (extraMode ? studioMenuItems(workspaceId, tMenuFn) : routeMenuItems),
+    [extraMode, routeMenuItems, tMenuFn, workspaceId],
   );
   const menuItems = menuAccess.ready ? pruneEmptySections(
-    allMenuItems.filter(item => !('key' in item) || menuAccess.allowed(toMenuKey((item as any).key)))
+    allMenuItems.filter(item => {
+      if (!('key' in item)) return true;
+      // `menuKeys` = 该项由多个菜单码共同决定显隐（任一可见即渲染）——「语义资产」覆盖
+      // 本体与指标/维度两类菜单；只按主码判会把「只看得到指标」的角色整个入口抹掉。
+      const unionKeys = (item as any).menuKeys as string[] | undefined;
+      if (unionKeys?.length) return unionKeys.some(k => menuAccess.allowed(k));
+      return menuAccess.allowed((item as any).menuKey ?? toMenuKey((item as any).key));
+    })
   ) : [];
   // 工作空间根(/ws/:id)与无权限菜单页落到侧栏顺序里第一个可进项（不再写死跳 chat）。
   // ask 独立模式（/ask/:id）不归菜单裁决：它只有 chat/profile/memory，不走守卫。
+  // Studio 模式同样不归它裁决：Studio 的准入是「有没有 Studio AS-BOT 授权」，
+  // 而侧栏那五项各自按系统能力菜单显隐；再拿路由侧栏判一遍，会把只有系统能力菜单
+  // （没有 workspace:* 菜单）的角色从 Chat 页赶走 —— 那正是他们该待的地方。
   const guard = useModuleMenuGuard({
-    items: allMenuItems,
+    items: routeMenuItems,
     toMenuKey,
     rootPath: workspaceId ? `/ws/${workspaceId}` : undefined,
-    enabled: module === 'workspace',
+    enabled: module === 'workspace' && !extraMode,
   });
 
   const currentPath = location.pathname;
@@ -314,13 +374,20 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
                 );
               }
               const Icon = item.icon!;
-              const isActive = currentPath === item.key || currentPath.startsWith(item.key + '/');
+              // Studio 项带显式 menuKey：五项共用 Chat 路由，高亮只能按当前选中的能力判
+              const itemMenuKey = (item as any).menuKey as string | undefined;
+              const isActive = itemMenuKey
+                ? capability === itemMenuKey
+                : currentPath === item.key || currentPath.startsWith(item.key + '/');
               return (
-                <Tooltip key={item.key} delayDuration={0}>
+                <Tooltip key={itemMenuKey ?? item.key} delayDuration={0}>
                   <TooltipTrigger asChild>
                     <button
-                      onClick={() => handleNavigate(item.key!)}
-                      data-tour={navTour('ws', item.key!)}
+                      onClick={() => {
+                        if (itemMenuKey) { setCapability(itemMenuKey); navigate(item.key!); }
+                        else handleNavigate(item.key!);
+                      }}
+                      data-tour={itemMenuKey ? undefined : navTour('ws', item.key!)}
                       className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition-colors duration-200
                         ${isActive
                           ? 'bg-primary text-primary-foreground font-medium'
@@ -377,11 +444,17 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
                     );
                   }
                   const Icon = item.icon!;
-                  const isActive = currentPath === item.key;
+                  const itemMenuKey = (item as any).menuKey as string | undefined;
+                  const isActive = itemMenuKey
+                    ? capability === itemMenuKey
+                    : currentPath === item.key;
                   return (
                     <button
-                      key={item.key}
-                      onClick={() => handleNavigate(item.key!)}
+                      key={itemMenuKey ?? item.key}
+                      onClick={() => {
+                        if (itemMenuKey) { setCapability(itemMenuKey); navigate(item.key!); setMobileMenuOpen(false); }
+                        else handleNavigate(item.key!);
+                      }}
                       className={`w-full flex items-center gap-3 px-4 py-3 rounded-md text-sm min-h-[44px]
                         ${isActive
                           ? 'bg-sidebar-accent text-sidebar-accent-foreground font-medium'
@@ -491,7 +564,7 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
                   <Compass className="h-4 w-4 mr-2" />
                   {t('shell.user.guide')}
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => navigate(module === 'workspace' ? `/ws/${workspaceId}/profile` : `/${module}/${workspaceId}/profile`)}>
+                <DropdownMenuItem onClick={() => setProfileOpen(true)}>
                   <UserCircle className="h-4 w-4 mr-2" />
                   {t('shell.user.profile')}
                 </DropdownMenuItem>
@@ -516,6 +589,7 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
           <ModuleMenuOutlet verdict={guard} />
         </main>
       </div>
+      <ProfileDialog open={profileOpen} onOpenChange={setProfileOpen} />
     </div>
   );
 }

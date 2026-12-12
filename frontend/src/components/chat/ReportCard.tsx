@@ -49,7 +49,9 @@ function HtmlFrame({ doc, tall }: { doc: RenderDocument; tall?: boolean }) {
       title={doc.title || t('reportCard.untitled')}
       srcDoc={doc.body}
       sandbox="allow-scripts"
-      className={`w-full border-0 bg-white rounded-md ${tall ? 'h-[80vh]' : 'h-[520px]'}`}
+      // 底色走主题令牌：深色外壳下白闪一下很刺眼。注：iframe 内部文档自带内联主题，
+      // 主文档变量进不去 —— 文档正文的白纸得靠报告自身主题（report_theme）换。
+      className={`w-full border-0 bg-background rounded-md ${tall ? 'h-[80vh]' : 'h-[520px]'}`}
     />
   );
 }

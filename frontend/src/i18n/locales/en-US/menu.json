@@ -18,7 +18,15 @@
     "contentWorkbench": "My Workbench",
     "contentProduction": "Production",
     "contentConfig": "Curation",
-    "contentKnowledge": "Knowledge Operations"
+    "contentKnowledge": "Knowledge Operations",
+    "studioCapabilities": "System Capabilities"
+  },
+  "studio": {
+    "semantic": "Semantic Assets",
+    "dashboards": "Dashboards",
+    "datasets": "Datasets",
+    "knowledge": "Knowledge Bases",
+    "skills": "Skills"
   },
   "workspace": {
     "dashboards": "Dashboards",

@@ -112,9 +112,22 @@ export function sanitizePack(style: any): Record<string, any> {
     widgets: map(s.widgets, (v) => pick(v, WIDGET_KEYS)),
   };
 }
+/**
+ * 表面 id → 主题包查找时的**等效主题**。
+ *
+ * `studio` 是模式专属外壳（globals.css `.studio`），没有对应的 `tp_studio` 字模包；
+ * 图表色板/线型沿用 `tp_dark`（同为暗底），外壳的边框/圆角/密度由 CSS 令牌负责。
+ * 不映射的话 `themePackFor('studio')` 会回退到 `tp_datafoundry`（浅底包），
+ * 出现「页面是厚重深灰、图表卡片却是浅色」的割裂。
+ *
+ * 注：要真给 Studio 一套专属图表包，得在 UI 字模库新增 `tp_studio`（走管理页写入口），
+ * 然后把这里改回精确匹配 —— 那是字模库资产，不是代码里拼一份。
+ */
+const PACK_THEME_ALIAS: Record<string, string> = { studio: 'dark' };
+
 /** 主题 id 的**精确**主题包（不含 datafoundry 兜底）。 */
 export const themePackExact = (theme: string | undefined, items: VisComponent[]): VisComponent | undefined =>
-  !!theme && items.find(c => c.category === 'theme_pack' && c.code === `tp_${theme}`) || undefined;
+  !!theme && items.find(c => c.category === 'theme_pack' && c.code === `tp_${PACK_THEME_ALIAS[theme] || theme}`) || undefined;
 
 export function themePackFor(theme: string | undefined, items: VisComponent[]): VisComponent | undefined {
   // 未指定主题（如嵌入 SDK 无全局主题）不套任何包，走组件默认渲染

@@ -26,9 +26,13 @@ class FakeKb:
     def __init__(self, *, bases=None, tree_nodes=(), remote_content="", delete_fail=False):
         self.bases = bases if bases is not None else [
             {"name": "云端库", "kb_type": "qmind", "status": "active",
-             "supports_docs": True, "can_edit": True, "reason": ""},
+             "supports_docs": True, "can_edit": True, "reason": "",
+             # 同步目标已收窄到内容知识库（adh_knowledge_bases.is_content_kb），
+             # 替身里的库也必须带上这个标记，否则会被新闸门当「非内容知识库」拒掉
+             "is_content_kb": True},
             {"name": "本地库", "kb_type": "local", "status": "active",
-             "supports_docs": False, "can_edit": False, "reason": "文档树目前只支持云端知识库（qmind）"},
+             "supports_docs": False, "can_edit": False, "reason": "文档树目前只支持云端知识库（qmind）",
+             "is_content_kb": False},
         ]
         self.tree_nodes = list(tree_nodes)
         self.remote_content = remote_content
@@ -40,6 +44,10 @@ class FakeKb:
 
     def list_bases(self):
         return self.bases
+
+    def content_kb_names(self):
+        """与真服务同名同口径（只认标记列，不看类型/名称）。"""
+        return [b["name"] for b in self.bases if b.get("is_content_kb")]
 
     def tree(self, kb_name):
         return {"nodes": self.tree_nodes, "doc_count": len(self.tree_nodes),
@@ -200,6 +208,26 @@ def test_unsupported_kb_target_is_refused_with_server_reason(monkeypatch):
     assert exc.value.status == 404 and "云端库" in exc.value.detail, "错因要带现有清单，引导而不是让人猜"
 
 
+def test_non_content_kb_target_is_refused_with_scope_reason(monkeypatch):
+    """稿件**只**同步进内容知识库：系统知识库是本体派生语料，混进去会让 AS-BOT 检索口径混乱。
+
+    库可用（qmind + active + 已绑 notebook）也照样拒 —— 拒的是**归属**不是**能力**，
+    所以错因必须说清「哪些库才是内容知识库」，不能让人以为是配置没配好。
+    """
+    fake_kb = FakeKb(bases=FakeKb().bases + [
+        {"name": "系统知识库", "kb_type": "qmind", "status": "active",
+         "supports_docs": True, "can_edit": True, "reason": "", "is_content_kb": False}])
+    fake_db = FakeDB()
+    patch(monkeypatch, fake_kb=fake_kb, fake_db=fake_db)
+    with pytest.raises(sync.SyncError) as exc:
+        sync.sync_to_kb("scan-accuracy", "系统知识库", actor="editor")
+    assert exc.value.status == 409
+    assert "只同步到内容知识库" in exc.value.detail and "系统知识库" in exc.value.detail
+    assert "云端库" in exc.value.detail, "错因要带现有内容知识库清单，引导而不是让人猜"
+    assert not fake_kb.created and not fake_kb.saved, "被拒不许已经动过云端"
+    assert not fake_db.attempts, "被拒不留水位线（那会把「从未同步」伪装成「同步失败」）"
+
+
 # ── 同步主流程 ────────────────────────────────────────────────────────────────
 
 def test_first_sync_creates_doc_and_writes_watermark(monkeypatch):
@@ -260,7 +288,7 @@ def test_switching_target_kb_creates_new_and_drops_old(monkeypatch):
            "parent_source_id": "", "content_hash": "sha-old", "synced_at": "2026-11-01 10:00:00"}
     fake_kb = FakeKb(bases=FakeKb().bases + [
         {"name": "另一个库", "kb_type": "qmind", "status": "active",
-         "supports_docs": True, "can_edit": True, "reason": ""}])
+         "supports_docs": True, "can_edit": True, "reason": "", "is_content_kb": True}])
     fake_db = FakeDB(rows=[row])
     patch(monkeypatch, fake_kb=fake_kb, fake_db=fake_db)
     out = sync.sync_to_kb("scan-accuracy", "另一个库", actor="editor")
@@ -277,7 +305,7 @@ def test_dropping_old_copy_failure_surfaces_as_warning(monkeypatch):
            "parent_source_id": "", "content_hash": "sha-old", "synced_at": "2026-11-01 10:00:00"}
     fake_kb = FakeKb(delete_fail=True, bases=FakeKb().bases + [
         {"name": "另一个库", "kb_type": "qmind", "status": "active",
-         "supports_docs": True, "can_edit": True, "reason": ""}])
+         "supports_docs": True, "can_edit": True, "reason": "", "is_content_kb": True}])
     patch(monkeypatch, fake_kb=fake_kb, fake_db=FakeDB(rows=[row]))
     out = sync.sync_to_kb("scan-accuracy", "另一个库", actor="editor")
 

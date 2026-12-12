@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useVisLibrary } from './useVisLibrary';
-import { useThemeStore } from '../stores/themeStore';
+import { useEffectiveTheme } from '../stores/themeStore';
 import {
   legacyCanvasFilters, resolveChartDesign, resolveDashboardDesign, visualConfig,
 } from '@/lib/dashboardDesign';
@@ -17,7 +17,9 @@ import {
  */
 export function useChartDesign(opts?: { filters?: any }) {
   const { items } = useVisLibrary();
-  const theme = useThemeStore(s => s.theme);
+  // 读**生效主题**而非用户保存的主题: Studio 等模式整页临时换肤时，主题包必须跟着换，
+  // 否则出现「页面暗、图表卡片还停在浅色主题包」的割裂
+  const theme = useEffectiveTheme();
   const filters = opts?.filters;
   const design = useMemo(
     () => resolveDashboardDesign(legacyCanvasFilters(filters || {}), items, { theme }),

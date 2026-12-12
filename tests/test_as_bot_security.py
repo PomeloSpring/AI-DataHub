@@ -516,11 +516,13 @@ def test_broken_as_bot_is_visible_without_hiding_valid_candidates(monkeypatch):
         as_bots.resolve_as_bots(0, "admin", as_bot_key="bad")
 
 
-def test_screen_guard_rejects_other_workspace_and_nonowner_write(monkeypatch):
-    """看板类工具的定位 + 内容级把关：工作空间硬边界，写动作只认属主/管理员。
+def test_screen_guard_drops_workspace_gate_and_keeps_owner_write(monkeypatch):
+    """看板类工具不再按工作空间裁（看板已不按工作空间归属），写动作仍只认属主/管理员。
 
+    历史缺陷：闸门用 `workspace_id != ctx.workspace_id` 退回，导致 Studio 面板列得出的看板
+    在 AI 通道上「改不了」（面板 68 块、工具只认 1 块）。
     写链与人侧 REST 共用 `check_dashboard_editable`（唯一裁决点），角色授予的可见权
-    不含改写/删除；`is_public` 也不含写（历史缺陷：公开板谁都能改）。
+    不含改写/删除；`is_public` 也不含写。
     """
     import importlib
     from backend.modules.mind.execution import resource_guard
@@ -529,6 +531,7 @@ def test_screen_guard_rejects_other_workspace_and_nonowner_write(monkeypatch):
     ctx = ExecutionContext(user_id=1, user_role="admin", workspace_id=3, datasource_id=7,
                            extra={"secure_runtime": SimpleNamespace(policy=policy)})
     monkeypatch.setattr(resource_guard, "bind_resources", lambda *a: None)
+    # 看板归属另一个工作空间：旧闸门会在这里退回
     board = {"id": 8, "name": "S", "owner_id": 2, "workspace_id": 4, "is_public": 1}
 
     def fake_query(sql, params=None, fetchone=False):
@@ -537,9 +540,10 @@ def test_screen_guard_rejects_other_workspace_and_nonowner_write(monkeypatch):
         return dict(board) if fetchone else [dict(board)]
 
     monkeypatch.setattr(resource_guard, "execute_query", fake_query)
-    with pytest.raises(PermissionError, match="不属于当前"):
-        resource_guard.validate_tool_resources(ctx, "mcp__datahub_screen__get_data_screen", {"dashboard_id": 8})
-    board["workspace_id"] = 3
+    # 读：admin 全可见（check_dashboard_visible 走 admin 短路，不打库），跨工作空间不再被拒
+    out = resource_guard.validate_tool_resources(
+        ctx, "mcp__datahub_screen__get_data_screen", {"dashboard_id": 8})
+    assert out["dashboard_id"] == 8
     editable: list = [False]
     calls: list = []
     monkeypatch.setattr(dash_mod, "check_dashboard_editable",
@@ -551,10 +555,58 @@ def test_screen_guard_rejects_other_workspace_and_nonowner_write(monkeypatch):
         resource_guard.validate_tool_resources(
             ctx, "mcp__datahub_screen__delete_data_screen", {"dashboard_id": 8, "confirmed": True})
     editable[0] = True
-    # 业务名定位：handler 收到的是服务端解析出的 dashboard_id（模型不猜 id，也不因改名丢板）
+    # 业务名定位：候选范围 = admin 全量，handler 收到的是服务端解析出的 dashboard_id
     out = resource_guard.validate_tool_resources(
         ctx, "mcp__datahub_screen__update_data_screen", {"name": "S", "new_name": "S2"})
     assert out["dashboard_id"] == 8 and out["new_name"] == "S2"
+
+
+def test_screen_guard_read_denied_without_visibility_or_ownership(monkeypatch):
+    """读按「角色可见集或属主」裁决：既不可见也非属主 → 显式拒（fail-closed，is_public 不算）。"""
+    import importlib
+    from backend.modules.mind.execution import resource_guard
+    dash_mod = importlib.import_module("backend.modules.viz.services.dashboard_service")
+    policy = policies.compile_policy({"as_bot_key": "test"})
+    ctx = ExecutionContext(user_id=1, user_role="analyst", workspace_id=3, datasource_id=7,
+                           extra={"secure_runtime": SimpleNamespace(policy=policy)})
+    monkeypatch.setattr(resource_guard, "bind_resources", lambda *a: None)
+    board = {"id": 8, "name": "S", "owner_id": 2, "is_public": 1}
+
+    def fake_query(sql, params=None, fetchone=False):
+        if "FROM adh_charts" in sql:
+            return []
+        return dict(board) if fetchone else [dict(board)]
+
+    monkeypatch.setattr(resource_guard, "execute_query", fake_query)
+    monkeypatch.setattr(dash_mod, "check_dashboard_visible", lambda *a, **k: False)
+    with pytest.raises(PermissionError, match="未授权访问"):
+        resource_guard.validate_tool_resources(
+            ctx, "mcp__datahub_screen__get_data_screen", {"dashboard_id": 8})
+
+
+def test_screen_guard_name_lookup_scoped_to_operable_boards(monkeypatch):
+    """按业务名定位的候选范围与该工具裁决同源：写类只列 admin 全量 / 本人属主。
+
+    范围外的看板不得进候选文案（不向模型泄露他人看板名）；未命中要显式报错。
+    """
+    from backend.modules.mind.execution import resource_guard
+    policy = policies.compile_policy({"as_bot_key": "test"})
+    ctx = ExecutionContext(user_id=1, user_role="analyst", workspace_id=3, datasource_id=7,
+                           extra={"secure_runtime": SimpleNamespace(policy=policy)})
+    monkeypatch.setattr(resource_guard, "bind_resources", lambda *a: None)
+    seen: list = []
+
+    def fake_query(sql, params=None, fetchone=False):
+        seen.append((sql, list(params or [])))
+        return []                       # 范围内无命中
+
+    monkeypatch.setattr(resource_guard, "execute_query", fake_query)
+    with pytest.raises(resource_guard.ResourceScopeError, match="可修改"):
+        resource_guard.validate_tool_resources(
+            ctx, "mcp__datahub_screen__update_data_screen", {"name": "别人的板"})
+    sql, params = seen[0]
+    assert "owner_id=%s" in sql and "workspace_id" not in sql
+    assert params[-1] == 1              # 属主谓词 = 服务端可信身份，不是请求体
 
 
 def test_screen_board_tools_pre_resolve_add_chart_sites(monkeypatch):

@@ -22,7 +22,14 @@ import MotionPreferenceCard from '@/components/MotionPreferenceCard';
  *  无生效绑定就如实说「未绑定角色」（空绑定 = 零权限码），不回退内部标识充数。 */
 const roleText = (profile: any): string => String(profile?.role_name || '').trim() || i18n.t('workspace:profile.account.noRole');
 
-export default function Profile() {
+/**
+ * 个人设置的正文（账号信息 / 编辑资料 / 云空间偏好 / 界面动效 / 修改密码）。
+ *
+ * 抽成独立导出是为了让「路由页」与「顶栏弹窗」共用同一份实现：
+ * 入口改成弹窗后（见 components/ProfileDialog），内容仍只有这一处，不会出现
+ * 「页里一套、弹窗里一套」的漂移。
+ */
+export function ProfileContent() {
   const { t } = useTranslation(['workspace', 'common']);
   const [profile, setProfile] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -41,20 +48,6 @@ export default function Profile() {
   const [cloudSyncSaving, setCloudSyncSaving] = useState(false);
 
   const updateUser = useAuthStore((s) => s.updateUser);
-
-  const navigate = useNavigate();
-  const location = useLocation();
-  // 当前 Profile 内嵌于哪个布局框架, 返回按钮回到对应分区主页面
-  const homePath = (() => {
-    const p = location.pathname;
-    if (p.startsWith('/system')) return '/system';
-    const m = p.match(/^\/(ws|ask)\/([^/]+)/);
-    if (m) return m[1] === 'ws' ? `/${m[1]}/${m[2]}/chat` : `/${m[1]}/${m[2]}`;
-    return '/data';
-  })();
-  // 记忆页与本页同框架挂载(/ws/{id}、/ask/{id}、/data、/system 均有 /memory 子路由),
-  // 从当前路径直接换尾段, 保证“个人设置 → 我的记忆”不跳框架。
-  const memoryPath = location.pathname.replace(/\/profile\/?$/, '/memory');
 
   useEffect(() => {
     loadProfile();
@@ -154,29 +147,14 @@ export default function Profile() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-full">
+      <div className="flex items-center justify-center py-16">
         <Spinner size={32} />
       </div>
     );
   }
 
   return (
-    <div className="p-6">
-      <div className="flex items-center justify-between mb-6">
-        <h1 className="text-2xl font-bold">{t('profile.title')}</h1>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => navigate(memoryPath)}>
-            <Brain className="h-4 w-4 mr-1" />
-            {t('shell.user.memory')}
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => navigate(homePath)}>
-            <ArrowLeft className="h-4 w-4 mr-1" />
-            {t('profile.backHome')}
-          </Button>
-        </div>
-      </div>
-
-      <div className="max-w-[640px] space-y-6">
+    <div className="space-y-6">
         {/* Account info card */}
         <Card>
           <CardHeader>
@@ -356,6 +334,50 @@ export default function Profile() {
             </Button>
           </CardContent>
         </Card>
+    </div>
+  );
+}
+
+/**
+ * 个人设置路由页（/profile）。
+ *
+ * 顶栏用户下拉与首页账号入口已改为弹窗（ProfileDialog），不再走这条路由 ——
+ * 整页跳转会把手头的问数会话/看板/建模页整个替换掉。路由保留只为兼容书签与旧链接。
+ */
+export default function Profile() {
+  const { t } = useTranslation(['workspace', 'common']);
+  const navigate = useNavigate();
+  const location = useLocation();
+  // 当前 Profile 内嵌于哪个布局框架, 返回按钮回到对应分区主页面
+  const homePath = (() => {
+    const p = location.pathname;
+    if (p.startsWith('/system')) return '/system';
+    const m = p.match(/^\/(ws|ask)\/([^/]+)/);
+    if (m) return m[1] === 'ws' ? `/${m[1]}/${m[2]}/chat` : `/${m[1]}/${m[2]}`;
+    return '/data';
+  })();
+  // 记忆页与本页同框架挂载(/ws/{id}、/ask/{id}、/data、/system 均有 /memory 子路由),
+  // 从当前路径直接换尾段, 保证“个人设置 → 我的记忆”不跳框架。
+  const memoryPath = location.pathname.replace(/\/profile\/?$/, '/memory');
+
+  return (
+    <div className="p-6">
+      <div className="flex items-center justify-between mb-6">
+        <h1 className="text-2xl font-bold">{t('profile.title')}</h1>
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => navigate(memoryPath)}>
+            <Brain className="h-4 w-4 mr-1" />
+            {t('shell.user.memory')}
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => navigate(homePath)}>
+            <ArrowLeft className="h-4 w-4 mr-1" />
+            {t('profile.backHome')}
+          </Button>
+        </div>
+      </div>
+
+      <div className="max-w-[640px]">
+        <ProfileContent />
       </div>
     </div>
   );

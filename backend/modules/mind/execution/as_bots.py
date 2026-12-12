@@ -265,6 +265,41 @@ def resolve_selectable_as_bots(workspace_id: int, user_role: str = "", user_id: 
             + _normalize_rows(extra, "extra", include_unavailable))
 
 
+def extra_only_keys(user_id: int, workspace_id: int) -> list[str]:
+    """只能靠**额外授权**用到的 AS-BOT key（授权表命中 − 角色绑定命中）。
+
+    用途单一：问数侧会话历史用它把这些 key 的会话排除掉（问数与 Studio 各看各的）。
+    **不参与任何授权裁决** —— 会话本身仍按 user_id 归属过滤，这里只决定「问数历史
+    不列哪些会话」。
+
+    去重口径与 `resolve_selectable_as_bots` 必须一致：同一 key 既角色绑定又额外授权时
+    算角色绑定（问数侧本来就该看见它），不算额外授权 —— 否则问数历史会被自己也能
+    主动打开的那类会话挤掉。
+
+    不走 config_cache：调用方是会话列表接口（自带 conversation_cache 档），再叠一层
+    只会让撤权后的可见性窗口变成两个 TTL 的较大者。
+    """
+    role_ids = _role_ids_of_user(user_id, workspace_id, False, False)
+    if not role_ids:
+        return []
+    placeholders = ", ".join(["%s"] * len(role_ids))
+    role_bound = {
+        r["as_bot_key"] for r in _query(
+            f"SELECT as_bot_key FROM adh_as_bots WHERE role_id IN ({placeholders}) AND is_active = 1",
+            tuple(role_ids),
+        )
+    }
+    granted = _query(
+        f"SELECT b.as_bot_key FROM adh_as_bots b "
+        f"JOIN adh_role_as_bot_grants g ON g.as_bot_key = b.as_bot_key "
+        f"WHERE g.role_id IN ({placeholders}) AND b.is_active = 1 ORDER BY b.id",
+        tuple(role_ids),
+    )
+    return list(dict.fromkeys(
+        r["as_bot_key"] for r in granted if r["as_bot_key"] not in role_bound
+    ))
+
+
 def default_as_bot(as_bots: list[dict]) -> Optional[dict]:
     """取默认 AS-BOT(is_default 优先,否则首个)."""
     if not as_bots:
@@ -426,6 +461,9 @@ def load_skills(skill_names: list[str]) -> list[dict]:
         (两个域共用同一工具时的隔离阀, 如「ARMS 可观测」与「业务数据分析」都用 run_semantic_query; 未写 = 不设作用域);
       - `exclusive_group`: 互斥组名, 同组只展开得分最高的一个正文
         (两份互斥剧本同时展开 = 给模型矛盾指令, 如「先分诊取数」撞「不要取数」)。
+      - `starter`:      该技能的**预制对话模板**（一句话起手式，Studio 空态技能卡片点一下就填进
+        输入框，用户改完再发）。事实源是 SKILL.md frontmatter，这里只透出；没写 = 空串
+        （前端据此把卡片置灰并写明原因，不编造一句）。
     description 只作清单里的定位行（不再承担“浓缩契约”职责：口径由正文常驻承担）。
     加载失败或技能不存在时跳过该项(行为容错)。
     """
@@ -450,6 +488,9 @@ def load_skills(skill_names: list[str]) -> list[dict]:
                 "description": skill.get("description") or "",
                 "category": skill.get("category") or "",
                 "intent": str((cfg.get("intent") if isinstance(cfg, dict) else "") or "").strip(),
+                # 预制对话模板（Studio 空态技能卡片点一下填进输入框的那句）：事实源是
+                # SKILL.md frontmatter 的 `starter`，这里只透出，不另建第二份模板清单。
+                "starter": str((cfg.get("starter") if isinstance(cfg, dict) else "") or "").strip(),
                 "system_prompt": skill.get("system_prompt") or "",
                 "requires_any": _name_list(cfg.get("requires_any"), name, "requires_any") if isinstance(cfg, dict) else [],
                 "triggers": _name_list(cfg.get("triggers"), name, "triggers") if isinstance(cfg, dict) else [],

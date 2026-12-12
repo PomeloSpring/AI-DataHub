@@ -79,6 +79,85 @@
   }
 
   /* ============================================================================
+   * Studio 表面（IDEA Dark 口径）—— **不是用户可选主题**，是 Studio 模式的专属外壳
+   * ----------------------------------------------------------------------------
+   * 用户诉求是「像 IDEA 一样厚重」，厚重 ≠ 单纯把亮度压低：IDEA 的分量感来自四件事，
+   * 缺一件就退回普通暗色：
+   *   1. **中性灰**（饱和度 5~8%）而非蓝灰 —— 蓝灰是「暗色网页」，中性灰是「工具」；
+   *   2. **靠实线边框分层**而非阴影/发光 —— 面板底色只差 3~6% 亮度，分界全靠 1px 边框；
+   *   3. **小圆角**（--radius 6px → md 4px / sm 2px），圆润会消解分量；
+   *   4. **高信息密度**：次要文字压暗（不抢主文字），选中态用整条底色而非细线。
+   * 取值 1:1 来自 JetBrains New UI Dark：
+   *   编辑器底 #1E1F22 / 工具窗口 #2B2D30 / 分隔线 #393B40 / 主文字 #DFE1E5 /
+   *   次要文字 #6F737A / 交互蓝 #3574F0 / 选中行 #26282E。
+   * 注：与 :root（AS 暗态）并存而非替换 —— 用户自己的主题不被改动，Studio 只在自己模式里换壳。
+   * ========================================================================== */
+  .studio {
+    --background: 220 6% 12%;
+    --foreground: 216 14% 88%;
+
+    /* 面板/卡片 = 工具窗口底色，比页面底亮一档；分界交给 --border 而不是拉大亮度差 */
+    --card: 216 5% 18%;
+    --card-foreground: 216 14% 88%;
+
+    --popover: 216 5% 18%;
+    --popover-foreground: 216 14% 88%;
+
+    --primary: 219 88% 58%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 220 6% 15%;
+    --secondary-foreground: 216 14% 88%;
+
+    /* 选中行/悬停底：IDEA 用整条底色标记选中，亮度只比面板底低一档 */
+    --muted: 228 8% 16%;
+    --muted-foreground: 215 6% 55%;
+
+    --accent: 228 8% 16%;
+    --accent-foreground: 216 14% 88%;
+
+    --destructive: 0 68% 62%;
+    --destructive-foreground: 0 0% 100%;
+
+    --border: 225 6% 24%;
+    --input: 225 6% 24%;
+    --ring: 219 88% 58%;
+
+    /* 小圆角：lg 6px / md 4px / sm 2px（Tailwind 从这一个令牌派生三级） */
+    --radius: 0.375rem;
+
+    /* Sidebar：IDEA 的侧栏是工具窗口，不是页面底 */
+    --sidebar: 216 5% 18%;
+    --sidebar-foreground: 216 14% 88%;
+    --sidebar-border: 225 6% 24%;
+    --sidebar-accent: 228 8% 16%;
+    --sidebar-accent-foreground: 216 14% 88%;
+
+    /* Chart colors：IDEA 语法高亮口径——冷色为主、琥珀只作点缀，不用高饱和霓虹 */
+    --chart-1: 219 88% 58%;   /* #3574F0 交互蓝 */
+    --chart-2: 180 42% 55%;   /* #56B6C2 青 */
+    --chart-3: 36 79% 57%;    /* #E8A33D 琥珀（与 Studio 模式标识同色） */
+    --chart-4: 140 40% 55%;   /* #6FB98F 绿 */
+    --chart-5: 207 60% 64%;   /* #6CA9E0 浅蓝 */
+    --chart-6: 338 62% 62%;   /* #E06C9F 玫 */
+    --chart-7: 268 52% 68%;   /* #A78BDA 紫 */
+    --chart-8: 215 6% 58%;    /* #8B9099 次要/其它 */
+    --chart-9: 199 55% 48%;   /* #3793B8 深青 */
+    --chart-10: 36 60% 42%;   /* #AB8230 暗琥珀 */
+
+    --kibana-bg: 220 6% 12%;
+    --kibana-surface: 216 5% 18%;
+    --kibana-surface-hover: 228 8% 16%;
+    --kibana-border: 225 6% 24%;
+    --kibana-text: 216 14% 88%;
+    --kibana-text-secondary: 215 6% 55%;
+    --kibana-accent: 219 88% 58%;
+    --kibana-success: 140 40% 55%;
+    --kibana-warning: 36 79% 57%;
+    --kibana-danger: 0 68% 62%;
+  }
+
+  /* ============================================================================
    * AS 风格（亮态）—— design-service / light 预设（素材唯一有独立设计稿的一态）
    * 壳层取 demo.css `--page-bg #f7f8fa / --card-bg #ffffff / --border-color #e9ecf8 /
    * --text-color #262626 / --text-secondary #3a4149 / --chip-bg #f2f6fd / --accent #0037cb`；

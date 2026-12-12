@@ -18,7 +18,15 @@
     "contentWorkbench": "我的工作台",
     "contentProduction": "内容生产",
     "contentConfig": "编排配置",
-    "contentKnowledge": "知识运营"
+    "contentKnowledge": "知识运营",
+    "studioCapabilities": "系统能力"
+  },
+  "studio": {
+    "semantic": "语义资产",
+    "dashboards": "看板",
+    "datasets": "数据集",
+    "knowledge": "知识库",
+    "skills": "技能"
   },
   "workspace": {
     "dashboards": "数据看板",
