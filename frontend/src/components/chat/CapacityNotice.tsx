@@ -4,6 +4,10 @@
 // 平台在排队，还是提供商在拒；而排队时屏幕上只有一个转圈，既不说明位置也不说明还要等多久。
 // 位置/预计等待/重试次数都由服务端给出实况（闸门有真实队列，退避采纳提供商的 retry_after），
 // 前端不编倒计时冒充精确剩余时间。
+//
+// 配色口径：告警语义靠**边框 + 底色 + 图标**的琥珀 alpha（两种主题下都成立）；正文一律
+// `text-foreground` —— `dark:` 变体在本项目是死代码（主题切换从不挂 dark 类），写死
+// `text-amber-700` 在深色主题下对比度不够（历史缺陷：浅底浅字）。
 import { useEffect, useState } from 'react';
 import { AlertCircle, Hourglass, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -38,9 +42,9 @@ export function CapacityNotice({ state, onCancel, onRetry, onSwitchModel }: Prop
     return (
       <div
         role="status"
-        className="mb-2 flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+        className="mb-2 flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
       >
-        <Hourglass className="h-3.5 w-3.5 shrink-0" />
+        <Hourglass className="h-3.5 w-3.5 shrink-0 text-amber-500" />
         <span className="min-w-0 flex-1">
           {t('capacity.queued', {
             position: state.position || 1,
@@ -60,9 +64,9 @@ export function CapacityNotice({ state, onCancel, onRetry, onSwitchModel }: Prop
     return (
       <div
         role="status"
-        className="mb-2 flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400"
+        className="mb-2 flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-foreground"
       >
-        <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" />
+        <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-500" />
         <span className="min-w-0 flex-1">
           {t('capacity.retrying', {
             reason: state.reason || t('capacity.modelBusy'),

@@ -98,11 +98,15 @@ async def _pipeline_stream(
     request: Request,
     user: UserInfo,
 ):
-    from backend.modules.mind.api.chat import _resolve_studio_targets
+    from backend.modules.mind.api.chat import _assert_capability_allowed, _resolve_studio_targets
     from backend.modules.mind.execution.session_workspace import preflight_request
     from starlette.concurrency import run_in_threadpool
     # preflight 已解析过一次生效策略，透传给 ChatService 里的前置漏斗，避开重复解析
     policy = await run_in_threadpool(preflight_request, req, user)
+    # `/` 面板能力项的发送时复验（与 /api/chat 同一顺序、同一份 policy）：面板清单是**上一刻**
+    # 的策略快照，授权 / 菜单门控 / AS-BOT 可能已变；不复验就是让模型去调一个必被 check_tool
+    # 拒的工具（用户看到的是「选了没生效」）。必须在开流**之前**做完，403 要以 HTTP 错误回到用户。
+    _assert_capability_allowed(req.slash_command or "", policy)
     # Studio `@` 目标复验（与 /api/chat 同一顺序：先 preflight 再复验），必须在开流**之前**
     # 做完：403/400 要以 HTTP 错误回到用户，而不是变成“发出去了但模型不知道你指定了哪个对象”。
     studio_targets = _resolve_studio_targets(

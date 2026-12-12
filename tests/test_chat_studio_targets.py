@@ -489,6 +489,39 @@ def test_pipeline_entry_reuses_resolver_and_forwards_targets(monkeypatch):
     assert captured["studio_targets"] == [{"kind": "dashboard", "id": 7, "name": "权威名"}]
 
 
+def test_pipeline_entry_rechecks_capability_before_streaming(monkeypatch):
+    """pipeline 入口必须与 /api/chat 同口径复验 `/` 能力项（历史缺陷：只声明字段不复验）。
+
+    面板清单是上一刻的策略快照；不复验 = 让模型去调一个必被 check_tool 拒的工具，
+    用户看到的是「选了没生效」。复验必须排在 preflight 之后（要用本轮 policy）、
+    开流之前（403 要以 HTTP 错误回到用户，而不是变成一条 SSE error）。
+    """
+    import asyncio
+    import inspect
+
+    from backend.modules.mind.api import pipeline
+    from backend.modules.mind.execution import session_workspace
+    from backend.modules.mind.execution.function_tools import qualified_tool_name
+
+    src = inspect.getsource(pipeline._pipeline_stream)
+    assert "_assert_capability_allowed(req.slash_command" in src
+    assert (src.index("policy = await run_in_threadpool(preflight_request")
+            < src.index("_assert_capability_allowed(req.slash_command"))
+
+    key = f"{slash_commands.CAPABILITY_PREFIX}{ACTION}"
+    qualified = qualified_tool_name(ACTION)
+    monkeypatch.setattr(session_workspace, "preflight_request", lambda req, user: _Policy(
+        unavailable={qualified: "当前角色未授权该能力"},
+        unavailable_codes={qualified: "perm_denied"}))
+
+    req = pipeline.PipelineExecuteRequest(question="q", slash_command=key)
+    user = {"user_id": 1778154925, "username": "u", "role": "analyst"}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(pipeline._pipeline_stream(req, None, user))
+    assert exc.value.status_code == 403
+    assert "perm_denied" in exc.value.detail          # 裁剪原因要能到用户
+
+
 # ── 10. 目标必须进**回合提示词**（只进系统提示词不够）────────────────────────────
 # 历史缺陷（2026-12-12 用户实测，**所有 kind 共性，不止数据集**）：目标段只写进系统
 # 提示词时，模型仍自行 list_platform_functions / list_ontology_models 去找对象 ——

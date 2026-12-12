@@ -318,8 +318,8 @@ export default function DocEditorPanel({ doc, sourceMarkdown, onSave, onClose }:
         </div>
 
         {unsupported && (
-          <div className="flex shrink-0 items-center gap-2 border-b bg-amber-500/10 px-4 py-1.5 text-xs text-amber-600 dark:text-amber-400">
-            <AlertTriangle className="h-3.5 w-3.5" />
+          <div className="flex shrink-0 items-center gap-2 border-b bg-amber-500/10 px-4 py-1.5 text-xs text-foreground">
+            <AlertTriangle className="h-3.5 w-3.5 text-amber-500" />
             {t('docEditor.unsupported')}
           </div>
         )}

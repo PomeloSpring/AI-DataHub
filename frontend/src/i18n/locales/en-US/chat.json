@@ -676,7 +676,7 @@
     "openConvListAria": "Open conversation list",
     "asBotModelsTitle": "Models available to AS-BOT \"{{name}}\"",
     "modeQuery": "Query",
-    "modeSwitchAria": "Switch between Query (data Q&A) and Studio (data dev) modes",
+    "modeSwitchAria": "Switch between Query (data Q&A) and Studio modes",
     "modeQueryHint": "Data Q&A",
     "modeExtraHint": "Dev & system capabilities",
     "inputPlaceholderExtra": "Describe the task for \"{{name}}\"…",

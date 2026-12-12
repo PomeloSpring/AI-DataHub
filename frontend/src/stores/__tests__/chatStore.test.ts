@@ -442,6 +442,46 @@ describe('chatStore', () => {
     })
   })
 
+  describe('retryLastTurn', () => {
+    it('重试本轮必须原样带上 Studio `@` 目标（否则模型不知道这轮指的是哪个对象）', async () => {
+      mockClient.put.mockResolvedValue({})
+      const enc = new TextEncoder()
+      const chunk = enc.encode('event: done\ndata: {"intent":"agent","reply":"ok","handled_by":"agent"}\n\n')
+      let read = 0
+      // 形参必须声明：否则 vi.fn 推断出的 calls 元素是空元组，取 [1] 会在 tsc 下报 TS2493
+      const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({
+        ok: true,
+        body: {
+          getReader: () => ({
+            read: async () => (read++ === 0 ? { done: false, value: chunk } : { done: true, value: undefined }),
+            cancel: async () => {},
+          }),
+        },
+      }))
+      vi.stubGlobal('fetch', fetchMock)
+      useChatStore.setState({
+        currentConvId: 88,
+        loading: false,
+        stopping: false,
+        draftRestore: null,
+        messages: [
+          {
+            role: 'user',
+            content: '把这个看板改成按月汇总',
+            studioTargets: [{ kind: 'dashboard', id: 7, name: '销售看板' }],
+          },
+          { role: 'assistant', content: '', errorKind: 'failed', retryable: true },
+        ],
+      })
+      try {
+        await useChatStore.getState().retryLastTurn()
+        const body = JSON.parse((fetchMock.mock.calls[0][1] as any).body)
+        // 目标与 skills/scenes/command 同口径：不带就是“同样的话走了另一套上下文”
+        expect(body.studio_targets).toEqual([{ kind: 'dashboard', id: 7, name: '销售看板' }])
+      } finally { vi.unstubAllGlobals() }
+    })
+  })
+
   describe('switchConversation', () => {
     it('loads conversation messages', async () => {
       const messages: ChatMessage[] = [

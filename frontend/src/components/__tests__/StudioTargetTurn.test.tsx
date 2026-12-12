@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { render } from '@testing-library/react';
 import ChatMessageItem from '../chat/ChatMessageItem';
+import { projectMessagesForPersist } from '@/lib/chatStream';
 
 const STORE_SRC = path.resolve(__dirname, '..', '..', 'stores', 'chatStore.ts');
 
@@ -65,6 +66,19 @@ describe('Studio 目标随消息留痕', () => {
       '数据集：数据集A', '知识库：知识库B', '内容条目：口内扫描精度']) {
       expect(text, `缺少类型展示名: ${label}`).toContain(label);
     }
+  });
+
+  it('写回会话的投影不得裁掉目标（刷新后消息里的 chip 还在）', () => {
+    // 落库走 meta JSON（服务端 conversation_store.split_message 把 role/content 之外的字段全收进去），
+    // 前端投影一旦改成白名单式裁剪，刷新后就看不到“这轮指定了谁”—— 这里把黑名单口径锁住。
+    const out = projectMessagesForPersist([
+      {
+        role: 'user',
+        content: '这个数据集的默认图表类型是什么',
+        studioTargets: [{ kind: 'dataset', id: 42, name: '数据集A' }],
+      },
+    ] as any);
+    expect(out[0].studioTargets).toEqual([{ kind: 'dataset', id: 42, name: '数据集A' }]);
   });
 
   it('没指定目标时不渲染空 chip 行', () => {

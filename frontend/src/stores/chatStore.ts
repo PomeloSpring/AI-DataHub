@@ -1730,10 +1730,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const draft = state.draftRestore;
     const question = (draft?.question || last.question || last.content || '').trim();
     if (!question) return;
-    // 技能/场景/指令随原轮次一起重试：只重发正文会变成“同样句话走了另一套作业细则”的隐形改变
+    // 技能/场景/指令随原轮次一起重试：只重发正文会变成“同样句话走了另一套作业细则”的隐形改变。
+    // Studio `@` 目标同口径：不带上就是重试后模型不知道这轮指的是哪个对象，消息里的 chip 也没了。
     set({ messages: state.messages.slice(0, idx), draftRestore: null });
     await get().sendMessage(question, undefined, draft?.attachments,
-      { skills: last.skills, scenes: last.scenes, command: last.command });
+      { skills: last.skills, scenes: last.scenes, command: last.command,
+        studioTargets: last.studioTargets });
   },
 
   cancelMessage: () => {

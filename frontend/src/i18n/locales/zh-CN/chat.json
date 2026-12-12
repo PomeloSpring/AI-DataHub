@@ -664,7 +664,7 @@
     "openConvListAria": "打开会话列表",
     "asBotModelsTitle": "AS-BOT「{{name}}」可用模型",
     "modeQuery": "Query",
-    "modeSwitchAria": "切换 Query 问数与 Studio 开发模式",
+    "modeSwitchAria": "切换 Query 问数与 Studio 模式",
     "modeQueryHint": "数据问数",
     "modeExtraHint": "开发与系统能力",
     "inputPlaceholderExtra": "输入你要交给「{{name}}」的任务…",

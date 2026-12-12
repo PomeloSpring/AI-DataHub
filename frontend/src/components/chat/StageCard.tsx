@@ -37,11 +37,14 @@ export type StageStatus = 'running' | 'done' | 'error' | 'info';
 
 const TONE_STYLES: Record<string, { card: string; icon: string }> = {
   default: { card: 'border-border bg-card', icon: 'text-primary bg-primary/10' },
+  // 色调卡的底/边一律用**带透明度**的色阶：`dark:` 变体在本项目是死代码（主题切换只挂
+  // .light/.studio/.tech 等类，从不挂 dark），而写死的浅底（purple-50 / green-50）在深色
+  // 主题下就是一块亮片。alpha 底在两种主题下都成立，色调语义不变。
   purple: {
-    card: 'border-purple-200 dark:border-purple-800/40 bg-purple-50/50 dark:bg-purple-950/20',
+    card: 'border-purple-500/30 bg-purple-500/5',
     icon: 'text-purple-500 bg-purple-500/10',
   },
-  green: { card: 'border-green-200 dark:border-green-900/40 bg-green-50/40 dark:bg-green-950/20', icon: 'text-green-600 bg-green-500/10' },
+  green: { card: 'border-green-500/30 bg-green-500/5', icon: 'text-green-600 bg-green-500/10' },
   destructive: {
     card: 'border-destructive/40 bg-destructive/5',
     icon: 'text-destructive bg-destructive/10',

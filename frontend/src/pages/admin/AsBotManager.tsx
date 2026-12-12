@@ -303,7 +303,7 @@ export default function AsBotManager() {
   const cliLayers = layers.filter((x: any) => x.layer_type === 'cli');
 
   // 按「绑定方式」分两列：角色绑定（随角色自动创建、问数模式默认生效）与
-  // 模式型（不绑角色，靠额外授权按需授予角色，如 Studio 开发模式）。
+  // 模式型（不绑角色，靠额外授权按需授予角色，如 Studio）。
   const roleBots = asBots.filter((w) => w.role_id != null);
   const modeBots = asBots.filter((w) => w.role_id == null);
 
