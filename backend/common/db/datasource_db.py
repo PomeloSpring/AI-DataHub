@@ -73,8 +73,13 @@ def is_remote_http(row: dict) -> bool:
 
 
 def require_direct_source(row: dict, operation: str) -> None:
+    """远程 HTTP 源仅打通单源只读取数与网关 metadata 通道（同步/目录浏览）。
+
+    联邦查询/联邦 EXPLAIN/DAG 目标写入等直连专属操作仍 fail-loud 拒绝——
+    这是网关单源只读契约的设计边界，不是待补功能。
+    """
     if is_remote_http(row):
-        raise ValueError(f"远程 MySQL 数据源仅支持单源 SQL 查询，无法执行{operation}")
+        raise ValueError(f"远程 MySQL 数据源仅支持单源只读查询，无法执行{operation}")
 
 
 def resolve_timeouts(row: dict, *, timeout_sec=None) -> tuple[int, int]:

@@ -125,10 +125,16 @@ def test_sync_metadata_dispatches_sls(monkeypatch):
     from backend.modules.catalog.services import metadata_sync as ms
 
     called = {}
+
+    def fake_sls_sync(ds_id, cfg):
+        # 真实 _sync_sls_metadata 返回 _apply_sync 的 dict 摘要；
+        # _reconcile_lineage_after_drop 按该契约消费，mock 不得返回 int。
+        called.setdefault("sls", ds_id)
+        return {"tables_deleted": [], "columns_deleted": 0}
+
     monkeypatch.setattr(ms, "_get_datasource_config",
                         lambda ds_id: {"db_type": "sls", "database": "alliedstar-prd"})
-    monkeypatch.setattr(ms, "_sync_sls_metadata",
-                        lambda ds_id, cfg: called.setdefault("sls", ds_id))
+    monkeypatch.setattr(ms, "_sync_sls_metadata", fake_sls_sync)
     ms.sync_metadata(42)
     assert called.get("sls") == 42
 

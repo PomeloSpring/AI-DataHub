@@ -1,14 +1,17 @@
 """
-AI-DataHub Metadata Sync  [DEPRECATED]
+AI-DataHub Metadata Sync
 
-Incremental sync of table info and column metadata from MySQL/Doris.
+Incremental sync of table info and column metadata from MySQL/Doris/SLS/ES,
+covering both direct-connect datasources and remote_http (HTTP gateway) ones:
+- direct mysql/doris → pymysql 直连 information_schema 探查
+- remote_http → 网关 metadata 通道（partner_metadata_request，不持库凭据、禁直连）
+- sls → PG 协议 information_schema；es → 索引别名 + _field_caps
 - Table info → adh.adh_table_info (table_comment, business_desc, tags)
 - Column metadata → adh.adh_column_metadata (column_comment, business_desc)
 
 Preserves user-defined business_desc. Only updates rows where system fields have changed.
 
-Usage:
-    python -m backend.modules.catalog.services.metadata_sync
+Usage: 由 MetadataService（POST /api/admin/sync/metadata[/columns]）按数据源调用。
 """
 
 import re
@@ -116,7 +119,14 @@ def _fetch_columns(conn, table_name, schema="alliedstar"):
 
 # ---------------------------------------------------------------------------
 def _get_datasource_config(ds_id: int) -> dict:
-    """Read datasource connection config from adh_datasources table."""
+    """Read datasource connection config from adh_datasources table.
+
+    按连接模式返回两种形态：
+    - direct → 直连参数（host/port/user/password…，密码解密供 pymysql）；
+    - remote_http → {"connection_mode": "remote_http", "row": 原始行}，
+      token 保持加密、由 partner_metadata_request 解密（与 RemoteHttpConnector
+      同一口径），本函数不再为其提供直连参数。
+    """
     conn = _get_doris_conn(METADATA_DB_DATABASE)
     try:
         with conn.cursor() as cur:
@@ -128,8 +138,10 @@ def _get_datasource_config(ds_id: int) -> dict:
             row = cur.fetchone()
             if not row:
                 raise ValueError(f"Datasource {ds_id} not found")
-            from backend.common.db.datasource_db import require_direct_source
-            require_direct_source(row, "元数据同步")
+            from backend.common.db.datasource_db import is_remote_http
+            if is_remote_http(row):
+                return {"db_type": row.get("db_type") or "mysql",
+                        "connection_mode": "remote_http", "row": row}
             # Decrypt password if it's encrypted
             password = row["password"] or ""
             if password and is_encrypted(password):
@@ -145,6 +157,7 @@ def _get_datasource_config(ds_id: int) -> dict:
                 "password": password,
                 "database": row.get("database_name") or "alliedstar",
                 "ssl": bool(row.get("ssl", 0)),
+                "connection_mode": "direct",
             }
     finally:
         conn.close()
@@ -352,7 +365,13 @@ def _apply_sync(ds_id: int, dst_conn, tables: list, fetch_columns) -> dict:
 
 
 def _sync_mysql_metadata(ds_id: int, ds_config: dict) -> dict:
-    """Full sync for MySQL/Doris datasources（information_schema 探查 + 通用回写）。"""
+    """Full sync for MySQL/Doris datasources。
+
+    direct → pymysql 直连 information_schema 探查 + 通用回写；
+    remote_http → 网关 metadata 通道（逐表 list_columns，N+1 次 HTTP 往返）。
+    """
+    if ds_config.get("connection_mode") == "remote_http":
+        return _sync_remote_metadata(ds_id, ds_config["row"])
     src_conn = pymysql.connect(
         host=ds_config["host"], port=ds_config["port"],
         user=ds_config["user"], password=ds_config["password"],
@@ -367,6 +386,62 @@ def _sync_mysql_metadata(ds_id: int, ds_config: dict) -> dict:
                            lambda t: _fetch_columns(src_conn, t, target_schema))
     finally:
         src_conn.close()
+        dst_conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Sync logic — remote_http（HTTP 查询网关的 metadata 通道）
+# ---------------------------------------------------------------------------
+# remote_http 源不持有数据库凭证，禁止直连（联邦/写入的 require_direct_source 禁令
+# 不变）；表/列结构来自网关 operation="metadata" 的结构化接口（契约见
+# backend/common/partner_query.py:partner_metadata_request 与 mysql-mcp 侧计划）。
+# 输出与 MySQL fetcher 同构（TABLE_NAME/…、COLUMN_NAME/… 键空间），复用
+# _apply_sync/_apply_columns_sync 的 diff 回写与人工标注保留逻辑。
+# 网关拒绝/不可达一律抛 PartnerQueryError 上抛（fail-loud），绝不回退直连或空表。
+
+def _remote_fetch_tables(row: dict) -> list:
+    from backend.common.partner_query import partner_metadata_request
+
+    payload = partner_metadata_request(row, "list_tables")
+    return [{"TABLE_NAME": t["name"], "TABLE_COMMENT": t.get("comment") or ""}
+            for t in payload.get("tables") or []]
+
+
+def _remote_fetch_columns(row: dict, table_name: str) -> list:
+    from backend.common.partner_query import partner_metadata_request
+
+    payload = partner_metadata_request(row, "list_columns", table=table_name)
+    return [{"COLUMN_NAME": c["name"], "DATA_TYPE": c["type"],
+             "COLUMN_COMMENT": c.get("comment") or "",
+             "COLUMN_KEY": c.get("key") or "",
+             "IS_NULLABLE": "YES" if c.get("nullable") else "NO"}
+            for c in payload.get("columns") or []]
+
+
+def _sync_remote_metadata(ds_id: int, row: dict) -> dict:
+    """remote_http 源的整源元数据同步（网关 metadata 通道）。"""
+    dst_conn = _get_doris_conn(METADATA_DB_DATABASE)
+    try:
+        tables = _remote_fetch_tables(row)
+        if not tables:
+            # 空清单在直连语义下=库真空（会删光登记），对网关更可能是白名单没配对。
+            # 宁可拒收让用户去查网关配置，也不冒清空 catalog 的险。
+            raise ValueError(
+                "网关 metadata 通道未返回任何表：请确认远端库非空，"
+                "且网关侧已开启该源的 metadata 授权与表白名单")
+        return _apply_sync(ds_id, dst_conn, tables,
+                           lambda t: _remote_fetch_columns(row, t))
+    finally:
+        dst_conn.close()
+
+
+def _sync_remote_table_columns(ds_id: int, row: dict, table_name: str) -> dict:
+    """remote_http 源的单表列同步（网关 metadata 通道）。"""
+    dst_conn = _get_doris_conn(METADATA_DB_DATABASE)
+    try:
+        columns = _remote_fetch_columns(row, table_name)
+        return _apply_columns_sync(ds_id, dst_conn, table_name, columns)
+    finally:
         dst_conn.close()
 
 
@@ -459,8 +534,9 @@ def _sync_es_table_columns(ds_id: int, table_name: str) -> dict:
 def sync_metadata(ds_id: int = 0) -> dict:
     """Incremental sync: sync table info and column metadata.
 
-    Dispatches by datasource type: mysql/doris → information_schema(pymysql);
-    sls → PG 协议 information_schema(psycopg2); es → 索引别名 + `_field_caps` 并集。
+    Dispatches by datasource type: mysql/doris → 直连 information_schema(pymysql)
+    或 remote_http 网关 metadata 通道; sls → PG 协议 information_schema(psycopg2);
+    es → 索引别名 + `_field_caps` 并集。
     其余类型 fail-loud 报错（不给默认方言去探）。
 
     表在源上消失时同批触发血缘物理存在性对账（`prune_missing_table_lineage`）：
@@ -531,6 +607,8 @@ def sync_table_columns(ds_id: int, table_name: str) -> dict:
 # ---------------------------------------------------------------------------
 # Sync logic — Table Relations (Foreign Keys)
 # ---------------------------------------------------------------------------
+# 网关 metadata 契约只含表/列枚举，不含外键（KEY_COLUMN_USAGE）——表关系自动同步
+# 仍仅支持直连 MySQL/Doris，remote_http 显式拒绝而非静默跳过。
 
 def _fetch_foreign_keys(conn, schema: str) -> list:
     """Fetch foreign key relationships from MySQL information_schema.
@@ -563,6 +641,9 @@ def sync_table_relations(ds_id: int) -> dict:
     ds_config = _get_datasource_config(ds_id)
     db_type = ds_config["db_type"]
 
+    if ds_config.get("connection_mode") == "remote_http":
+        raise ValueError("表关联关系自动同步仅支持直连 MySQL/Doris 数据源"
+                         "（网关 metadata 契约未含外键枚举）")
     if db_type not in ("mysql", "doris"):
         raise ValueError(f"表关联关系自动同步暂仅支持 MySQL/Doris 数据源，当前类型: {db_type}")
 
@@ -789,7 +870,9 @@ def _apply_columns_sync(ds_id: int, dst_conn, table_name: str, columns: list) ->
 
 
 def _sync_mysql_table_columns(ds_id: int, ds_config: dict, table_name: str) -> dict:
-    """Sync column metadata for a single MySQL/Doris table."""
+    """Sync column metadata for a single MySQL/Doris table（remote_http 走网关 metadata 通道）。"""
+    if ds_config.get("connection_mode") == "remote_http":
+        return _sync_remote_table_columns(ds_id, ds_config["row"], table_name)
     src_conn = pymysql.connect(
         host=ds_config["host"], port=ds_config["port"],
         user=ds_config["user"], password=ds_config["password"],

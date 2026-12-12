@@ -1061,7 +1061,14 @@ class DatasourceService:
             pass  # MySQL 不可用，跳过默认数据源创建
 
     async def _list_db_tables(self, ds: dict) -> list:
-        """列出 MySQL/Doris/Postgres/SLS 数据库的表。"""
+        """列出 MySQL/Doris/Postgres/SLS 数据库的表；remote_http 源走网关 metadata 通道。"""
+        if is_remote_http(ds):
+            from backend.common.partner_query import partner_metadata_request
+
+            payload = partner_metadata_request(ds, "list_tables")
+            return [{"TABLE_NAME": t["name"], "TABLE_COMMENT": t.get("comment") or "",
+                     "TABLE_ROWS": None, "DATA_LENGTH": None}
+                    for t in payload.get("tables") or []]
         conn = self.get_datasource_conn_from_dict(ds)
         db_type = (ds.get("db_type") or "").lower()
         try:
@@ -1101,7 +1108,16 @@ class DatasourceService:
             conn.close()
 
     async def _list_db_columns(self, ds: dict, table_name: str) -> list:
-        """列出 MySQL/Doris/Postgres/SLS 表的列。"""
+        """列出 MySQL/Doris/Postgres/SLS 表的列；remote_http 源走网关 metadata 通道。"""
+        if is_remote_http(ds):
+            from backend.common.partner_query import partner_metadata_request
+
+            payload = partner_metadata_request(ds, "list_columns", table=table_name)
+            return [{"COLUMN_NAME": c["name"], "DATA_TYPE": c["type"],
+                     "COLUMN_COMMENT": c.get("comment") or "",
+                     "COLUMN_KEY": c.get("key") or "",
+                     "IS_NULLABLE": "YES" if c.get("nullable") else "NO"}
+                    for c in payload.get("columns") or []]
         conn = self.get_datasource_conn_from_dict(ds)
         db_type = (ds.get("db_type") or "").lower()
         try:
