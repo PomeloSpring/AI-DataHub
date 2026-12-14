@@ -654,6 +654,8 @@
     "selectAllAria": "全选会话",
     "selectedCount": "已选 {{selected}} / {{total}}",
     "noConversations": "暂无对话",
+    "convTimeTitle": "创建于 {{created}} · 更新于 {{updated}}",
+    "msgTimeUnknown": "时间未记录",
     "loadMoreConversations": "加载更多会话",
     "loadingMoreConversations": "加载中…",
     "convLoadedCount": "已加载 {{loaded}} / 共 {{total}} 个会话",

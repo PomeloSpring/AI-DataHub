@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import client from '../api/client';
 import { toast } from '@/lib/toast';
 import i18n, { localeHeaders } from '@/i18n';
+import { toLocalIso } from '@/lib/format';
 import { useThemeStore } from './themeStore';
 import { useChatModeStore } from './chatModeStore';
 import { listAuthorizedSites, type AuthorizedSite } from '../api/sites';
@@ -286,6 +287,15 @@ export interface ChatMessage {
   expected_table?: string;   // Expected table from negative feedback
   trace_id?: string;         // 可观测回合 trace ID(done 事件回传,赞踩关联用)
   message_uuid?: string;     // 可观测消息统一主键(赞踩反馈写入 adh_message_feedback)
+  /**
+   * 本轮发生的时间（服务端拆行表的行级列，**只读**：写回时服务端会剥掉，客户端不得自造）。
+   *
+   * `time_basis='backfill'` = 该行来自存量 messages 展开回填，created_at 只是迁移执行那一刻，
+   * 不是真实对话时间 —— 界面必须显示「时间未记录」，不得把这个时刻当对话时间展示。
+   * 缺键（历史客户端写入 / 本地新建尚未落库）同样按「未记录」处理，不拿本地时间充数。
+   */
+  created_at?: string;
+  time_basis?: 'row' | 'backfill';
   // 前置意图漏斗：这一条是谁答的（agent=模型 / intent_gate=本地直答）。
   // 它只驱动「转深度分析」逃生门与归属记录；聊天界面不渲染"未调用模型"类内部术语，
   // 可审计性在管理侧（adh_llm_traces.handled_by / 意图漏斗面板）。
@@ -1610,7 +1620,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (title) {
           set(s => ({
             conversations: s.conversations.map(c =>
-              c.id === convId ? { ...c, title, updated_at: new Date().toISOString() } : c
+              c.id === convId ? { ...c, title, updated_at: toLocalIso() } : c
             ),
           }));
         }

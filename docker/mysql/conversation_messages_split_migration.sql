@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS adh_conversation_messages (
     message_uuid    VARCHAR(64) NOT NULL DEFAULT '' COMMENT '回合标识，服务端兜底落库判重用',
     digest          CHAR(32)    NOT NULL DEFAULT '' COMMENT '投影后消息 md5，增量改写判等；空=迁移回填未算，首次改写自愈',
     storage_state   VARCHAR(16) NOT NULL DEFAULT 'full' COMMENT 'full | trimmed（保留策略裁剪后为 trimmed）',
+    time_basis      VARCHAR(16) NOT NULL DEFAULT 'row' COMMENT 'created_at 可信度: row=真实写入 / backfill=存量 messages 回填（时间只是迁移执行时刻）',
     created_at      DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
@@ -46,12 +47,15 @@ CREATE TABLE IF NOT EXISTS adh_conversation_messages (
 --   * 只处理"尚无拆行"的会话（NOT EXISTS 守卫）—— 重复执行不产生第二份；
 --   * JSON_VALID 不成立的行**不猜不修**，留到最后一条诊断 SELECT 显式列出，人工处置；
 --   * 原列内容不动，便于回滚核对；
---   * digest 留空（回填不算 md5），下一次改写自然补齐 —— 不做双口径判断。
+--   * digest 留空（回填不算 md5），下一次改写自然补齐 —— 不做双口径判断；
+--   * time_basis 直接写 'backfill'：本批行的 created_at 是**迁移执行那一刻**（整批同秒），
+--     不是真实对话时间，读路径据此显示「时间未记录」而不是把迁移时刻当对话时间。
+--     （存量库已跑过本迁移、列由 conversation_message_time_basis_migration.sql 补齐并回标。）
 -- 写法要点：JSON_TABLE 的 FOR ORDINALITY 列**不能写类型**（`col FOR ORDINALITY` 是唯一
 -- 合法形式），且不能写表达式，故在外层做 ord - 1 换算成 0 基 seq；
 -- meta 用 JSON_REMOVE 剥掉 role/content 两键（它们已是独立列，重复存会二次膨胀）。
 INSERT INTO adh_conversation_messages
-    (conversation_id, user_id, workspace_id, seq, role, content, meta, message_uuid, digest, storage_state)
+    (conversation_id, user_id, workspace_id, seq, role, content, meta, message_uuid, digest, storage_state, time_basis)
 SELECT c.id,
        c.user_id,
        COALESCE(c.workspace_id, 0),
@@ -61,7 +65,8 @@ SELECT c.id,
        CAST(JSON_REMOVE(jt.msg, '$.role', '$.content') AS CHAR CHARACTER SET utf8mb4),
        COALESCE(jt.message_uuid, ''),
        '',
-       'full'
+       'full',
+       'backfill'
 FROM adh_conversations c, JSON_TABLE(
         c.messages,
         '$[*]' COLUMNS (

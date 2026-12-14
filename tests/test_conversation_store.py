@@ -14,6 +14,7 @@ import json
 import os
 import re
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -126,6 +127,55 @@ def test_trimmed_row_visible_to_reader():
     merged = store.merge_message({"role": "assistant", "content": "a", "meta": "{}",
                                   "storage_state": store.STORAGE_STATE_TRIMMED})
     assert merged["storage_trimmed"] is True
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ②-bis 消息时间（行级事实：created_at + time_basis）
+# ══════════════════════════════════════════════════════════════════════
+
+def test_row_time_is_read_from_columns_not_meta():
+    """时间以**列**为准：meta 里的同名残留（客户端回传 / 历史脏数据）不得盖过列值。
+
+    回填行的 created_at 是迁移执行时刻、不可信 —— 这条标注只能由列承载，
+    被 meta 盖过就等于把假时间当对话时间展示。
+    """
+    merged = store.merge_message({
+        "role": "assistant", "content": "a",
+        "meta": json.dumps({"created_at": "1999-01-01T00:00:00", "time_basis": "row"}),
+        "created_at": datetime(2026, 12, 12, 16, 42, 27),
+        "time_basis": store.TIME_BASIS_BACKFILL,
+    })
+    assert merged["created_at"] == "2026-12-12T16:42:27"
+    assert merged["time_basis"] == store.TIME_BASIS_BACKFILL
+
+
+def test_missing_time_columns_do_not_fabricate_a_time():
+    """没读到时间列（如按条件匹配只 SELECT role/meta）就不下发该键，绝不用 None 冒充“有时间”。"""
+    merged = store.merge_message({"role": "user", "content": "q", "meta": "{}"})
+    assert "created_at" not in merged and "time_basis" not in merged
+
+
+def test_row_derived_keys_never_land_in_meta():
+    """行级事实不进 meta：否则同一概念两处落地，客户端回传的值还会盖过列。"""
+    _r, _c, meta_json, _u = store.split_message({
+        "role": "user", "content": "q",
+        "created_at": "2026-12-12T16:42:27", "time_basis": store.TIME_BASIS_BACKFILL,
+    })
+    meta = json.loads(meta_json)
+    assert "created_at" not in meta and "time_basis" not in meta
+
+
+def test_digest_ignores_row_derived_keys():
+    """digest 与 meta 同源：回放时带不带时间戳都判等。
+
+    否则客户端把读回来的 created_at 原样 PUT 回去，就会与库内 digest 判不等，
+    每轮都触发一次整行 UPDATE —— 拆行存储的 diff 优势直接退化成整片重写。
+    """
+    with_time = {"role": "user", "content": "q", "created_at": "2026-12-12T16:42:27",
+                 "time_basis": store.TIME_BASIS_ROW}
+    without = {"role": "user", "content": "q"}
+    assert (store.message_digest(store._persisted(with_time))
+            == store.message_digest(store._persisted(without)))
 
 
 # ══════════════════════════════════════════════════════════════════════

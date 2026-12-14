@@ -36,6 +36,7 @@ import DataGrid from '../DataGrid';
 import DataProfileCard from '../DataProfileCard';
 import SqlCard from '../SqlCard';
 import { toCsv } from '@/lib/dataGrid';
+import { formatDateTime } from '@/lib/format';
 import StageCard from './StageCard';
 import BotAvatar from './BotAvatar';
 import WaitingIndicator from './WaitingIndicator';
@@ -164,6 +165,13 @@ export default function ChatMessageItem({
   const cardEnterOf = (m: ChatMessage) => (m.result || m.viewMode === 'sql' ? enterClass : '');
   const streaming = loading && isLast;
   const saveReport = saveReportOf ? saveReportOf(idx, msg) : undefined;
+  // 本轮发生的时间（服务端拆行表的行级列，前端不自造）：
+  // 回填行的 created_at 只是迁移执行那一刻 —— 显式标「时间未记录」，绝不把那个时刻
+  // 当对话时间展示；本地新建 / 流式中尚未落库的消息没有该键，不渲染时间行。
+  const showTurnTime = msg.time_basis === 'backfill' || !!msg.created_at;
+  const turnTimeText = msg.time_basis === 'backfill'
+    ? t('page.msgTimeUnknown')
+    : formatDateTime(msg.created_at);
 
   return (
     <div
@@ -182,6 +190,12 @@ export default function ChatMessageItem({
           避免流式期被内容撑到全屏、答案出来又缩窄的宽度跳变。AI 回复占满内容列
           （头像栏之外），与底部输入卡片左右对齐；用户气泡限宽并右靠同一列边。 */}
       <div className={`min-w-0 overflow-hidden ${msg.role === 'user' ? (compact ? 'max-w-[88%]' : 'max-w-[78%]') : 'flex-1'}`}>
+        {/* 本轮时间：用户气泡靠右、助手靠左，与气泡同侧对齐 */}
+        {showTurnTime && (
+          <div className={`mb-1 flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+            <span className="text-[11px] text-muted-foreground">{turnTimeText}</span>
+          </div>
+        )}
         {msg.role === 'user' && (
           <>
           <div className={`bg-primary text-primary-foreground rounded-2xl rounded-tr-sm ${compact ? 'px-3 py-2 text-[13px] leading-relaxed' : 'px-4 py-3'}`}>

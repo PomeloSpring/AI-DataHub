@@ -36,3 +36,16 @@ export function formatNumber(value: number | null | undefined, options?: Intl.Nu
 export function localeCompare(a: string, b: string): number {
   return a.localeCompare(b, locale());
 }
+
+/**
+ * 本地时区的**无偏移** ISO 串（与后端下发的 DATETIME 串同构）。
+ *
+ * 后端把库里的 DATETIME 以 `isoformat()` 下发（不带时区偏移），前端按本地时区解析。
+ * 乐观更新若写 `toISOString()`（UTC + `Z`），同一字段就混了两种解析口径 ——
+ * 在浏览器时区 ≠ 服务器时区时，列表上会出现“刚聊完却显示几小时前”的自相矛盾。
+ */
+export function toLocalIso(value: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`
+    + `T${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}`;
+}

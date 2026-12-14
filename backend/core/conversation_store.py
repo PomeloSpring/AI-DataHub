@@ -214,10 +214,33 @@ def message_digest(msg: dict) -> str:
 
 _CONTENT_KEYS = ("role", "content")
 
+#: 行级事实（由列承载，**不接受客户端回传**）：
+#: ``created_at`` = 这条消息首次落库的时刻；``time_basis`` = 这个时刻可不可信。
+#: 客户端回放时会把整条消息对象原样 PUT 回来，若让它们进 meta 就会与列形成两份
+#: （且前端乐观更新/别的入口可能带不同值），因此写入侧一律剥离、读取侧一律以列为准。
+ROW_DERIVED_KEYS = ("created_at", "time_basis")
+
+#: ``time_basis`` 取值：row = 行由真实写入产生，created_at 就是对话发生时刻；
+#: backfill = 存量 ``adh_conversations.messages`` 展开回填的行，created_at 只是**迁移执行
+#: 那一刻**（整批同秒），不是真实对话时间 —— 下游必须显式标注，不得当真实时间展示。
+TIME_BASIS_ROW = "row"
+TIME_BASIS_BACKFILL = "backfill"
+
+
+def _persisted(msg: Any) -> dict:
+    """入库投影 + 剥掉行级事实键。
+
+    digest 与 meta 必须同源（都走这里）：若 digest 仍把 ``created_at`` 算进去，
+    客户端回传带时间戳的消息就会与库内 digest 判不等，每轮 PUT 都触发一次无谓 UPDATE
+    （把拆行存储的 diff 优势又退化成整行重写）。
+    """
+    projected = project_message(msg)
+    return {k: v for k, v in projected.items() if k not in ROW_DERIVED_KEYS}
+
 
 def split_message(msg: Any) -> tuple[str, str, str, str]:
-    """消息 → (role, content, meta_json, message_uuid)。除 role/content 外的字段进 meta。"""
-    projected = project_message(msg)
+    """消息 → (role, content, meta_json, message_uuid)。除 role/content 与行级事实外的字段进 meta。"""
+    projected = _persisted(msg)
     role = str(projected.get("role") or "")
     content = projected.get("content")
     meta = {k: v for k, v in projected.items() if k not in _CONTENT_KEYS}
@@ -250,6 +273,14 @@ def merge_message(row: dict) -> dict:
     out["content"] = "" if content is None else content
     if str(row.get("storage_state") or STORAGE_STATE_FULL) == STORAGE_STATE_TRIMMED:
         out["storage_trimmed"] = True
+    # 行级事实以**列**为准（meta 里同名的历史残留一律被覆盖）；列没读到就不下发该键，
+    # 绝不用 None 冒充"有时间" —— 调用方按"缺键 = 未记录"处理。
+    created_at = row.get("created_at")
+    if created_at is not None and created_at != "":
+        out["created_at"] = created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at)
+    basis = str(row.get("time_basis") or "")
+    if basis:
+        out["time_basis"] = basis
     return out
 
 
@@ -313,7 +344,7 @@ def save_messages(cur, conversation_id: int, messages: Iterable[Any], *,
     for offset, msg in enumerate(items):
         seq = base + offset
         role, content, meta_json, uuid_ = split_message(msg)
-        digest = message_digest(project_message(msg))
+        digest = message_digest(_persisted(msg))
         old = existing.get(seq)
         if old is None:
             cur.execute(
@@ -400,13 +431,12 @@ def append_message(cur, conversation_id: int, message: dict, *, user_id: int = 0
 def _append_row(cur, conversation_id: int, message: Any, *, seq: int, user_id: int,
                 workspace_id: int) -> None:
     """单行追加（写入前必经投影）。"""
-    projected = project_message(message)
-    role, content, meta_json, uuid_ = split_message(projected)
+    role, content, meta_json, uuid_ = split_message(message)
     cur.execute(
         f"INSERT INTO {TABLE} (conversation_id, user_id, workspace_id, seq, role, content, meta, "
         f"message_uuid, digest, storage_state) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'{STORAGE_STATE_FULL}')",
         (int(conversation_id), int(user_id or 0), int(workspace_id or 0), int(seq), role,
-         content, meta_json, uuid_, message_digest(projected)))
+         content, meta_json, uuid_, message_digest(_persisted(message))))
 
 
 def replace_message_by_key(cur, conversation_id: int, *, match: dict, message: dict,
@@ -438,7 +468,7 @@ def replace_message_by_key(cur, conversation_id: int, *, match: dict, message: d
     cur.execute(
         f"UPDATE {TABLE} SET role=%s, content=%s, meta=%s, message_uuid=%s, digest=%s, "
         f"storage_state='{STORAGE_STATE_FULL}' WHERE conversation_id=%s AND seq=%s",
-        (role, content, meta_json, uuid_, message_digest(project_message(message)), cid, int(target)))
+        (role, content, meta_json, uuid_, message_digest(_persisted(message)), cid, int(target)))
     return {"updated": 1, "seq": int(target)}
 
 
@@ -452,7 +482,8 @@ def _load_rows(conversation_id: int, *, limit: int = 0, since_seq: int = -1,
         return []
     from backend.common.db import execute_query
 
-    sql = (f"SELECT conversation_id, seq, role, content, meta, storage_state FROM {TABLE} "
+    sql = (f"SELECT conversation_id, seq, role, content, meta, storage_state, "
+           f"created_at, time_basis FROM {TABLE} "
            f"WHERE conversation_id=%s AND seq > %s")
     params: list = [cid, int(since_seq)]
     if before_seq is not None:

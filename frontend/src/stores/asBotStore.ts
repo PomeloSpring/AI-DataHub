@@ -3,6 +3,7 @@ import client from '../api/client';
 import i18n, { localeHeaders } from '@/i18n';
 import { listOntologyGenerateTasks, type GenerateTask } from '../api/ontology';
 import { toast } from '@/lib/toast';
+import { toLocalIso } from '@/lib/format';
 // 流式解析/定稿/入库投影的唯一实现处（工作空间 Chat 与侧边 AS-BOT 面板共用）。
 // 侧边栏过去自己另写了一份只认 7 种事件的解析：ask_user / capacity / capabilities 被静默丢弃，
 // 有序时间线 process 与 errorKind / retryable / executionStats 从来没落到消息上 ——
@@ -267,7 +268,7 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
           messages: projectMessagesForPersist(msgs),
           ...(title ? { title } : {}),
         });
-        set(s => ({ conversations: s.conversations.map(c => c.id === convId ? { ...c, updated_at: new Date().toISOString() } : c) }));
+        set(s => ({ conversations: s.conversations.map(c => c.id === convId ? { ...c, updated_at: toLocalIso() } : c) }));
       } catch { toast.error(i18n.t('chat:store.saveFailed')); }
     };
 

@@ -666,6 +666,8 @@
     "selectAllAria": "Select all conversations",
     "selectedCount": "Selected {{selected}} / {{total}}",
     "noConversations": "No conversations yet",
+    "convTimeTitle": "Created {{created}} · Updated {{updated}}",
+    "msgTimeUnknown": "Time not recorded",
     "loadMoreConversations": "Load more conversations",
     "loadingMoreConversations": "Loading…",
     "convLoadedCount": "Loaded {{loaded}} of {{total}} conversations",

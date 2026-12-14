@@ -214,6 +214,7 @@ CREATE TABLE IF NOT EXISTS adh_conversation_messages (
     message_uuid    VARCHAR(64) NOT NULL DEFAULT '' COMMENT '回合标识，兜底落库判重用',
     digest          CHAR(32)    NOT NULL DEFAULT '' COMMENT '投影后消息 md5，增量改写判等',
     storage_state   VARCHAR(16) NOT NULL DEFAULT 'full' COMMENT 'full | trimmed（保留策略裁剪后）',
+    time_basis      VARCHAR(16) NOT NULL DEFAULT 'row' COMMENT 'created_at 可信度: row=真实写入 / backfill=存量 messages 回填（时间只是迁移执行时刻）',
     created_at      DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (id),

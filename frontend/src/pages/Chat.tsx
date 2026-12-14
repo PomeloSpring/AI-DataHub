@@ -32,6 +32,7 @@ import { ContextUsageChip } from '../components/chat/ContextUsageChip';
 import { CapacityNotice } from '../components/chat/CapacityNotice';
 import { useMotion } from '../hooks/useMotion';
 import { enterClass } from '../lib/motion';
+import { formatDateTime } from '@/lib/format';
 import BotAvatar from '../components/chat/BotAvatar';
 import ChatMessageItem, { attUrl } from '../components/chat/ChatMessageItem';
 import WaitingIndicator from '../components/chat/WaitingIndicator';
@@ -2076,6 +2077,17 @@ export default function Chat() {
                   <div className="text-sm truncate">{conv.title}</div>
                   {/* 技能装载事实不进对话列表：一列会话都挂徽标会把清单变成“信息墙”，
                       且同一会话的细则要跟产物/知识一起看。它归右侧「会话侧栏 → 会话技能」。 */}
+                  {/* 会话时间：清单按 updated_at 倒序，没时间就看不出“这段是什么时候聊的”。
+                      列表只给时间本身（与排序口径同源，不加前缀字样），创建时刻放 title 供核对。 */}
+                  <div
+                    className="text-[11px] text-muted-foreground truncate"
+                    title={t('page.convTimeTitle', {
+                      created: formatDateTime(conv.created_at),
+                      updated: formatDateTime(conv.updated_at),
+                    })}
+                  >
+                    {formatDateTime(conv.updated_at)}
+                  </div>
                 </div>
               )}
               {!batchMode && renamingId !== conv.id && (
