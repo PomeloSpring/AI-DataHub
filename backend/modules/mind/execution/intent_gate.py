@@ -511,6 +511,7 @@ def route_intent(question: str, *, ctx: Any = None, history: Optional[list] = No
     判定顺序（"必须走模型"先于"可以本地"，任何不确定即放行）：
       1 BYPASS  force_agent / 有附件 / 任务绑定会话 / mode=off → 直接 agent
       2 延续    指代/承接词，或（有历史 + 无业务命中 + 含疑问 + 未命中本地话术）→ agent
+      2.5 上下文豁免 有会话历史 + 本轮是短输入/应答词（多轮里的回答）→ agent
       3 L0      空/噪声、纯寒暄、涉密索要且无业务命中 → local
       4 L1      业务实体命中 / 取数句式 / 时间 token / 功能动作词 → agent
       5 本地话术 能力询问、使用说明 → local
@@ -585,6 +586,21 @@ def route_intent(question: str, *, ctx: Any = None, history: Optional[list] = No
     if label:
         return _finish(_decision(mode=mode, layer="L1", label=label, intercept=False,
                                  reason=reason, signals=signals, latency_ms=_ms()))
+
+    # 2.5) 上下文豁免 —— 形态规则在多轮里必然失真
+    # 上一轮 assistant 常常正用选项向用户提问（"选 A 还是 B"），本轮的 "A"/"1"/"好的"
+    # 是**对上一轮的回答**，语义只存在于上下文里，形态规则无权判它是不是噪声。
+    # 历史缺陷（2026-12-14）：这类回答被 L0 当 empty_or_noise 本地拦掉并回了句
+    # "只收到标点或单个字符"——对话当场断链，且提示内容与事实不符（用户输入的明明是
+    # 有效回答）。误拦一次 = 断链 + 误导，漏拦一次 = 多付一个 agent 回合，成本差几个
+    # 数量级，因此这里一律 fail-open。涉密索要不受豁免（安全口径与上下文无关），
+    # 空输入也不豁免（确实没有可处理的内容）。
+    if has_history and not probe_hit and norm and (
+            (len(norm) < 2 and not hits) or _only_ack(norm)):
+        return _finish(_decision(
+            mode=mode, layer="L1", label=L_FOLLOWUP, intercept=False,
+            reason="有会话历史且本轮为短输入/应答词，可能是对上一轮提问的回答，交模型结合上下文处理",
+            signals=signals + ["has_history", "short_reply_in_context"], latency_ms=_ms()))
 
     # 3) L0 强本地
     if not norm or (len(norm) < 2 and not hits):
