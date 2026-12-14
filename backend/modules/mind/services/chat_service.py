@@ -596,6 +596,14 @@ class ChatService:
                     elif ev.get("type") in ("context", "capacity"):
                         # 上下文压缩、自动重试这类“额外耗时但过去完全不看得见”的事件原样透出
                         yield _sse_event(ev["type"], {k: v for k, v in ev.items() if k != "type"})
+                    elif ev.get("type") == "ask_user":
+                        # 模型向用户提问（口径缺失/多义）：问题与候选选项交前端渲染成选项卡。
+                        # 用户作答后作为**新的一轮普通消息**回来，本流不做挂起/resume。
+                        yield _sse_event("ask_user", {
+                            "request_id": ev.get("request_id", ""),
+                            "question": ev.get("question", ""),
+                            "options": ev.get("options") or [],
+                        })
                     elif ev.get("type") == "done":
                         result = ev.get("result")
             finally:

@@ -328,8 +328,11 @@ export function applyStreamEvent(
     }
 
     case 'ask_user':
-      // Agent is asking the user a question — show interactive card。
-      // 读流继续：用户作答后同一条流会恢复（后端 resume）。
+      // 模型向用户提问（口径缺失/多义）：渲染选项卡，用户点选或自由输入作答。
+      // **不能在这里把 loading 置 false**：本轮流还在收尾（提问后不再放行任何工具，
+      // 但 done 还没到），提前解锁会让用户在同一条流未结束时发新消息并撞 409。
+      // 作答由 store 的 respondToAsk 在本轮结束后作为**新一轮普通消息**发出，
+      // 不走同流 resume，也不存在 /api/pipeline/ask/respond 端点。
       return {
         message: isAssistant
           ? {
@@ -341,7 +344,6 @@ export function applyStreamEvent(
               },
             }
           : undefined,
-        top: { loading: false, loadingStep: '' },
       };
 
     case 'context':
@@ -440,6 +442,9 @@ export function finalizeAssistantMessage(args: {
     // 前置意图漏斗：处理方与判定快照（历史回放同样带徽章）
     handledBy: doneData.handled_by,
     gate: doneData.gate,
+    // 选项卡必须在 done 定稿时**继承**：这里构造的是一条全新消息，漏了这一行，
+    // 用户刚要点选项时卡片就在 done 事件里凭空消失（提问内容还在，但点不动了）。
+    pendingAsk: existing?.pendingAsk,
     // 报告入口标记(服务端判定, 只有真产出过数据/分析的回合才给按钮)
     reportable: doneData.reportable,
     reportable_reason: doneData.reportable_reason,
@@ -508,23 +513,29 @@ export function failedAssistantMessage(
   };
 }
 
-// ── ask_user 应答 / 执行权释放轮询（两侧同源） ─────────────────────
+// ── ask_user 作答 / 执行权释放轮询（两侧同源） ─────────────────────
 
-/** 把用户对 ask_user 的回答（或取消指令）回传后端，agent loop 随即 resume 同一条流。 */
-export async function postAskResponse(requestId: string, response: string): Promise<void> {
-  const token = localStorage.getItem('token');
-  try {
-    await fetch('/api/pipeline/ask/respond', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({ request_id: requestId, response }),
-    });
-  } catch (e) {
-    console.error('[ask_user] Failed to send response:', e);
+// 「等本轮流结束再发下一条消息」的有界等待参数：ask_user 事件发生在回合中间，
+// 同一时刻发新消息会撞 409（执行权未释放）。只等一个有限时间，超时必须显式报错，
+// 不静默把用户的答案吞掉。
+export const ASK_WAIT_POLL_INTERVAL_MS = 200;
+export const ASK_WAIT_TIMEOUT_MS = 180000;
+
+/**
+ * 有界等待某个「还在忙」的判定变为不忙；返回是否真的空闲了。
+ *
+ * `isBusy` 由调用方从自己的 store 读（loading / stopping）；这里只负责轮询与上限，
+ * 保证两个入口的等待口径逐字相同。
+ */
+export async function waitUntilIdle(
+  isBusy: () => boolean, timeoutMs: number = ASK_WAIT_TIMEOUT_MS,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isBusy()) return true;
+    await new Promise(r => setTimeout(r, ASK_WAIT_POLL_INTERVAL_MS));
   }
+  return !isBusy();
 }
 
 // 「正在停止…」轮询参数：点停止只是断开 SSE，后端要先确认在跑的工具任务与

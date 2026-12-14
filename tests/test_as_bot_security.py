@@ -13,6 +13,7 @@ from backend.modules.mind.execution import tool_policy as policies
 from backend.modules.mind.execution import session_workspace as sessions
 from backend.modules.mind.execution.manager import _merge_allowed_tools
 from backend.modules.mind.execution.models import ExecutionContext, ExecutionTask
+from backend.modules.mind.execution.sdk_tools.ask_tools import ASK_QUALIFIED
 
 
 @pytest.mark.parametrize("raw", [None, {}, [], "{}", "[]", "null", {"groups": ["semantic"], "mcp": {}},
@@ -32,7 +33,10 @@ def test_invalid_tools_rejected(raw):
 def test_query_group_is_as_bot_authorizable():
     """nl2sql 是独立路径：as_bot 显式勾选 query 组即授权受治理的 execute_sql（非裸连旁路）。"""
     p = policies.compile_policy({"as_bot_key": "test", "tools": {"groups": ["query"]}})
-    assert p.allowed == {"mcp__datahub_query__check_sql", "mcp__datahub_query__execute_sql"}
+    # ask_user 是**机制组**（有工具面就自动接入），不属于本例的“逐工具授权”断言范围，
+    # 所以从集合里摘掉它再比 —— 断言仍然锁住“除机制工具外不得多授权一个”。
+    assert p.allowed - {ASK_QUALIFIED} == {"mcp__datahub_query__check_sql",
+                                           "mcp__datahub_query__execute_sql"}
     # 未勾选 query 组的 as_bot 不会拿到 execute_sql，二者由 as_bot 职责分离
     semantic_only = policies.compile_policy({"as_bot_key": "test", "tools": {"groups": ["semantic"]}})
     assert not any(n.endswith("execute_sql") for n in semantic_only.allowed)
@@ -55,7 +59,7 @@ def test_external_reference_without_tool_grant_is_not_all():
         policies.compile_policy({"as_bot_key": "test", "mcp_server_ids": [7], "tools": {}})
     p = policies.compile_policy({"as_bot_key": "test", "mcp_server_ids": [7],
                                  "tools": {"external": {"7": ["custom_report"]}}})
-    assert p.allowed == {"mcp__external_7__custom_report"}
+    assert p.allowed - {ASK_QUALIFIED} == {"mcp__external_7__custom_report"}
 
 
 def test_same_session_paths_stable_and_other_sessions_distinct(tmp_path):
@@ -288,7 +292,10 @@ def test_external_tools_are_discovered_and_registered_exactly(monkeypatch):
     monkeypatch.setattr(external_tools, "make_server", lambda backend, name, tools: {"tools": tools})
     result = asyncio.run(external_tools.build_external_servers("qoder", ctx, runtime))
     assert result == {"external_9": {"tools": ["report"]}}
-    assert p.manifest()["tools"][0]["description"] == "自定义报表"
+    # 按名字取而不是按下标：机制组 ask_user 会自动接入并排在前面；这条断言锁的是
+    # “外部工具的描述来自 MCP 实际目录”，与清单顺序无关。
+    descriptions = {t["name"]: t["description"] for t in p.manifest()["tools"]}
+    assert descriptions["mcp__external_9__report"] == "自定义报表"
     catalog.pop("report")
     with pytest.raises(ValueError, match="不在 MCP 实际目录"):
         asyncio.run(external_tools.build_external_servers("qoder", ctx, runtime))

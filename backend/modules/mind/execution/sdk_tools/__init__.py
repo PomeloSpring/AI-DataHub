@@ -23,6 +23,12 @@ ExecutionContextVar 注入(见 context.py)。
              （MECHANISM_GROUPS）: 不进 AS-BOT 授权面，绑定≥2 个技能时由 tool_policy 按事实
              自动接入；关掉渐进披露只能直接写 AS-BOT JSON 的 `mcp.skills: []`（应急回退阀）。
              未接入时 prompt_composer 回到“按触发词自动展开正文”，不会丢细则)
+- ask:      ask_user
+            (向用户提问并给 2~4 个候选选项：口径缺失/多义时"先问再取数"的结构化出口。
+             问题与候选经执行层 ask_user 事件下发成前端选项卡，用户点选后作为**新一轮普通
+             消息**回到对话（不做同流挂起/resume）；本轮提问后不再放行任何工具。它同样是
+             **机制组**：判据是"该助手本来就配了工具"，不新增第二套授权面；关闭写
+             AS-BOT JSON 的 `mcp.ask: []`。无人值守链路不注册它——那里用 needs_clarification)
 
 平台内置的 MCP 服务（如 Elasticsearch）**不归入本文件的工具组**，而是作为
 adh_mcp_servers 的内置行在 AS-BOT「引用 MCP 服务」里绑定与逐工具授权，
@@ -40,6 +46,7 @@ handler 只写一份(SDK 无关),经 compat.py 用指定后端
 
 import logging
 
+from backend.modules.mind.execution.sdk_tools.ask_tools import build_ask_server
 from backend.modules.mind.execution.sdk_tools.catalog_tools import build_catalog_server
 from backend.modules.mind.execution.sdk_tools.asset_tools import build_assets_server
 from backend.modules.mind.execution.sdk_tools.context import (
@@ -73,6 +80,7 @@ TOOL_SERVER_BUILDERS = {
     "memory": build_memory_server,
     "render": build_render_server,
     "skills": build_skill_server,
+    "ask": build_ask_server,
 }
 
 # 工具组名 → server 名与工具名(用于 allowed_tools 精确预授权)
@@ -124,6 +132,8 @@ TOOL_SERVER_TOOLS = {
     "render": ("datahub_render", ["render_chart", "render_html", "render_report"]),
     # 技能细则按需加载（渐进披露）：只读方法文字，不返回数据行。
     "skills": ("datahub_skills", ["load_skill_guide"]),
+    # 向用户提问并给候选选项：不读数据源、不返回数据行、不做写动作。
+    "ask": ("datahub_ask", ["ask_user"]),
 }
 
 # 机制组（不是能力开关）：**不在 AS-BOT 授权面渲染**，由 compile_policy 按事实自动接入。
@@ -134,7 +144,13 @@ TOOL_SERVER_TOOLS = {
 # 授权面，只随角色权限码自动接入）。
 # 应急回退阀仍可用：直接在 AS-BOT JSON 里写 `"mcp": {"skills": []}` 即关闭渐进披露，
 # 回到“按触发词自动展开正文”的老行为（判定在 tool_policy.compile_policy，只此一处）。
-MECHANISM_GROUPS = frozenset({"skills"})
+#
+# ask_user 同理：它是"问用户"这个交互机制，不是"能不能查数据/能不能写本体"的能力开关，
+# 做成复选框同样会诱导误操作（管理员看到未勾选就随手勾上，把一条显式配置钉死）。
+# 自动接入的判据是"该助手本来就配了工具"（有工具面才有澄清的意义）——空配置 AS-BOT
+# 仍然零授权，不变量见 tests/test_as_bot_security.py::test_empty_as_bot_never_grants_tools。
+# 关闭写 `"mcp": {"ask": []}`；无人值守链路在 scheduled_analysis._profile 侧剔除该组。
+MECHANISM_GROUPS = frozenset({"skills", "ask"})
 
 
 def build_tool_servers(backend: str, enabled, selection=None, function_names=None) -> dict:
@@ -216,6 +232,7 @@ __all__ = [
     "build_system_server",
     "build_assets_server",
     "build_lineage_server",
+    "build_ask_server",
     "build_memory_server",
     "ExecutionContextVar",
     "get_execution_context",

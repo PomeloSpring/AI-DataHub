@@ -175,8 +175,16 @@ def build_options(adapter, task, backend):
               "count": 0, "blocked": 0}
     ctx.extra["_tool_rounds"] = rounds
 
+    from backend.modules.mind.execution.sdk_tools.ask_tools import ASK_DENY_REASON, ask_issued
+
     async def before_tool(data, tool_use_id, context):
         name = data.get("tool_name", "")
+        if ask_issued(ctx):
+            # 本轮已用 ask_user 提问：用户作答前任何工具都不放行（不计入轮次）。
+            # 否则模型会“边问边按默认值跑数”，把还没确认的口径当成已确认——错数比没答案危害大。
+            logger.info("本轮已向用户提问，提问后不再放行工具: %s", name)
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": ASK_DENY_REASON}}
         allowed, reason = enforce_tool_round_limit(rounds, name)
         if not allowed:
             logger.warning("本轮工具调用已达上限 %s 次，拒绝第 %s 次调用并要求模型收尾: %s",
@@ -897,6 +905,16 @@ def _drain_context_events(extra: dict) -> list:
     return [{"type": "context", **ev} for ev in drained]
 
 
+def _drain_ask_events(extra: dict) -> list:
+    """取走 ask_tools 登记的待发送提问事件（用户界面要渲染选项卡）。
+
+    与 _drain_context_events 同口径：取完即清空，避免重试回合把旧问题再发一遍。
+    事件自带 type="ask_user"，透传到 chat_service 后转成同名 SSE。
+    """
+    from backend.modules.mind.execution.sdk_tools.ask_tools import drain_ask_events
+    return drain_ask_events(extra)
+
+
 async def _collect_context_usage(client, extra: dict, backend: str = "qoder"):
     """轮末采集上下文占用（进度条唯一数据源）：必须在 disconnect 前、本轮已有活客户端时做。
 
@@ -1089,8 +1107,12 @@ async def _execute_stream(adapter, task, backend):
                 # CLI 的 autoCompact 发生在回合中间（不插这里就看不见）：按发生顺序透出
                 for _ce in _drain_context_events(task.context.extra):
                     yield _ce
+                for _ae in _drain_ask_events(task.context.extra):
+                    yield _ae
             for _ce in _drain_context_events(task.context.extra):
                 yield _ce
+            for _ae in _drain_ask_events(task.context.extra):
+                yield _ae
 
         # 提供商繁忙的有限自动重试。三个前提缺一不可：
         # 1) 只重试可恢复分类（rate_limited / provider_busy）：超时、被停止、权限拒绝

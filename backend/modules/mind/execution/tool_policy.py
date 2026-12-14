@@ -100,9 +100,10 @@ class ToolPolicy:
     def manifest(self):
         from backend.modules.mind.execution.tool_catalog import TOOL_CATALOG
         labels = {t["name"]: t["label"] for t in TOOL_CATALOG}
-        from backend.modules.mind.execution.sdk_tools import catalog_tools, semantic_tools, ontology_tools, screen_tools, system_tools, query_tools, asset_tools, lineage_tools, memory_tools, render_tools, skill_tools
+        from backend.modules.mind.execution.sdk_tools import catalog_tools, semantic_tools, ontology_tools, screen_tools, system_tools, query_tools, asset_tools, lineage_tools, memory_tools, render_tools, skill_tools, ask_tools
         for module in (catalog_tools, semantic_tools, ontology_tools, screen_tools, system_tools,
-                       query_tools, asset_tools, lineage_tools, memory_tools, render_tools, skill_tools):
+                       query_tools, asset_tools, lineage_tools, memory_tools, render_tools, skill_tools,
+                       ask_tools):
             for spec in getattr(module, "TOOL_SPECS", []):
                 labels[spec["name"]] = spec.get("description") or spec["name"]
         # 功能壳工具的业务描述（会话能力面板与提示词的「实际工具权限」段共用）
@@ -170,6 +171,18 @@ def compile_policy(as_bot, ceiling=None, role_perms=None, menu_gates=None):
     if (len(as_bots.collect_skill_names([as_bot])) > 1
             and "skills" not in (tools.get("mcp_configured") or ())):
         selection = {**(selection or {}), "skills": list(_guide_names)}
+    # ── 向用户提问（ask_user）：该助手**本来就配了工具**时才接入 ───────────────
+    # 与技能细则壳同一口径（按事实自动接入，不新增第二套授权面），判据是"有工具面"：
+    # 一个工具都没配的 AS-BOT 没有"口径不明先问"可言，空配置必须保持**零授权**
+    # （test_empty_as_bot_never_grants_tools）。**必须放在 ceiling 交集之前** ——
+    # 执行层上限同样管得住它，否则等于给新工具开了绕过 ceiling 的后门。
+    # 管理员在面板显式写过 `mcp.ask`（含清空）时尊重配置：关闭后模型回到“把候选与
+    # 差别写进正文、一次问清并停下等回复”的老行为（prompt_composer 有同一句回退口径），
+    # 不是能力倒退（no-silent-degradation）。
+    _ask_server, _ask_names = TOOL_SERVER_TOOLS["ask"]
+    if ((tools["mcp"] or tools["standard"] or tools["external"])
+            and "ask" not in (tools.get("mcp_configured") or ())):
+        selection = {**(selection or {}), "ask": list(_ask_names)}
     for name in standard:
         allowed.add(f"mcp__datahub_workspace__{name}")
     for group, names in selection.items():

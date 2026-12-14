@@ -42,6 +42,11 @@ CLARIFICATION_QUALIFIED = f"mcp__datahub_scheduled__{CLARIFICATION_TOOL}"
 # - 外部 MCP 意图服务：需要会话级安全初始化（external_servers 只在交互回合准备）。
 UNATTENDED_SKIP_REASON = "无人值守链路不启用会话工作区文件/命令执行与外部 MCP 工具"
 
+# 无人值守不注册提问工具（ask_user）：那里没有可回答的用户，选项卡永远等不到点选，
+# 模型会把回合停在“已向用户提问”的假状态上。口径不明的正确表达是 needs_clarification。
+ASK_UNATTENDED_REASON = ("无人值守链路没有可回答的用户，提问工具（ask_user）不注册；"
+                         "口径不明请改用 needs_clarification 显式失败")
+
 # 定时分析必须能做声明式取数；名称来源是双源（知识库语义层文档 / get_metrics 实时目录），
 # 二者至少要有其一，否则无人值守没有名称依据只能猜名称。
 REQUIRED_TOOLS = {"run_semantic_query"}
@@ -151,7 +156,9 @@ def _profile(ctx, policy, backend: str = SDK_BACKEND) -> dict:
     """
     from backend.modules.mind.execution.sdk_tools import build_tool_servers
 
-    groups = build_tool_servers(backend, [], selection=policy.selection,
+    # 提问工具不注册（理由见 ASK_UNATTENDED_REASON）：policy 仍带它，但本链路不给模型。
+    selection = {g: ns for g, ns in (policy.selection or {}).items() if g != "ask"}
+    groups = build_tool_servers(backend, [], selection=selection,
                                 function_names=policy.function_names)
     registered = set(groups["allowed_tools"])
     unavailable = dict(policy.unavailable)
@@ -161,9 +168,10 @@ def _profile(ctx, policy, backend: str = SDK_BACKEND) -> dict:
         # 不得当成“本链路不注册”给出误导原因。它们留在 allowed 里是逐动作授权事实。
         if function_tools.is_action_qualified_name(name):
             continue
-        # 已授权但本链路不注册（会话文件/命令执行、外部 MCP）：给出可见原因，
+        # 已授权但本链路不注册（会话文件/命令执行、外部 MCP、提问工具）：给出可见原因，
         # 提示词据此说明"本轮没有这些能力"，不是悄悄少给。
-        unavailable[name] = UNATTENDED_SKIP_REASON
+        unavailable[name] = (ASK_UNATTENDED_REASON if name.endswith("__ask_user")
+                             else UNATTENDED_SKIP_REASON)
     return {"context": ctx, "policy": policy, "servers": dict(groups["servers"]),
             "tools": sorted(registered), "unavailable": unavailable}
 

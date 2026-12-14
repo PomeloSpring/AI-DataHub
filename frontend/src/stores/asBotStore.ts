@@ -13,7 +13,7 @@ import {
   createStreamAccumulator, applyStreamEvent,
   finalizeAssistantMessage, interruptedAssistantMessage,
   cancelledAssistantMessage, failedAssistantMessage,
-  postAskResponse, pollExecutionRelease,
+  pollExecutionRelease, waitUntilIdle,
   STOP_CONFIRM_TIMEOUT_MS,
 } from '@/lib/chatStream';
 import { IDLE_CAPACITY, useChatStore } from './chatStore';
@@ -84,8 +84,9 @@ interface AsBotState {
   sendMessage: (text: string, opts?: { forceAgent?: boolean }) => Promise<void>;
   cancelMessage: () => void;
   waitForExecutionRelease: (conversationId: number) => Promise<void>;
-  /** ask_user 交互卡：作答后同一条流恢复（与 Chat 同一口径）。 */
+  /** ask_user 交互卡：等本轮流收尾后，作答作为**新一轮普通消息**发出（与 Chat 同一口径）。 */
   respondToAsk: (requestId: string, response: string) => Promise<void>;
+  /** 放弃本次提问：只清掉选项卡（不改正文、不发新消息）。 */
   cancelAsk: (requestId: string) => void;
   /** 结果卡视图切换（图表/明细/画像/SQL）。 */
   setViewMode: (idx: number, mode: NonNullable<ChatMessage['viewMode']>) => void;
@@ -481,30 +482,35 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
   },
 
   respondToAsk: async (requestId, response) => {
-    // 把用户的回答写进气泡并清掉待答卡；后端收到后同一条流恢复
+    const text = (response || '').trim();
+    if (!text) return;
+    // 选项卡只属于这一轮：先清掉，**不改正文**（作答不是这条回答的内容）。
     set(state => ({
       messages: state.messages.map(m =>
-        m.pendingAsk?.request_id === requestId
-          ? { ...m, pendingAsk: undefined, content: m.content + `\n\n💬 ${response}` }
-          : m
+        m.pendingAsk?.request_id === requestId ? { ...m, pendingAsk: undefined } : m
       ),
-      loading: true,
-      loadingStep: i18n.t('chat:store.agentContinuing'),
     }));
-    await postAskResponse(requestId, response);
+    // 本轮 SSE 尚未收尾时发新消息会撞 409（执行权未释放）：有界等待，
+    // 超时必须显式告知，不得静默把用户的答案吞掉。
+    const idle = await waitUntilIdle(() => get().loading || get().stopping);
+    if (!idle) {
+      toast.error(i18n.t('chat:store.askSendTimeout'));
+      return;
+    }
+    await get().sendMessage(text);
   },
 
-  cancelAsk: async (requestId) => {
-    set(state => ({
-      messages: state.messages.map(m =>
-        m.pendingAsk?.request_id === requestId
-          ? { ...m, pendingAsk: undefined, content: m.content + '\n\n' + i18n.t('chat:store.taskCancelledMarker') }
-          : m
-      ),
-      loading: false,
-      loadingStep: '',
-    }));
-    await postAskResponse(requestId, '__CANCEL__');
+  cancelAsk: (requestId) => {
+    // 纯本地清卡：不写正文、不发新消息。落库是为了刷新后不再把已放弃的选项卡显示回来。
+    const state = get();
+    const msgs = state.messages.map(m =>
+      m.pendingAsk?.request_id === requestId ? { ...m, pendingAsk: undefined } : m
+    );
+    set({ messages: msgs });
+    const convId = state.conversationId;
+    if (!convId) return;
+    void client.put(`/chat/conversations/${convId}`, { messages: projectMessagesForPersist(msgs) })
+      .catch(() => toast.error(i18n.t('chat:store.saveFailed')));
   },
 
   setViewMode: (idx, mode) => {

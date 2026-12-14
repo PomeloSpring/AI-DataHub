@@ -139,6 +139,11 @@ def validate_tool_resources(ctx, qualified_name, args):
     reject_identity(args)
     if qualified_name.startswith("mcp__external_"):
         return dict(args)
+    # 提问工具（ask_user）不是数据工具：不读数据源、不返回数据行、不做任何写动作，
+    # 因此不绑定会话资源、不要求先选定数据源、不触发 _check_source。若走通用路径，
+    # “没选会话源”会被报成资源错误，而提问本身与数据源无关（它在澄清取数口径）。
+    if qualified_name.startswith("mcp__datahub_ask__"):
+        return dict(args)
     available_sources = bind_resources(ctx, runtime.policy)
     from backend.modules.mind.execution.tool_policy import is_system_scope
     system_scope = is_system_scope(runtime.policy)  # 能力叠加：附加系统资源面，不屏蔽业务域

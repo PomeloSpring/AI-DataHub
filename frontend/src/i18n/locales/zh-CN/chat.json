@@ -773,6 +773,7 @@
     "stopUnconfirmed": "上一轮仍未确认停止（后端需先收尾工具任务与 SDK 子进程）。请稍候再发送，或联系管理员查看会话状态。",
     "agentContinuing": "Agent 正在继续分析...",
     "taskCancelledMarker": "🚫 任务已取消",
+    "askSendTimeout": "上一轮仍未收尾，你的选择没有发出去（不能在同一轮流未结束时发新消息）。请稍后在输入框里重发这个选择。",
     "evaluateFailed": "完整评估未能运行，本轮结论仍按已取到的部分显示",
     "deleteTurnBusy": "本轮任务进行中，请先停止后再删除记录",
     "deleteTurnNotOwn": "只能删除你自己的提问（会连同该问题的回答一起删）",

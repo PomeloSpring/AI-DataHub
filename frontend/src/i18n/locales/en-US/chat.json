@@ -785,6 +785,7 @@
     "stopUnconfirmed": "The previous turn is not confirmed stopped yet (the backend must finish tool tasks and SDK subprocesses first). Wait a moment before sending, or contact the administrator to check the conversation state.",
     "agentContinuing": "The agent is continuing the analysis...",
     "taskCancelledMarker": "🚫 Task cancelled",
+    "askSendTimeout": "The previous turn has not finished, so your choice was not sent (a new message cannot be sent while that stream is still running). Please resend the choice in the input box shortly.",
     "evaluateFailed": "The full evaluation could not run; this turn's conclusion is shown based on the part already retrieved",
     "deleteTurnBusy": "A task is running this turn; stop it before deleting records",
     "deleteTurnNotOwn": "You can only delete your own questions (the answer is deleted along with it)",

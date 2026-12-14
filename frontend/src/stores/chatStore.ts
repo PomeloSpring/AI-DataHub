@@ -15,7 +15,7 @@ import {
   createStreamAccumulator, applyStreamEvent,
   finalizeAssistantMessage, interruptedAssistantMessage,
   cancelledAssistantMessage, failedAssistantMessage,
-  postAskResponse, pollExecutionRelease,
+  pollExecutionRelease, waitUntilIdle,
   STOP_POLL_INTERVAL_MS, STOP_CONFIRM_TIMEOUT_MS,
 } from '@/lib/chatStream';
 
@@ -563,7 +563,9 @@ interface ChatState {
    */
   retryLastTurn: () => Promise<void>;
   waitForExecutionRelease: (conversationId: number) => Promise<void>;
+  /** ask_user 选项卡作答：等本轮流收尾后，把选项文本作为**新一轮普通消息**发出。 */
   respondToAsk: (requestId: string, response: string) => Promise<void>;
+  /** 放弃本次提问：只清掉选项卡（不改正文、不发新消息）。 */
   cancelAsk: (requestId: string) => void;
   updateMessageFeedback: (idx: number, feedback: 'up' | 'down' | undefined, expectedTable?: string, messageUuid?: string) => void;
   /**
@@ -1772,32 +1774,32 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   respondToAsk: async (requestId, response) => {
-    // Show user's response in the chat and clear the pending ask
-    set(state => {
-      const msgs = state.messages.map(m =>
-        m.pendingAsk?.request_id === requestId
-          ? { ...m, pendingAsk: undefined, content: m.content + `\n\n💬 ${response}` }
-          : m
-      );
-      return { messages: msgs, loading: true, loadingStep: i18n.t('chat:store.agentContinuing') };
-    });
-    // POST response to backend to resume the agent loop
-    await postAskResponse(requestId, response);
-    // The SSE stream will resume automatically after the backend receives this
+    const text = (response || '').trim();
+    if (!text) return;
+    // 选项卡只属于这一轮：先清掉，**不改正文**（作答不是这条回答的内容）。
+    set(state => ({
+      messages: state.messages.map(m =>
+        m.pendingAsk?.request_id === requestId ? { ...m, pendingAsk: undefined } : m
+      ),
+    }));
+    // 本轮 SSE 尚未收尾时发新消息会撞 409（执行权未释放）：有界等待，
+    // 超时必须显式告知，不得静默把用户的答案吞掉。
+    const idle = await waitUntilIdle(() => get().loading || get().stopping);
+    if (!idle) {
+      toast.error(i18n.t('chat:store.askSendTimeout'));
+      return;
+    }
+    await get().sendMessage(text);
   },
 
-  cancelAsk: async (requestId) => {
-    // Cancel the agent loop and clear the pending ask
-    set(state => {
-      const msgs = state.messages.map(m =>
-        m.pendingAsk?.request_id === requestId
-          ? { ...m, pendingAsk: undefined, content: m.content + '\n\n' + i18n.t('chat:store.taskCancelledMarker') }
-          : m
-      );
-      return { messages: msgs, loading: false, loadingStep: '' };
-    });
-    // Notify backend to cancel the agent loop
-    await postAskResponse(requestId, '__CANCEL__');
+  cancelAsk: (requestId) => {
+    // 纯本地清卡：不写正文、不发新消息。落库是为了刷新后不再把已放弃的选项卡显示回来。
+    const state = get();
+    const msgs = state.messages.map(m =>
+      m.pendingAsk?.request_id === requestId ? { ...m, pendingAsk: undefined } : m
+    );
+    set({ messages: msgs });
+    if (state.currentConvId) void saveMessages(state.currentConvId, msgs);
   },
 
   setViewMode: (idx, mode) => {
