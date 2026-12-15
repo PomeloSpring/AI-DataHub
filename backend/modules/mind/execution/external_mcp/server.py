@@ -8,15 +8,23 @@
 3. 把 guarded 的 `{content, isError}` 结果转成 MCP 的 `CallToolResult`（保留 isError，
    不让 SDK 把 dict 当成 structuredContent 吞掉错误语义）。
 
-**只给查询/检索**（2026-12-15 收窄）：网关面固定为「语义检索 + 语义查询 + 元数据/本体/血缘查询」，
-工作空间与 AI 层一律不暴露，理由写在常量旁、不静默少给：
+**能力面 = 查询 + 建设**（2026-12-15 拍板放开）：外部 Agent 客户端可以在自己的智能体上
+建本体 / 指标 / 维度 / 知识 / 看板，产出直接进入本系统的查询面，实现反向赋能。
+授权唯一裁决点仍是 `tool_policy.resolve_policy`（角色权限码 + AS-BOT 逐工具授权）与各写
+动作自己的 `require_write_perm` —— **网关不做第二套判断**，所以「能不能写」完全由令牌绑定
+的那个用户身份决定，与 Chat 里的 Studio AS-BOT 同一把尺。
+
+仍然不暴露的面（理由写在常量旁，不静默少给）：
 - 会话工作区文件/命令执行（`mcp__datahub_workspace__*`）：依赖会话目录归属与人在场；
-- 资产/磁盘/看板/大屏/字模（assets、screen 组）：工作空间产物与工作台，不是查询面；
-- 记忆、平台功能动作、系统能力（memory、functions、system 组）：AI 层能力；
-- 渲染产出（render 组）与**一切写动作**：网关不开写入口，令牌范围固定只读；
-- 裸 SQL（query 组 check_sql/execute_sql）：外部只走语义层与预制数据集，不给写 SQL 的入口；
+- 资产/磁盘（assets 组）：个人产物与磁盘清理，不是能力面；
+- 记忆（memory 组）：用户个人记忆，跨会话私密内容不出网；
+- 裸 SQL（query 组 check_sql/execute_sql）：外部走语义层与预制数据集，不给写 SQL 的入口；
+- 渲染产出（render 组）：交付形态由客户端自己渲染；
 - 外部 MCP 服务（`mcp__external_*`）：那是本系统当客户端的方向，与网关无关；
 - `ask` / `skills` 机制组：前者没有可回答的用户，后者是平台内部的技能装载机制。
+
+令牌**不设范围档位**：`tool_scope` 列是历史遗留，网关不再据此过滤工具面（能力只由身份
+授权决定）；签发接口显式拒收该入参，不做「传了没反应」的静默丢弃。
 """
 import asyncio
 import contextvars
@@ -33,14 +41,18 @@ logger = logging.getLogger(__name__)
 SERVER_NAME = "adh-external-gateway"
 
 # 握手说明：Server 实例被所有令牌共用，所以这里只能写与身份无关的通用口径；
-# 「本轮可查哪些站点」属于身份事实，由 list_datasources / 取数工具的返回告诉模型。
+# 「本轮可查哪些站点」「本轮能不能写」属于身份事实，由 tools/list 与工具返回告诉模型。
 INSTRUCTIONS = (
-    "AI-DataHub 数据中台查询网关：只提供语义检索、语义查询与元数据/本体/血缘查询；"
-    "不提供工作空间（会话工作区、资产、看板/大屏）、AI 层（记忆、平台功能动作、系统能力）"
-    "与任何写动作。\n"
-    "工具清单由令牌所属身份的实时授权决定，调用结果与 Chat 走同一条治理与脱敏链路。\n"
-    "选数据源只用业务名（site / datasource），不要猜内部标识；先用 list_datasources 看候选。\n"
-    "取数前先用语义层工具确认口径；网关没有写入口，不要承诺或尝试写操作。")
+    "AI-DataHub 数据中台能力网关：外部 Agent 客户端可在此查询，也可在授权范围内建设 —— "
+    "建本体对象 / 指标 / 维度、写知识库文档、做看板与大屏，产出直接进入本系统的查询面，"
+    "实现反向赋能。\n"
+    "能不能做完全由令牌绑定身份的实时授权决定（角色权限码 + AS-BOT 逐工具授权），"
+    "与本系统内的 Chat 同一把尺：tools/list 的结果就是本次可用的全部能力，"
+    "不在清单里的工具不要尝试，也不要承诺。\n"
+    "调用结果与 Chat 走同一条治理与脱敏链路；选数据源只用业务名（site / datasource），"
+    "不要猜内部标识，先用 list_datasources 看候选。\n"
+    "写动作前先说明要做什么；本体发布 / 激活这类生效动作会立即改变本系统查询面，"
+    "确认无误再调。取数前先用语义层工具确认口径。")
 
 _identity_var: contextvars.ContextVar = contextvars.ContextVar(
     "adh_external_mcp_identity", default=None)
@@ -76,7 +88,7 @@ def current_identity(server=None):
     return None
 
 
-# ── 网关登记面：只给查询/检索 ─────────────────────────────────────────────
+# ── 网关登记面：查询 + 建设 ─────────────────────────────────────────────
 # 组名 → 提供 TOOL_SPECS 的模块（显式映射，不能按组名拼 import）。一组可以有多份
 # spec 清单 —— 必须与各 `build_*_server` 的取法一致：semantic 组的 `run_semantic_query`
 # 在 `semantic_query` 里，只读 `semantic_tools.TOOL_SPECS` 会把语义取数主路漏掉。
@@ -85,22 +97,38 @@ _GROUP_MODULES = {
     "semantic": ("semantic_tools", "semantic_query"),
     "ontology": ("ontology_tools",),
     "lineage": ("lineage_tools",),
+    "system": ("system_tools",),
+    "screen": ("screen_tools",),
 }
 
-# 网关工具白名单（**唯一真值源**）：只放查询与检索。
+# 网关工具白名单（**唯一真值源**）：查询 + 建设。
 # 授权仍由 policy.allowed 决定，这里是网关面本身 —— 不在名单里的工具即使被授权也不会
 # 出现在 tools/list、也调不到（tests/test_external_mcp_gateway.py 锁定这份名单，
-# 新增工具忘记归类会让用例变红，而不是悄悄按写动作或工作空间能力放行）。
+# 新增工具忘记归类会让用例变红，而不是悄悄按未审过的面放行）。
 GATEWAY_TOOLS = frozenset({
     # catalog：元数据检索与选源
     "search_metadata", "get_table_schema", "list_datasources",
     # semantic：语义检索与语义查询
     "get_metrics", "get_glossary", "query_by_tags", "knowledge_search",
     "run_semantic_query", "traverse_business_network", "list_datasets", "query_dataset",
-    # ontology：本体读面（语义层的权威入口）
+    # ontology：读面（语义层的权威入口）+ 建设面（对象 / 指标 / 维度 / 草案 / 发布）
     "search_ontology", "get_ontology_model", "list_ontology_models", "get_metadata_summary",
+    "generate_ontology_draft", "save_ontology_draft", "save_ontology_model",
+    "activate_ontology_model", "import_ontology_yaml",
+    "save_metric", "save_dimension",
+    "add_ontology_objects", "update_ontology_object", "publish_ontology_model",
     # lineage：血缘查询
     "get_lineage",
+    # system：系统运营只读面 + 任务流导航（capability_plan 告诉外部「按什么顺序做、
+    # 哪步 AI 能执行」，是反向赋能的导航面，本身不含写动作）
+    "system_usage", "system_overview", "system_capability_plan",
+    # screen：看板 / 大屏 / 字模（对标 Studio 设计面）
+    "create_data_screen", "get_data_screen", "update_data_screen_chart",
+    "list_data_screens", "update_data_screen", "delete_data_screen",
+    "list_dashboard_groups", "manage_dashboard_groups",
+    "list_vis_components", "get_vis_component", "save_vis_component",
+    # functions：平台功能动作壳（知识库文档 / 数据集 / 报表等），登记见 tool_index
+    "list_platform_functions", "run_platform_function",
 })
 
 _index_cache: dict | None = None
@@ -127,7 +155,7 @@ def tool_index() -> dict:
                 bare = spec["name"]
                 if bare not in names or bare not in GATEWAY_TOOLS:
                     # 只登记「授权面声明过 且 在网关白名单里」的名字：授权面与工具面必须
-                    # 同源，白名单之外的（写动作 / 工作空间 / AI 层）一律不进网关面。
+                    # 同源，白名单之外的一律不进网关面。
                     continue
                 index[f"mcp__{server}__{bare}"] = {
                     "bare": bare, "group": group,
@@ -135,6 +163,21 @@ def tool_index() -> dict:
                     "schema": to_json_schema(spec.get("schema") or {}),
                     "handler": spec["handler"],
                 }
+    # 平台功能动作壳（datahub_functions）：不在 `TOOL_SERVER_TOOLS` 里 —— 它按角色动作
+    # 惰性注册（只注册 list/run 两个壳，具体动作清单由 list_platform_functions 实时下发）。
+    # 壳只在身份有 ≥1 个可用动作时才进 `policy.allowed`（tool_policy.compile_policy），
+    # 所以没动作的身份在这里登记了也列不出来，不会多出空入口。
+    from backend.modules.mind.execution import function_tools
+    for spec in function_tools.SHELL_TOOL_SPECS:
+        bare = spec["name"]
+        if bare not in GATEWAY_TOOLS:
+            continue
+        index[function_tools.qualified_shell_name(bare)] = {
+            "bare": bare, "group": "functions",
+            "description": spec.get("description") or bare,
+            "schema": to_json_schema(spec.get("schema") or {}),
+            "handler": spec["handler"],
+        }
     _index_cache = index
     return index
 
@@ -142,9 +185,9 @@ def tool_index() -> dict:
 def exposed_tools(policy, tool_scope: str = SCOPE_READONLY) -> list[dict]:
     """该身份在本次请求里可被调用的工具（policy.allowed ∩ 网关白名单）。
 
-    `tool_scope` 保留在签名里只为兼容既有调用方：网关面已无写动作，readonly 与历史
-    full 令牌拿到的工具完全相同 —— full 不再带来任何额外能力（不是静默降级：
-    签发侧对 full 显式拒签，历史 full 令牌的能力面由白名单统一裁决）。
+    `tool_scope` 保留在签名里只为兼容既有调用方：网关**不设令牌范围档位**，工具面只由
+    身份授权（`policy.allowed`）决定，该列是历史遗留、不参与任何裁决 —— 传什么值都
+    拿到同一份清单（不是静默降级：签发接口对 `tool_scope` 入参显式拒收）。
     """
     index = tool_index()
     return [{"qualified": qualified, **index[qualified]}

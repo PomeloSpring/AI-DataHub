@@ -1,14 +1,14 @@
 """对外 MCP 网关访问令牌（PAT）：只负责「token → 身份」，不承载任何权限。
 
 令牌上**不存**工具清单、数据源或权限码 —— 那些每次调用按身份实时解析
-（`tool_policy.resolve_policy` + `resource_guard.bind_resources`），令牌只留一个
-`tool_scope`。因此：
+（`tool_policy.resolve_policy` + `resource_guard.bind_resources`），令牌上只有身份与一枚
+历史遗留的 `tool_scope` 列（见下）。因此：
 - 撤权（改角色 / 换绑 AS-BOT / 收回数据源）在下一个工具边界立即生效；
 - 令牌只负责「这个调用是谁」，答错就是 401，不存在「凭令牌多拿到能力」的路径。
 
-`tool_scope` 自 2026-12-15 起**固定只读**：网关面已收窄为只给查询/检索（无写动作），
-签发时对 `full` 显式拒签（不静默降级成 readonly）；历史 full 令牌仍能鉴权，
-但拿到的工具面与 readonly 完全相同（白名单在 `server.GATEWAY_TOOLS`）。
+`tool_scope` 自 2026-12-15 起**不再参与裁决**：网关不设令牌范围档位，能不能写完全由
+令牌绑定的用户身份决定（角色权限码 + AS-BOT 逐工具授权）。签发接口与 `create_token`
+都对它**显式拒收**（不做“存了不生效”的静默丢弃）；库里该列保留历史值与默认值，仅供排查。
 
 明文只在签发时返回一次；库里只留 sha256（令牌是随机高熵串，无字典攻击面，
 且网关要按 token 直接定位行 —— bcrypt 只能逐行比对）。
@@ -28,9 +28,8 @@ TOKEN_PREFIX = "adh_mcp_"
 PREFIX_CHARS = len(TOKEN_PREFIX) + 8
 
 SCOPE_READONLY = "readonly"
-# 历史值：网关面已无写动作，full 令牌不再带来任何额外能力（仅存量令牌仍能鉴权）。
+# 历史值：网关不设范围档位，该列不再参与任何裁决（仅存量行仍带这个值，供排查）。
 SCOPE_FULL = "full"
-SCOPES = (SCOPE_READONLY, SCOPE_FULL)
 
 STATUS_ACTIVE = "active"
 STATUS_REVOKED = "revoked"
@@ -58,20 +57,24 @@ def token_prefix(token: str) -> str:
 
 
 def create_token(*, name: str, user_id: int, workspace_id: int = 0, as_bot_key: str = "",
-                 tool_scope: str = SCOPE_READONLY, expires_in_days: int | None = None,
+                 tool_scope: str | None = None, expires_in_days: int | None = None,
                  created_by: int = 0) -> dict:
-    """签发一枚令牌；返回含**明文**的 dict（明文只此一次，库里只留哈希）。"""
+    """签发一枚令牌；返回含**明文**的 dict（明文只此一次，库里只留哈希）。
+
+    网关**不设令牌范围档位**：`tool_scope` 不是入参 —— 传了就显式拒收（TokenError），
+    不做“存了不生效”的静默丢弃；能不能写只看令牌绑定身份的角色权限码与 AS-BOT 授权。
+    库里该列仍写入 `readonly`（与 DB 默认值一致），但不参与任何裁决。
+    """
     name = str(name or "").strip()
     if not name:
         raise TokenError("请填写令牌用途备注")
     uid = int(user_id or 0)
     if uid <= 0:
         raise TokenError("令牌必须绑定一个用户（身份唯一来源）")
-    if tool_scope not in SCOPES:
-        raise TokenError(f"tool_scope 只能是 {' / '.join(SCOPES)}")
-    if tool_scope != SCOPE_READONLY:
-        # 显式拒签而不是静默转 readonly：签了 full 却拿不到写能力，就是空承诺。
-        raise TokenError("网关只提供查询与检索能力（不开放写动作），令牌范围只能是只读（readonly）")
+    if tool_scope is not None:
+        raise TokenError(
+            "网关不设令牌范围档位：能不能写由令牌绑定身份的角色权限码与 AS-BOT 授权决定，"
+            "请勿传 tool_scope")
     expires_at = None
     if expires_in_days is not None:
         days = int(expires_in_days)
@@ -86,12 +89,12 @@ def create_token(*, name: str, user_id: int, workspace_id: int = 0, as_bot_key: 
         "(name, token_prefix, token_hash, user_id, workspace_id, as_bot_key, tool_scope, "
         " status, expires_at, created_by) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
         (name, token_prefix(token), token_hash, uid, int(workspace_id or 0),
-         str(as_bot_key or "").strip(), tool_scope, STATUS_ACTIVE, expires_at,
+         str(as_bot_key or "").strip(), SCOPE_READONLY, STATUS_ACTIVE, expires_at,
          int(created_by or 0)))
     return {"id": int(token_id), "name": name, "token": token,
             "token_prefix": token_prefix(token), "user_id": uid,
             "workspace_id": int(workspace_id or 0),
-            "as_bot_key": str(as_bot_key or "").strip(), "tool_scope": tool_scope,
+            "as_bot_key": str(as_bot_key or "").strip(), "tool_scope": SCOPE_READONLY,
             "expires_at": expires_at.strftime("%Y-%m-%d %H:%M:%S") if expires_at else ""}
 
 

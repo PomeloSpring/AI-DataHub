@@ -16,13 +16,12 @@ import logging
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from backend.common.auth import get_current_user, get_user_by_id
 from backend.common.db import execute_query
 from backend.modules.mind.execution.external_mcp import (
     ExternalScopeError,
-    SCOPE_READONLY,
     TokenError,
     create_token,
     exposed_tools,
@@ -35,38 +34,56 @@ logger = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
+# 网关**不设令牌范围档位**：能不能写完全由令牌绑定身份的角色权限码 + AS-BOT 逐工具
+# 授权决定（与 Chat 同一把尺）。`tool_scope` 是历史遗留列，不再参与任何裁决。
+# 因此请求体**不声明**该字段，且 `extra="forbid"` —— 传了就 422 显式拒收，不做
+# “传了没反应”的静默丢弃（no-silent-degradation §1）。
 class TokenCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str
     user_id: int
     workspace_id: int = 0
     as_bot_key: str = ""
-    tool_scope: str = "readonly"
     expires_in_days: Optional[int] = None
 
 
 class TokenPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     user_id: int
     workspace_id: int = 0
     as_bot_key: str = ""
-    tool_scope: str = "readonly"
 
 
-def _scope_of(payload) -> str:
-    """令牌范围校验：网关只给查询/检索，`full` 显式拒（不静默降级成 readonly）。"""
-    scope = str(getattr(payload, "tool_scope", "") or SCOPE_READONLY)
-    if scope != SCOPE_READONLY:
-        raise HTTPException(
-            status_code=400,
-            detail="网关只提供查询与检索能力（不开放写动作），令牌范围只能是只读（readonly）")
-    return scope
+# 网关不暴露的组 → 给人看的真实原因（按组给，不笼统说“不提供”）。
+# 只列会出现在 `policy.allowed` 里、但不在网关白名单的面。
+_GATEWAY_EXCLUDED_REASON = {
+    "datahub_workspace": "会话工作区文件/命令执行依赖会话目录归属与人在场，不出网",
+    "datahub_assets": "个人资产与磁盘清理不是能力面，不出网",
+    "datahub_memory": "用户个人记忆属跨会话私密内容，不出网",
+    "datahub_query": "裸 SQL 入口不开放：外部走语义层与预制数据集",
+    "datahub_render": "交付形态由客户端自行渲染，不出网",
+    "datahub_ask": "外部客户端没有可回答的用户",
+    "datahub_skills": "平台内部的技能装载机制，不出网",
+}
 
 
-def _identity_of(payload, tool_scope: str) -> dict:
+def _not_exposed_reason(name: str, allowed: set) -> str:
+    """授权了但网关不暴露的原因；按组给真实理由，不笼统。"""
+    if name not in allowed:
+        return "当前身份未授权该工具"
+    parts = str(name).split("__")
+    server = parts[1] if len(parts) >= 3 else ""
+    if server.startswith("external"):
+        return "那是本系统当客户端的方向，与网关无关"
+    return _GATEWAY_EXCLUDED_REASON.get(
+        server, "该工具不在网关白名单内（需人工审定后同批开放）")
+
+
+def _identity_of(payload) -> dict:
     """请求体 → 令牌身份（仅用于签发前解析，不落库）。"""
     return {"token_id": 0, "user_id": int(payload.user_id or 0),
             "workspace_id": int(payload.workspace_id or 0),
             "as_bot_key": str(payload.as_bot_key or ""),
-            "tool_scope": tool_scope,
             "name": str(getattr(payload, "name", "") or "preview")}
 
 
@@ -156,8 +173,7 @@ def issue_mcp_token(payload: TokenCreate, user: dict = Depends(get_current_user)
     target = get_user_by_id(int(payload.user_id or 0))
     if not target or target.get("status") != "active":
         raise HTTPException(status_code=400, detail="令牌绑定的用户不存在或已停用")
-    scope = _scope_of(payload)
-    identity = _identity_of(payload, scope)
+    identity = _identity_of(payload)
     try:
         resolve_profile(identity)
     except ExternalScopeError as exc:
@@ -166,13 +182,13 @@ def issue_mcp_token(payload: TokenCreate, user: dict = Depends(get_current_user)
         created = create_token(
             name=payload.name, user_id=int(payload.user_id),
             workspace_id=int(payload.workspace_id or 0),
-            as_bot_key=payload.as_bot_key, tool_scope=scope,
+            as_bot_key=payload.as_bot_key,
             expires_in_days=payload.expires_in_days,
             created_by=int(user.get("user_id") or 0))
     except TokenError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    logger.info("[external_mcp] 签发令牌 id=%s target_user=%s scope=%s by=%s",
-                created["id"], created["user_id"], created["tool_scope"], user.get("user_id"))
+    logger.info("[external_mcp] 签发令牌 id=%s target_user=%s by=%s",
+                created["id"], created["user_id"], user.get("user_id"))
     return created
 
 
@@ -188,27 +204,29 @@ def revoke_mcp_token(token_id: int, user: dict = Depends(get_current_user)):
 @router.post("/preview")
 def preview_mcp_token(payload: TokenPreview, user: dict = Depends(get_current_user)):
     """签发前预览：该身份实际能拿到哪些工具（与网关 tools/list 同一解析）。"""
-    scope = _scope_of(payload)
-    identity = _identity_of(payload, scope)
+    identity = _identity_of(payload)
     try:
         profile = resolve_profile(identity)
     except ExternalScopeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     policy = profile["policy"]
     manifest = policy.manifest()
-    exposed = {item["qualified"] for item in exposed_tools(policy, scope)}
+    exposed = {item["qualified"] for item in exposed_tools(policy)}
+    # 平台功能**动作精确名**不是可直接调用的工具（只能经 run_platform_function 派发），
+    # 与 prompt_composer / scheduled_analysis 同口径滤掉 —— 否则等于把一批调不了的入口
+    # 列进「网关不暴露」，误导人去改授权。
+    from backend.modules.mind.execution import function_tools
+    allowed = set(policy.allowed)
     return {
         "as_bot_key": manifest.get("as_bot_key"),
         "user_role": profile["context"].user_role,
-        "tool_scope": scope,
         "site_labels": profile.get("site_labels") or [],
         "tools": [t for t in manifest["tools"] if t["name"] in exposed],
         # 授权了但网关不暴露的：给可见原因，不静默少给。
         "not_exposed": [
-            {"name": t["name"],
-             "reason": ("网关只提供查询与检索能力（不暴露工作空间、AI 层与写动作）"
-                        if t["name"] in policy.allowed
-                        else "当前身份未授权该工具")}
-            for t in manifest["tools"] if t["name"] not in exposed],
+            {"name": t["name"], "reason": _not_exposed_reason(t["name"], allowed)}
+            for t in manifest["tools"]
+            if t["name"] not in exposed
+            and not function_tools.is_action_qualified_name(t["name"])],
         "unavailable_tools": manifest.get("unavailable_tools") or [],
     }

@@ -6,8 +6,9 @@
  * 3. 录入一律从资源清单里选（SearchSelect），不手输 id；工作空间只列所选用户名下的；
  * 4. 选项加载失败必须显式可见 + 可重试，不得伪装成「暂无可选项」（no-silent-degradation）；
  * 5. 预览与签发走真实端点，签发明文**只此一次**显示，关掉即不可再见；
- * 6. 网关只给查询/检索：签发表单**不提供范围选项**（固定只读），历史读写令牌在清单里
- *    如实标注「网关已不再提供写动作」，不得显示成「读写」的空承诺。
+ * 6. 网关不设令牌范围档位：签发/预览**不传 `tool_scope`**（后端 `extra="forbid"`，传了会 422），
+ *    清单也**不渲染范围列** —— 能力面由身份授权决定，显示「只读/读写」是把真实授权面说成
+ *    固定档位的空承诺；历史 full 令牌同样不显示。
  */
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -127,13 +128,15 @@ describe('MCP 网关令牌面板 — 显隐与展示口径', () => {
     expect(screen.getByText('从未使用')).toBeTruthy();
   });
 
-  it('历史读写令牌不显示成「读写」：能力面与只读相同，必须如实标注', async () => {
+  it('清单不渲染范围档位列：能力面由身份授权决定，历史 full 令牌也不显示「读写/只读」', async () => {
     mockList([TOKEN_ROW, LEGACY_FULL_ROW]);
     render(<McpTokensPanel />);
     expect(await screen.findByText('历史读写令牌')).toBeTruthy();
-    expect(screen.getByText(/网关已不再提供写动作/)).toBeTruthy();
-    // 不得出现「读写」这种签了也拿不到能力的空承诺
+    // 后端仍随行回历史列 tool_scope，但面板不得把它渲染成档位（那是空承诺）
+    expect(screen.queryByText('范围')).toBeNull();
+    expect(screen.queryByText('只读')).toBeNull();
     expect(screen.queryByText('读写')).toBeNull();
+    expect(screen.queryByText(/网关已不再提供写动作/)).toBeNull();
   });
 
   it('只有仍生效的令牌给吊销入口，吊销走 DELETE', async () => {
@@ -184,11 +187,11 @@ describe('MCP 网关令牌面板 — 预览与签发', () => {
     expect(screen.queryByRole('option', { name: /华南数据/ })).toBeNull();
   });
 
-  it('签发表单不提供范围选项：网关没有写动作，一律固定只读', async () => {
+  it('签发表单不提供范围选项：网关不设档位，能力面由所绑身份决定', async () => {
     render(<McpTokensPanel />);
     await screen.findByText('zhangsan');
     await openForm();
-    expect(screen.getByText('网关只提供查询与检索能力，令牌固定为只读。')).toBeTruthy();
+    expect(screen.getByText(/网关不设令牌范围档位/)).toBeTruthy();
     expect(screen.queryByText('工具范围')).toBeNull();
     expect(screen.queryByRole('radio', { name: /读写/ })).toBeNull();
     expect(screen.queryByRole('radio', { name: /只读/ })).toBeNull();
@@ -201,12 +204,11 @@ describe('MCP 网关令牌面板 — 预览与签发', () => {
           data: {
             as_bot_key: 'analyst',
             user_role: 'analyst',
-            tool_scope: 'readonly',
             site_labels: ['华东'],
             tools: [{ name: 'run_semantic_query', description: '语义查询' }],
             not_exposed: [{
-              name: 'save_ontology_draft',
-              reason: '网关只提供查询与检索能力（不暴露工作空间、AI 层与写动作）',
+              name: 'check_sql',
+              reason: '裸 SQL 入口不开放：外部走语义层与预制数据集',
             }],
             unavailable_tools: [],
           },
@@ -219,12 +221,13 @@ describe('MCP 网关令牌面板 — 预览与签发', () => {
     await openForm();
     await pickUserAndWorkspace();
     fireEvent.click(screen.getByRole('button', { name: '预览可调用工具' }));
+    // 请求体不得带 tool_scope（网关不设档位，后端 extra="forbid" 会 422）
     await waitFor(() => expect(client.post).toHaveBeenCalledWith(
       '/admin/mcp-tokens/preview',
-      { user_id: USER_ID, workspace_id: 100, as_bot_key: '', tool_scope: 'readonly' },
+      { user_id: USER_ID, workspace_id: 100, as_bot_key: '' },
     ));
     expect(await screen.findByText('run_semantic_query')).toBeTruthy();
-    expect(screen.getByText(/不暴露工作空间/)).toBeTruthy();
+    expect(screen.getByText(/裸 SQL 入口不开放/)).toBeTruthy();
   });
 
   it('签发明文只显示一次：请求体把 AS-BOT 哨兵转空串，关掉后清单里不残留明文', async () => {
@@ -246,7 +249,6 @@ describe('MCP 网关令牌面板 — 预览与签发', () => {
       user_id: USER_ID,
       workspace_id: 100,
       as_bot_key: '',
-      tool_scope: 'readonly',
       expires_in_days: 90,
     }));
     expect(await screen.findByText('adh_mcp_PLAINTEXT')).toBeTruthy();

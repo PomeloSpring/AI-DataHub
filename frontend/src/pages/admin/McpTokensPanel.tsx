@@ -25,9 +25,11 @@ import { useHasPerm } from '@/stores/permissionStore';
  * 展示口径：用户 / 工作空间 / AS-BOT 一律显示后端随行给的 name，id 只放 title 供排查；
  * 录入一律从资源清单里选（SearchSelect），不手输 id（ui-resource-display §1/§2）。
  *
- * 能力口径：网关只给查询/检索（语义检索、语义查询、元数据/本体/血缘），不提供工作空间与
- * AI 层能力，也没有写入口 —— 因此签发表单**不提供范围选项**，一律固定只读；历史签发的
- * 读写令牌在网关侧拿到的工具面与只读完全相同，清单里如实标注，不显示成「读写」的空承诺。
+ * 能力口径：网关给「查询 + 建设」—— 语义检索/查询、元数据/本体/血缘，以及授权范围内的
+ * 本体 / 指标 / 维度 / 知识 / 看板建设；不提供会话工作区、裸 SQL 与个人记忆。能不能写**不
+ * 由令牌档位决定**（网关不设范围档位，`tool_scope` 是历史遗留列），全看所绑身份的角色权限码
+ * 与 AS-BOT 授权，因此签发表单**不提供范围选项**、清单也**不显示「只读/读写」列** —— 那会把
+ * 真实授权面说成一枚固定档位（空承诺）。实际能力面以「预览可调用工具」的结果为准。
  */
 
 interface TokenRow {
@@ -40,7 +42,6 @@ interface TokenRow {
   workspace_name: string;
   as_bot_key: string;
   as_bot_name: string;
-  tool_scope: string;
   effective_status: string;
   expires_at: string;
   last_used_at: string;
@@ -56,7 +57,6 @@ interface OptionBot { as_bot_key: string; name: string }
 interface PreviewResult {
   as_bot_key: string;
   user_role: string;
-  tool_scope: string;
   site_labels: string[];
   tools: Array<{ name: string; description?: string }>;
   not_exposed: Array<{ name: string; reason: string }>;
@@ -174,8 +174,7 @@ export default function McpTokensPanel() {
     user_id: Number(form.userId),
     workspace_id: Number(form.workspaceId),
     as_bot_key: form.asBotKey === AS_BOT_DEFAULT ? '' : form.asBotKey,
-    // 网关只给查询/检索，没有写动作可选：固定只读，不给「读写」这种签了也拿不到能力的选项。
-    tool_scope: 'readonly',
+    // 不传 tool_scope：网关不设范围档位，后端对多余字段 `extra="forbid"`（传了会 422）。
   });
 
   const runPreview = async () => {
@@ -187,7 +186,6 @@ export default function McpTokensPanel() {
       setPreview({
         as_bot_key: data?.as_bot_key || '',
         user_role: data?.user_role || '',
-        tool_scope: data?.tool_scope || 'readonly',
         site_labels: Array.isArray(data?.site_labels) ? data.site_labels : [],
         tools: Array.isArray(data?.tools) ? data.tools : [],
         not_exposed: Array.isArray(data?.not_exposed) ? data.not_exposed : [],
@@ -257,7 +255,7 @@ export default function McpTokensPanel() {
             <KeyRound className="h-4 w-4" />
             {t('k_fe5d2bcf3e')}
           </h2>
-          <p className="text-xs text-muted-foreground max-w-3xl">{t('k_ad1f72b3ce')}</p>
+          <p className="text-xs text-muted-foreground max-w-3xl">{t('k_ff7cdd381b')}</p>
           <p className="text-xs font-mono text-muted-foreground break-all">
             {t('k_5c602717ea', { p0: typeof window === 'undefined' ? '' : window.location.origin })}
           </p>
@@ -290,7 +288,6 @@ export default function McpTokensPanel() {
               <TableHead>{t('k_222d3d9693')}</TableHead>
               <TableHead>{t('k_1bf3defde7')}</TableHead>
               <TableHead>{t('k_1513dcccf1')}</TableHead>
-              <TableHead>{t('k_785b52eb97')}</TableHead>
               <TableHead>{t('k_62e951a692')}</TableHead>
               <TableHead>{t('k_222460c095')}</TableHead>
               <TableHead>{t('k_71265fc4cb')}</TableHead>
@@ -310,13 +307,6 @@ export default function McpTokensPanel() {
                 </TableCell>
                 <TableCell title={row.as_bot_key}>
                   {row.as_bot_key ? (row.as_bot_name || t('k_fb87dda93c')) : t('k_42d81abbeb')}
-                </TableCell>
-                {/* 实际能力面与只读完全相同：显示「读写」等于空承诺，历史行如实标注原因 */}
-                <TableCell title={row.tool_scope}>
-                  {t('k_85541bd9f7')}
-                  {row.tool_scope === 'full' && (
-                    <span className="ml-1 text-xs text-muted-foreground">（{t('k_45e595c0c4')}）</span>
-                  )}
                 </TableCell>
                 <TableCell>{statusBadge(row)}</TableCell>
                 <TableCell className="text-xs">{row.expires_at || t('k_9554d6fb4a')}</TableCell>
@@ -338,7 +328,7 @@ export default function McpTokensPanel() {
             {/* 加载失败时不得再渲染「暂无令牌」：那会把故障伪装成“没有数据” */}
             {!loading && !loadError && tokens.length === 0 && (
               <TableRow>
-                <TableCell colSpan={12} className="text-center text-sm text-muted-foreground py-8">
+                <TableCell colSpan={11} className="text-center text-sm text-muted-foreground py-8">
                   {t('k_e4a1da5705')}
                 </TableCell>
               </TableRow>
@@ -402,7 +392,7 @@ export default function McpTokensPanel() {
                 ariaLabel={t('k_1513dcccf1')}
               />
             </div>
-            <p className="text-xs text-muted-foreground">{t('k_c1e27258e1')}</p>
+            <p className="text-xs text-muted-foreground">{t('k_1adac5e268')}</p>
             <fieldset className="space-y-1.5">
               <legend className="text-sm font-medium">{t('k_222460c095')}</legend>
               <div className="flex flex-wrap gap-4">

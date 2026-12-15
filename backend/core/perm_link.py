@@ -128,6 +128,10 @@ PERM_GATED_ACTION_PERMS = frozenset({
     "ontology:generate", "ontology:save", "ontology:publish",
     "ontology:create", "ontology:activate", "ontology:import",
     "dashboard:manage", "dataset:manage", "scheduled:manage", "article:manage",
+    # UI 字模库写（save_vis_component）：2026-12-15 补。字模库是全端样式的唯一事实源，
+    # 而该工具此前无任何把关（服务层只校验形状），同期 ai_access 却声明为 none。
+    # 开放给 AI 通道的同时必须同批登记本项，否则角色页把它误报成“未接 AI”。
+    "vis:manage",
     # 知识更新提议：执行期 require_write_perm("knowledge:manage") 真把关（与 article:manage
     # 同为双通道码 —— ai_action_key 已登记，通道判定以功能动作为准）
     "knowledge:manage",

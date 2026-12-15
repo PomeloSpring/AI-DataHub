@@ -2,17 +2,21 @@
 
 锁定的不变量（每条都对应一个会静默出错的失败模式）：
 
-1. **工具面 = policy.allowed ∩ 网关白名单**：令牌只做「token → 身份」，网关面只给
-   查询/检索（语义检索 + 语义查询 + 元数据/本体/血缘），工作空间与 AI 层一律不暴露；
-2. **白名单恰好是那 16 个查询工具**：多一个都要人审，不悄悄扩面；白名单里的名字
-   必须在对应组的授权面里（否则登记不到 = 静默少给能力）；
+1. **工具面 = policy.allowed ∩ 网关白名单**：令牌只做「token → 身份」，网关面给「查询 + 建设」
+   （语义检索/查询、元数据/本体/血缘，以及授权范围内的本体 / 指标 / 维度 / 知识 / 看板建设）；
+   会话工作区、资产、记忆、裸 SQL、渲染与 ask/skills 机制组一律不暴露；
+2. **白名单恰好是登记在册的 42 个**：多一个都要人审，不悄悄扩面；白名单里的名字必须在
+   对应组的授权面里（否则登记不到 = 静默少给能力）；
 3. **授权唯一裁决点仍是 tool_policy + guarded 链**：网关不重判、不绕过（源码级锁定）；
 4. **`/mcp` 自带鉴权**：无 Bearer / 无效 / 吊销 / 过期一律 401，且不区分原因；
 5. **无身份 = 显式拒绝**，不得回退成"默认身份"跑工具（fail-closed）；
 6. **令牌管理 API 的签发人由服务端注入**，不取请求体（护栏 §2）；
 7. **管理面只给可读名、不给裸 id**：清单/选项随行带用户、工作空间、AS-BOT 的 name，
    且解析不出能力面的身份**拒签**（不得发一枚永远调不通的令牌）；
-8. **范围固定只读**：`full` 显式拒签（不静默降级），历史 full 令牌拿到的工具面与 readonly 相同。
+8. **网关不设令牌范围档位**：签发/预览对 `tool_scope` 入参**显式拒收**（模型层
+   `extra="forbid"` + `create_token` 抛 TokenError），不做“传了没反应”的静默丢弃；
+9. **写入口不因开放而裸奔**：screen 组的写动作执行期必须各自过权限码把关
+   （缺把关的写工具一旦经外部令牌可达，等于把全端样式/看板开放出去）。
 """
 import asyncio
 import importlib
@@ -48,44 +52,60 @@ def _policy(*qualified_names):
     return SimpleNamespace(allowed=set(qualified_names))
 
 
-# ── 1/2. 网关面 = 只给查询/检索的白名单 ──────────────────────────────────
-# 工作空间与 AI 层一律不暴露：这些名字一旦回到网关面，外部客户端就能碰到会话工作区、
-# 工作台产物、平台功能动作与写入口。
+# ── 1/2. 网关面 = 查询 + 建设的白名单 ─────────────────────────────────────
+# 仍然不暴露的面：会话工作区、资产、记忆、裸 SQL、渲染与 ask/skills 机制组 ——
+# 这些名字一旦回到网关面，外部客户端就能碰到会话目录、个人产物与私密记忆，
+# 以及不经语义层的裸 SQL 入口。
+_FORBIDDEN_SERVERS = frozenset({
+    "datahub_workspace", "datahub_assets", "datahub_memory", "datahub_query",
+    "datahub_render", "datahub_ask", "datahub_skills",
+})
 _FORBIDDEN_BARE = frozenset({
-    # 工作空间 / 工作台
+    # 工作空间 / 资产 / 记忆 / 渲染
     "asset_list", "asset_get", "disk_status", "cleanup_candidates", "asset_archive",
-    "cleanup_execute", "get_data_screen", "list_data_screens", "list_dashboard_groups",
-    "list_vis_components", "get_vis_component", "create_data_screen", "update_data_screen",
-    "update_data_screen_chart", "delete_data_screen", "manage_dashboard_groups",
-    "save_vis_component",
-    # AI 层（记忆 / 平台功能 / 系统能力）
-    "list_memory", "save_memory", "delete_memory", "list_platform_functions",
-    "run_platform_function", "system_usage", "system_overview", "system_capability_plan",
-    # 产出物与裸 SQL
-    "render_chart", "render_html", "render_report", "check_sql", "execute_sql",
-    # 本体写面
-    "generate_ontology_draft", "save_ontology_draft", "save_ontology_model",
-    "activate_ontology_model", "import_ontology_yaml", "save_metric", "save_dimension",
-    "add_ontology_objects", "update_ontology_object", "publish_ontology_model",
+    "cleanup_execute", "list_memory", "save_memory", "delete_memory",
+    "render_chart", "render_html", "render_report",
+    # 裸 SQL
+    "check_sql", "execute_sql",
 })
 
 EXPECTED_GATEWAY_TOOLS = frozenset({
+    # catalog
     "search_metadata", "get_table_schema", "list_datasources",
+    # semantic
     "get_metrics", "get_glossary", "query_by_tags", "knowledge_search",
     "run_semantic_query", "traverse_business_network", "list_datasets", "query_dataset",
+    # ontology：读面 + 建设面
     "search_ontology", "get_ontology_model", "list_ontology_models", "get_metadata_summary",
+    "generate_ontology_draft", "save_ontology_draft", "save_ontology_model",
+    "activate_ontology_model", "import_ontology_yaml", "save_metric", "save_dimension",
+    "add_ontology_objects", "update_ontology_object", "publish_ontology_model",
+    # lineage
     "get_lineage",
+    # system
+    "system_usage", "system_overview", "system_capability_plan",
+    # screen
+    "create_data_screen", "get_data_screen", "update_data_screen_chart",
+    "list_data_screens", "update_data_screen", "delete_data_screen",
+    "list_dashboard_groups", "manage_dashboard_groups",
+    "list_vis_components", "get_vis_component", "save_vis_component",
+    # functions（平台功能动作壳）
+    "list_platform_functions", "run_platform_function",
 })
 
 
-def test_gateway_surface_is_exactly_the_query_whitelist():
-    """网关面必须恰好是这 16 个查询/检索工具：多一个都要人审，不悄悄扩面。"""
+def test_gateway_surface_is_exactly_the_registered_whitelist():
+    """网关面必须恰好是登记在册的 42 个：多一个都要人审，不悄悄扩面。"""
     assert set(GATEWAY_TOOLS) == EXPECTED_GATEWAY_TOOLS
+    assert len(GATEWAY_TOOLS) == 42
     assert ALL_BARE == set(GATEWAY_TOOLS), (
         f"多登记={sorted(ALL_BARE - set(GATEWAY_TOOLS))} "
         f"白名单未登记={sorted(set(GATEWAY_TOOLS) - ALL_BARE)}")
     leaked = ALL_BARE & _FORBIDDEN_BARE
-    assert not leaked, f"工作空间/AI 层/写动作回到网关面：{sorted(leaked)}"
+    assert not leaked, f"不暴露的工具回到网关面：{sorted(leaked)}"
+    servers = {q.split("__")[1] for q in tool_index() if q.count("__") >= 2}
+    assert not (servers & _FORBIDDEN_SERVERS), (
+        f"不暴露的组回到网关面：{sorted(servers & _FORBIDDEN_SERVERS)}")
 
 
 def test_whitelisted_tools_are_declared_by_their_group():
@@ -94,20 +114,25 @@ def test_whitelisted_tools_are_declared_by_their_group():
     for group in _GROUP_MODULES:
         _server, names = TOOL_SERVER_TOOLS.get(group, ("", []))
         declared |= set(names)
+    # functions 壳不在 `TOOL_SERVER_TOOLS` 里（按角色动作惰性注册），单列声明面
+    declared |= {spec["name"] for spec in function_tools.SHELL_TOOL_SPECS}
     missing = set(GATEWAY_TOOLS) - declared
     assert missing == set(), f"白名单里有授权面未声明的名字：{sorted(missing)}"
 
 
-def test_workspace_and_ai_layer_groups_are_not_exposed():
-    """机制组、会话工作区、工作空间产物与 AI 层整组不暴露。"""
-    for group in ("ask", "skills", "workspace", "assets", "screen", "memory",
-                  "functions", "system", "render", "query"):
+def test_query_and_build_groups_are_exposed_while_mechanism_groups_are_not():
+    """查询与建设面必须真开放（否则是假放开）；机制组 / 会话工作区 / 裸 SQL 整组不暴露。"""
+    for group in ("ask", "skills", "assets", "memory", "render", "query"):
         _server, names = TOOL_SERVER_TOOLS.get(group, ("", []))
         assert not (set(names) & ALL_BARE), f"{group} 组不应出现在网关面"
+    for group in ("catalog", "semantic", "ontology", "lineage", "system", "screen"):
+        _server, names = TOOL_SERVER_TOOLS.get(group, ("", []))
+        assert set(names) & ALL_BARE, f"{group} 组应已开放却一个都没登记（假放开）"
+    assert {"list_platform_functions", "run_platform_function"} <= ALL_BARE
 
 
-def test_scope_no_longer_changes_the_surface():
-    """网关面已无写动作：readonly 与历史 full 令牌拿到的工具完全相同。"""
+def test_scope_does_not_change_the_surface():
+    """网关不设范围档位：readonly 与历史 full 令牌拿到的工具完全相同。"""
     policy = _policy(*tool_index().keys())
     readonly = {item["bare"] for item in exposed_tools(policy, token_store.SCOPE_READONLY)}
     full = {item["bare"] for item in exposed_tools(policy, token_store.SCOPE_FULL)}
@@ -317,10 +342,11 @@ def test_issue_token_injects_creator_from_session(monkeypatch):
     monkeypatch.setattr(api, "get_user_by_id", lambda uid: {"user_id": uid, "status": "active"})
     monkeypatch.setattr(api, "resolve_profile", lambda identity: {"policy": None})
 
-    payload = api.TokenCreate(name="codex", user_id=5, workspace_id=0, tool_scope="readonly")
+    payload = api.TokenCreate(name="codex", user_id=5, workspace_id=0)
     api.issue_mcp_token(payload, user={"user_id": 7})
     assert captured["created_by"] == 7
     assert "created_by" not in api.TokenCreate.model_fields, "签发人不得由请求体提供"
+    assert "tool_scope" not in captured, "签发不得再传范围档位（网关不设档位）"
 
 
 def test_issue_refuses_identity_that_cannot_resolve(monkeypatch):
@@ -337,7 +363,7 @@ def test_issue_refuses_identity_that_cannot_resolve(monkeypatch):
         raise ExternalScopeError("令牌所属角色没有已授权数据源", "SOURCE_REQUIRED")
 
     monkeypatch.setattr(api, "resolve_profile", _boom)
-    payload = api.TokenCreate(name="codex", user_id=5, workspace_id=1, tool_scope="readonly")
+    payload = api.TokenCreate(name="codex", user_id=5, workspace_id=1)
     with pytest.raises(HTTPException) as exc:
         api.issue_mcp_token(payload, user={"user_id": 7})
     assert exc.value.status_code == 400
@@ -345,30 +371,63 @@ def test_issue_refuses_identity_that_cannot_resolve(monkeypatch):
     assert created == [], "拒签时不得留下令牌行"
 
 
-def test_issue_refuses_full_scope(monkeypatch):
-    """网关只给查询/检索：full 必须显式拒签，不得静默降级成 readonly（空承诺）。"""
-    from fastapi import HTTPException
+def test_tool_scope_argument_is_rejected_explicitly():
+    """网关不设范围档位：请求体传 tool_scope 必须被**显式拒收**（模型层 extra=forbid），
+    不得静默丢弃后照常签发 —— 那会让人以为档位真生效（no-silent-degradation §1）。"""
+    from pydantic import ValidationError
 
     from backend.modules.mind.api import mcp_tokens as api
 
-    created = []
-    monkeypatch.setattr(api, "get_user_by_id", lambda uid: {"user_id": uid, "status": "active"})
-    monkeypatch.setattr(api, "create_token", lambda **kw: created.append(kw) or {"id": 1, **kw})
-    monkeypatch.setattr(api, "resolve_profile", lambda identity: {"policy": None})
-
-    payload = api.TokenCreate(name="codex", user_id=5, workspace_id=1, tool_scope="full")
-    with pytest.raises(HTTPException) as exc:
-        api.issue_mcp_token(payload, user={"user_id": 7})
-    assert exc.value.status_code == 400
-    assert "只读" in str(exc.value.detail)
-    assert created == [], "拒签时不得留下令牌行"
+    with pytest.raises(ValidationError) as exc:
+        api.TokenCreate(name="codex", user_id=5, workspace_id=1, tool_scope="full")
+    assert "tool_scope" in str(exc.value)
+    with pytest.raises(ValidationError):
+        api.TokenPreview(user_id=5, workspace_id=1, tool_scope="readonly")
+    assert "tool_scope" not in api.TokenCreate.model_fields
+    assert "tool_scope" not in api.TokenPreview.model_fields
 
 
-def test_create_token_rejects_full_scope():
-    """令牌层同样拒签 full（不靠上层兜底），且不写库。"""
+def test_create_token_rejects_scope_argument(monkeypatch):
+    """令牌层同样显式拒收 tool_scope（不靠上层兜底），且不写库。"""
+    written = []
+    monkeypatch.setattr("backend.common.db.execute_insert",
+                        lambda *args, **kwargs: written.append(args) or 1)
     with pytest.raises(token_store.TokenError) as exc:
         token_store.create_token(name="codex", user_id=5, tool_scope=token_store.SCOPE_FULL)
-    assert "只读" in str(exc.value)
+    assert "范围档位" in str(exc.value)
+    assert written == [], "拒收时不得写库"
+
+
+def test_preview_hides_action_names_and_explains_each_group(monkeypatch):
+    """预览不得把平台功能「动作精确名」列成未暴露（它们只能经 run_platform_function 派发），
+    且未暴露的工具必须按组给真实原因，不笼统说“不提供”。"""
+    from backend.modules.mind.api import mcp_tokens as api
+
+    action = next(iter(function_tools.FUNCTION_ACTION_SPECS.values()))["tool_name"]
+    action_qualified = f"mcp__{function_tools.SERVER_NAME}__{action}"
+    index = tool_index()
+    query_tool = "mcp__datahub_query__check_sql"
+
+    class _Policy:
+        allowed = set(index) | {action_qualified, query_tool}
+
+        def manifest(self):
+            return {"as_bot_key": "analyst", "unavailable_tools": [],
+                    "tools": [{"name": n} for n in sorted(self.allowed)]}
+
+    monkeypatch.setattr(api, "resolve_profile", lambda identity: {
+        "policy": _Policy(), "context": SimpleNamespace(user_role="analyst"),
+        "site_labels": []})
+
+    out = api.preview_mcp_token(api.TokenPreview(user_id=5, workspace_id=0),
+                                user={"user_id": 7})
+    assert "tool_scope" not in out, "预览不得再回一个不参与裁决的档位字段"
+    not_exposed = {t["name"]: t["reason"] for t in out["not_exposed"]}
+    assert action_qualified not in not_exposed, (
+        "动作精确名不可直接调用，不该被列成「网关不暴露」误导人去改授权")
+    assert "裸 SQL" in not_exposed[query_tool], "未暴露原因必须按组给真实理由"
+    assert all(reason for reason in not_exposed.values()), "未暴露必须给原因，不得静默少给"
+    assert {t["name"] for t in out["tools"]} == set(index)
 
 
 def test_token_list_carries_readable_names_and_never_the_hash(monkeypatch):
@@ -480,3 +539,40 @@ def test_mcp_token_perm_code_is_registered_and_never_ai():
         "SELECT COUNT(DISTINCT role_id) AS n FROM adh_role_perms WHERE perm_code='mcp:manage'",
         fetchone=True)
     assert int(granted["n"]) >= int(holders["n"]), "存量能管 MCP 服务的角色漏了令牌管理权"
+
+
+# ── 9. 写入口不因开放而裸奔 ──────────────────────────────────────────────
+def test_screen_write_tools_are_all_permission_gated():
+    """screen 组写入口经外部令牌可达后必须各自过权限码把关 —— 缺一个就是把写面裸奔出去。
+
+    历史缺陷（2026-12-15 补）：`save_vis_component` 此前**没有任何权限码把关**（服务层
+    `vis_library_service.create_component` 只校验数据形状），而字模库是全端样式的唯一事实源
+    （ui-vis-library-style §1）。开放 screen 组的同时必须把这条钉住。
+    """
+    import ast
+
+    from backend.modules.mind.execution.sdk_tools import screen_tools
+
+    write_handlers = {
+        "create_data_screen", "update_data_screen_chart", "update_data_screen",
+        "delete_data_screen", "manage_dashboard_groups", "save_vis_component",
+    }
+    src = inspect.getsource(screen_tools)
+    seen = set()
+    for node in ast.walk(ast.parse(src)):
+        if not isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)):
+            continue
+        if node.name not in write_handlers:
+            continue
+        seen.add(node.name)
+        body = ast.get_source_segment(src, node) or ""
+        assert ("require_write_perm" in body or "require_screen_perms" in body), (
+            f"screen 写工具 {node.name} 没有权限码把关（写面裸奔）")
+    assert seen == write_handlers, f"screen 写工具清单漂移：{sorted(write_handlers - seen)}"
+
+
+def test_vis_manage_is_registered_as_perm_gated_action():
+    """补了 `require_write_perm` 就必须同批登记，否则角色页把它误报成“未接 AI”。"""
+    from backend.core import perm_link
+
+    assert "vis:manage" in perm_link.PERM_GATED_ACTION_PERMS

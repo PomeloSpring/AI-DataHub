@@ -606,7 +606,11 @@ def test_ai_channel_precedence_and_none():
                  "ontology:import", "dashboard:manage", "scheduled:manage"):
         assert perm_link.ai_channel(code, "") == perm_link.AI_CHANNEL_PERM_GATE, code
     assert perm_link.ai_channel("quality-review:read", "") == perm_link.AI_CHANNEL_NONE
-    assert perm_link.ai_channel("vis:manage", "  ") == perm_link.AI_CHANNEL_NONE
+    # vis:manage 自 2026-12-15 起已补执行期把关（save_vis_component → require_write_perm），
+    # 必须被判成 perm_gate 而不是 none —— 否则角色页把它误报成“未接 AI”。
+    assert perm_link.ai_channel("vis:manage", "  ") == perm_link.AI_CHANNEL_PERM_GATE
+    # 空白 ai_action_key 不得被当成已登记功能动作
+    assert perm_link.ai_channel("vis:read", "  ") == perm_link.AI_CHANNEL_NONE
 
 
 def test_action_spec_perm_codes_are_declared():
@@ -628,8 +632,10 @@ def test_action_spec_perm_codes_are_declared():
 # perm_wide_pattern_narrow_migration.sql）：catalog:manage / dataset:query / graph:manage /
 # kb:manage / playground:execute / quality-review:manage / quality-rules:manage /
 # report-template:manage / scheduled:execute / standard:manage / tags:manage /
-# task-monitor:manage / vis:manage / workspace:manage。确需开放：同批补
+# task-monitor:manage / workspace:manage。确需开放：同批补
 # PERM_GATED_ACTION_PERMS 登记或 FUNCTION_ACTION_SPECS 安全投影并配用例，再显式抬级。
+# 2026-12-15：vis:manage 走的就是这条路（save_vis_component 补 require_write_perm +
+# 登记 PERM_GATED_ACTION_PERMS + 迁移抬权限点与菜单域到 write），已不再是缺口。
 KNOWN_NO_CHANNEL_PERMS = frozenset({
     "asbot:use", "asset:read", "audit:read", "catalog:read", "chat:use",
     "glossary:read", "graph:read", "kbdoc:read",

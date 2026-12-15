@@ -3506,14 +3506,25 @@ async def get_vis_component(args: dict) -> dict:
 
 
 async def save_vis_component(args: dict) -> dict:
-    """把大屏里设计好的一段视觉(图表样式/背景/卡片/配色)回存为自定义字模(活字沉淀)。"""
+    """把大屏里设计好的一段视觉(图表样式/背景/卡片/配色)回存为自定义字模(活字沉淀)。
+
+    写面把关（2026-12-15 补）：字模库是全端样式的唯一事实源（ui-vis-library-style §1），
+    而本工具此前**没有任何权限码把关** —— 服务层 `create_component` 只校验形状，`is_admin`
+    只决定能否声明内置；任何被授权本工具的 AS-BOT 都能改全端样式，同期 `vis:manage` 的
+    `ai_access` 却声明为 none（“写面未接入 AI 通道”），配置与代码口径分裂。与其它写动作
+    同尺：`perm_link.require_write_perm("vis:manage")` fail-closed，拒绝原因由 guarded 链
+    透传（不坠入“服务端内部异常”兜底）。
+    """
     args = args or {}
     from backend.modules.mind.execution.sdk_tools import ExecutionContextVar
     from backend.modules.viz.services.vis_library_service import vis_library_service
+    from backend.core import perm_link
 
     ctx = ExecutionContextVar.get()
     user_id = (ctx.user_id if ctx else 0) or 0
     is_admin = bool(ctx and is_admin_role(getattr(ctx, "user_role", "")))
+    perm_link.require_write_perm(user_id, int(getattr(ctx, "workspace_id", 0) or 0),
+                                 "vis:manage", "保存UI字模")
     payload = dict(args)
     try:
         # style_config 入库存 json.dumps：字符串原样传会被二次编码，存成一段“配置字符串”
