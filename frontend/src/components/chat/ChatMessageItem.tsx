@@ -14,7 +14,7 @@
  *
  * 纪律：新增/改动消息渲染分支只改这里一处；两侧不得再各写一套气泡。
  */
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   User, FileText, Box, Boxes, Workflow, Sparkles, Terminal, Trash,
@@ -85,6 +85,85 @@ const ERROR_KIND_HINT_KEYS: Record<string, ErrorKindKey> = {
   aborted: 'page.errorHint.aborted',
   failed: 'page.errorHint.failed',
 };
+
+/**
+ * ask_user 交互卡：**点选 → 确认发送**两段式。
+ *
+ * 为什么必须两段式：过去点一下选项就立刻把答案当作新一轮消息发给模型，手滑点错没有任何
+ * 反悔机会 —— 而这条答案会被当成「用户的新指令」进入上下文，直接决定下一轮的取数口径。
+ * 现在点选只切换选中态（可改选、可再点一下取消、也可继续手输覆盖它），按下「确认发送」才上送。
+ *
+ * 独立成组件的两个理由：① 选中态随 `request_id` 重新挂载而自动重置（同一消息换一轮提问不会
+ * 带着上一轮的旧选择）；② 替掉原先用 `document.querySelector('input[data-ask-reply]')` 跨组件
+ * 取输入框值的写法 —— 同页出现多张卡时会拿错别人的输入。
+ */
+function AskUserCard({
+  ask, enterClass, onSubmit, onCancel,
+}: {
+  ask: NonNullable<ChatMessage['pendingAsk']>;
+  enterClass: string;
+  onSubmit: (requestId: string, response: string) => void;
+  onCancel: (requestId: string) => void;
+}) {
+  const { t } = useTranslation(['chat', 'common']);
+  const [draft, setDraft] = useState('');
+  const value = draft.trim();
+  const submit = () => {
+    if (!value) return;
+    onSubmit(ask.request_id, value);
+    setDraft('');
+  };
+  return (
+    <div className={`mt-3 p-3 rounded-xl border bg-card shadow-sm space-y-2 ${enterClass}`}>
+      <div className="flex items-start gap-2">
+        <span className="text-sm">🤔</span>
+        <p className="text-sm">{ask.question}</p>
+      </div>
+      {ask.options.length > 0 && (
+        <>
+          <div className="flex flex-wrap gap-2 pl-6">
+            {ask.options.map((opt, i) => {
+              const selected = value === opt;
+              return (
+                <Button
+                  key={i}
+                  variant={selected ? 'default' : 'outline'}
+                  size="sm"
+                  aria-pressed={selected}
+                  // 只切换选中，不发送：再点一次取消选中
+                  onClick={() => setDraft(selected ? '' : opt)}
+                >
+                  {opt}
+                </Button>
+              );
+            })}
+          </div>
+          <p className="pl-6 text-xs text-muted-foreground">{t('page.askSelectHint')}</p>
+        </>
+      )}
+      <div className="flex gap-2 pl-6">
+        <Input
+          placeholder={t('page.askPlaceholder')}
+          data-ask-reply
+          className="text-sm"
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') submit(); }}
+        />
+        <Button variant="default" size="sm" disabled={!value} onClick={submit}>
+          {t('page.askConfirm')}
+        </Button>
+        <Button
+          variant="destructive"
+          size="sm"
+          onClick={() => { setDraft(''); onCancel(ask.request_id); }}
+        >
+          {t('common:action.cancel')}
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 export interface ChatMessageItemProps {
   msg: ChatMessage;
@@ -446,62 +525,15 @@ export default function ChatMessageItem({
               </div>
             )}
 
-            {/* Agent ask_user 交互卡 */}
+            {/* Agent ask_user 交互卡：点选项只是选中，必须再点「确认发送」才上送（防误点） */}
             {msg.pendingAsk && onAskRespond && onAskCancel && (
-              <div className={`mt-3 p-3 rounded-xl border bg-card shadow-sm space-y-2 ${enterClass}`}>
-                <div className="flex items-start gap-2">
-                  <span className="text-sm">🤔</span>
-                  <p className="text-sm">{msg.pendingAsk.question}</p>
-                </div>
-                {msg.pendingAsk.options.length > 0 && (
-                  <div className="flex flex-wrap gap-2 pl-6">
-                    {msg.pendingAsk.options.map((opt, i) => (
-                      <Button
-                        key={i}
-                        variant="outline"
-                        size="sm"
-                        onClick={() => onAskRespond(msg.pendingAsk!.request_id, opt)}
-                      >
-                        {opt}
-                      </Button>
-                    ))}
-                  </div>
-                )}
-                <div className="flex gap-2 pl-6">
-                  <Input
-                    placeholder={t('page.askPlaceholder')}
-                    data-ask-reply
-                    className="text-sm"
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && e.currentTarget.value.trim()) {
-                        onAskRespond(msg.pendingAsk!.request_id, e.currentTarget.value.trim());
-                        e.currentTarget.value = '';
-                      }
-                    }}
-                  />
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      // 按稳定 data 属性定位（placeholder 已 i18n 化，不能当选择器用）
-                      const input = document.querySelector('input[data-ask-reply]') as HTMLInputElement;
-                      if (input?.value.trim()) {
-                        onAskRespond(msg.pendingAsk!.request_id, input.value.trim());
-                        input.value = '';
-                      }
-                    }}
-                  >
-                    {t('page.send')}
-                  </Button>
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    onClick={() => onAskCancel(msg.pendingAsk!.request_id)}
-                  >
-                    {t('common:action.cancel')}
-                  </Button>
-                </div>
-              </div>
+              <AskUserCard
+                key={msg.pendingAsk.request_id}
+                ask={msg.pendingAsk}
+                enterClass={enterClass}
+                onSubmit={onAskRespond}
+                onCancel={onAskCancel}
+              />
             )}
 
             {/* SOLO档 SQL 审批卡：SQL 不走 SSE，由卡片自己走专用 REST 取（护栏 §7） */}
