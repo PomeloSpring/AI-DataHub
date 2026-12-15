@@ -34,6 +34,16 @@ import type { CapacityState, ChatMessage } from './chatStore';
  * 带上站点后候选仍局限在角色授权集内（`bind_resources` 只在 allowed 内解析），
  * 不放大任何权限；授权集为空时依旧 fail-closed。
  */
+/**
+ * 侧边 bot 固定使用 Studio（系统能力）AS-BOT —— 侧边 bot 就是为系统能力而用的。
+ *
+ * 为什么不走「不传 key 的默认解析」：默认路径只读角色绑定（永不读授权表），拿到的是
+ * 问数 bot；侧边栏要的是系统能力面，必须**显式点名 Studio**（显式 key 才查
+ * adh_role_as_bot_grants）。未授权时后端 `resolve_as_bots` 直接 PermissionError，
+ * 前端入口同时不渲染 —— 两条路都 fail-closed，不存在「静默回退成问数 bot」。
+ */
+export const STUDIO_AS_BOT_KEY = 'studio';
+
 const resolveSiteCode = async (): Promise<string> => {
   const chat = useChatStore.getState();
   if (!chat.sitesLoaded) {
@@ -55,11 +65,15 @@ export interface AsBotConversation {
   updated_at: string;
 }
 
-// AS-BOT 继承当前角色的 AS-BOT（与问数页面一致）
+// 侧边 bot 不继承角色默认 AS-BOT：固定 Studio（见 STUDIO_AS_BOT_KEY）
 
 interface AsBotState {
   // Panel state
   panelOpen: boolean;
+  /** 当前用户是否被授权 Studio（null = 判据尚未加载）。无授权则侧边 bot 不可用。 */
+  studioAccess: boolean | null;
+  /** 判据加载失败原因：失败不得静默当成“无权限”（入口要能告诉用户为什么没了）。 */
+  studioAccessError: string;
   // Messages（与工作空间 Chat 同一份消息类型：同一 SSE 端点、同一渲染组件）
   messages: ChatMessage[];
   loading: boolean;
@@ -92,6 +106,7 @@ interface AsBotState {
   setViewMode: (idx: number, mode: NonNullable<ChatMessage['viewMode']>) => void;
   /** 重试最后一轮：先摘掉待重试的那一轮再原样重发（否则记录里会出现两条一样的提问）。 */
   retryLastTurn: () => Promise<void>;
+  loadStudioAccess: () => Promise<void>;
   loadConversations: () => Promise<void>;
   newConversation: () => void;
   switchConversation: (convId: number) => Promise<void>;
@@ -118,6 +133,8 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
   executorSessionId: null,
   backgroundTasks: [],
   tasksError: '',
+  studioAccess: null,
+  studioAccessError: '',
 
   togglePanel: () => set(state => ({ panelOpen: !state.panelOpen })),
   openPanel: () => {
@@ -137,9 +154,28 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
     });
   },
 
+  loadStudioAccess: async () => {
+    try {
+      // workspace_id=0 → 服务端解析为用户默认工作空间（与建会话同口径）
+      const { data } = await client.get('/chat/as-bots', { params: { workspace_id: 0 } });
+      const list = Array.isArray(data) ? data : [];
+      const studio = list.find((w: any) => w.as_bot_key === STUDIO_AS_BOT_KEY && w.available !== false);
+      set({ studioAccess: !!studio, studioAccessError: '' });
+    } catch (e: any) {
+      set({
+        studioAccess: false,
+        studioAccessError: e?.response?.data?.detail || e?.message || 'Studio 授权状态加载失败',
+      });
+      // 失败不得静默当成“无权限”（入口会消失，用户必须知道为什么）
+      toast.error(i18n.t('chat:store.asBotPermsFailed'));
+    }
+  },
+
   loadConversations: async () => {
     try {
-      const { data } = await client.get('/chat/conversations', { params: { workspace_id: 0 } });
+      // 只列 Studio 的会话：侧边 bot 只服务系统能力，混入问数会话会让人以为切过去就能用
+      const { data } = await client.get('/chat/conversations',
+        { params: { workspace_id: 0, as_bot_key: STUDIO_AS_BOT_KEY } });
       set({ conversations: Array.isArray(data) ? data : [] });
     } catch { toast.error(i18n.t('chat:store.convListFailed')); }
   },
@@ -238,6 +274,8 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
       try {
         const { data } = await client.post('/chat/conversations', {
           workspace_id: 0, datasource_id: 0,  // workspace_id=0 未指定 → 服务端解析为用户默认工作空间
+          // 会话归属 Studio：未授权时服务端 403（不静默落成问数 bot 的会话）
+          as_bot_key: STUDIO_AS_BOT_KEY,
           site_code: siteCode,
           // 首条提问当初始标题：建会话到本轮结束之间列表不能一直显示“新对话”
           title: clipConversationTitle(text),
@@ -286,6 +324,8 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
       pipeline_mode: 'agent',
       workspace_id: 0,
       conversation_id: convId || 0,
+      // 固定 Studio：每轮都显式传（服务端按显式 key fail-closed 复核授权，不吃会话默认值）
+      as_bot_key: STUDIO_AS_BOT_KEY,
       // 会话站点：不带则服务端把业务本体整体排除（见 resolveSiteCode）
       site_code: siteCode,
       // 「转深度分析」：只绕开前置分流，不关任何数据/权限护栏

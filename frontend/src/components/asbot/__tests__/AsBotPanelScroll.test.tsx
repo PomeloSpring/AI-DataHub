@@ -17,7 +17,14 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import { useAsBotStore } from '../../../stores/asBotStore';
 
 vi.mock('@/api/client', () => ({
-  default: { get: vi.fn().mockResolvedValue({ data: [] }), post: vi.fn(), put: vi.fn(), delete: vi.fn() },
+  default: {
+    // 侧边 bot 只服务系统能力：面板要先过 Studio 授权门禁（门禁本身见 AsBotStudioGate.test.tsx），
+    // 这里按“已授权”给判据，本用例只验滚动跟随。
+    get: vi.fn(async (url: any) => (String(url) === '/chat/as-bots'
+      ? { data: [{ as_bot_key: 'studio', name: 'studio', available: true }] }
+      : { data: [] })),
+    post: vi.fn(), put: vi.fn(), delete: vi.fn(),
+  },
 }));
 vi.mock('../../MarkdownWithCharts', () => ({ default: () => null }));
 vi.mock('../../ProcessTimeline', () => ({ default: () => null }));
@@ -79,6 +86,8 @@ beforeEach(() => {
   Element.prototype.scrollTo = scrollTo as never;
   useAsBotStore.setState({
     panelOpen: true, conversationId: 5, loading: true, stopping: false,
+    // 首帧即已授权：判据异步加载，未就绪时面板不渲染（门禁用例另行覆盖）
+    studioAccess: true, studioAccessError: '',
     messages: [{ role: 'user', content: '帮我看下系统能力' }, { role: 'assistant', content: '在的，正在整理' }],
   } as never);
 });

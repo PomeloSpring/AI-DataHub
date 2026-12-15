@@ -40,6 +40,7 @@ export default function AsBotPanel({ fullscreen = false }: { fullscreen?: boolea
     closePanel, newConversation,
     conversations, conversationId, switchConversation, deleteConversation, loadConversations,
     backgroundTasks, tasksError, refreshBackgroundTasks, refreshConversation,
+    studioAccess, loadStudioAccess,
   } = useAsBotStore();
 
   const [input, setInput] = useState('');
@@ -63,6 +64,9 @@ export default function AsBotPanel({ fullscreen = false }: { fullscreen?: boolea
   useEffect(() => {
     if (fullscreen) { void loadConversations(); void refreshBackgroundTasks(); }
   }, [fullscreen]);
+
+  // Studio 授权判据：全屏路由不经过 AsBotButton，这里自己拉一次
+  useEffect(() => { void loadStudioAccess(); }, []);
 
   // 后台静默任务（如『生成本体模型』）：面板只是观察者，开关面板不影响执行；
   // 有任务在跑时轮询任务清单与当前会话转录（进度事实源 = 服务端会话消息）
@@ -148,8 +152,12 @@ export default function AsBotPanel({ fullscreen = false }: { fullscreen?: boolea
 
   if (!fullscreen && !panelOpen) return null;
 
-  // 全屏标签页权限门禁：菜单与功能权限码(asbot:use)裁决，无权限时不暴露会话能力
-  if (fullscreen && !hasPerm('asbot:use')) {
+  // 抽屉：未授权 Studio 不渲染（入口同步隐藏；这里防 openTaskConversation 等旁路打开）
+  if (!fullscreen && studioAccess !== true) return null;
+
+  // 全屏标签页权限门禁：菜单与功能权限码(asbot:use) + Studio 授权双重裁决，
+  // 任一不满足都不暴露会话能力（侧边 bot 只服务系统能力）
+  if (fullscreen && (!hasPerm('asbot:use') || studioAccess !== true)) {
     return (
       <div className="h-screen w-full flex flex-col items-center justify-center gap-2 text-muted-foreground bg-background">
         <Bot className="h-10 w-10 opacity-30" />

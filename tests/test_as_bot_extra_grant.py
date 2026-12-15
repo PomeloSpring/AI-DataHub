@@ -342,3 +342,56 @@ def test_extra_only_keys_is_not_used_by_default_resolution():
     """源码级护栏：默认解析路径（不传 key）不得长出读授权表的分支。"""
     import inspect
     assert "extra_only_keys" not in inspect.getsource(as_bots._resolve_uncached)
+
+
+# ── 8. 侧边 bot 的授权判据入口（workspace_id=0）──────────────────────
+
+
+def test_as_bots_list_resolves_default_workspace_for_global_entry(monkeypatch):
+    """侧边 bot 用 workspace_id=0 拉授权判据：必须先解析为默认工作空间。
+
+    不解析的话 authorize_workspace 对非 admin 直接 403，侧边 bot 就拿不到
+    「有没有 Studio 授权」这个判据 —— 入口显隐会退化成猜。
+    """
+    from types import SimpleNamespace
+
+    from backend.modules.mind.api import chat as chat_api
+    from backend.modules.mind.execution import as_bots as as_bot_service
+
+    seen = {}
+    monkeypatch.setattr(chat_api, "resolve_user_default_workspace_id", lambda uid: 42)
+    monkeypatch.setattr(chat_api, "authorize_workspace", lambda user, ws: ws)
+    monkeypatch.setattr(chat_api, "conversation_cache",
+                        SimpleNamespace(get=lambda k: None, set=lambda k, v: None))
+
+    def _resolve(workspace_id, user_role="", user_id=0, include_unavailable=True):
+        seen["ws"] = workspace_id
+        return [{"as_bot_key": "studio", "grant_source": "extra"}]
+
+    monkeypatch.setattr(as_bot_service, "resolve_selectable_as_bots", _resolve)
+
+    out = chat_api.list_chat_as_bots(workspace_id=0, user={"user_id": 7, "role": "analyst"})
+    assert seen["ws"] == 42, "workspace_id=0 未解析为默认工作空间"
+    assert [w["as_bot_key"] for w in out] == ["studio"]
+
+
+def test_as_bots_list_keeps_explicit_workspace(monkeypatch):
+    """显式传了工作空间就不得被默认解析覆盖（Chat 端行为零变化）。"""
+    from types import SimpleNamespace
+
+    from backend.modules.mind.api import chat as chat_api
+    from backend.modules.mind.execution import as_bots as as_bot_service
+
+    seen = {}
+    monkeypatch.setattr(chat_api, "resolve_user_default_workspace_id", lambda uid: 42)
+    monkeypatch.setattr(chat_api, "authorize_workspace", lambda user, ws: ws)
+    monkeypatch.setattr(chat_api, "conversation_cache",
+                        SimpleNamespace(get=lambda k: None, set=lambda k, v: None))
+
+    def _resolve(workspace_id, user_role="", user_id=0, include_unavailable=True):
+        seen["ws"] = workspace_id
+        return []
+
+    monkeypatch.setattr(as_bot_service, "resolve_selectable_as_bots", _resolve)
+    chat_api.list_chat_as_bots(workspace_id=5, user={"user_id": 7, "role": "analyst"})
+    assert seen["ws"] == 5

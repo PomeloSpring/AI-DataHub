@@ -52,6 +52,20 @@ def _payload(result):
     return json.loads(result["content"][0]["text"])
 
 
+# 生成链路必需的两个工具（端点派发前 fail-loud 校验的对象）。
+_GENERATE_TOOLS = frozenset({
+    "mcp__datahub_ontology__generate_ontology_draft",
+    "mcp__datahub_ontology__save_ontology_draft",
+})
+
+
+def _policy(allowed=_GENERATE_TOOLS, as_bot_key="admin", unavailable=None):
+    """fake ToolPolicy：端点派发前会校验 allowed 是否含生成工具。"""
+    return SimpleNamespace(as_bot={"as_bot_key": as_bot_key},
+                           allowed=frozenset(allowed),
+                           unavailable=dict(unavailable or {}))
+
+
 # ── fake DB：记录 SQL/参数，按语句形态回放结果（不触碰真实库）────────
 
 class _Cursor:
@@ -243,6 +257,113 @@ class TestGenerateEndpointFailClosed:
         assert exc.value.status_code == 503
         assert "Harness" in str(exc.value.detail)
 
+    def test_generate_tools_not_authorized_422(self, monkeypatch):
+        """执行任务的 AS-BOT 未授权生成工具时必须 422 显式拒，不得派发注定跑空的任务。
+
+        历史缺陷：admin AS-BOT 的 tools.mcp.ontology 只勾了 4 个只读工具，端点仍照常派发，
+        agent 拿不到 generate/save_ontology_draft 只能复述任务消息后结束，用户只看到一句
+        「任务已结束，但未提交草案」，看不出是授权问题。
+        """
+        import backend.common.auth as auth_mod
+        import backend.core.role_service as rs
+        from backend.core import perm_link
+        from backend.modules.mind.execution import service as exec_service
+        from backend.modules.mind.execution import tool_policy
+        monkeypatch.setattr(auth_mod, "resolve_user_default_workspace_id", lambda uid: 5)
+        monkeypatch.setattr(auth_mod, "authorize_workspace", lambda *a: 0)
+        monkeypatch.setattr(perm_link, "require_write_perm", lambda *a, **k: None)
+        monkeypatch.setattr(rs.role_service, "get_user_allowed_datasources", lambda *a: [DS_ID])
+        monkeypatch.setattr(exec_service, "get_workspace_layers",
+                            lambda ws: [{"status": "active", "is_default": True}])
+        monkeypatch.setattr(exec_service, "is_healthy_layer", lambda layer: True)
+        # 只读工具面（与线上 admin bot 实况同形），生成工具全缺
+        monkeypatch.setattr(tool_policy, "resolve_policy", lambda ctx: _policy(allowed=[
+            "mcp__datahub_ontology__search_ontology",
+            "mcp__datahub_ontology__get_ontology_model",
+            "mcp__datahub_ontology__list_ontology_models",
+            "mcp__datahub_ontology__get_metadata_summary",
+        ]))
+        ops = _patch_meta_db(monkeypatch)
+        with pytest.raises(HTTPException) as exc:
+            self._call({"datasource_id": DS_ID})
+        assert exc.value.status_code == 422
+        detail = str(exc.value.detail)
+        assert "generate_ontology_draft" in detail and "save_ontology_draft" in detail
+        assert "AS-BOT 管理" in detail
+        # 不得建会话、不得派发：任务会话一个都不许落
+        assert not [s for s, _ in ops if "insert into adh_conversations" in s.lower()]
+
+    def test_generate_tools_partially_authorized_422(self, monkeypatch):
+        """只勾了一个生成工具同样必须拒（缺任一个任务都跑不成）。"""
+        import backend.common.auth as auth_mod
+        import backend.core.role_service as rs
+        from backend.core import perm_link
+        from backend.modules.mind.execution import service as exec_service
+        from backend.modules.mind.execution import tool_policy
+        monkeypatch.setattr(auth_mod, "resolve_user_default_workspace_id", lambda uid: 5)
+        monkeypatch.setattr(auth_mod, "authorize_workspace", lambda *a: 0)
+        monkeypatch.setattr(perm_link, "require_write_perm", lambda *a, **k: None)
+        monkeypatch.setattr(rs.role_service, "get_user_allowed_datasources", lambda *a: [DS_ID])
+        monkeypatch.setattr(exec_service, "get_workspace_layers",
+                            lambda ws: [{"status": "active", "is_default": True}])
+        monkeypatch.setattr(exec_service, "is_healthy_layer", lambda layer: True)
+        monkeypatch.setattr(tool_policy, "resolve_policy", lambda ctx: _policy(
+            allowed=["mcp__datahub_ontology__generate_ontology_draft"]))
+        _patch_meta_db(monkeypatch)
+        with pytest.raises(HTTPException) as exc:
+            self._call({"datasource_id": DS_ID})
+        assert exc.value.status_code == 422
+        missing_part = str(exc.value.detail).split("未授权本体生成工具：")[-1].split("。")[0]
+        assert "save_ontology_draft" in missing_part
+        assert "generate_ontology_draft" not in missing_part
+
+    def test_task_policy_pins_studio(self, monkeypatch):
+        """系统能力任务必须**显式点名 Studio**。
+
+        不传 key 的默认解析路径只读角色绑定（永不读授权表），拿到的是问数 bot；
+        授权面与执行面必须是同一个 bot，否则任务会拿不到本体生成工具后空跑。
+        """
+        from backend.modules.catalog.api import ontology as ontology_api
+        from backend.modules.mind.execution import tool_policy
+        seen = {}
+
+        def _resolve(ctx):
+            seen["key"] = (ctx.extra or {}).get("as_bot_key")
+            return _policy(as_bot_key="studio")
+
+        monkeypatch.setattr(tool_policy, "resolve_policy", _resolve)
+        policy = ontology_api._resolve_task_policy(_user(), 5)
+        assert seen["key"] == "studio", "未显式传 studio = 走了默认解析路径（问数 bot）"
+        assert policy.as_bot["as_bot_key"] == "studio"
+
+    def test_studio_not_authorized_403(self, monkeypatch):
+        """角色未授权 Studio 必须 403 显式拒，**不得回退默认 bot**（回退 = 静默降级）。"""
+        import backend.common.auth as auth_mod
+        import backend.core.role_service as rs
+        from backend.core import perm_link
+        from backend.modules.mind.execution import service as exec_service
+        from backend.modules.mind.execution import tool_policy
+        monkeypatch.setattr(auth_mod, "resolve_user_default_workspace_id", lambda uid: 5)
+        monkeypatch.setattr(auth_mod, "authorize_workspace", lambda *a: 0)
+        monkeypatch.setattr(perm_link, "require_write_perm", lambda *a, **k: None)
+        monkeypatch.setattr(rs.role_service, "get_user_allowed_datasources", lambda *a: [DS_ID])
+        monkeypatch.setattr(exec_service, "get_workspace_layers",
+                            lambda ws: [{"status": "active", "is_default": True}])
+        monkeypatch.setattr(exec_service, "is_healthy_layer", lambda layer: True)
+
+        def _deny(ctx):
+            raise PermissionError("未授权使用所选 AS-BOT")
+
+        monkeypatch.setattr(tool_policy, "resolve_policy", _deny)
+        ops = _patch_meta_db(monkeypatch)
+        with pytest.raises(HTTPException) as exc:
+            self._call({"datasource_id": DS_ID})
+        assert exc.value.status_code == 403
+        detail = str(exc.value.detail)
+        assert "Studio" in detail and "角色管理" in detail
+        # 不得建会话、不得派发
+        assert not [s for s, _ in ops if "insert into adh_conversations" in s.lower()]
+
     def test_identity_is_server_injected(self, monkeypatch):
         """请求体伪造 created_by/身份无效：会话归属写的是服务端登录用户。"""
         cap = self._run_full(monkeypatch, frames=_DONE_FRAMES, req={
@@ -252,7 +373,7 @@ class TestGenerateEndpointFailClosed:
 
     # ── 全流程公共脚手架（鉴权全放行，聚焦派发/转译）──────────────
 
-    def _run_full(self, monkeypatch, frames, req=None, stream_error=None):
+    def _run_full(self, monkeypatch, frames, req=None, stream_error=None, policy=None):
         import backend.common.auth as auth_mod
         import backend.core.role_service as rs
         from backend.modules.catalog.api import ontology as ontology_api
@@ -267,8 +388,7 @@ class TestGenerateEndpointFailClosed:
         monkeypatch.setattr(exec_service, "get_workspace_layers",
                             lambda ws: [{"status": "active", "is_default": True}])
         monkeypatch.setattr(exec_service, "is_healthy_layer", lambda layer: True)
-        monkeypatch.setattr(tool_policy, "resolve_policy",
-                            lambda ctx: SimpleNamespace(as_bot={"as_bot_key": "admin"}))
+        monkeypatch.setattr(tool_policy, "resolve_policy", lambda ctx: policy or _policy())
         ops = _patch_meta_db(monkeypatch)
         captured = {}
 
@@ -481,8 +601,7 @@ def _patch_dispatch(monkeypatch, state=None):
     monkeypatch.setattr(exec_service, "get_workspace_layers",
                         lambda ws: [{"status": "active", "is_default": True}])
     monkeypatch.setattr(exec_service, "is_healthy_layer", lambda layer: True)
-    monkeypatch.setattr(tool_policy, "resolve_policy",
-                        lambda ctx: SimpleNamespace(as_bot={"as_bot_key": "admin"}))
+    monkeypatch.setattr(tool_policy, "resolve_policy", lambda ctx: _policy())
     return _patch_meta_db(monkeypatch, state)
 
 
@@ -543,7 +662,9 @@ class TestBackgroundExecution:
 
         final, status = asyncio.run(_scenario())
         assert final == "done" and status["model_id"] == 501 and status["object_count"] == 3
-        assert any("工具 save_ontology_draft 完成" in p["detail"] for p in status["progress"])
+        # detail 以工具名开头（前端无 tool_calls 时取 message.split(' ')[0] 当工具名）
+        assert any(p["detail"] == "save_ontology_draft 完成" for p in status["progress"])
+        assert all(p["stage"] == "agent_exec" for p in status["progress"])
         # 回写后从拆行表读回来：同一任务只一条进度消息，终态与阶段都在上面
         task_msgs = [m for m in table_state["messages"]
                      if m.get("task_kind") == ontology_api._TASK_KIND]
@@ -901,3 +1022,87 @@ class TestGenerateDraftTool:
     def test_datasource_arg_rejected(self, monkeypatch):
         p = _payload(self._run(monkeypatch, {"datasource_id": 7}, _ctx(0)))
         assert "error" in p and "不接受数据源标识" in p["error"]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 进度回写契约：任务过程必须能被前端渲染
+# ═══════════════════════════════════════════════════════════════════
+
+class TestProgressRenderContract:
+    """任务回写的进度必须能被前端渲染（ExecutionProcess / ToolCallTimeline 契约）。
+
+    前端判据（ExecutionProcess.hasProcess / stepCount、ToolCallTimeline 的 fallback）
+    **只认** ``stage === 'agent_exec'``；无 tool_calls 时用 ``message.split(' ')[0]`` 当工具名、
+    ``step`` 当步骤号。服务端写别的 stage 或换字段名 = 执行过程整条不渲染，用户只看到任务
+    消息、看不到任何过程与失败原因（历史缺陷：转译层曾写 'agent'/'tool'，前端一律丢弃）。
+    """
+
+    def test_progress_stage_is_agent_exec(self, monkeypatch):
+        events = _collect_events(monkeypatch, _DONE_FRAMES)
+        stages = {d.get("stage") for ev, d in events if ev == "progress"}
+        assert stages == {"agent_exec"}, f"进度 stage 必须是 agent_exec，实得 {stages}"
+
+    def test_tool_events_carry_step_and_tool_name_first(self, monkeypatch):
+        frames = [
+            _frame("tool_start", {"tool": "mcp__datahub_ontology__generate_ontology_draft"}),
+            _frame("tool_result", {"tool": "mcp__datahub_ontology__generate_ontology_draft",
+                                   "output": "{}"}),
+            _frame("tool_start", {"tool": "mcp__datahub_ontology__save_ontology_draft"}),
+            _frame("tool_result", {"tool": "mcp__datahub_ontology__save_ontology_draft",
+                                   "output": _SAVE_OUTPUT}),
+            _frame("done", {"reply": "归纳完成", "tool_calls": []}),
+        ]
+        tools = [d for ev, d in _collect_events(monkeypatch, frames)
+                 if ev == "progress" and d.get("step")]
+        assert [d["step"] for d in tools] == [1, 1, 2, 2]
+        assert [d["detail"].split(" ")[0] for d in tools] == [
+            "generate_ontology_draft", "generate_ontology_draft",
+            "save_ontology_draft", "save_ontology_draft"]
+        assert all(d["stage"] == "agent_exec" for d in tools)
+
+    def _run_task(self, monkeypatch):
+        """跑一遍完整后台任务，返回拆行表状态与任务会话 id。"""
+        import backend.modules.catalog.api.ontology as ontology_api
+        from backend.modules.mind.services import chat_service
+
+        def fake_stream(self, question=None, **kwargs):
+            async def _gen():
+                for f in _DONE_FRAMES:
+                    yield f
+            return _gen()
+
+        monkeypatch.setattr(chat_service.ChatService, "stream_query", fake_stream)
+        table_state = new_state(conversation_id=501)
+        _patch_dispatch(monkeypatch, table_state)
+
+        async def _scenario():
+            dispatch = await ontology_api.generate_ontology(None, {"datasource_id": DS_ID}, _user())
+            await ontology_api.wait_generate_task(dispatch["conversation_id"], timeout=5)
+            return dispatch["conversation_id"]
+
+        return table_state, asyncio.run(_scenario())
+
+    def test_persisted_progress_stages_match_frontend_shape(self, monkeypatch):
+        """会话转录里的 progressStages 必须用前端 ProgressStage 的字段名(stage/message/step)。"""
+        import backend.modules.catalog.api.ontology as ontology_api
+        table_state, _ = self._run_task(monkeypatch)
+        msg = [m for m in table_state["messages"]
+               if m.get("task_kind") == ontology_api._TASK_KIND][-1]
+        stages = msg["progressStages"]
+        assert stages, "进度行未随会话落库（AS-BOT 侧边栏看不到过程）"
+        assert all(s["stage"] == "agent_exec" for s in stages)
+        assert all(s["message"] for s in stages), "前端按 message 渲染，字段名不能换"
+        assert any(s.get("step") for s in stages), "工具步骤号丢失（fallback 会退成数组下标）"
+
+    def test_polled_progress_from_persisted_message(self, monkeypatch):
+        """进程内注册表已淘汰（重启/清理）时，持久态回读必须映射成轮询契约 {stage, detail}。
+
+        不映射的话面板横幅读 .detail 永远是 undefined，只显示「正在启动…」。
+        """
+        import backend.modules.catalog.api.ontology as ontology_api
+        _, conversation_id = self._run_task(monkeypatch)
+        ontology_api._GENERATE_RUNS.clear()   # 强制走持久态回读分支
+        status = ontology_api.generate_task_status(conversation_id, 7)
+        assert status["status"] == "done"
+        assert status["progress"], "持久态回读丢了进度行"
+        assert all(p["stage"] == "agent_exec" and p["detail"] for p in status["progress"])

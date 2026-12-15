@@ -70,21 +70,68 @@ def _datasource_brief(datasource_id: int) -> tuple:
     return str(row.get("name") or ""), count
 
 
-def _resolve_task_as_bot(user: dict, workspace_id: int) -> str:
-    """AS-BOT 解析口径与 chat 创建会话一致(角色强绑定，fail-closed)。"""
+# 系统能力任务固定由 Studio AS-BOT 执行（侧边 bot 与系统能力任务同一口径）。
+# Studio 是 role_id=NULL 的模式型 bot，只能靠**显式 key** 命中 adh_role_as_bot_grants；
+# 未授权即 PermissionError → 403，**绝不回退角色默认 bot**（回退 = 静默降级成问数 bot，
+# 任务会拿不到本体生成工具后空跑，正是 no-silent-degradation 禁止的假成功）。
+_STUDIO_AS_BOT_KEY = "studio"
+
+
+def _resolve_task_policy(user: dict, workspace_id: int):
+    """解析『生成本体模型』任务用的 AS-BOT 生效策略（固定 Studio，fail-closed）。
+
+    不传 key 的默认路径只读角色绑定（永不读授权表），拿到的是问数 bot；系统能力任务
+    必须显式点名 Studio，否则授权面与执行面不是同一个 bot。
+    """
     from backend.modules.mind.execution.models import ExecutionContext
     from backend.modules.mind.execution.tool_policy import resolve_policy
 
     ctx = ExecutionContext(user_id=int(user.get("user_id") or 0),
                            user_role=user.get("role") or "",
                            workspace_id=workspace_id,
-                           extra={"as_bot_key": ""})
+                           extra={"as_bot_key": _STUDIO_AS_BOT_KEY})
     try:
-        return resolve_policy(ctx).as_bot["as_bot_key"]
+        return resolve_policy(ctx)
     except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+        raise HTTPException(status_code=403, detail=(
+            f"当前角色未授权 Studio（系统能力）AS-BOT：{exc}。"
+            "『生成本体模型』属系统能力任务，只能由 Studio 执行，已拒绝派发。"
+            "请到「系统配置 → 角色管理」为该角色额外授权 Studio 后重试。")) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+# 生成链路必需的两个工具(取素材 + 提交草案)。任务能否跑成取决于执行它的 AS-BOT 是否被
+# 逐工具授权(数据工具由 as_bot.tools.mcp 勾选, 权限码不参与), 缺任一个 agent 就无工具可调。
+_GENERATE_REQUIRED_TOOLS = (
+    "mcp__datahub_ontology__generate_ontology_draft",
+    "mcp__datahub_ontology__save_ontology_draft",
+)
+
+
+def _assert_generate_tools_authorized(policy) -> None:
+    """派发前 fail-loud：执行任务的 AS-BOT 必须真的持有本体生成工具。
+
+    历史缺陷：端点按角色解析出 AS-BOT 后直接派发，不校验其 tools.mcp.ontology 是否勾了
+    generate/save_ontology_draft；未授权时 agent 拿不到工具，任务静默跑空——会话里只留一句
+    「任务已结束，但未提交草案」，用户看不出是授权问题。这里在派发前显式拒并指路授权
+    (no-silent-degradation：不得派发一个注定跑不成的任务再假装它在跑)。
+    """
+    allowed = set(getattr(policy, "allowed", None) or ())
+    missing = [name for name in _GENERATE_REQUIRED_TOOLS if name not in allowed]
+    if not missing:
+        return
+    as_bot_key = str((getattr(policy, "as_bot", None) or {}).get("as_bot_key") or "")
+    unavailable = dict(getattr(policy, "unavailable", None) or {})
+    detail = (f"当前 AS-BOT「{as_bot_key}」未授权本体生成工具："
+              f"{'、'.join(n.rsplit('__', 1)[-1] for n in missing)}。"
+              "生成任务无法取素材与提交草案，已拒绝派发。"
+              "请到「系统配置 → AS-BOT 管理」为该 AS-BOT 的 ontology 组勾选 "
+              "generate_ontology_draft 与 save_ontology_draft 后重试。")
+    reasons = [f"{n.rsplit('__', 1)[-1]}：{unavailable[n]}" for n in missing if unavailable.get(n)]
+    if reasons:
+        detail += "不可用原因：" + "；".join(reasons)
+    raise HTTPException(status_code=422, detail=detail)
 
 
 def _assert_dispatchable(workspace_id: int) -> None:
@@ -183,7 +230,8 @@ def _task_message_payload(run: dict) -> dict:
         "reply": run.get("reply") or "",
         "tool_calls": list(run.get("tool_calls") or []),
         "progressStages": [
-            {"stage": p["stage"], "message": p["detail"], "timestamp": p["at"]}
+            {"stage": p["stage"], "message": p["detail"], "timestamp": p["at"],
+             "step": p.get("step")}
             for p in (run.get("progress") or [])[-40:]
         ],
         "task_kind": _TASK_KIND,
@@ -320,7 +368,14 @@ async def _generate_task_events(request: Request, *, task_message: str, conversa
     captured: dict = {}
     terminal: dict = {}
     error_message = ""
+    tool_step = 0
 
+    # 进度 stage 必须是 `agent_exec`：前端 ExecutionProcess/ToolCallTimeline 只认这个值
+    # (hasProcess 判据 = toolCalls/process/thinking/progressStages.some(stage==='agent_exec'))，
+    # 写别的值会让任务会话里的执行过程**整条不渲染** —— 用户只看到任务消息、看不到任何过程
+    # 与失败原因(历史缺陷：此处写的是 'agent'/'tool'，前端一律丢弃)。
+    # 工具事件的 detail 以**工具名开头**：前端无 tool_calls 时的回退渲染取
+    # `message.split(' ')[0]` 当工具名。
     def _flush_tokens(force: bool = False):
         nonlocal token_buf
         events = []
@@ -328,9 +383,9 @@ async def _generate_task_events(request: Request, *, task_message: str, conversa
         token_buf = "" if force else lines.pop()
         for line in lines:
             if line.strip():
-                events.append(("progress", {"stage": "agent", "detail": line.strip()}))
+                events.append(("progress", {"stage": "agent_exec", "detail": line.strip()}))
         if force and token_buf.strip():
-            events.append(("progress", {"stage": "agent", "detail": token_buf.strip()}))
+            events.append(("progress", {"stage": "agent_exec", "detail": token_buf.strip()}))
             token_buf = ""
         return events
 
@@ -348,19 +403,20 @@ async def _generate_task_events(request: Request, *, task_message: str, conversa
                         yield ev
                 elif event == "progress":
                     yield ("progress", {
-                        "stage": str(data.get("stage") or "agent"),
+                        "stage": "agent_exec",
                         "detail": str(data.get("message") or data.get("detail") or ""),
                     })
                 elif event == "tool_start":
-                    yield ("progress", {"stage": "tool",
-                                        "detail": f"调用工具 {_tool_name(data.get('tool'))}"})
+                    tool_step += 1
+                    yield ("progress", {"stage": "agent_exec", "step": tool_step,
+                                        "detail": f"{_tool_name(data.get('tool'))} 调用中"})
                 elif event == "tool_result":
                     name = _tool_name(data.get("tool"))
                     err = str(data.get("error") or "")
                     if name == "save_ontology_draft" and not err:
                         _capture_draft_result(captured, data.get("output"))
-                    yield ("progress", {"stage": "tool",
-                                        "detail": f"工具 {name} {'失败: ' + err if err else '完成'}"})
+                    yield ("progress", {"stage": "agent_exec", "step": tool_step or 1,
+                                        "detail": f"{name} {'失败: ' + err if err else '完成'}"})
                 elif event == "error":
                     error_message = str(data.get("message") or "生成任务执行失败")
                 elif event == "done":
@@ -441,7 +497,8 @@ def _public_run(run: dict) -> dict:
         "datasource_id": run["datasource_id"],
         "datasource_name": run.get("datasource_name") or "",
         "status": run["status"],
-        "progress": [{"stage": p["stage"], "detail": p["detail"]} for p in run["progress"]],
+        "progress": [{"stage": p["stage"], "detail": p["detail"], "step": p.get("step")}
+                     for p in run["progress"]],
         "model_id": run.get("model_id"),
         "object_count": int(run.get("object_count") or 0),
         "warnings": list(run.get("warnings") or []),
@@ -463,7 +520,7 @@ def _record_event(run: dict, event: str, data: dict) -> None:
         detail = str(data.get("detail") or data.get("stage") or "").strip()
         if detail:
             run["progress"].append({"stage": str(data.get("stage") or ""), "detail": detail,
-                                   "at": _now_ms()})
+                                   "at": _now_ms(), "step": data.get("step")})
             if len(run["progress"]) > _PROGRESS_CAP:
                 del run["progress"][:len(run["progress"]) - _PROGRESS_CAP]
     elif event == "done":
@@ -602,7 +659,12 @@ def generate_task_status(conversation_id: int, user_id: int) -> dict:
         "workspace_id": int(persisted.get("workspace_id") or 0),
         "datasource_id": int(persisted.get("datasource_id") or 0),
         "datasource_name": persisted.get("datasource_name") or "",
-        "status": state or "error", "progress": msg.get("progressStages") or [],
+        "status": state or "error",
+        # 持久态存的是会话消息形态(progressStages: message/timestamp)，轮询契约要的是
+        # {stage, detail}：不映射的话面板横幅读 .detail 永远 undefined，只显示「正在启动…」
+        "progress": [{"stage": str(p.get("stage") or ""), "detail": str(p.get("message") or ""),
+                      "step": p.get("step")}
+                     for p in (msg.get("progressStages") or []) if isinstance(p, dict)],
         "model_id": msg.get("model_id"), "object_count": 0,
         "warnings": [], "error": msg.get("error") or "",
         "started_at": "", "finished_at": "",
@@ -719,7 +781,11 @@ async def generate_ontology(request: Request, req: dict, user: dict = Depends(ge
 
     ds_name, table_count = _datasource_brief(datasource_id)
     _assert_dispatchable(workspace_id)
-    as_bot_key = _resolve_task_as_bot(user, workspace_id)
+    policy = _resolve_task_policy(user, workspace_id)
+    # 生成工具未授权即拒：不派发注定跑不成的任务(缺 generate/save_ontology_draft 时
+    # agent 只会复述任务消息后结束，用户只看到一句「未提交草案」)
+    _assert_generate_tools_authorized(policy)
+    as_bot_key = str(policy.as_bot["as_bot_key"])
 
     task_message = _build_task_message(ds_name, table_count, len(kb_ids))
     conversation_id = _create_task_conversation(
