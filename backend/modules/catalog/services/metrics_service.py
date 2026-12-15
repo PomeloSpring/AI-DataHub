@@ -1318,19 +1318,86 @@ def create_dimension(data: dict, *, connection=None) -> dict:
     return {"id": row_id, "success": True}
 
 
-# ── 维度表达式（JSON 对象维度扩展）──────────────────────────────────────
-# target_column 允许登记白名单函数表达式（如 `json_extract_scalar(osInfo,'$.cpu')`）：
-# JSON 对象列的可分析维度由表达式提炼——站点平铺索引已更新但历史数据没索引，
-# 计算只能先走 JSON 函数（2026-11-28 拍板）。表达式不是列名，落库前必须在写入门禁
-# 挡下注入与治理绕过（宁拒勿错，不给 no-silent-degradation 留口子）：
-#   函数白名单 → 字符集白名单 → 结构（恰好一个调用、括号/字面量闭合）
-#   → 基列实存（列元数据缺失沿用既有 unverified 口径放行）→ 基列非敏感（fail-closed）。
-_DIM_EXPR_FUNCS = frozenset({"json_extract_scalar", "json_extract"})
-# 允许字符：函数名/列名/JSON 路径字面量/括号方括号/空白；`;`、`--`、`/*`、反引号、
+# ── 维度表达式（JSON 对象维度扩展 / 事件名拼接）──────────────────────────
+# target_column 允许登记白名单函数表达式：
+#   - `json_extract_scalar(...)`：JSON 对象列的可分析维度由表达式提炼——站点平铺索引
+#     已更新但历史数据没索引，计算只能先走 JSON 函数（2026-11-28 拍板）；
+#   - `concat(...)`：事件名拼接（如 `concat(page,'/',action,'/',target)`），让明细维度
+#     与漏斗数据集的事件名同口径（2026-12-15 拍板）。
+# 表达式不是列名，落库前必须在写入门禁挡下注入与治理绕过（宁拒勿错，不给
+# no-silent-degradation 留口子）：
+#   函数白名单 → 字符集白名单（字面量外/字面量内两档）→ 结构（恰好一个调用、括号/字面量闭合）
+#   → **全部列引用**实存（列元数据缺失沿用既有 unverified 口径放行）
+#   → **全部列引用**非敏感（fail-closed）。
+# 全列核验是硬要求：表达式输出按物理列名的脱敏裁决匹配不到它，若只核验首个基列，
+# `concat(page, action, target)` 里的 action/target 一旦敏感即成「可查询却不脱敏」的
+# 治理缺口（2026-12-15 加固，与 concat 放开同批落地）。
+_DIM_EXPR_FUNCS = frozenset({"json_extract_scalar", "json_extract", "concat"})
+# 允许字符（字面量外，语法区）：函数名/列名/括号方括号/空白；`;`、`--`、`/*`、反引号、
 # 运算符一律不在集合内 → 整串拒（多语句/注释/拼接注入在字符层就出不去）。
 _DIM_EXPR_CHARS_RE = re.compile(r"[A-Za-z0-9_$.\"'(),\[\]\s]*\Z")
-# 首个实参（基列）：`func(<base>, ...)`，基列可带引号/点（SLS 嵌套列名本体）。
-_DIM_EXPR_BASE_RE = re.compile(r"^\s*[A-Za-z_]\w*\s*\(\s*([A-Za-z_][\w.$]*)")
+# 允许字符（字符串字面量内，数据区）：多放 `/` 与 `-`（事件名拼接的 `page/action/target`
+# 分隔符、带连字符的路径）。字面量被引号闭合后只是字符串，不会被引擎当语法解析；
+# 反斜杠（MySQL 转义逃逸引号）、`;`、`=`、`<`、`>`、`|`、`&` 仍一律不在集合内。
+_DIM_EXPR_LITERAL_CHARS_RE = re.compile(r"[A-Za-z0-9_$.\"'()\[\]\s/*-]*\Z")
+# 表达式里的标识符 token（可带点：SLS 嵌套列名本体，如 `view.device`）。
+_DIM_EXPR_IDENT_RE = re.compile(r"[A-Za-z_][\w$]*(?:\.[\w$]+)*")
+
+
+def _dim_expression_chars_error(expr: str) -> str:
+    """表达式字符白名单校验：返回错误原因，空串=通过。
+
+    字面量外用窄白名单（语法区，注入面），字面量内用宽一档白名单（数据区）。
+    """
+    quote = ""
+    for ch in str(expr or ""):
+        if quote:
+            if ch == quote:
+                quote = ""
+                continue
+            if not _DIM_EXPR_LITERAL_CHARS_RE.match(ch):
+                return f"字符串字面量内含非法字符「{ch}」"
+            continue
+        if ch in "'\"":
+            quote = ch
+        elif not _DIM_EXPR_CHARS_RE.match(ch):
+            return f"含非法字符「{ch}」"
+    return ""
+
+
+def _expr_column_refs(expr: str) -> list:
+    """表达式引用的**全部**列（剥掉字符串字面量、排除函数名），保序去重。
+
+    `json_extract_scalar(osInfo,'$.cpu')` → `['osInfo']`（JSON 路径在字面量里，不算列）；
+    `concat(page,'/',action,'/',target)` → `['page','action','target']`。
+    """
+    s = str(expr or "")
+    refs: list = []
+    seen: set = set()
+    quote = ""
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in "'\"":
+            quote = ch
+            i += 1
+            continue
+        m = _DIM_EXPR_IDENT_RE.match(s, i)
+        if m:
+            tok = m.group(0)
+            # 后面紧跟 `(` 的是函数名，不是列引用
+            if not s[m.end():].lstrip().startswith("(") and tok.lower() not in seen:
+                seen.add(tok.lower())
+                refs.append(tok)
+            i = m.end()
+            continue
+        i += 1
+    return refs
 
 
 def _dim_expression_structure_error(expr: str) -> str:
@@ -1397,22 +1464,23 @@ def _validate_dim_expression(col: str, table: str, ds: int, known: set) -> None:
         raise ValueError(
             f"维度表达式使用了白名单之外的函数「{func or col}」，已拒绝写入。"
             f"当前仅支持: {', '.join(sorted(_DIM_EXPR_FUNCS))}")
-    if not _DIM_EXPR_CHARS_RE.match(str(col).strip()):
+    cerr = _dim_expression_chars_error(col)
+    if cerr:
         raise ValueError(
-            "维度表达式含非法字符（只允许字母/数字/下划线/点/引号/括号/方括号/空白），"
-            "已拒绝写入（防多语句与注入）")
+            f"维度表达式含非法字符（{cerr}），已拒绝写入（防多语句与注入）")
     err = _dim_expression_structure_error(col)
     if err:
         raise ValueError(f"维度表达式结构不合法（{err}），已拒绝写入")
-    m = _DIM_EXPR_BASE_RE.match(str(col))
-    base = (m.group(1) if m else "").strip("'\"")
-    if not base:
+    refs = _expr_column_refs(col)
+    if not refs:
         raise ValueError("维度表达式缺少基列参数，已拒绝写入")
-    if known and base.lower() not in {str(c).lower() for c in known}:
-        raise ValueError(
-            f"维度表达式的基列「{base}」在表「{table}」的实存列中不存在，已拒绝写入"
-            "（请核对列名，或先在「表 & 字段」同步该数据源这张表的列元数据）")
-    _reject_sensitive_expression_base(base, table, ds)
+    known_lower = {str(c).lower() for c in (known or set())}
+    for ref in refs:
+        if known and ref.lower() not in known_lower:
+            raise ValueError(
+                f"维度表达式的基列「{ref}」在表「{table}」的实存列中不存在，已拒绝写入"
+                "（请核对列名，或先在「表 & 字段」同步该数据源这张表的列元数据）")
+        _reject_sensitive_expression_base(ref, table, ds)
 
 
 def _normalize_dim_physical_binding(row: dict, payload: dict) -> None:

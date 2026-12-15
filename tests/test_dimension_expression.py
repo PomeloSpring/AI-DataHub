@@ -23,6 +23,9 @@ from backend.semantics.planner import _ColumnResolver, plan  # noqa: E402
 
 EXPR = "json_extract_scalar(osInfo,'$.cpu')"
 GPU_EXPR = "json_extract_scalar(osInfo,'$.gpu[0]')"
+# 事件名拼接：与 13 步漏斗数据集的事件名同口径（2026-12-15 拍板放开 concat）
+CONCAT_EXPR = "concat(page,'/',action,'/',target)"
+CONCAT_KNOWN = frozenset({"page", "action", "target"})
 TABLE = "observability_rum"
 
 
@@ -135,6 +138,94 @@ class TestExpressionWriteGate:
         assert "实存列" in str(e.value)
 
 
+class TestConcatExpressionGate:
+    """concat 放开 + 全列核验加固（2026-12-15）。
+
+    表达式输出按物理列名的脱敏裁决匹配不到它，所以**每一个**列引用都要过实存与
+    敏感核验；只核验首个基列会让 `concat(page, action, target)` 的 action/target
+    成为「可查询却不脱敏」的治理缺口。
+    """
+
+    def test_concat_expression_passes_unchanged(self, monkeypatch):
+        payload = _normalize(monkeypatch, CONCAT_EXPR, known=CONCAT_KNOWN)
+        assert payload["target_column"] == CONCAT_EXPR
+        assert payload["target_table"] == TABLE
+
+    def test_literal_slash_and_dash_allowed(self, monkeypatch):
+        # 分隔符 `/` 与带连字符的路径只允许出现在字符串字面量内（数据区）
+        payload = _normalize(monkeypatch, "concat(page,'/a-b/',action)",
+                             known=CONCAT_KNOWN)
+        assert payload["target_column"] == "concat(page,'/a-b/',action)"
+
+    def test_operator_outside_literal_rejected(self, monkeypatch):
+        # 字面量外的 `/` 是运算符，不是分隔符：字符层就得出不去
+        with pytest.raises(ValueError) as e:
+            _normalize(monkeypatch, "concat(page, action/target)", known=CONCAT_KNOWN)
+        assert "非法字符" in str(e.value)
+        assert "拒绝" in str(e.value)
+
+    def test_literal_escape_char_rejected(self, monkeypatch):
+        # 反斜杠可逃逸引号（MySQL 口径）→ 字面量内同样禁
+        with pytest.raises(ValueError) as e:
+            _normalize(monkeypatch, "concat(page,'\\')", known=CONCAT_KNOWN)
+        assert "非法字符" in str(e.value)
+
+    def test_non_first_sensitive_column_rejected(self, monkeypatch):
+        # 加固核心：敏感列出现在**非首位**参数也必须拒（旧实现只核验首个基列）
+        with pytest.raises(ValueError) as e:
+            _normalize(monkeypatch, CONCAT_EXPR, known=CONCAT_KNOWN,
+                       sensitive=("target",))
+        assert "target" in str(e.value)
+        assert "敏感" in str(e.value)
+        assert "拒绝" in str(e.value)
+
+    def test_non_first_ghost_column_rejected(self, monkeypatch):
+        with pytest.raises(ValueError) as e:
+            _normalize(monkeypatch, "concat(page,'/',ghost_col)", known=CONCAT_KNOWN)
+        assert "ghost_col" in str(e.value)
+        assert "实存列" in str(e.value)
+
+    def test_constant_only_concat_rejected(self, monkeypatch):
+        # 纯常量表达式引用不到任何列 → 无基列可核验，拒（避免落一个无法治理的维度）
+        with pytest.raises(ValueError) as e:
+            _normalize(monkeypatch, "concat('a','b')", known=CONCAT_KNOWN)
+        assert "缺少基列" in str(e.value)
+
+    def test_json_path_literal_not_treated_as_column(self, monkeypatch):
+        # JSON 路径在字面量里，不得被当成幽灵列拒
+        payload = _normalize(monkeypatch, "json_extract_scalar(page,'$.gpu[0]')",
+                             known=CONCAT_KNOWN)
+        assert payload["target_column"] == "json_extract_scalar(page,'$.gpu[0]')"
+
+    def test_sensitive_policy_unavailable_fails_closed_on_any_ref(self, monkeypatch):
+        with pytest.raises(ValueError) as e:
+            _normalize(monkeypatch, CONCAT_EXPR, known=CONCAT_KNOWN,
+                       policy_error=RuntimeError("db down"))
+        assert "拒绝" in str(e.value)
+
+
+class TestExprColumnRefs:
+    """列引用提取：剥字面量、排除函数名、保序去重。"""
+
+    def test_concat_refs(self):
+        assert ms._expr_column_refs(CONCAT_EXPR) == ["page", "action", "target"]
+
+    def test_json_path_is_not_a_column(self):
+        assert ms._expr_column_refs(EXPR) == ["osInfo"]
+        assert ms._expr_column_refs(GPU_EXPR) == ["osInfo"]
+
+    def test_function_name_excluded(self):
+        assert ms._expr_column_refs("concat(page, action)") == ["page", "action"]
+        assert "concat" not in ms._expr_column_refs(CONCAT_EXPR)
+
+    def test_dotted_column_kept_whole(self):
+        assert ms._expr_column_refs("json_extract_scalar(view.device,'$.cpu')") == [
+            "view.device"]
+
+    def test_duplicates_collapsed_keeping_first_order(self):
+        assert ms._expr_column_refs("concat(page, action, page)") == ["page", "action"]
+
+
 # ═══════════════════════════════════════════════════════════════════
 # planner 编译透传（_ColumnResolver._col → plan）
 # ═══════════════════════════════════════════════════════════════════
@@ -231,6 +322,57 @@ class TestPlannerExpressionCompile:
 
 
 # ═══════════════════════════════════════════════════════════════════
+# planner 编译透传：concat 事件名维度（SELECT / GROUP BY / WHERE 同口径）
+# ═══════════════════════════════════════════════════════════════════
+
+CONCAT_PHYS = {
+    "page": {"data_type": "varchar", "business_desc": "界面路径"},
+    "action": {"data_type": "varchar", "business_desc": "事件形态"},
+    "target": {"data_type": "varchar", "business_desc": "操作目标"},
+}
+CONCAT_DIMS = {
+    "事件名称": {"name": "事件名称", "name_en": "event_name",
+               "target_column": CONCAT_EXPR, "category": "属性",
+               "aliases": [], "value_labels": {}},
+}
+
+
+@pytest.fixture
+def patched_concat(monkeypatch):
+    monkeypatch.setattr(_ColumnResolver, "_load_phys", lambda self: dict(CONCAT_PHYS))
+    monkeypatch.setattr(_ColumnResolver, "_load_dims", lambda self: dict(CONCAT_DIMS))
+    monkeypatch.setattr(_ColumnResolver, "_load_metrics",
+                        lambda self: dict(METRICS_EXPR))
+
+
+class TestPlannerConcatCompile:
+    def test_col_passes_concat_through_unquoted(self, patched_concat):
+        # 表达式不是标识符：不得被引号族整体包住（否则 SLS 报非法标识符）
+        assert _resolver()._col(CONCAT_EXPR) == CONCAT_EXPR
+
+    def test_compiled_sql_groups_by_same_expression(self, patched_concat):
+        q = SemanticQuery(object="app_usage_event", metrics=["页面浏览量"],
+                          dimensions=["事件名称"], limit=10)
+        p = plan(q, _binding())
+        assert CONCAT_EXPR in p.sql
+        assert p.sql.count(CONCAT_EXPR) >= 2
+        gb = p.sql.split("GROUP BY", 1)[1]
+        assert CONCAT_EXPR in gb
+        assert '"concat' not in p.sql
+        assert "`concat" not in p.sql
+
+    def test_concat_dimension_as_filter_renders_where(self, patched_concat):
+        q = SemanticQuery(
+            object="app_usage_event", metrics=["页面浏览量"],
+            filters=[SemanticFilter(dim="事件名称", op="eq", value="/scanEnd/")],
+            limit=10)
+        p = plan(q, _binding())
+        where = p.sql.split("WHERE", 1)[1]
+        assert CONCAT_EXPR in where
+        assert "/scanEnd/" in where
+
+
+# ═══════════════════════════════════════════════════════════════════
 # 消费方兜底（to_palantir 不切表达式碎片）
 # ═══════════════════════════════════════════════════════════════════
 
@@ -264,3 +406,10 @@ class TestToPalantirExpressionNames:
               "target_column": "view.url"}])
         names = [p["name"] for p in pal["object_types"][0]["properties"]]
         assert names == ["url", "url"]
+
+    def test_concat_expression_uses_business_name(self):
+        pal = self._pal([], [
+            {"name": "event_name", "display_name": "事件名称",
+             "target_column": CONCAT_EXPR}])
+        names = [p["name"] for p in pal["object_types"][0]["properties"]]
+        assert names == ["事件名称"]
