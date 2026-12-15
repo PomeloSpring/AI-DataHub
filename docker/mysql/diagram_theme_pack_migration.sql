@@ -35,9 +35,9 @@ SET style_config = JSON_SET(
           'nodeRadius', CAST(COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(style_config, '$.card.cardRadius')), ''),
                                     NULLIF(JSON_UNQUOTE(JSON_EXTRACT(style_config, '$.card.borderRadius')), ''), '10') AS UNSIGNED),
           'nodeStrokeWidth', 1,
-          'nodePadding', 16,
-          'nodeMinWidth', 150,
-          'nodeMinHeight', 58,
+          'nodePadding', 14,
+          'nodeMinWidth', 136,
+          'nodeMinHeight', 52,
           'nodeShadow', '0 1px 2px hsl(var(--foreground)/0.10)',
           -- 字号阶梯：图题 > 节点 > 副标题/图例 > 连线标签（统一阶梯是"看着像一个人画的"的主力）
           'titleFontSize', 14,
@@ -91,11 +91,11 @@ SET style_config = JSON_SET(
           )
         ),
         -- 图型级差异（解析顺序 diagrams.default → diagrams.<kind> → diagram_style 字模 → 显式覆盖）
-        'state_machine', JSON_OBJECT('nodeMinWidth', 168, 'nodePadding', 18, 'ranksep', 104, 'nodesep', 44),
-        'sequence', JSON_OBJECT('nodeFontSize', 12, 'nodeMinWidth', 120, 'nodeMinHeight', 44, 'nodesep', 40),
-        'architecture', JSON_OBJECT('nodeMinWidth', 180, 'lanePadding', 24, 'ranksep', 72),
+        'state_machine', JSON_OBJECT('nodeMinWidth', 140, 'nodePadding', 14, 'ranksep', 92, 'nodesep', 40),
+        'sequence', JSON_OBJECT('nodeFontSize', 12, 'nodeMinWidth', 128, 'nodeMinHeight', 48, 'nodesep', 56, 'edgeLabelFontSize', 12),
+        'architecture', JSON_OBJECT('nodeMinWidth', 150, 'lanePadding', 22, 'ranksep', 80),
         'mindmap', JSON_OBJECT('nodeMinWidth', 132, 'nodeMinHeight', 44, 'ranksep', 88, 'nodesep', 18, 'nodeStrokeWidth', 1),
-        'flowchart', JSON_OBJECT('nodeMinWidth', 156, 'ranksep', 96)
+        'flowchart', JSON_OBJECT('nodeMinWidth', 146, 'ranksep', 92)
       )
     )
 WHERE category = 'theme_pack'
@@ -111,6 +111,9 @@ WHERE category = 'theme_pack'
        OR JSON_TYPE(JSON_EXTRACT(style_config, '$.diagrams.default.nodeRadius')) = 'STRING'
        OR CAST(JSON_UNQUOTE(JSON_EXTRACT(style_config, '$.diagrams.default.ranksep')) AS UNSIGNED) < 92
        OR CAST(JSON_UNQUOTE(JSON_EXTRACT(style_config, '$.diagrams.default.nodesep')) AS UNSIGNED) < 40
+       -- ③ 本批把节点盒收紧（150/16/58 → 136/14/52）：旧值配上一维排开的列，整张图白宽 20%
+       OR CAST(JSON_UNQUOTE(JSON_EXTRACT(style_config, '$.diagrams.default.nodeMinWidth')) AS UNSIGNED) > 140
+       OR CAST(JSON_UNQUOTE(JSON_EXTRACT(style_config, '$.diagrams.default.nodePadding')) AS UNSIGNED) > 14
        OR JSON_UNQUOTE(JSON_EXTRACT(style_config, '$.diagrams.default.badgeBg')) <> 'hsl(var(--primary)/0.10)');
 
 -- ── 2. 内置 diagram_style 字模（可选的**版式**变体，不是第二套配色）────────────

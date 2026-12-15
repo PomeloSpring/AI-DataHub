@@ -34,6 +34,9 @@ export interface PlacedBand { key: string; label: string; x: number; y: number; 
 export interface DiagramLayout {
   width: number; height: number;
   nodes: PlacedNode[]; edges: PlacedEdge[]; bands: PlacedBand[];
+  /** 时序图生命线（参与者列中心的竖线）：不能用 bands 承载 —— 渲染层只在 w>0 时画矩形，
+   *  拿 w:0 的 band 当生命线等于一条都没画（真机实测到的缺陷）。 */
+  lifelines?: { key: string; x: number; y1: number; y2: number }[];
   /** 布局方式（诊断用：band / dagre / sequence / mindmap） */
   engine: 'band' | 'dagre' | 'sequence' | 'mindmap';
 }
@@ -430,8 +433,10 @@ function buildEdges(spec: DiagramSpec, t: (k: string) => PlacedNode, tokens: Lay
       };
       const clear = shapes.filter((pts) => !polyBlocked(pts, rects));
       const best = (clear.length ? clear : shapes).reduce((a, b) => (cost(b) < cost(a) ? b : a));
-      // 能走通且拐点 ≤ 2 才用正交；否则退回曲线 —— 多折的线比弯曲的线刺眼得多
-      if (clear.length && bends(best) <= 2) {
+      /* 只要有不穿模的方案就用它，不再拿拐点个数当否决条件：拐点多是“难看”，
+         穿模是“错”。（上一版加了 bends≤2 的门槛，结果跨三个节点的捷径宁可退回
+         一条直线压上去 —— 因为那条 U 形绕行有 4 个拐点，恰好把避障关掉了。）*/
+      if (clear.length) {
         path = roundedPath(best);
         at = (r) => polyAt(best, r);
       } else {
@@ -558,7 +563,7 @@ function bandLayout(spec: DiagramSpec, placed: PlacedNode[], tokens: LayoutToken
      “组织与权限”这种标题文字上（用户反馈的“会和标题遮挡”）。*/
   const titleBoxes: Rect[] = groups
     .filter((g) => g.label)
-    .map((g) => ({ x: g.x + 8, y: g.y + 6, w: measureText(g.label, laneTitle) + 26, h: titleH - 8 }));
+    .map((g) => ({ x: g.x + 8, y: g.y + 6, w: Math.max(measureText(g.label, laneTitle) + 26, 150), h: titleH - 8 }));
   const width = Math.max(...placedBands.map((b) => b.x + b.w), ...placed.map((n) => n.x + n.w)) + pad;
   const height = y - laneGap + pad;
   const rounded = { w: Math.round(width), h: Math.round(height) };
@@ -613,36 +618,61 @@ function dagreLayout(spec: DiagramSpec, placed: PlacedNode[], tokens: LayoutToke
   };
 }
 
-/** 时序图：参与者等宽列，消息按给出顺序逐行下发（模型给的 edges 顺序就是时间顺序）。 */
+/**
+ * 时序图：参与者占一列、消息占一行，箭头**必须是水平的**（UML 语义）。
+ *
+ * 上一版三处硬缺陷（用户拿旧 mermaid 输出对比后指出“时序图出问题了”）：
+ * 1. `centerOf` 把每条消息的起点都算成 `n.y + headerH`（表头下沿），于是所有箭头
+ *    从参与者框同一点扇形射出，而不是各自待在自己那一行；
+ * 2. 生命线放进 `bands` 但 `w: 0`，渲染层只在 `w > 0` 时画矩形 → 生命线一条没画；
+ * 3. 行高按字号×3.2（≈38px），标签盒 + 箭头挤在一起，字压线。
+ *
+ * 现在：行高按“标签盒 + 箭头 + 气口”算，消息箭头水平落在自己那一行，文字居中在箭头
+ * 上方，编号与文字合成一枚胶囊；生命线单独一份几何交给渲染层。
+ */
 function sequenceLayout(spec: DiagramSpec, placed: PlacedNode[], tokens: LayoutTokens): DiagramLayout {
-  const gap = tokens.nodesep;
+  const lfs = tokens.edgeLabelFontSize ?? 11;
+  const gap = Math.max(tokens.nodesep, 56);
   const headerH = Math.max(...placed.map((n) => n.h), 48);
-  const rowH = Math.round((tokens.labelFontSize ?? 12) * 3.2);
+  const rowH = Math.max(56, Math.round(lfs * 1.6) + 34);
+  const top = 24;
   let x = 24;
-  placed.forEach((n) => { n.x = Math.round(x); n.y = 24; x += n.w + gap; });
-  const width = Math.round(x + gap);
+  placed.forEach((n) => { n.x = Math.round(x); n.y = top; x += n.w + gap; });
+  const width = Math.round(x - gap + 24);
+  const bodyTop = top + headerH;
   const lanes = Math.max(1, spec.edges.length);
-  const height = 24 + headerH + (lanes + 1) * rowH + 24;
+  const height = Math.round(bodyTop + lanes * rowH + 28);
   const byKey = new Map(placed.map((n) => [n.key, n]));
-  const centerOf = (key: string) => {
-    const n = byKey.get(key);
-    return n ? { x: n.x + n.w / 2, y: n.y + headerH } : { x: 24, y: 24 + headerH };
-  };
+  const center = (key: string) => { const n = byKey.get(key); return n ? n.x + n.w / 2 : width / 2; };
   const edges: PlacedEdge[] = spec.edges.map((e, i) => {
-    const from = centerOf(e.from);
-    const y = 24 + headerH + (i + 0.5) * rowH;
-    const to = { x: centerOf(e.to).x, y };
+    const y = Math.round(bodyTop + (i + 0.5) * rowH);
+    const sx = Math.round(center(e.from));
+    const tx = Math.round(center(e.to));
+    if (e.from === e.to) {
+      // 自环（自己处理/自己落库）：向右探出再回到同一列，仍只占自己那一行
+      const d = 52;
+      return {
+        from: e.from, to: e.to, label: e.label, num: e.num, style: e.style || 'solid',
+        path: `M ${sx} ${y} L ${sx + d} ${y} L ${sx + d} ${y + 18} L ${sx + 8} ${y + 18}`,
+        labelPos: e.label ? { x: sx + d + 8 + measureText(e.label, lfs) / 2, y: y + 6 } : undefined,
+        badgePos: e.num !== undefined && !e.label ? { x: sx + d / 2, y: y - 10 } : undefined,
+        headAngle: 180,
+      };
+    }
+    // 消息箭头沿**生命线中心**走（mermaid/UML 同口径）：上一版从框边缘到框边缘，
+    // 三列参与者之间只剩 gap（40px）的线段，而标签胶囊宽近百 px —— 线比字短，读不出谁发给谁。
+    const x1 = sx;
+    const x2 = tx;
     return {
       from: e.from, to: e.to, label: e.label, num: e.num, style: e.style || 'solid',
-      path: `M ${from.x} ${from.y} L ${to.x} ${to.y}`,
-      labelPos: e.label ? { x: (from.x + to.x) / 2, y: y - 8 } : undefined,
-      badgePos: e.num !== undefined ? { x: Math.min(from.x, to.x) - 14, y } : undefined,
-      headAngle: to.x >= from.x ? 0 : 180,
+      path: `M ${x1} ${y} L ${x2} ${y}`,
+      labelPos: e.label ? { x: Math.round((x1 + x2) / 2), y: y - Math.round(lfs * 0.9) - 4 } : undefined,
+      badgePos: e.num !== undefined && !e.label ? { x: Math.round((x1 + x2) / 2), y } : undefined,
+      headAngle: tx >= sx ? 0 : 180,
     };
   });
-  // 参与者生命线（渲染层按 nodes 画竖线用 bands 承载）
-  const bands = placed.map((n) => ({ key: `life-${n.key}`, label: '', x: n.x + n.w / 2, y: 24 + headerH, w: 0, h: height - headerH - 48 }));
-  return { width, height, nodes: placed, edges, bands, engine: 'sequence' };
+  const lifelines = placed.map((n) => ({ key: n.key, x: Math.round(n.x + n.w / 2), y1: bodyTop, y2: height - 14 }));
+  return { width, height, nodes: placed, edges, bands: [], lifelines, engine: 'sequence' };
 }
 
 /** 脑图：以首个 start/root 节点或入度 0 节点为根，tidy tree 横向展开（同层垂直居中于父节点）。 */

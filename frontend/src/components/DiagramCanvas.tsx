@@ -100,6 +100,13 @@ export function DiagramSvg({ spec, colors, tokens }: {
         </g>
       ))}
 
+      {/* 时序图生命线：上一版把它当成 w:0 的 band 下发，而下面只在 w>0 时画矩形，
+          于是参与者之间没有任何竖线，消息箭头看起来就像从表头随意射出的斜线。 */}
+      {(tokens.lifelines || []).map((l) => (
+        <line key={`life-${l.key}`} x1={l.x} y1={l.y1} x2={l.x} y2={l.y2}
+          stroke={colors.edgeColor} strokeWidth={1} strokeDasharray="4 5" strokeOpacity={0.5} />
+      ))}
+
       {tokens.edges.map((e: PlacedEdge, i) => (
         <g key={`${e.from}-${e.to}-${i}`}>
           <path d={e.path} fill="none" stroke={colors.edgeColor} strokeWidth={num(colors.edgeWidth, 1.4)}

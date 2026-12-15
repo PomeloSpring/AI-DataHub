@@ -688,7 +688,10 @@ def _resolve_diagram_style(ref: str) -> tuple[str, list[str]]:
 
 
 async def render_diagram(args):
-    """交付画布图（流程/状态机/架构/时序/脑图）：校验通过落成受管文档对象，回引用 id（不回正文）。
+    """交付画布图（流程/状态机/架构/脑图）：校验通过落成受管文档对象，回引用 id（不回正文）。
+
+    时序图不在本通道（spec 无 actor / Note over / alt / 激活条槽位）：校验会回 warning 指路
+    mermaid sequenceDiagram，而不是拒收 —— 存量 sequence 文档还要能渲。
 
     与 render_html 的关键区别：**不存主题快照**。画布样式在渲染时从字模库解析
     （`ui-vis-library-style.md` §3），所以改字模/切主题会让存量画布即时换装；
@@ -858,9 +861,12 @@ TOOL_SPECS = [
         "description": (
             "交付**画布图**的渲染机：你只交拓扑 spec（节点/连线/泳道/分组/图例），"
             "服务端校验后落成受管文档对象，前端用平台组件绘制（自动布局、可缩放/全屏/导出 SVG与PNG）。"
-            "适用：业务流程、状态机（多泳道 + 带编号转移）、系统架构分层、时序交互、思维导图。"
-            "比 ```mermaid 更合适的原因：本通道能控制排版语汇（字号阶梯、节点尺寸、编号圆徽、图例分排）"
-            "且会当场拒收非法 spec（悬空端点/超预算）；mermaid 只适合本通道不覆盖的形状（甘特/类图/ER）。"
+            "适用：业务流程、状态机（多泳道 + 带编号转移）、系统架构分层、思维导图。"
+            "**时序图不要走本通道**，改在回答里输出 ```mermaid 围栏写 sequenceDiagram：本通道 spec 只有节点/连线，"
+            "没有 actor（参与者小人）、Note over（挂在消息行的状态说明框）、activate（激活条）、alt/opt/loop（分支框）这些槽位，"
+            "交出来的图必然比 mermaid 简陋；mermaid 与本通道共用同一份主题令牌（字模库 diagrams 段），不会跳风格。"
+            "对本通道覆盖的图型，它比 ```mermaid 更合适：能控制排版语汇（字号阶梯、节点尺寸、编号圆徽、图例分排）"
+            "且会当场拒收非法 spec（悬空端点/超预算）；mermaid 则适合时序图与本通道不覆盖的形状（甘特/类图/ER）。"
             "硬约束：spec 里**不得出现任何颜色/尺寸/字体字面值**（配色唯一真值源是 UI 字模库，"
             "写了会被拒）；节点只标语义档位 kind=start|normal|decision|terminal|error。"
             "不适用：可比较的数据分布（用 render_chart）、需要真底图的地理关系。"
@@ -870,7 +876,7 @@ TOOL_SPECS = [
         "schema": {
             "title": Annotated[str, "图标题（业务表述，展示在卡片头）"],
             "spec": Annotated[Optional[dict],
-                              "画布拓扑：{kind: flowchart|state_machine|architecture|sequence|mindmap, "
+                              "画布拓扑：{kind: flowchart|state_machine|architecture|mindmap（时序图请走 mermaid，sequence 仅为兼容存量）, "
                               "orientation?: TB|LR, lanes?: [{key,label}], groups?: [{key,label}], "
                               "nodes: [{key,label,sub?,kind?,lane?,group?}], "
                               "edges: [{from,to,label?,num?,style?: solid|dashed}], "

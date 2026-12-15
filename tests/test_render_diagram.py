@@ -301,3 +301,46 @@ def test_vis_categories_include_diagram_and_previously_missing_ones():
 
     for missing in ("diagram_style", "widget_style", "map_tile"):
         assert missing in CATEGORIES, f"字模类别 {missing} 未登记，新建该分类字模必然 400"
+
+
+def test_sequence_kind_points_to_mermaid_channel():
+    """kind=sequence 不拒但必须显式指路 mermaid。
+
+    真机反馈：画布时序图比原来的 mermaid 输出简陋（没有参与者小人、没有挂在消息行的
+    状态说明框、没有 alt 分支框）。根因是 spec 契约没有这些槽位，不是渲染 bug。
+    刻意不拒收（存量 sequence 文档必须还能渲），但"静默接受"更糟——模型会以为两条
+    通道等价，持续选错（no-silent-degradation：缺口要让用户和模型都看见）。
+    """
+    raw = json.loads(json.dumps(GOOD_SPEC))
+    raw["kind"] = "sequence"
+    spec, errors, warnings = validate_diagram_spec(raw)
+    assert errors == [] and spec["kind"] == "sequence"      # 不阻断
+    tips = [w for w in warnings if "mermaid" in w]
+    assert tips, "sequence 必须回一条指路 mermaid 的 warning"
+    for token in ("sequenceDiagram", "Note over", "activate", "actor"):
+        assert token in tips[0], f"warning 要点名缺失的槽位 {token}，否则模型改不动"
+
+
+def test_canvas_skill_declares_channel_split_in_resident_layer():
+    """通道分诊必须同时落在「常驻的 description」与「正文」两处。
+
+    送达机制决定了这一点：正文只在首次调用 render_diagram 时才随结果附带，而
+    「时序图该不该调这个工具」是**调用之前**就要做的判断 —— 只写在正文里等于让模型
+    先调错一次才知道自己该走 mermaid（白烧一轮工具调用）。
+    """
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    md = (root / "backend/modules/mind/config/skills/canvas-diagram/SKILL.md").read_text(encoding="utf-8")
+    # 文件以 `---` 开头：split 出 ['', frontmatter, body]（maxsplit=2 不会被正文里的表格分隔线误切）
+    parts = md.split("---", 2)
+    assert len(parts) == 3, "SKILL.md 的 frontmatter 分隔符不完整"
+    front, rest = parts[1], parts[2]
+    # 常驻层（清单行）：图型 → 通道
+    assert "sequenceDiagram" in front and "时序图" in front
+    assert "actor" in front and "Note over" in front, "description 要说明画布缺哪些槽位"
+    # 正文层：mermaid 通道的写法要求（缺了模型就退化成全用 participant、不写 Note）
+    for token in ("sequenceDiagram", "Note over", "activate", "alt /", "autonumber"):
+        assert token in rest, f"正文缺 {token!r}，mermaid 通道要求没送达"
+    # 画布侧：legend 三段式是"过程状态说明"的归口（线上文字被抑制后只能靠它）
+    assert "状态：" in rest

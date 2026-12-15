@@ -101,6 +101,15 @@ def validate_diagram_spec(raw: Any) -> tuple[dict | None, list[str], list[str]]:
     if not kind:
         errors.append(f"未知图型 kind=\"{raw.get('kind') or ''}\"，可选：{' / '.join(DIAGRAM_KINDS)}")
         kind = "flowchart"
+    if kind == "sequence":
+        # 不拒（存量 sequence 文档必须还能渲），但必须把缺口说破：spec 没有参与者类型、
+        # Note over、激活条、alt/opt 这些槽位。不提醒的话，模型会以为两条通道等价，
+        # 持续交出比 mermaid 简陋的时序图（真机反馈就是这么来的）。
+        warnings.append(
+            "时序图建议改走 mermaid sequenceDiagram 围栏：画布 spec 没有 actor（参与者小人）、"
+            "Note over（挂在消息行的状态说明框）、activate（激活条）、alt/opt/loop（分支框）这些槽位，"
+            "信息量必然低于 mermaid。mermaid 通道与画布共用同一份主题令牌，不会跳风格。"
+        )
 
     nodes: list[dict] = []
     seen: set[str] = set()

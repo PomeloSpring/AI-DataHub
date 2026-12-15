@@ -72,9 +72,130 @@ describe('band 布局的连线避障', () => {
     expect(insideNode(edge.labelPos!, layout, ['a', 'b'])).toBe(false);
   });
 
-  it('不穿模的短边仍保持曲线（不把整张图都改成直角线）', () => {
+  it('同排相邻的短边走直线（参考件画法：M x,y H x2 一条 H 线，不绕折角）', () => {
     const edge = layout.edges.find((e) => e.from === 'a' && e.to === 'c')!;
-    expect(edge.path).toContain(' C ');
+    expect(edge.path).toContain(' L ');
+    expect(edge.path).not.toContain(' C ');
+  });
+});
+
+describe('排层必须先剔回边（“全部挤在一起”的真因）', () => {
+  /** 真实形状：状态机天然有环（已上传 ⇄ 已下单）。
+     旧版直接迭代松弛 + “深度不超过节点数”兜底，环及其全部下游被顶到同一上限
+     → 实测 13 节点的图里 7 个节点挤进 2 列（用户反馈“全部挤在一起了”）。 */
+  const spec = {
+    kind: 'state_machine',
+    lanes: [{ key: 'case', label: '案例' }, { key: 'order', label: '订单' }],
+    nodes: [
+      { key: 'c3', label: '已上传', lane: 'case' }, { key: 'c4', label: '已下单', lane: 'case' },
+      { key: 'c5', label: '已完成', lane: 'case' },
+      { key: 'o1', label: '已发送', lane: 'order' }, { key: 'o2', label: '已接受', lane: 'order' },
+      { key: 'o3', label: '处理中', lane: 'order' }, { key: 'o4', label: '已发货', lane: 'order' },
+      { key: 'o5', label: '已完成', lane: 'order' },
+    ],
+    edges: [
+      { from: 'c3', to: 'c4', num: 4 }, { from: 'c4', to: 'c3', num: 5 },   // ← 环
+      { from: 'c4', to: 'c5', num: 6 },
+      { from: 'c3', to: 'o1', num: 7 },
+      { from: 'o1', to: 'o2', num: 8 }, { from: 'o2', to: 'o3', num: 9 },
+      { from: 'o3', to: 'o4', num: 10 }, { from: 'o4', to: 'o5', num: 11 },
+    ],
+  } as unknown as DiagramSpec;
+  const layout = layoutDiagram(spec, TOKENS);
+
+  it('环下游不得被顶到同一层：订单道 5 个节点至少分 4 列', () => {
+    const xs = new Set(layout.nodes.filter((n) => n.band === 'order').map((n) => n.x));
+    expect(xs.size).toBeGreaterThanOrEqual(4);
+  });
+
+  it('主链按拓扑先后从左到右，不被回边打乱', () => {
+    const at = (k: string) => layout.nodes.find((n) => n.key === k)!.x;
+    expect(at('o1')).toBeLessThan(at('o2'));
+    expect(at('o2')).toBeLessThan(at('o3'));
+    expect(at('o3')).toBeLessThan(at('o4'));
+    expect(at('o4')).toBeLessThan(at('o5'));
+  });
+
+  it('回边仍然画线（剔掉的是排层参与，不是关系本身）', () => {
+    const back = layout.edges.find((e) => e.from === 'c4' && e.to === 'c3');
+    expect(back?.path).toBeTruthy();
+  });
+});
+
+describe('编号已在图例里的转移，线上不再重复写字', () => {
+  const spec = {
+    kind: 'state_machine',
+    lanes: [{ key: 'l1', label: '道一' }],
+    nodes: [{ key: 'a', label: '甲', lane: 'l1' }, { key: 'b', label: '乙', lane: 'l1' },
+      { key: 'c', label: '丙', lane: 'l1' }],
+    edges: [
+      { from: 'a', to: 'b', label: '开始处理', num: 1 },
+      { from: 'b', to: 'c', label: '跨对象动作' },
+    ],
+    legend: [{ num: 1, text: '开始处理：甲进入乙' }],
+  } as unknown as DiagramSpec;
+  const layout = layoutDiagram(spec, TOKENS);
+
+  it('有编号且图例已收录 → 只留圆徽，线上无文字盒', () => {
+    const e = layout.edges.find((x) => x.from === 'a')!;
+    expect(e.label).toBeUndefined();
+    expect(e.labelPos).toBeUndefined();
+    expect(e.badgePos).toBeTruthy();
+  });
+
+  it('无编号的边仍保留线上文字（不能把信息弄丢）', () => {
+    const e = layout.edges.find((x) => x.from === 'b')!;
+    expect(e.label).toBe('跨对象动作');
+    expect(e.labelPos).toBeTruthy();
+  });
+
+  it('图例没收录的编号边，文字照旧上线上（宁多不少）', () => {
+    const l2 = layoutDiagram({
+      ...spec,
+      legend: [],
+    } as unknown as DiagramSpec, TOKENS);
+    const e = l2.edges.find((x) => x.from === 'a')!;
+    expect(e.label).toBe('开始处理');
+  });
+});
+
+describe('时序图：一列一参与者、一行一消息', () => {
+  const spec = {
+    kind: 'sequence',
+    nodes: [{ key: 'a', label: '诊所端' }, { key: 'b', label: '平台' }, { key: 'c', label: '技工所' }],
+    edges: [
+      { from: 'a', to: 'a', label: '创建表单', num: 1 },
+      { from: 'a', to: 'b', label: '上传文件', num: 2 },
+      { from: 'b', to: 'c', label: '推送订单', num: 3 },
+      { from: 'c', to: 'b', label: '接受订单', num: 4, style: 'dashed' },
+    ],
+  } as unknown as DiagramSpec;
+  const layout = layoutDiagram(spec, TOKENS);
+
+  it('生命线必须真下发（旧版当成 w:0 的 band，渲染层一条没画）', () => {
+    expect(layout.lifelines?.length).toBe(3);
+    layout.lifelines!.forEach((l) => {
+      expect(l.y2).toBeGreaterThan(l.y1 + 100);
+    });
+  });
+
+  it('消息箭头是水平的，且各占自己那一行（不能从表头扇形射出）', () => {
+    const msgs = layout.edges.filter((e) => e.from !== e.to);
+    expect(msgs.length).toBe(3);
+    for (const e of msgs) {
+      const pts = pathPoints(e.path);
+      const ys = new Set(pts.map((p) => Math.round(p.y)));
+      expect(ys.size).toBe(1);
+    }
+    // 时间顺序：后一条消息的 y 必须比前一条大
+    expect(pathPoints(msgs[1].path)[0].y).toBeGreaterThan(pathPoints(msgs[0].path)[0].y + 20);
+  });
+
+  it('自环不占别人的行，仍回到自己那条生命线附近', () => {
+    const self = layout.edges.find((e) => e.from === 'a' && e.to === 'a')!;
+    const pts = pathPoints(self.path);
+    expect(pts.length).toBeGreaterThan(2);
+    expect(Math.abs(pts[0].x - layout.nodes[0].x - layout.nodes[0].w / 2)).toBeLessThan(2);
   });
 });
 
@@ -96,9 +217,9 @@ describe('同一对节点上的多条线', () => {
   });
 });
 
-describe('分组（架构/关系图）不再被当泳道排', () => {
-  /** 真实形状：三个分组、成员间多对多交叉。旧版走 band → 节点压成横条、
-     道宽按估算拉开（右边一大块空）、跳道长边插到下一道标题上。*/
+describe('分组（架构/关系图）走横向分层带，分组框不得相互叠压', () => {
+  /** 真实形状：四个分组、成员间多对多交叉。旧版交给 dagre + 事后套包围盒，
+     实测 20 节点的关系图里“案例与订单”直接压在“患者与牙医”上 —— dagre 不知道谁跟谁一层。*/
   const spec = {
     kind: 'architecture',
     groups: [{ key: 'auth', label: '组织与权限' }, { key: 'clinic', label: '患者与牙师' }, { key: 'case', label: '案例与订单' }],
@@ -119,8 +240,26 @@ describe('分组（架构/关系图）不再被当泳道排', () => {
   } as unknown as DiagramSpec;
   const layout = layoutDiagram(spec, TOKENS);
 
-  it('走 dagre 引擎（全局分层），而不是 band', () => {
-    expect(layout.engine).toBe('dagre');
+  it('走 band 引擎（分组 = 横向分层带），而不是 dagre 套包围盒', () => {
+    expect(layout.engine).toBe('band');
+  });
+
+  it('分组框不得相互叠压（dagre 套盒的真实失败形状）', () => {
+    const boxes = layout.bands.filter((b) => b.w > 0 && b.h > 0);
+    expect(boxes.length).toBeGreaterThan(1);
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const a = boxes[i]; const b = boxes[j];
+        const overlap = a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+        expect(overlap, `${a.key} 与 ${b.key} 的分组框叠在一起`).toBe(false);
+      }
+    }
+  });
+
+  it('并列成员排成横向一排，不叠成竖窄条', () => {
+    // clinic 组内无任何连线（成员都是企业的并列下级）→ 必须四列排开
+    const xs = new Set(layout.nodes.filter((n) => n.band === 'clinic').map((n) => n.x));
+    expect(xs.size).toBe(layout.nodes.filter((n) => n.band === 'clinic').length);
   });
 
   it('分组框紧贴成员包围盒，不留右侧幻影宽度', () => {
@@ -153,7 +292,7 @@ describe('分组（架构/关系图）不再被当泳道排', () => {
     expect(hits).toBe(0);
   });
 
-  it('连线不穿过非端点节点（dagre 折点真的被用上了）', () => {
+  it('连线不穿过非端点节点（避障路由真的被用上了）', () => {
     let hits = 0;
     for (const e of layout.edges) {
       if (e.from === e.to) continue;
