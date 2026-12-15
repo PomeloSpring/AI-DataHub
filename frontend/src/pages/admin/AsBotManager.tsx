@@ -89,6 +89,13 @@ const STANDARD_TOOLS = [
 ];
 const CATEGORIES = ['nl2sql', 'analysis', 'chart', 'report', 'custom'];
 
+// 回合时限值域：与后端 secure_sdk / api/as_bots.py 同一组常量（写入口与消费点共用）。
+// 提交前就拦下 0 / 越界 / 非整数，是为了让原因出现在配置页，而不是等某个回合跑不起来。
+const TURN_TIMEOUT_MIN_S = 1;
+const TURN_TIMEOUT_MAX_S = 900;
+const MAX_TOOL_ROUNDS_MIN = 1;
+const MAX_TOOL_ROUNDS_MAX = 200;
+
 interface AsBot {
   id: number;
   as_bot_key: string;
@@ -109,6 +116,10 @@ interface AsBot {
   models: string[];
   /** 绑定的执行层：0 = 跟随工作空间默认执行层（后端 NULL） */
   execution_layer_id: number;
+  /** 回合时长上限(秒)；null = 不覆盖，沿用所绑 Harness 的 timeout */
+  turn_timeout_s: number | null;
+  /** 单轮工具调用上限(次)；null = 不覆盖，沿用所绑 Harness 的 max_turns */
+  max_tool_rounds: number | null;
   chart_enabled: boolean;
   permission_mode: string;
   is_active: boolean;
@@ -137,6 +148,7 @@ const emptyAsBot = (): AsBot => ({
   tools: { groups: [], standard: [], mcp: {}, external: {}, functions: { disabled: [] } },
   mcp_server_ids: [], knowledge_base_ids: [], skills: [], models: [], chart_enabled: true,
   execution_layer_id: 0,
+  turn_timeout_s: null, max_tool_rounds: null,
   permission_mode: 'inherit', is_active: true,
 });
 
@@ -267,6 +279,14 @@ export default function AsBotManager() {
   const handleSave = async () => {
     if (!form.name.trim() && !form.as_bot_key.trim()) { toast.error(t('k_1b3acf6993')); return; }
     const key = (form.as_bot_key || form.name).trim();
+    // 回合时限：留空 = 沿用 Harness；0 / 越界 / 非整数在提交前就拒（与 Harness 页同一纪律），
+    // 不让“界面显示已保存、实际被消费点静默回落成默认值”。
+    const limitError = (value: number | null, errKey: string, min: number, max: number) =>
+      value === null || (Number.isInteger(value) && value >= min && value <= max)
+        ? '' : t(errKey, { p0: min, p1: max });
+    const limitErr = limitError(form.turn_timeout_s, 'k_c6d347bbb7', TURN_TIMEOUT_MIN_S, TURN_TIMEOUT_MAX_S)
+      || limitError(form.max_tool_rounds, 'k_a26764d389', MAX_TOOL_ROUNDS_MIN, MAX_TOOL_ROUNDS_MAX);
+    if (limitErr) { toast.error(limitErr); return; }
     // 从 mcp 逐工具勾选反向派生 groups(有≥一个工具的组),保持向后兼容与列表展示
     const mcpSel = form.tools?.mcp || {};
     const derivedGroups = Object.keys(mcpSel).filter((g) => (mcpSel[g] || []).length > 0);
@@ -279,6 +299,10 @@ export default function AsBotManager() {
         external: Object.fromEntries((form.mcp_server_ids || []).map(id => [String(id), form.tools.external?.[String(id)] || []])) },
       chart_enabled: !!form.chart_enabled,
       is_active: !!form.is_active,
+      // 整行回传：两个时限字段必须**显式**在载荷里（留空传 null = 清空回“沿用 Harness”），
+      // 不传的话后端会当成“没改”，清空就永远存不进去。
+      turn_timeout_s: form.turn_timeout_s ?? null,
+      max_tool_rounds: form.max_tool_rounds ?? null,
     };
     try {
       if (editing) {
@@ -325,6 +349,9 @@ export default function AsBotManager() {
               <span className="text-xs text-muted-foreground">({w.name})</span>
               {!!w.is_builtin && <Badge variant="secondary" className="text-xs"><Lock className="h-2.5 w-2.5 mr-0.5 inline" />{t("k_ae8da0a608")}</Badge>}
               {w.chart_enabled && <Badge variant="outline" className="text-xs">{t("k_a66b71e29e")}</Badge>}
+              {/* 只在显式配过时显示：未配 = 沿用 Harness，挂一个默认值 Badge 没有信息量 */}
+              {w.turn_timeout_s != null && <Badge variant="outline" className="text-xs">{tr('k_4c7935caac', { p0: w.turn_timeout_s })}</Badge>}
+              {w.max_tool_rounds != null && <Badge variant="outline" className="text-xs">{tr('k_e37d5fe083', { p0: w.max_tool_rounds })}</Badge>}
               {!w.is_active && <span className="text-xs text-destructive">{t("k_0fe5a98e9f")}</span>}
             </div>
             <div className="text-xs text-muted-foreground truncate">{w.description}</div>
@@ -730,6 +757,34 @@ export default function AsBotManager() {
               )}
             </Field>
 
+            {/* 回合时限：AS-BOT 级覆盖（留空 = 沿用所绑 Harness）。与 Harness 页是同一对旋钮，
+                但只对本 AS-BOT 生效 —— 长回合（如探索/构建本体）不必把整条层一起放宽。 */}
+            <Field label={t('k_3835729f82')}>
+              <p className="text-xs text-muted-foreground">{t('k_988b583de3')}</p>
+              <div className="grid grid-cols-2 gap-4 mt-2">
+                <div className="space-y-1.5">
+                  <Label>{t('k_2ee26f8c44')}</Label>
+                  <Input type="number" min={TURN_TIMEOUT_MIN_S} max={TURN_TIMEOUT_MAX_S}
+                    value={limitInput(form.turn_timeout_s)}
+                    onChange={(e) => setForm({ ...form, turn_timeout_s: parseLimit(e.target.value) })}
+                    placeholder={t('k_9f77fa432e')} />
+                  <p className="text-xs text-muted-foreground">
+                    {t('k_f8d724b37f', { p0: TURN_TIMEOUT_MIN_S, p1: TURN_TIMEOUT_MAX_S })}
+                  </p>
+                </div>
+                <div className="space-y-1.5">
+                  <Label>{t('k_7ead3de995')}</Label>
+                  <Input type="number" min={MAX_TOOL_ROUNDS_MIN} max={MAX_TOOL_ROUNDS_MAX}
+                    value={limitInput(form.max_tool_rounds)}
+                    onChange={(e) => setForm({ ...form, max_tool_rounds: parseLimit(e.target.value) })}
+                    placeholder={t('k_1396b26ee8')} />
+                  <p className="text-xs text-muted-foreground">
+                    {t('k_e5f5ad8917', { p0: MAX_TOOL_ROUNDS_MIN, p1: MAX_TOOL_ROUNDS_MAX })}
+                  </p>
+                </div>
+              </div>
+            </Field>
+
             {/* 可用模型（Chat 端可切换；仅一个/留空时不展示选择框） */}
             <Field label={t('k_5be6fae06c')}>
               <div className="flex flex-wrap gap-2 max-h-[140px] overflow-y-auto">
@@ -809,6 +864,10 @@ function normalizeAsBot(r: any, catalog = MCP_TOOL_GROUPS): AsBot {
       .filter(Boolean),
     models: parseArr(r.models).map((m: any) => String(m)).filter(Boolean),
     execution_layer_id: Number(r.execution_layer_id || 0),
+    // 回合时限覆盖：NULL = 未配（沿用 Harness）。脏值（如被手改成非数字）原样保留成 NaN，
+    // 保存时由校验显式拒，不在这里悄悄吞成 null（吞了就回到“配了没用”）。
+    turn_timeout_s: numOrNull(r.turn_timeout_s),
+    max_tool_rounds: numOrNull(r.max_tool_rounds),
     chart_enabled: !!r.chart_enabled,
     is_active: !!r.is_active,
   };
@@ -818,4 +877,20 @@ function parseArr(v: any): any[] {
   if (Array.isArray(v)) return v;
   if (typeof v === 'string') { try { return JSON.parse(v) || []; } catch { return []; } }
   return [];
+}
+
+/** DB 值 → number | null；NULL/空串 = 未配（沿用 Harness）。非数字保留成 NaN 交给校验拒。 */
+function numOrNull(v: any): number | null {
+  return v === null || v === undefined || v === '' ? null : Number(v);
+}
+
+/** 数字输入框回显：null/NaN 显示为空（NaN 只可能来自库里被手改的脏值，提交时会被拦下）。 */
+function limitInput(v: number | null | undefined): string | number {
+  return v == null || Number.isNaN(v) ? '' : v;
+}
+
+/** 输入框文本 → number | null；留空 = null（沿用 Harness），0 原样保留（由校验显式拒）。 */
+function parseLimit(raw: string): number | null {
+  const s = String(raw ?? '').trim();
+  return s === '' ? null : Number(s);
 }

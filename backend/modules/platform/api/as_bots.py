@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Depends, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 
 from backend.common.db import execute_query, execute_insert, execute_write
 from backend.common.auth import get_current_user
@@ -49,6 +49,10 @@ class AsBotPayload(BaseModel):
     skills: list = []
     models: list = []
     execution_layer_id: int = 0
+    # 回合时限覆盖（NULL/不传 = 沿用 Harness 配置）。值域在 _validate_turn_limits 把关，
+    # 消费点 secure_sdk.resolve_turn_limits 同一组常量，不做静默回落。
+    turn_timeout_s: Optional[StrictInt] = None
+    max_tool_rounds: Optional[StrictInt] = None
     chart_enabled: bool = True
     permission_mode: str = "inherit"
     workspace_id: int = 0
@@ -70,6 +74,13 @@ class AsBotUpdate(BaseModel):
     knowledge_base_ids: Optional[list] = None
     skills: Optional[list] = None
     models: Optional[list] = None
+    # 历史缺陷：本模型原先**没有** execution_layer_id，而前端保存时整行回传 ——
+    # pydantic 静默丢弃未知字段，结果「AS-BOT 配置」页改 Harness 绑定永远保存不生效
+    # （配置面有、写不进去）。补上字段并按 model_fields_set 处理显式 null（= 跟随默认层）。
+    execution_layer_id: Optional[int] = None
+    # 回合时限覆盖：显式 null = 清空回“沿用 Harness”（与“不传”不是一回事）
+    turn_timeout_s: Optional[StrictInt] = None
+    max_tool_rounds: Optional[StrictInt] = None
     chart_enabled: Optional[bool] = None
     permission_mode: Optional[str] = None
     workspace_id: Optional[int] = None
@@ -205,6 +216,7 @@ _TOOL_LABELS = {
     "get_lineage": "血缘链路",
     "save_memory": "保存记忆*", "list_memory": "记忆列表", "delete_memory": "删除记忆*",
     "render_html": "交付 HTML 报告*", "render_chart": "交付图表*", "render_report": "交付结构化报告*",
+    "render_diagram": "交付画布图*",
 }
 
 
@@ -443,6 +455,30 @@ def _check_execution_layer(layer_id) -> None:
                  "请先在「Harness」页启用它再绑定。")
 
 
+def _validate_turn_limits(turn_timeout_s, max_tool_rounds) -> None:
+    """回合时限覆盖在**写入口**把关（与 Harness 侧 `_validate_layer_config` 同一纪律）。
+
+    消费点 `secure_sdk.resolve_turn_limits` 只认同一组常量，0 / 负数 / 越界 / 非整数
+    在那里是显式报错而非静默回落；这里提前拒，是为了让管理员在配置页就看到原因，
+    而不是等某个回合跑不起来才去查日志。留空（None）= 不覆盖，沿用 Harness 配置。
+    """
+    from backend.modules.mind.execution import secure_sdk
+
+    checks = (
+        ("回合时长上限(turn_timeout_s)", turn_timeout_s,
+         secure_sdk.TURN_TIMEOUT_MIN_S, secure_sdk.TURN_WALL_CEILING_S),
+        ("单轮工具调用上限(max_tool_rounds)", max_tool_rounds,
+         secure_sdk.MAX_TOOL_ROUNDS_MIN, secure_sdk.MAX_TOOL_ROUNDS_MAX),
+    )
+    for label, value, low, high in checks:
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise HTTPException(
+                422, f"{label}必须是 {low}~{high} 的整数，当前值 {value!r}；"
+                     "留空表示沿用 Harness 配置")
+
+
 @router.post("/")
 def create_as_bot(req: AsBotPayload):
     if not req.name and not req.as_bot_key:
@@ -457,15 +493,16 @@ def create_as_bot(req: AsBotPayload):
     if existing:
         raise HTTPException(status_code=400, detail=f"as_bot_key '{key}' 已存在")
     _check_execution_layer(req.execution_layer_id)  # 在 try 外：配置错误要报 422，不能裹成 500
+    _validate_turn_limits(req.turn_timeout_s, req.max_tool_rounds)
     now = _now()
     try:
         as_bot_id = execute_insert(
             """INSERT INTO adh_as_bots
                (as_bot_key, name, display_name, description, category, system_prompt,
                 persona, tools, mcp_server_ids, knowledge_base_ids, skills, models,
-                execution_layer_id, chart_enabled,
+                execution_layer_id, turn_timeout_s, max_tool_rounds, chart_enabled,
                 permission_mode, is_active, workspace_id, i18n, created_at, updated_at, created_by)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'admin')""",
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'admin')""",
             (
                 key, req.name or key, req.display_name, req.description, req.category,
                 req.system_prompt,
@@ -476,6 +513,8 @@ def create_as_bot(req: AsBotPayload):
                 json.dumps(req.skills or [], ensure_ascii=False),
                 json.dumps(req.models or [], ensure_ascii=False),
                 int(req.execution_layer_id or 0) or None,
+                req.turn_timeout_s,
+                req.max_tool_rounds,
                 1 if req.chart_enabled else 0,
                 req.permission_mode,
                 1 if req.is_active else 0,
@@ -500,13 +539,25 @@ def update_as_bot(as_bot_id: int, req: AsBotUpdate, user: dict = Depends(get_cur
     if existing.get("is_builtin") and not is_admin_role(user.get("role")):
         raise HTTPException(status_code=403, detail="系统内置 AS-BOT 仅管理员可编辑")
     data = req.model_dump(exclude_none=True)
+    # 工具授权形状校验（外部工具与 MCP 绑定必须自洽）：改工具面时按"合并后的整行"编译，
+    # 不能只看这次传进来的片段 —— 片段合法但与存量 mcp_server_ids 冲突同样要当场拒。
     if "tools" in data or "mcp_server_ids" in data:
         from backend.modules.mind.execution.tool_policy import compile_policy
         try:
             compile_policy({**_normalize(dict(existing)), **data})
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-    if not data:
+    # 显式传了 null 的字段（清空回“沿用上层”）不能被 exclude_none 吞掉：清空与“没传”是两件事。
+    explicit = set(req.model_fields_set)
+    limit_fields = explicit & {"turn_timeout_s", "max_tool_rounds"}
+    if "execution_layer_id" in explicit:
+        # 写时就校可用性：错 id 存进去只会在以后每一次问答才爆，排查成本高
+        _check_execution_layer(req.execution_layer_id)
+    if limit_fields:
+        _validate_turn_limits(
+            req.turn_timeout_s if "turn_timeout_s" in explicit else None,
+            req.max_tool_rounds if "max_tool_rounds" in explicit else None)
+    if not data and not (explicit & {"execution_layer_id", "turn_timeout_s", "max_tool_rounds"}):
         return {"success": True, "message": "No changes"}
     updates, params = [], []
     for field in ("as_bot_key", "name", "display_name", "description", "category",
@@ -514,11 +565,13 @@ def update_as_bot(as_bot_id: int, req: AsBotUpdate, user: dict = Depends(get_cur
         if field in data:
             updates.append(f"{field} = %s")
             params.append(data[field])
-    if "execution_layer_id" in data:
-        # 写时就校可用性：错 id 存进去只会在以后每一次问答才爆，排查成本高
-        _check_execution_layer(data["execution_layer_id"])
+    if "execution_layer_id" in explicit:
         updates.append("execution_layer_id = %s")
-        params.append(int(data["execution_layer_id"] or 0) or None)
+        params.append(int(req.execution_layer_id or 0) or None)
+    for field in ("turn_timeout_s", "max_tool_rounds"):
+        if field in explicit:
+            updates.append(f"{field} = %s")
+            params.append(getattr(req, field))  # None = 清空回“沿用 Harness”
     for field in ("persona", "tools", "mcp_server_ids", "knowledge_base_ids", "skills", "models",
                   "i18n"):
         if field in data:

@@ -265,6 +265,14 @@ def load_profile(config, identity) -> dict:
     profile["site_labels"] = [str(s.get("display_name") or s.get("site_code")) for s in concrete]
     profile["layer_timeout"] = layer["timeout"]
     profile["layer_model"] = layer["model"]
+    # AS-BOT 级回合时限覆盖（与问答同一解析口）。无人值守**只取 AS-BOT 这一级**：
+    # 任务自己钉了值、或 AS-BOT 没覆盖时，行为与改造前逐字一致（缺省 8 次 / 层 timeout），
+    # 不得把 Harness 的 max_turns 带进来把存量定时任务静默放大。
+    from backend.modules.mind.execution.secure_sdk import resolve_turn_limits
+    try:
+        profile["as_bot_turn_limits"] = resolve_turn_limits(policy.as_bot, {})
+    except ValueError as exc:
+        raise ScheduledScopeError(f"无人值守分析不可用：{exc}", "TURN_LIMIT_INVALID") from exc
     # 后端随 profile 带走：options 构造与单发流必须用**同一个** SDK，
     # 缺这个字段会让运行悄悄退回 qoder（见 _build_oneshot_options）。
     profile["backend"] = layer["backend"]
@@ -426,10 +434,28 @@ class _ScheduledRun:
         # 中途带工具调用的文字是过程解说，会被后一条覆盖，不当下成品。
         self.answer = ""
         self.tracker = ToolEventTracker()
-        self.max_turns = max(1, min(int(self.config.get("max_iterations") or 8), 20))
-        self.timeout = min(int(self.config.get("timeout_seconds") or profile.get("layer_timeout") or 300), 900)
+        # 回合时限：任务显式配置 > AS-BOT 覆盖 > 存量缺省。
+        # AS-BOT 覆盖走与问答同一解析口（用户拍板：无人值守跟随同一口径），但**只取 AS-BOT
+        # 这一级** —— 任务没钉值且 AS-BOT 没覆盖时，仍是改造前的 8 次 / 层 timeout，
+        # 不把 Harness 的 max_turns 带进来把存量定时任务静默放大。
+        limits = profile.get("as_bot_turn_limits") or {}
+        if self.config.get("max_iterations"):
+            self.max_turns = max(1, min(int(self.config["max_iterations"]), 20))
+            rounds_source = "task"
+        elif limits.get("rounds_source") == "as_bot":
+            self.max_turns = int(limits["max_tool_rounds"])
+            rounds_source = "as_bot"
+        else:
+            self.max_turns = max(1, min(8, 20))
+            rounds_source = "default"
+        if self.config.get("timeout_seconds"):
+            self.timeout = min(int(self.config["timeout_seconds"]), 900)
+        elif limits.get("timeout_source") == "as_bot":
+            self.timeout = int(limits["timeout_s"])
+        else:
+            self.timeout = min(int(profile.get("layer_timeout") or 300), 900)
         self.run_dir = None
-        self.rounds = {"limit": self.max_turns, "count": 0, "blocked": 0}
+        self.rounds = {"limit": self.max_turns, "count": 0, "blocked": 0, "source": rounds_source}
 
     def _emit(self, payload: dict) -> None:
         """把一条过程事件推给观看方；没有观众（定时任务）就是空操作。

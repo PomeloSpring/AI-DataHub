@@ -170,9 +170,13 @@ def build_options(adapter, task, backend):
     # 也就是说 options 里的 max_turns=20 在这条链路上不构成约束，长回合只会被墙钟硬切
     # （整轮答案丢弃）。这里把配置承诺的上限按 tool start 计数变成真约束：超阈值不再放行
     # 新工具，回给模型的是一条收尾指令 —— 用户拿到的是「带可见告警的完整结论」，
-    # 而不是「跑到 300s 被中止」。上限值沿用执行层配置 `max_turns`（缺省 20）。
-    rounds = {"limit": int(adapter.config.get("max_turns") or DEFAULT_MAX_TOOL_ROUNDS),
-              "count": 0, "blocked": 0}
+    # 而不是「跑到 300s 被中止」。
+    # 上限值走**唯一解析口** resolve_turn_limits（AS-BOT 覆盖 > Harness > 默认 20）；
+    # chat_service 已解析过就复用同一份，避免本轮出现两套上限。
+    limits = ctx.extra.get("_turn_limits") or resolve_turn_limits(policy.as_bot, adapter.config)
+    ctx.extra["_turn_limits"] = limits
+    rounds = {"limit": limits["max_tool_rounds"], "count": 0, "blocked": 0,
+              "source": limits["rounds_source"]}
     ctx.extra["_tool_rounds"] = rounds
 
     from backend.modules.mind.execution.sdk_tools.ask_tools import ASK_DENY_REASON, ask_issued
@@ -338,7 +342,7 @@ def build_options(adapter, task, backend):
                   # 所以与无人值守同批改成文件形态。提示词内容一字不变；超平台上限时显式报错。
                   system_prompt=as_file_option(prompt, runtime.runtime_dir),
                   resume=runtime.sdk_session_id or None,
-                  max_turns=int(adapter.config.get("max_turns") or DEFAULT_MAX_TOOL_ROUNDS),
+                  max_turns=limits["max_tool_rounds"],
                   include_partial_messages=True,
                   can_use_tool=permit,
                   hooks={"PreToolUse": [sdk.HookMatcher(hooks=[before_tool])],
@@ -512,11 +516,96 @@ def place_attachments(task, runtime):
 # （见 build_options 里的取证说明）。
 DEFAULT_MAX_TOOL_ROUNDS = 20
 
-# 回合墙钟的服务端天花板（执行层配置再大也不越过）
-_TURN_WALL_CEILING_S = 900
+# 回合墙钟的系统默认值（AS-BOT 与 Harness 都没配时）
+TURN_TIMEOUT_DEFAULT_S = 300
+
+# 回合墙钟的服务端天花板（配置再大也不越过）
+TURN_WALL_CEILING_S = 900
+# 历史私有名，用例按它断言；公开名供写入口（api/as_bots.py）引用同一组常量。
+_TURN_WALL_CEILING_S = TURN_WALL_CEILING_S
+
+# 值域：写入口与本解析口共用同一组常量，避免"入口收一种、消费点认另一种"的双口径。
+TURN_TIMEOUT_MIN_S = 1
+MAX_TOOL_ROUNDS_MIN = 1
+MAX_TOOL_ROUNDS_MAX = 200
+
+# 上限来源的可读名：中止文案必须说清"这个上限是谁定的"，否则用户只会去改 Harness
+# （AS-BOT 覆盖值存在时改层是没用的）。
+_LIMIT_SOURCE_LABEL = {"as_bot": "AS-BOT 配置", "layer": "Harness 配置", "default": "系统默认",
+                       "task": "定时任务配置"}
 
 # 触达回合时长上限的取数类工具（用于把"为什么被中止"如实讲清楚）
 _QUERY_TOOLS = ("execute_sql", "run_semantic_query", "query_dataset", "check_sql")
+
+
+def _coerce_limit(raw, *, minimum, maximum, field: str, scope: str, allow_str: bool = False):
+    """把一个配置值收敛成合法上限；None = 这一层没配（交给下一级）。
+
+    **显式 None 才算"没配"**。0 / 负数 / 越界 / 非整数一律抛错：消费点过去用
+    `or DEFAULT` 把它们静默回落成默认值，界面上却显示"已保存"，属配了没用的空承诺
+    （no-silent-degradation §1）。这里把问题当场掀出来，管理员照文案就能改对。
+    """
+    if raw is None:
+        return None
+    if allow_str and isinstance(raw, str) and raw.strip().isdigit():
+        # 旧 Harness 配置可能把数字存成字符串（cli_adapter 一直用 int() 兜着），语义等价。
+        raw = int(raw.strip())
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"{scope}的{field}必须是整数，当前值 {raw!r}；留空表示沿用上层配置")
+    if raw < minimum or (maximum is not None and raw > maximum):
+        span = f"{minimum}~{maximum}" if maximum is not None else f"不小于 {minimum}"
+        raise ValueError(f"{scope}的{field}必须在 {span} 之间，当前值 {raw!r}；留空表示沿用上层配置")
+    return raw
+
+
+def resolve_turn_limits(as_bot, layer_config) -> dict:
+    """解析本回合生效的两个上限 —— **唯一解析口**（问答 / 无人值守同源）。
+
+    优先级：AS-BOT 覆盖（`turn_timeout_s` / `max_tool_rounds`） > Harness 配置
+    （`config.timeout` / `config.max_turns`） > 系统默认（300s / 20 次）。
+
+    为什么要有 AS-BOT 这一级：Studio 这类要探索/构建本体的长回合，300s 大概率不够
+    （实测被「跑满 Harness 时长上限 300s」中止：18 次工具调用、取数 0 次）；而为了让
+    它跑完就去调大整条层，会把同层其它 AS-BOT 一起放宽，长回合还会长时间占着并发闸门
+    的名额。配置面见「AS-BOT 配置」页；迁移见 docker/mysql/as_bot_turn_limits_migration.sql。
+
+    返回的 `*_source` 供中止/收尾文案说明上限来源（可诊断，no-silent-degradation §2）。
+    Harness 的 timeout 不设上界：服务端天花板 900s 在 execute_stream 里按既有口径夹住，
+    不在这里把"配大了"改成报错（那是既有的、有注释的夹取行为，不是新增降级）。
+    """
+    bot = as_bot if isinstance(as_bot, dict) else {}
+    layer = layer_config if isinstance(layer_config, dict) else {}
+
+    timeout_s = _coerce_limit(bot.get("turn_timeout_s"), minimum=TURN_TIMEOUT_MIN_S,
+                              maximum=TURN_WALL_CEILING_S, field="回合时长上限(turn_timeout_s)",
+                              scope="AS-BOT ")
+    timeout_source = "as_bot"
+    if timeout_s is None:
+        timeout_s = _coerce_limit(layer.get("timeout"), minimum=TURN_TIMEOUT_MIN_S, maximum=None,
+                                  field="超时(timeout)", scope="Harness ", allow_str=True)
+        timeout_source = "layer"
+    if timeout_s is None:
+        timeout_s, timeout_source = TURN_TIMEOUT_DEFAULT_S, "default"
+
+    rounds = _coerce_limit(bot.get("max_tool_rounds"), minimum=MAX_TOOL_ROUNDS_MIN,
+                           maximum=MAX_TOOL_ROUNDS_MAX, field="单轮工具调用上限(max_tool_rounds)",
+                           scope="AS-BOT ")
+    rounds_source = "as_bot"
+    if rounds is None:
+        rounds = _coerce_limit(layer.get("max_turns"), minimum=MAX_TOOL_ROUNDS_MIN,
+                               maximum=MAX_TOOL_ROUNDS_MAX, field="单轮工具调用上限(max_turns)",
+                               scope="Harness ", allow_str=True)
+        rounds_source = "layer"
+    if rounds is None:
+        rounds, rounds_source = DEFAULT_MAX_TOOL_ROUNDS, "default"
+
+    return {"timeout_s": timeout_s, "max_tool_rounds": rounds,
+            "timeout_source": timeout_source, "rounds_source": rounds_source}
+
+
+def limit_source_label(source: str) -> str:
+    """上限来源 → 可读名（未知来源不编造，如实回原值）。"""
+    return _LIMIT_SOURCE_LABEL.get(str(source or ""), str(source or "未知来源"))
 
 
 def enforce_tool_round_limit(rounds: dict, name: str) -> tuple[bool, str]:
@@ -531,12 +620,13 @@ def enforce_tool_round_limit(rounds: dict, name: str) -> tuple[bool, str]:
     if rounds["count"] <= limit:
         return True, ""
     rounds["blocked"] = int(rounds.get("blocked") or 0) + 1
-    return False, _wrap_up_reason(limit)
+    return False, _wrap_up_reason(limit, rounds.get("source"))
 
 
-def _wrap_up_reason(limit: int) -> str:
+def _wrap_up_reason(limit: int, source: str = "") -> str:
     """回给模型的收尾指令：既是不放行新工具的**原因**，也是可执行的下一步。"""
-    return (f"本轮工具调用已达上限 {limit} 次（执行层配置的 max_turns），不要再发起新的工具调用。"
+    where = f"（来源：{limit_source_label(source)}）" if source else ""
+    return (f"本轮工具调用已达上限 {limit} 次{where}，不要再发起新的工具调用。"
             "请立即基于已获得的结果给出结论：写清已覆盖的范围、仍未完成的部分，"
             "并提示用户继续追问以完成剩余分析。")
 
@@ -545,25 +635,32 @@ def _round_limit_warning(rounds: dict) -> str:
     """达上限时给用户的可见提示（no-silent-degradation：收尾不是静默截断）。"""
     if not rounds or not rounds.get("blocked"):
         return ""
-    return (f"本轮工具调用已达上限 {rounds.get('limit')} 次，模型基于已完成的 "
+    source = rounds.get("source") or ""
+    where = f"（来源：{limit_source_label(source)}）" if source else ""
+    return (f"本轮工具调用已达上限 {rounds.get('limit')} 次{where}，模型基于已完成的 "
             f"{rounds.get('count', 0) - rounds.get('blocked', 0)} 次查询给出结论；"
             "未覆盖的部分请继续追问，或让多站点同口径查询改用 execute_sql 的 sites 一次扇出"
             "（服务端并发，占 1 次调用）。")
 
 
-def _abort_reason(limit_s: int, elapsed_ms: int, tool_calls: int, queries: int, timed_out: bool) -> str:
+def _abort_reason(limit_s: int, elapsed_ms: int, tool_calls: int, queries: int, timed_out: bool,
+                  limit_source: str = "") -> str:
     """中止原因必须自带诊断（no-silent-degradation §1/§2）。
 
     历史缺陷：三条只写"执行超时或中断"，用户在会话里只能反问"是单次查询慢还是轮次多"
     （会话 1783069459151 turn[8]），而答案本来就在服务端手里。这里把**上限值、已跑时长、
     工具调用次数、取数次数**一并回给前端，并给出下一步（合并多站查询/继续追问），
     同时保留原句作为可识别前缀（前端错误卡与历史用例都按它匹配）。
+
+    `limit_source` 说明这个上限是谁定的（AS-BOT 覆盖 / Harness / 系统默认）：AS-BOT 配了
+    覆盖值时，去改 Harness 是没用的，不说清来源用户只会改错地方。调用方没传就不编造。
     """
     base = "执行超时或中断，请检查会话状态；不会自动重放请求"
     if not timed_out:
         return base
+    where = f"（上限来源：{limit_source_label(limit_source)}）" if limit_source else ""
     return (base
-            + f"（本轮已跑满 Harness 时长上限 {limit_s}s 被中止：已发出 {tool_calls} 次工具调用，"
+            + f"（本轮已跑满时长上限 {limit_s}s{where} 被中止：已发出 {tool_calls} 次工具调用，"
               f"其中取数 {queries} 次，实际耗时 {round(elapsed_ms / 1000)}s。"
               "已输出的正文仍保留；多站同口径查询请用 execute_sql 的 sites/datasources 一次扇出"
               "（服务端并发，不必逐站发），或直接追问让我继续完成剩余部分）")
@@ -579,9 +676,11 @@ async def execute_stream(adapter, task, backend):
         with anyio.CancelScope() as scope:
             ready.set_result(scope)
             completed = False
-            # 墙钟上限取**执行层配置的 timeout**（由 chat_service 写进 task.timeout），
-            # 900s 是服务端天花板：再长也只是让一个已经没人看的回合继续占着会话执行权。
+            # 墙钟上限取**本轮生效值**（chat_service 按 resolve_turn_limits 写进 task.timeout：
+            # AS-BOT 覆盖 > Harness > 默认 300），900s 是服务端天花板：再长也只是让一个已经
+            # 没人看的回合继续占着会话执行权。
             limit_s = min(int(task.timeout or 300), _TURN_WALL_CEILING_S)
+            limit_source = str(((task.context.extra or {}).get("_turn_limits") or {}).get("timeout_source") or "")
             tool_calls = 0
             queries = 0
             t0 = _time.monotonic()
@@ -605,7 +704,8 @@ async def execute_stream(adapter, task, backend):
                 elapsed_ms = int((_time.monotonic() - t0) * 1000)
                 await queue.put({"type": "done", "result": ExecutionResult(
                     success=False,
-                    error=_abort_reason(limit_s, elapsed_ms, tool_calls, queries, timed_out),
+                    error=_abort_reason(limit_s, elapsed_ms, tool_calls, queries, timed_out,
+                                        limit_source),
                     # 服务端口径的回合耗时与进度计数：前端 elapsed 只是浏览器时钟，
                     # 两者不同源会让"跑满 300s"看起来像 277s（本会话的归因混乱源）。
                     # 键名与成功路径的 meta 对齐：`tool_call_count` 是**次数**，
@@ -615,7 +715,10 @@ async def execute_stream(adapter, task, backend):
                           # 前端错误卡据此区分“跑满时长上限”与“被中止”（两者文案与出口不同），
                           # 与 capacity.classify_failure 同一套 kind 取值。
                           "error_kind": "timeout" if timed_out else "aborted",
-                          "turn_limit_seconds": limit_s})})
+                          "turn_limit_seconds": limit_s,
+                          # 上限来源（as_bot / layer / default）：前端与审计据此分辨
+                          # “这个上限是谁定的”，否则用户只会去改 Harness。
+                          "turn_limit_source": limit_source})})
             await queue.put(None)
 
     owner = asyncio.create_task(pump())

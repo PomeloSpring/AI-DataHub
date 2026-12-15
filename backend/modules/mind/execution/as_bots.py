@@ -56,6 +56,20 @@ def _resource_ids(raw):
     return list(dict.fromkeys(raw))
 
 
+def _optional_int(raw):
+    """DB 列 → 可选整数；NULL/空串 = 未配（沿用 Harness）。
+
+    **0 不得被当成"未配"**：那是配错了，必须让消费点（secure_sdk.resolve_turn_limits）
+    显式拒，而不是在这里悄悄吞成 None —— 吞了就回到"配了没用"的静默回落。
+    """
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return raw  # 交给消费点显式拒，不在此静默丢值
+
+
 def _normalize(row: dict) -> dict:
     """DB 行 → AS-BOT 配置(persona/tools/mcp_server_ids/knowledge_base_ids/skills 解析；
     数据源范围不属 AS-BOT 配置，始终由工作空间绑定∩用户角色权限决定)."""
@@ -79,6 +93,11 @@ def _normalize(row: dict) -> dict:
         # 绑定的执行层：0/None = 跟随工作空间默认执行层（口径见
         # service.pick_layer_for_as_bot，那里统一裁决可用性与工作空间绑定）。
         "execution_layer_id": int(row.get("execution_layer_id") or 0),
+        # 本 AS-BOT 的回合时限覆盖（NULL = 沿用 Harness 配置）。必须透出到 policy.as_bot，
+        # 否则解析口 secure_sdk.resolve_turn_limits 读不到 —— 迁移见
+        # docker/mysql/as_bot_turn_limits_migration.sql，配置面在「AS-BOT 配置」页。
+        "turn_timeout_s": _optional_int(row.get("turn_timeout_s")),
+        "max_tool_rounds": _optional_int(row.get("max_tool_rounds")),
         "chart_enabled": bool(row.get("chart_enabled", 1)),
         "permission_mode": row.get("permission_mode") or "inherit",
         "workspace_id": row.get("workspace_id") or 0,

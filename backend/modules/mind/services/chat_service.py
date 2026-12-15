@@ -322,6 +322,7 @@ class ChatService:
         from backend.modules.mind.execution import service as exec_service
         from backend.modules.mind.execution.manager import get_execution_layer_manager
         from backend.modules.mind.execution.models import ExecutionContext, ExecutionResult, ExecutionTask
+        from backend.modules.mind.execution.secure_sdk import resolve_turn_limits
 
         # 数据源权威回填: 兼容旧客户端/直连 API 未带 datasource_id 时, 从会话持久化行回填,
         # 避免语义工具以 datasource_id=0 命中空目录(取不到数)。回填值仍对 LLM 黑盒。
@@ -578,12 +579,16 @@ class ChatService:
             if row.get("layer_type") != "cli" or (row.get("config") or {}).get("mode") != "sdk":
                 raise ValueError("所选 Harness 不支持 AS-BOT 安全执行")
             adapter = manager.build_adapter(row)
-            # 回合时长上限以**执行层配置**为准：ExecutionTask.timeout 的数据类默认值是 300，
-            # 不覆盖的话管理员把层的 timeout 调成 600/120 都不会生效（配置面承诺了却没人读，
-            # 与"角色页配了没用"同一类空承诺）。secure_sdk 侧仍保留 900s 天花板。
-            _layer_timeout = int(getattr(adapter, "timeout", 0) or 0)
-            if _layer_timeout > 0:
-                task.timeout = _layer_timeout
+            # 回合时限走**唯一解析口**（AS-BOT 覆盖 > Harness > 系统默认 300s/20 次）：
+            # ExecutionTask.timeout 的数据类默认值是 300，不覆盖的话管理员在 AS-BOT 或
+            # Harness 上配的值都不会生效（配置面承诺了却没人读，与"角色页配了没用"同一类
+            # 空承诺）。secure_sdk 侧仍保留 900s 天花板。
+            # 配置非法（0/负数/越界/非整数）直接抛 ValueError，由下面的 except 原样回给用户
+            # —— 不静默回落成默认值（配了没用）。
+            limits = resolve_turn_limits(getattr(policy, "as_bot", None) or {},
+                                         getattr(adapter, "config", None) or {})
+            ctx.extra["_turn_limits"] = limits
+            task.timeout = limits["timeout_s"]
             # 流式执行:CLI 输出逐块以 token 事件推送到前端
             result = None
             stream = adapter.execute_stream(task)
@@ -734,6 +739,8 @@ class ChatService:
                     "queries": result.meta.get("query_count") or 0,
                     "timed_out": bool(result.meta.get("timed_out")),
                     "turn_limit_seconds": result.meta.get("turn_limit_seconds"),
+                    # 上限来源（as_bot / layer / default）：与中止文案同口径，供前端与审计分辨
+                    "turn_limit_source": result.meta.get("turn_limit_source") or "",
                 },
                 "error_kind": _kind,
                 "retryable": bool(result.meta.get("retryable")),
