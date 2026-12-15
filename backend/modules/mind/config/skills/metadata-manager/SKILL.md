@@ -38,9 +38,12 @@ description_en: "Metadata sub-domain of the system-capability surface: browse re
 ### 1. 元数据查询（只读）
 - `search_metadata(query=关键词, type=table|column|metric|term)`：搜系统登记的元数据。
   物理通道回 `tables` / `columns` / `metrics` / `terms` 四类；投影通道回业务对象摘要。
-- `get_metadata_summary`：元数据概览。**注意**：投影通道下它只回「可见本体模型数」，
+- `get_metadata_summary`：元数据概览。**注意**：投影通道下它只回本体计数（按发布态拆成
+  `active_ontology_models` / `draft_ontology_models` / `models_with_pending_draft`），
   不是表/列规模——要表规模必须在物理通道下用 `search_metadata` 或 `system_overview`。
-- `list_ontology_models`：查看已建模的本体模型及其覆盖情况。
+- `list_ontology_models`：查看已建模的本体模型及其覆盖情况，**按发布态区分**：
+  `status=active` 已生效可取数，`status=draft` 是未发布草案（读得到但不参与检索与取数），
+  `has_draft=true` 表示生效模型还有未发布改动。
 
 ### 2. 表结构探索
 - `get_table_schema(table_name=精确表名)`：一张表的完整结构（列/类型/注释/敏感标记）。

@@ -125,12 +125,23 @@ async def system_overview(args):
         # 判别口径用 kind（x3 归属键改造），不用 datasource_id=0：
         # 本体归属已按业务域而非数据源，业务本体的 datasource_id 也是 0，
         # 旧口径会把业务本体误计为系统本体（as-bot-system-waker §1 域边界）。
-        "ontology_models_system": _count(
+        # 必须按发布态拆开：“有几个本体”对开发者等于“有几个能查”，
+        # active 与 draft 混一个数会让未建模被看成已交付（或反之）。
+        "ontology_models_system_active": _count(
             "SELECT COUNT(*) FROM adh_ontology_models WHERE kind = 'system' "
-            "AND status IN ('active','draft')"),
-        "ontology_models_business": _count(
+            "AND status = 'active'"),
+        "ontology_models_system_draft": _count(
+            "SELECT COUNT(*) FROM adh_ontology_models WHERE kind = 'system' "
+            "AND status = 'draft'"),
+        "ontology_models_business_active": _count(
             "SELECT COUNT(*) FROM adh_ontology_models WHERE kind = 'business' "
-            "AND status IN ('active','draft')"),
+            "AND status = 'active'"),
+        "ontology_models_business_draft": _count(
+            "SELECT COUNT(*) FROM adh_ontology_models WHERE kind = 'business' "
+            "AND status = 'draft'"),
+        "ontology_models_pending_draft": _count(
+            "SELECT COUNT(*) FROM adh_ontology_models WHERE status = 'active' "
+            "AND draft_json_content IS NOT NULL AND draft_json_content <> ''"),
         "pending_contract_changes": _count(
             "SELECT COUNT(*) FROM adh_data_product_versions WHERE status = 'pending'"),
         "pending_alias_suggestions": _count("SELECT COUNT(*) FROM adh_alias_suggestions WHERE status = 'pending'"),
@@ -141,7 +152,9 @@ async def system_overview(args):
     }
     return _text({"generated_at": datetime.now().isoformat(timespec="seconds"),
                   "overview": overview,
-                  "note": "系统级只读快照；None 表示该项统计不可用（表/列缺失），不代表 0。"},
+                  "note": "系统级只读快照；None 表示该项统计不可用（表/列缺失），不代表 0。"
+                          "本体计数按发布态拆开：*_active 已生效可取数，*_draft 是未发布草案"
+                          "（不参与取数/图谱/知识库），*_pending_draft 是生效模型上的未发布改动。"},
                  compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS, tool_name="system_overview")
 
 

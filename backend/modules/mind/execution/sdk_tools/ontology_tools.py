@@ -274,6 +274,9 @@ async def list_ontology_models(args):
         models = await asyncio.to_thread(
             ontology_service.list_models, datasource_id, include_archived=include_archived
         )
+        # 与业务投影通道（scoped_metadata）同口径：盘点面必须区分 active / draft / 待发布改动，
+        # 否则两条通道对“有哪些本体”给出不同答案（生产走投影，但不得留一套旧口径在这）。
+        drafts = [m for m in models if str(m.get("status") or "") != "active"]
         return _text({
             "models": [
                 {
@@ -282,12 +285,17 @@ async def list_ontology_models(args):
                     "datasource_id": m.get("datasource_id"),
                     "status": m.get("status"),
                     "object_count": m.get("object_count"),
+                    "has_draft": bool(m.get("has_draft")),
                     "created_at": m.get("created_at"),
                     "updated_at": m.get("updated_at"),
                 }
                 for m in models
             ],
             "total": len(models),
+            "summary": {"active": len(models) - len(drafts), "draft": len(drafts)},
+            "status_note": ("status=active 已发布生效，可作取数/检索依赖；status=draft 是未发布草案"
+                            "（不参与 run_semantic_query/图谱/知识库）；has_draft=true 表示生效模型"
+                            "还有未发布改动，详情读的是发布版；发布用 publish_ontology_model。"),
         })
     except Exception as e:
         logger.error("list_ontology_models error: %s", e)
@@ -344,6 +352,18 @@ async def get_metadata_summary(args):
                         (),
                     )
                     active_models = cur.fetchone().get("cnt", 0)
+                    cur.execute(
+                        f"SELECT COUNT(*) as cnt FROM adh_ontology_models WHERE status = 'draft' {model_filter}",
+                        (),
+                    )
+                    draft_models = cur.fetchone().get("cnt", 0)
+                    cur.execute(
+                        f"SELECT COUNT(*) as cnt FROM adh_ontology_models "
+                        f"WHERE status = 'active' AND draft_json_content IS NOT NULL "
+                        f"AND draft_json_content <> '' {model_filter}",
+                        (),
+                    )
+                    pending_draft_models = cur.fetchone().get("cnt", 0)
 
             return {
                 "datasource_id": datasource_id,
@@ -352,6 +372,11 @@ async def get_metadata_summary(args):
                 "business_terms": terms,
                 "metrics": metrics,
                 "active_ontology_models": active_models,
+                "draft_ontology_models": draft_models,
+                "models_with_pending_draft": pending_draft_models,
+                "ontology_status_note": ("只有 active 可作取数/检索依赖；draft=未发布草案，"
+                                          "读得到但不参与取数；models_with_pending_draft=生效模型上有"
+                                          "未发布改动；发布用 publish_ontology_model。"),
             }
 
         result = await asyncio.to_thread(_query_summary)
@@ -1132,8 +1157,12 @@ TOOL_SPECS = [
         "perm_code": "ontology:read",
         "object_key": "ontology_model",
         "description": (
-            "List all ontology models. Returns id, name, status, object_count for each. "
-            "Use to browse available models before viewing details."
+            "List all ontology models with their **publication state**. Returns id, name, status "
+            "(active | draft), object_count, has_draft per model plus an active/draft summary. "
+            "Use this to inventory what is modelled vs still draft (development / 本体盘点). "
+            "Note: only status=active models may back queries — drafts are readable but are NOT "
+            "cascaded to object tables / bindings / graph / KB, so run_semantic_query cannot use "
+            "them until published via publish_ontology_model."
         ),
         "schema": {
             "datasource_id": Annotated[Optional[int], "Filter by datasource (0 or omit = all)"],
@@ -1150,7 +1179,9 @@ TOOL_SPECS = [
         "object_key": "ontology_model",
         "description": (
             "Get a summary of metadata statistics: table count, column count, "
-            "business terms count, metrics count, active ontology models count."
+            "business terms count, metrics count, and ontology models split by publication "
+            "state (active / draft / active-with-pending-draft). Only active models are "
+            "queryable; drafts need publish_ontology_model."
         ),
         "schema": {
             "datasource_id": Annotated[Optional[int], "Filter by datasource (0 or omit = all)"],

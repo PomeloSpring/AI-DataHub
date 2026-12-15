@@ -117,12 +117,59 @@ def execute(name, args, ctx, resource_scope=None):
         out["note"] = f"{out['note']}；{note}" if out.get("note") else note
         return out
 
-    def _fetch_visible_models(require_active: bool = True):
-        status_sql = " WHERE status='active'" if require_active else ""
+    def _fetch_visible_models(include_draft: bool = False):
+        """可见本体模型行：先按授权收口（`_model_visible`），再按**状态档位**分两面。
+
+        - `include_draft=False` = **取数依赖面**（search_ontology / search_metadata / get_metrics
+          的对象与字典命中）：只纳入 `status='active'`。草案没过激活校验、未级联到
+          `adh_ontology_objects` / bindings / 图谱 / KB，拿它的对象去 `run_semantic_query`
+          必然解析失败或算错数，不得进候选（用户口径：草案不能直接做查数检索的依赖）。
+        - `include_draft=True` = **盘点/建设面**（list_ontology_models、按 model_id 点读的
+          get_ontology_model）：纳入 `status<>'archived'`，并回 `status` / `has_draft`。
+
+        历史缺陷（2026-12-15 用户实测）：清单只回 active，而 `get_metadata_summary` 的计数
+        含草案，模型看到「12 vs 9」的差额却没有任何字段解释，只能自己编原因（把 status
+        过滤猜成「会话没绑数据源」）；并且 AS-BOT 自己 `save_ontology_draft` 落的草案在清单里
+        凭空消失，既不能继续迭代也无法提醒用户发布 —— 这是空承诺，不是隔离。
+        """
+        status_sql = (" WHERE status <> 'archived'" if include_draft
+                      else " WHERE status = 'active'")
         all_rows = execute_query(
-            "SELECT id,name,status,kind,datasource_id,deploy_sites,json_content "
+            "SELECT id,name,status,kind,datasource_id,deploy_sites,json_content,object_count,"
+            "(draft_json_content IS NOT NULL AND draft_json_content <> '') AS has_draft "
             f"FROM adh_ontology_models{status_sql} ORDER BY id")
         return [r for r in (all_rows or []) if _model_visible(r)]
+
+    def _draft_inventory() -> dict:
+        """草案盘点（只查小字段，不拉 json_content）：给取数依赖面一句可诊断说明。
+
+        没有它，「检索 0 命中」和「有草案未发布所以检索不到」在模型眼里是同一件事——
+        前者该补建模，后者该发布，指错方向就是白跑一轮（no-silent-degradation §2：
+        透明回退要可诊断）。可见域与 `_fetch_visible_models` 同口径（授权收口）。
+        """
+        rows = execute_query(
+            "SELECT id,name,status,kind,datasource_id,deploy_sites,"
+            "(draft_json_content IS NOT NULL AND draft_json_content <> '') AS has_draft "
+            "FROM adh_ontology_models WHERE status <> 'archived' ORDER BY id") or []
+        drafts, pending = [], []
+        for r in rows:
+            if not _model_visible(r):
+                continue
+            item = {"id": r["id"], "name": r.get("name")}
+            if str(r.get("status") or "") == "active":
+                if ov.truthy(r.get("has_draft")):
+                    pending.append(item)
+            else:
+                drafts.append(item)
+        return {"draft_models": drafts, "pending_draft_models": pending}
+
+    def _draft_brief(items, cap: int = 5) -> str:
+        """草案清单压成一句人话（只回业务名+model_id，不带物理标识）。"""
+        shown = items[:cap]
+        names = "、".join(f"{m.get('name')}(model_id={m['id']})" for m in shown)
+        if len(items) > cap:
+            names += f" 等 {len(items)} 个"
+        return names
 
     if name == "get_glossary":
         from backend.modules.mind.rag import terminology_manager
@@ -144,7 +191,23 @@ def execute(name, args, ctx, resource_scope=None):
             out.extend({"name": r.get("name"), "db_type": r.get("db_type")} for r in rows)
         return {"datasources": out}
     if name == "get_metadata_summary":
-        return _scope_note({"ontology_models": len(_fetch_visible_models(require_active=False))})
+        # 口径分裂是本次缺陷的正身：一个数含草案、一个清单不含，模型只能猜。
+        # 这里把三档拆开回，并写明「只有 active 才是取数目录口径」。
+        rows_all = _fetch_visible_models(include_draft=True)
+        active_rows = [r for r in rows_all if str(r.get("status") or "") == "active"]
+        draft_rows = [r for r in rows_all if str(r.get("status") or "") != "active"]
+        pending_rows = [r for r in active_rows if ov.truthy(r.get("has_draft"))]
+        return _scope_note({
+            "ontology_models": len(rows_all),
+            "active_ontology_models": len(active_rows),
+            "draft_ontology_models": len(draft_rows),
+            "models_with_pending_draft": len(pending_rows),
+            "ontology_status_note": (
+                "active=已发布生效，只有这一档可作取数/检索依赖；draft=未发布草案，"
+                "可用 list_ontology_models/get_ontology_model 读但不参与取数；"
+                "models_with_pending_draft=生效模型上还有未发布改动（读接口回的是发布版）。"
+                "ontology_models 是总数，别当已建模规模；要发布用 publish_ontology_model。"),
+        })
     if name == "get_metrics":
         # keyword 必填（2026-11-19 拍板）：空关键词=整层字典一次下发（会话 1783069459335 实测
         # 29 对象 / 180 指标 / 230 维度 = 63,226 字符），被运行时判「输出过大」截断成文件指针，
@@ -171,8 +234,12 @@ def execute(name, args, ctx, resource_scope=None):
                        "授权的 AS-BOT 调用本工具。"),
             "objects": [],
         }
-    rows = _fetch_visible_models(require_active=(name != "get_ontology_model"))
     requested = int(args.get("model_id") or 0)
+    # 状态档位：清单面 + 按 id 点读可读草案（建设者必须知道哪些已生效、哪些还是草案）；
+    # 其余面（对象发现、字典命中）一律只认 active —— 草案不做查数检索的依赖。
+    can_read_draft = (name == "list_ontology_models"
+                      or (name == "get_ontology_model" and bool(requested)))
+    rows = _fetch_visible_models(include_draft=can_read_draft)
     if requested:
         rows = [r for r in rows if r["id"] == requested]
         if not rows:
@@ -384,7 +451,9 @@ def execute(name, args, ctx, resource_scope=None):
         if want_dynamic:
             for k, v in ov.model_level_counts(doc).items():
                 ml_counts[k] = int(ml_counts.get(k, 0)) + int(v)
-        models.append({"id": row["id"], "name": row["name"], "status": row["status"]})
+        models.append({"id": row["id"], "name": row["name"], "status": row["status"],
+                       "object_count": int(row.get("object_count") or 0),
+                       "has_draft": ov.truthy(row.get("has_draft"))})
         for obj in doc.get("objects", []):
             display = obj.get("display_name") or obj.get("label")
             if not display:
@@ -439,7 +508,23 @@ def execute(name, args, ctx, resource_scope=None):
                                        "需要字段清单时传 object_key=该对象 key 重新调用")
         objects.append(view)
     if name == "list_ontology_models":
-        return fit_ontology_payload(_scope_note({"models": models}), name, layers)
+        # 盘点面：哪些已生效、哪些还是草案、哪些生效模型有未发布改动 —— 一次看全，
+        # 否则“开发完但不知道发布状态”只能去建模页人肉对。
+        draft_items = [m for m in models if str(m.get("status") or "") != "active"]
+        pending_items = [m for m in models if str(m.get("status") or "") == "active" and m.get("has_draft")]
+        out = {
+            "models": models,
+            "summary": {"active": len(models) - len(draft_items), "draft": len(draft_items),
+                        "with_pending_draft": len(pending_items)},
+            "status_note": ("status=active 已发布生效，可作取数/检索依赖；status=draft 是未发布草案，"
+                            "**不参与** run_semantic_query/图谱/知识库，不能当已建模成果；"
+                            "has_draft=true 表示该生效模型还有未发布改动（本清单与对象详情读到的都是发布版）。"),
+        }
+        if draft_items:
+            out["draft_next_step"] = ("继续迭代草案：get_ontology_model(model_id=...) 读正文，"
+                                      "add_ontology_objects / update_ontology_object 局部改（仍只落草案），"
+                                      "发布用 publish_ontology_model（需 ontology:publish 码）。")
+        return fit_ontology_payload(_scope_note(out), name, layers)
     out = {
         "objects": objects, "models": models if requested else [],
         "view": "business_ontology",
@@ -447,6 +532,27 @@ def execute(name, args, ctx, resource_scope=None):
         "notice": ("仅提供已授权的业务本体摘要；属性需传 object_key 下钻，不提供物理表结构"
                    "（本 AS-BOT 走业务投影通道——物理表/列名按护栏 §7 不进匹配面）"),
     }
+    # 取数依赖面只覆盖 active，但必须把“没覆盖的那部分”告知（否则 0 命中被当成没建模）
+    if name in ("search_ontology", "search_metadata"):
+        inv = _draft_inventory()
+        if inv["draft_models"] or inv["pending_draft_models"]:
+            parts = []
+            if inv["draft_models"]:
+                parts.append(f"未发布草案 {_draft_brief(inv['draft_models'])}")
+            if inv["pending_draft_models"]:
+                parts.append(f"有未发布改动的生效模型 {_draft_brief(inv['pending_draft_models'])}")
+            out["draft_note"] = ("本检索只覆盖已发布(active)本体对象，以下未发布内容**不参与**检索与取数："
+                                 + "；".join(parts)
+                                 + "。所以命中 0 不等于平台没建模：要读草案用 get_ontology_model，"
+                                   "要让它生效用 publish_ontology_model（发布后才进对象表/绑定/图谱/KB）。")
+    if is_model_tool and len(rows) == 1:
+        r0 = rows[0]
+        if str(r0.get("status") or "") != "active":
+            out["draft_note"] = ("该模型是未发布草案（status=draft）：可读、可继续改，但**不可**作为取数/检索依赖"
+                                 "（未级联到对象表/绑定/图谱/知识库）；发布用 publish_ontology_model。")
+        elif ov.truthy(r0.get("has_draft")):
+            out["pending_draft_note"] = ("该生效模型存在未发布草案：本详情返回的是**发布版**内容，"
+                                         "草案里的改动需 publish 后才可见/可取数。")
     if want_dynamic:
         out["dynamic_note"] = ov.dynamic_note(expand, ml_counts, include_model_level,
                                               can_model_level=is_model_tool)

@@ -74,6 +74,13 @@ description_en: "Draft, edit and prepare publication of the business ontology (o
 
 硬口径：
 
+- **发布态决定可用性**：`list_ontology_models` 同时回 `active` 与 `draft`（并带 `has_draft`），
+  但只有 `status=active` 的对象进 `search_ontology` / `get_metrics` / 取数；`draft` 草案与
+  生效模型的未发布改动**读得到、查不到数**（未级联到对象表/绑定/图谱/KB）。要继续改草案用
+  `get_ontology_model(model_id=...)` 定位后走局部合并通道，让它生效用 `publish_ontology_model`
+  （需 `ontology:publish` 码）。**检索 0 命中时先看清单里的草案**，再判断是否真要新建模——
+  不得把「没检索到」说成「平台没建模」，也不得拿草案对象当已交付成果回答。
+
 - **计数为 0 才表示该对象确实没登记**。摘要面没展开 ≠ 本体没有：属性、关系、行为层都要传
   `object_key` 才展开。
 - **规则的真值源是顶层 `rules[]`**（对象级 `rules` 实测为空）。下钻时工具按「key 前缀 /

@@ -515,3 +515,141 @@ class TestScopedMetadataViewsByToolAuth:
             dict_calls = [c for c in calls if "adh_metrics" in c[0] or "adh_dimensions" in c[0]]
             assert dict_calls and all("datasource_id IN (%s) OR datasource_id = 0" in c[0]
                                       for c in dict_calls)
+
+
+# ── 本体发布态可见性（active / draft / 待发布改动）──────────────────
+# 需求（2026-12-15 用户实测）：草案**不能**做查数检索的依赖，但"有哪些本体"必须
+# 区分已生效与草案 —— 否则开发者/AI 面对 12 vs 9 的差额只能猜原因（把 status 过滤
+# 猜成"会话没绑数据源"），且 AS-BOT 自己落的草案在清单里凭空消失（空承诺）。
+
+class TestOntologyDraftVisibility:
+
+    ROWS = [
+        {"id": 200, "name": "本源业务体", "status": "active", "kind": "business",
+         "datasource_id": 1, "deploy_sites": None, "object_count": 1, "has_draft": 0,
+         "json_content": '{"objects":[{"key":"order","display_name":"订单","properties":[]}],"rules":[]}'},
+        {"id": 201, "name": "联耀业务本体", "status": "active", "kind": "business",
+         "datasource_id": 1, "deploy_sites": None, "object_count": 1, "has_draft": 1,
+         "json_content": '{"objects":[{"key":"case","display_name":"案例","properties":[]}],"rules":[]}'},
+        {"id": 202, "name": "销售与客户服务运营-draft", "status": "draft", "kind": "business",
+         "datasource_id": 1, "deploy_sites": None, "object_count": 1, "has_draft": 0,
+         "json_content": '{"objects":[{"key":"ticket","display_name":"销售工单","properties":[]}],"rules":[]}'},
+    ]
+
+    def _ctx(self):
+        from types import SimpleNamespace
+        policy = SimpleNamespace(selection={"semantic": ["get_metrics"]}, as_bot={})
+        return ExecutionContext(user_id=7, workspace_id=3, datasource_id=1,
+                                extra={"as_bot_key": "t",
+                                       "secure_runtime": SimpleNamespace(policy=policy, tool_tasks=set())})
+
+    def _fake_query(self, sink, rows=None):
+        rows = self.ROWS if rows is None else rows
+
+        def fake(sql, params=None, fetchone=False):
+            sink.append(sql)
+            if "adh_ontology_models" not in sql:
+                return []
+            # 喂 SQL 自己过滤状态：否则 fake 会把草案喂给取数依赖面，测不出档位判据
+            if "status = 'active'" in sql:
+                return [r for r in rows if r["status"] == "active"]
+            return list(rows)
+        return fake
+
+    def test_list_ontology_models_includes_draft_and_flags_pending(self, monkeypatch):
+        """盘点面：active + draft 都要在清单里，且带 status/has_draft/summary 与口径说明。"""
+        from backend.modules.mind.execution.sdk_tools import scoped_metadata as sm
+        calls = []
+        monkeypatch.setattr(sm, "execute_query", self._fake_query(calls))
+        out = sm.execute("list_ontology_models", {}, self._ctx())
+        assert "status <> 'archived'" in calls[0]
+        by_id = {m["id"]: m for m in out["models"]}
+        assert set(by_id) == {200, 201, 202}, by_id.keys()
+        assert by_id[202]["status"] == "draft" and by_id[201]["has_draft"] is True
+        assert out["summary"] == {"active": 2, "draft": 1, "with_pending_draft": 1}
+        assert "不参与" in out["status_note"] and "publish_ontology_model" in out["draft_next_step"]
+
+    def test_search_face_stays_active_only_but_reports_drafts(self, monkeypatch):
+        """取数依赖面：草案对象不得进候选；但必须告知"有草案未发布"，否则 0 命中被当成没建模。"""
+        from backend.modules.mind.execution.sdk_tools import scoped_metadata as sm
+        calls = []
+        monkeypatch.setattr(sm, "execute_query", self._fake_query(calls))
+        ctx = self._ctx()
+        hit = sm.execute("search_ontology", {"keyword": "销售工单"}, ctx)
+        assert hit["objects"] == []
+        assert "202" in hit["draft_note"] and "命中 0 不等于平台没建模" in hit["draft_note"]
+        assert "status = 'active'" in calls[0]
+        other = sm.execute("search_ontology", {"keyword": "案例"}, ctx)
+        assert [o["object_key"] for o in other["objects"]] == ["case"]
+        # 未发布改动同样要可见（读的是发布版，模型不能以为改动已生效）
+        assert "联耀业务本体" in other["draft_note"]
+
+    def test_get_ontology_model_by_id_reads_draft_with_warning(self, monkeypatch):
+        """按 id 点读可读草案正文（否则 AI 写完草案无法迭代），并显式标注不可取数。"""
+        from backend.modules.mind.execution.sdk_tools import scoped_metadata as sm
+        monkeypatch.setattr(sm, "execute_query", self._fake_query([]))
+        out = sm.execute("get_ontology_model", {"model_id": 202}, self._ctx())
+        assert out["models"][0]["status"] == "draft"
+        assert [o["object_key"] for o in out["objects"]] == ["ticket"]
+        assert "不可" in out["draft_note"] and "publish_ontology_model" in out["draft_note"]
+
+    def test_get_ontology_model_pending_draft_reads_published_version(self, monkeypatch):
+        """生效模型有未发布改动时，详情回的是发布版 —— 必须说明，不得静默让人以为改动已生效。"""
+        from backend.modules.mind.execution.sdk_tools import scoped_metadata as sm
+        monkeypatch.setattr(sm, "execute_query", self._fake_query([]))
+        out = sm.execute("get_ontology_model", {"model_id": 201}, self._ctx())
+        assert "发布版" in out["pending_draft_note"]
+
+    def test_get_metadata_summary_splits_counts(self, monkeypatch):
+        """计数口径与清单口径同源：不再只回一个混着草案的总数。"""
+        from backend.modules.mind.execution.sdk_tools import scoped_metadata as sm
+        monkeypatch.setattr(sm, "execute_query", self._fake_query([]))
+        out = sm.execute("get_metadata_summary", {}, self._ctx())
+        assert out["active_ontology_models"] == 2
+        assert out["draft_ontology_models"] == 1
+        assert out["models_with_pending_draft"] == 1
+        assert out["ontology_models"] == 3
+        assert "只有这一档可作取数" in out["ontology_status_note"]
+
+    def test_get_metrics_dict_keys_exclude_draft_objects(self, monkeypatch):
+        """字典命中同样只认 active 模型的对象键：草案对象的口径不得进目录当可查。"""
+        from backend.modules.mind.execution.sdk_tools import scoped_metadata as sm
+        dict_rows = [
+            {"bound_object_key": "order", "name": "订单量", "name_en": "", "aliases": [],
+             "description": "", "unit": ""},
+            {"bound_object_key": "ticket", "name": "工单量", "name_en": "", "aliases": [],
+             "description": "", "unit": ""},
+        ]
+
+        def fake(sql, params=None, fetchone=False):
+            if "adh_ontology_models" in sql:
+                if "status = 'active'" in sql:
+                    return [r for r in self.ROWS if r["status"] == "active"]
+                return list(self.ROWS)
+            if "adh_metrics" in sql:
+                return dict_rows
+            return []
+        monkeypatch.setattr(sm, "execute_query", fake)
+        out = sm.execute("get_metrics", {"keyword": "量"}, self._ctx())
+        keys = {o["object"] for o in out["objects"]}
+        assert "order" in keys and "ticket" not in keys, keys
+
+
+def test_system_overview_splits_ontology_counts_by_publication_state(ctx, monkeypatch):
+    """系统总览的"有哪些本体"必须分档：active 可取数、draft 未发布、pending 有未发布改动。"""
+    _patch_role(monkeypatch, "admin")
+    from backend.common import db
+    sqls = []
+
+    def fake_query(sql, params=None, fetchone=False):
+        sqls.append(sql)
+        return {"c": 3}
+    monkeypatch.setattr(db, "execute_query", fake_query)
+    ov = _payload(asyncio.run(st.system_overview({})))["overview"]
+    for key in ("ontology_models_system_active", "ontology_models_system_draft",
+                "ontology_models_business_active", "ontology_models_business_draft",
+                "ontology_models_pending_draft"):
+        assert key in ov, key
+    assert "ontology_models_system" not in ov  # 混档旧键不得回潮
+    assert any("status = 'draft'" in s for s in sqls) and \
+        any("draft_json_content" in s for s in sqls)
