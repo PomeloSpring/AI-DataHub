@@ -44,7 +44,7 @@ import json
 import logging
 import re
 import time
-from typing import Annotated
+from typing import Annotated, Optional
 
 from backend.modules.mind.execution.sdk_tools.catalog_tools import _text
 
@@ -73,6 +73,10 @@ ATTACHED_GROUP_KEY = "attached_skill_groups"
 # 所以必达名单直接绕闸（是否绑定仍由 _bound_skill_names 与 load_profile 裁决）。
 PINNED_KEY = "pinned_skill_names"
 
+# 本回合**已取回过**的参考剧本（`技能名::key`）。与正文的 FETCHED_KEY 分开记：
+# 正文与 ref 是两层资源，正文是否已送达与 ref 该不该再发无关。
+REF_FETCHED_KEY = "fetched_skill_refs"
+
 
 def _ctx():
     from backend.modules.mind.execution.sdk_tools.context import get_execution_context
@@ -87,6 +91,22 @@ def _record_fetched(ctx, name: str) -> None:
     fetched = extra.setdefault(FETCHED_KEY, [])
     if isinstance(fetched, list) and name not in fetched:
         fetched.append(name)
+
+
+def _record_fetched_ref(ctx, skill: str, key: str) -> None:
+    """把"本回合真取回过这份 ref"记进回合上下文（同回合同一份 ref 不重复下发）。"""
+    extra = getattr(ctx, "extra", None)
+    if not isinstance(extra, dict) or not skill or not key:
+        return
+    token = f"{skill}::{key}"
+    fetched = extra.setdefault(REF_FETCHED_KEY, [])
+    if isinstance(fetched, list) and token not in fetched:
+        fetched.append(token)
+
+
+def _delivered_refs(ctx) -> set[str]:
+    extra = getattr(ctx, "extra", None) or {}
+    return {str(x) for x in (extra.get(REF_FETCHED_KEY) or []) if str(x).strip()}
 
 
 def _runtime(ctx):
@@ -219,23 +239,103 @@ def _match_bound(name: str, bound: list[str]) -> str:
     return hit
 
 
-def _record_guide(ctx, *, skill: str, status: str, started_at: float, **payload) -> None:
+def _record_guide(ctx, *, skill: str, status: str, started_at: float, ref: str = "", **payload) -> None:
     """加载记账：观测未开启即 no-op、绝不抛出（护栏 §9），不影响作答主链路。"""
     try:
         from backend.observability.context import record_span
         record_span(kind="skill_guide", name=f"load_skill_guide:{skill}", status=status,
                     duration_ms=int((time.time() - started_at) * 1000),
-                    input_text=json.dumps({"name": skill}, ensure_ascii=False)[:500],
+                    input_text=json.dumps({"name": skill, **({"ref": ref} if ref else {})},
+                                          ensure_ascii=False)[:500],
                     output_text=json.dumps(payload, ensure_ascii=False)[:2000])
     except Exception as e:  # noqa: BLE001
         logger.debug("[skill_tools] skill_guide 记账跳过: %s", e)
 
 
+def _load_skill_ref(ctx, skill_name: str, ref_key: str, started: float):
+    """取回某份**参考剧本**（渐进披露第三层）。绑定校验已由调用方完成。
+
+    四道硬门（缺一道就是“静默降级”）：
+      ① key 必须在该技能 frontmatter 声明的 refs 里 —— 不猜、不按文件名模糊匹配，
+         未命中显式列真实 key + when（模型照抄即可自纠）；
+      ② 读文件走 `skill_loader.read_skill_ref`（resolve 后必须在技能目录内，防路径穿越）；
+         读不到 = 显式报错，不得当空剧本下发；
+      ③ 同回合同一份 ref 不重复下发（只回“已送达”说明）；
+      ④ 超上限**显式标注截断**，不得静默砍尾（模型会以为那份剧本就是全文）。
+    """
+    from backend.modules.mind.execution import as_bots
+    skill = (as_bots.load_skills([skill_name]) or [{}])[0]
+    refs = [r for r in (skill.get("refs") or []) if isinstance(r, dict)]
+    if not refs:
+        _record_guide(ctx, skill=skill_name, status="rejected", started_at=started,
+                      ref=ref_key, reason="no_refs")
+        return _text({
+            "error": f"技能「{skill_name}」没有声明任何参考剧本（SKILL.md frontmatter 无 refs）。"
+                     "本轮只能按已下发的作业细则执行，不得凭空编造一份剧本。",
+        }, is_error=True)
+
+    hit = next((r for r in refs if str(r.get("key") or "") == ref_key), None)
+    if hit is None:
+        _record_guide(ctx, skill=skill_name, status="rejected", started_at=started,
+                      ref=ref_key, reason="unknown_ref", available=[r.get("key") for r in refs])
+        return _text({
+            "error": f"技能「{skill_name}」没有名为「{ref_key}」的参考剧本，不猜。"
+                     "可用参考剧本（key — 什么时候读它）："
+                     + "；".join(f"{r.get('key')} — {r.get('when') or '（未写 when）'}" for r in refs),
+        }, is_error=True)
+
+    token = f"{skill_name}::{ref_key}"
+    if token in _delivered_refs(ctx):
+        _record_guide(ctx, skill=skill_name, status="success", started_at=started,
+                      ref=ref_key, already_in_prompt=True)
+        return _text({
+            "name": skill_name,
+            "ref": ref_key,
+            "already_in_prompt": True,
+            "note": "这份参考剧本本回合已取回过，无需重复加载；直接按已注入的口径执行即可。",
+        })
+
+    from backend.modules.mind.config.skill_loader import read_skill_ref
+    body = read_skill_ref(skill_name, str(hit.get("file") or ""))
+    if not body:
+        _record_guide(ctx, skill=skill_name, status="error", started_at=started,
+                      ref=ref_key, reason="ref_unreadable", file=hit.get("file"))
+        return _text({
+            "error": f"参考剧本「{ref_key}」已在技能里声明，但读不到文件（{hit.get('file')} 缺失或读取失败）。"
+                     "本轮请按已下发的作业细则作答，并如实说明该参考剧本不可用；"
+                     "需要它时请让管理员核对技能目录下的 references/ 文件。",
+        }, is_error=True)
+
+    truncated = len(body) > SKILL_GUIDE_MAX_CHARS
+    if truncated:
+        body = body[:SKILL_GUIDE_MAX_CHARS]
+
+    _record_guide(ctx, skill=skill_name, status="success", started_at=started,
+                  ref=ref_key, guide_chars=len(body), truncated=truncated)
+    _record_fetched_ref(ctx, skill_name, ref_key)
+    payload = {
+        "name": skill_name,
+        "ref": ref_key,
+        "when": hit.get("when") or "",
+        "file": hit.get("file") or "",
+        "guide": body,
+        "guide_chars": len(body),
+        "already_in_prompt": False,
+        "note": "以上是参考剧本（口径与方法文字），**不是查询结果**：不得把它当数据引用，"
+                "也不得在未真正取数时声称已按该剧本完成分析。",
+    }
+    if truncated:
+        payload["truncated"] = (f"剧本超过 {SKILL_GUIDE_MAX_CHARS} 字符已截断，"
+                                "截断部分未下发；如需完整口径请让管理员精简该剧本。")
+    return _text(payload)
+
+
 async def load_skill_guide(args):
-    """按需取回本助手已绑定技能的作业细则正文（SKILL.md body）。"""
+    """按需取回本助手已绑定技能的作业细则正文（SKILL.md body）或其某份参考剧本（ref）。"""
     started = time.time()
     ctx = _ctx()
     want = str(args.get("name") or "").strip()
+    want_ref = str(args.get("ref") or "").strip()
     bound = _bound_skill_names(ctx)
 
     if not bound:
@@ -252,7 +352,6 @@ async def load_skill_guide(args):
         return _text({"error": "需要指明技能名；本会话可加载："
                               + "、".join(_skill_label(c) for c in bound)},
                      is_error=True)
-
     hit, candidates, reason = _resolve_bound(want, bound)
     if not hit:
         if reason == "ambiguous":
@@ -273,6 +372,11 @@ async def load_skill_guide(args):
             "error": f"当前助手没有名为「{want}」的技能（未绑定到当前助手，不加载未绑定的作业细则）。"
                      f"可加载：{'、'.join(_skill_label(c) for c in bound)}",
         }, is_error=True)
+
+    if want_ref:
+        # 指定了 ref：只取那一份参考剧本，**不**走正文的“已送达就不重发”短路 ——
+        # 正文与 ref 是两层资源，正文到没到与这份剧本该不该发无关。
+        return _load_skill_ref(ctx, hit, want_ref, started)
 
     if hit in _delivered_skill_names(ctx):
         # 正文本轮已到达模型（提示词常驻，或已随某个工具结果附带，或此前已取回）：
@@ -499,15 +603,20 @@ def attach_to_result(ctx, tool_suffix: str, result, max_chars: int | None = None
 TOOL_SPECS = [
     {"name": "load_skill_guide",
      "description": (
-         "按需加载**技能作业细则**。系统提示词的「已绑定技能」清单每项只给一句话契约（正文不常驻）；"
+         "按需加载**技能作业细则**或它的**参考剧本**。系统提示词的「已绑定技能」清单每项只给一句话契约（正文不常驻）；"
          "本回合首次调用某域的工具时，该域细则会**自动附在工具结果里**，通常你不需要调本工具。"
          "只有在动手之前就想读完整口径（规划剧本、校验清单）时才调；"
          "参数 name 用「意图识别与技能分诊」表里反引号中的技能名，或「已绑定技能」清单里方括号中的技能名"
          "（如 `data-analysis`），**不要自己另起一个中文简称**（如把「数据分析（语义层）」写成「数据分析」）。"
+         "可选参数 ref：只取该技能某一份**参考剧本**（key 见「已绑定技能」行里的「参考剧本」清单，如 "
+         "`churn-retention`）；给了 ref 就只回那份剧本、不回正文，key 写错会显式列出真实 key。"
          "边界：返回的是方法细则文本，**不是数据**，不得当作查询结果引用；"
          "只回当前助手已绑定的技能，未绑定会被拒并回可加载清单（不猜名字）；"
-         "本轮已送达过（常驻、随工具结果附带、或此前取回）的技能不必再调（重复下发只是占位）。"),
-     "schema": {"name": Annotated[str, "技能名（分诊表反引号里或技能清单方括号里的那个名字，如 `data-analysis`；不是 id）"]},
+         "本轮已送达过（常驻、随工具结果附带、或此前取回）的正文/剧本不必再调（重复下发只是占位）。"),
+     "schema": {
+         "name": Annotated[str, "技能名（分诊表反引号里或技能清单方括号里的那个名字，如 `data-analysis`；不是 id）"],
+         "ref": Annotated[Optional[str], "可选：只取该技能的某一份参考剧本（key 取自「已绑定技能」行的「参考剧本」清单）"],
+     },
      "handler": load_skill_guide},
 ]
 

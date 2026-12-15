@@ -68,6 +68,11 @@ export default {
         mono: ["JetBrains Mono", "Fira Code", "monospace"],
       },
       keyframes: {
+        // 下拉/浮层入场：全项目共用的一个小动效（切档面板、审批说明卡等同用），不各页面自写 @keyframes
+        "pop-in": {
+          from: { opacity: "0", transform: "translateY(4px) scale(0.96)" },
+          to: { opacity: "1", transform: "translateY(0) scale(1)" },
+        },
         "accordion-down": {
           from: { height: "0" },
           to: { height: "var(--radix-accordion-content-height)" },
@@ -86,6 +91,7 @@ export default {
         },
       },
       animation: {
+        "pop-in": "pop-in 0.18s cubic-bezier(0.22,1,0.36,1)",
         "accordion-down": "accordion-down 0.2s ease-out",
         "accordion-up": "accordion-up 0.2s ease-out",
         "collapsible-down": "collapsible-down 0.2s ease-out",

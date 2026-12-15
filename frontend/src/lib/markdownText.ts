@@ -77,6 +77,13 @@ function segmentPlaceholder(seg: ChartSegment): string {
     case 'report-pending':
       // 流式中途复制：文档还没组装完，给进度占位而不是漏 JSON 源码
       return i18n.t('chat:copy.reportPending');
+    case 'cases':
+      // 可点击入口在纯文本里没有交互：保留问句本身（粘出去仍能直接发问），不漏 JSON 源码
+      return `${i18n.t('chat:copy.cases')}${seg.items
+        .map(it => (it.label === it.question ? it.question : `${it.label}：${it.question}`))
+        .join('；')}`;
+    case 'cases-pending':
+      return i18n.t('chat:copy.casesPending');
     case 'sql':
       return seg.code;      // SQL 卡片展示的就是语句本身
     case 'raw':

@@ -10,6 +10,7 @@ import SqlCard from './SqlCard';
 import GraphCard from './GraphCard';
 import DesignCard from './DesignCard';
 import ReportCard from './chat/ReportCard';
+import CasesEntry from './chat/CasesEntry';
 import ChartRefCard from './chat/ChartRefCard';
 import StageCard from './chat/StageCard';
 import { splitChartBlocks } from '../lib/chartBlocks';
@@ -66,6 +67,7 @@ function RevealBlock({ show, className, style, children }: { show: boolean; clas
  * 渲染助手回答:普通文本走 ReactMarkdown,```chart 块解析后渲染 ChartPicker,
  * ```mermaid 块渲染流程图/时序图,```artifact 块渲染可下载文件产物,
  * ```design 块在该位置只剩「预览看板」入口(设计已落成看板时)或整块不渲染(无看板/已取消), 不再是设计卡片。
+ * ```cases 块渲染为回答末尾的可点击「继续深挖」入口（点击把问句填进输入框，不自动发送）。
  * 解析失败降级为代码块。图表/卡片内嵌于 content,天然随消息持久化与回放。
  */
 export default function MarkdownWithCharts({ text, className, conversationId, onDrill, onSaveReport, sections = false, streaming = false, reveal = false }: Props) {
@@ -190,6 +192,19 @@ export default function MarkdownWithCharts({ text, className, conversationId, on
           return (
             <div key={i} role="status" className="my-3 rounded-lg border bg-card px-3 py-3 text-xs text-muted-foreground">
               {t('renderDoc.assembling')}
+            </div>
+          );
+        }
+        if (seg.kind === 'cases') {
+          // 分析案例入口：与图上下钻同一条口径（onDrill = 预填输入框并聚焦）。
+          // 没传 onDrill 的渲染面只给可读清单，不给点了没反应的按钮。
+          return <CasesEntry key={i} items={seg.items} onPick={onDrill} />;
+        }
+        if (seg.kind === 'cases-pending') {
+          // 块还没输出完：半份 JSON 点不了也读不懂，给进度占位
+          return (
+            <div key={i} role="status" className="my-3 rounded-lg border bg-card px-3 py-3 text-xs text-muted-foreground">
+              {t('cases.pending')}
             </div>
           );
         }

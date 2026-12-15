@@ -219,7 +219,7 @@ def test_pinned_two_conflicting_skills_still_expand_one():
     assert missing == [] and "互斥组" in reasons["data-analysis"]
 
 
-# ── 4. 问答模式（深度分析 / 快速问答）：与剧本同源，未绑定不静默 ──────────────
+# ── 4. 思考模式（严谨 / 探索 / SOLO）：与剧本、门控、准入同源 ──────────────
 
 def test_every_advertised_mode_has_skill_and_directive():
     """前端能切的模式，服务端必须既有对应剧本名又有作业要求（选了就得真生效）。"""
@@ -232,83 +232,104 @@ def test_every_advertised_mode_has_skill_and_directive():
 
 
 def test_mode_labels_are_the_agreed_business_names():
-    """模式业务名口径（用户拍板）：深度分析 / 快速问答，不回到旧的 数据分析/知识问答。
+    """模式业务名口径（用户拍板）：严谨 / 探索 / SOLO。
 
-    旧名与剧本 display_name 同形，用户分不清“选模式”和“选技能”；改名只动 label，
-    key（analysis/knowledge）不变，否则存量会话的 chat_mode 会集体变成未知入口。
+    名字直接面用户，不得与剧本 display_name 同形（“数据分析”既是剧本又是模式时，
+    用户分不清自己选的是哪一个）。
     """
     labels = {m["key"]: m["label"] for m in slash_commands.list_modes()}
-    assert labels == {"analysis": "深度分析", "knowledge": "快速问答"}
-    assert slash_commands.label_for_mode("knowledge") == "快速问答"
+    assert labels == {"rigorous": "严谨", "explore": "探索", "solo": "SOLO"}
+    assert slash_commands.label_for_mode("rigorous") == "严谨"
 
 
-def test_mode_order_is_light_first():
-    """服务端模式清单顺序：轻任务在前（快速问答 → 深度分析），默认项 = 第一项。
+def test_mode_order_is_rigorous_first():
+    """服务端模式清单顺序：自由度递增（严谨 → 探索 → SOLO），默认项 = 第一项。
 
-    前端入口已撤（用户拍板不区分快速/深度，不再上送 chat_mode），本清单只供服务端
-    内部一致性与外部调用方参考；顺序与 MODE_DEFAULT 必须同项，否则“默认选中第二项”。
+    顺序与 MODE_DEFAULT 必须同项，否则会出现“默认选中第二项”。
     """
     modes = slash_commands.list_modes()
-    assert [m["key"] for m in modes] == ["knowledge", "analysis"]
-    assert slash_commands.MODE_DEFAULT == modes[0]["key"]
+    assert [m["key"] for m in modes] == ["rigorous", "explore", "solo"]
+    assert slash_commands.MODE_DEFAULT == modes[0]["key"] == "rigorous"
 
 
-def test_frontend_no_longer_sends_chat_mode():
-    """入口已撤的前端口径：不得再上送 chat_mode，也不得留 chatMode 死配置。
+def test_rigorous_and_explore_hard_deny_sql_tools_but_solo_does_not():
+    """取数通道门控（用户拍板）：严谨/探索必须基于语义层，硬禁 check_sql/execute_sql。
 
-    只隐去控件但仍上送默认值 = 行为上仍在“分快速/深度”，只是用户看不见在哪切。
+    这是**运行期真门控**（secure_sdk.before_tool 按同一份表 deny），不是提示词措辞；
+    SOLO 不禁，但仍必须先 check_sql 预检再 execute_sql（护栏 §6）。
     """
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1] / "frontend" / "src"
-    chat = (root / "pages" / "Chat.tsx").read_text(encoding="utf-8")
-    store = (root / "stores" / "chatStore.ts").read_text(encoding="utf-8")
-    # 请求体不再带 chat_mode；store 不再有这个状态/类型/ setter（注释里提“已撤”不算）
-    assert "chat_mode:" not in store
-    assert "chatMode:" not in store
-    assert "export type ChatMode" not in store
-    assert "setChatMode" not in store
-    # 输入区不再渲染模式选择框与兜底清单
-    assert "MODE_FALLBACK" not in chat
-    assert "<Select value={chatMode}" not in chat
+    for key in ("rigorous", "explore"):
+        assert set(slash_commands.mode_deny_tools(key)) == {"check_sql", "execute_sql"}
+        assert slash_commands.mode_requires_tools(key) == ["run_semantic_query"]
+        assert slash_commands.mode_supports_approval(key) is False
+    assert slash_commands.mode_deny_tools("solo") == []
+    # SOLO 准入 = 五个工具全满足（用户拍板），缺一不可
+    assert set(slash_commands.mode_requires_tools("solo")) == {
+        "execute_sql", "check_sql", "list_datasources", "get_table_schema", "search_metadata"}
+    assert slash_commands.mode_supports_approval("solo") is True
 
 
-def test_knowledge_mode_expands_playbook_and_blocks_rival():
+def test_missing_mode_tools_names_what_is_absent():
+    """准入裁决与 /slash-options 灰显共用同一函数：缺哪个工具就点名哪个，不静默降级。"""
+    full = {"run_semantic_query", "execute_sql", "check_sql",
+            "list_datasources", "get_table_schema", "search_metadata"}
+    assert slash_commands.missing_mode_tools("rigorous", full) == []
+    assert slash_commands.missing_mode_tools("solo", full) == []
+    assert slash_commands.missing_mode_tools("solo", full - {"execute_sql"}) == ["execute_sql"]
+    assert set(slash_commands.missing_mode_tools("solo", {"run_semantic_query"})) == {
+        "execute_sql", "check_sql", "list_datasources", "get_table_schema", "search_metadata"}
+    # 没有 SQL 工具时严谨/探索仍可用（用户口径：无 SQL 工具则只有 SOLO 置灰）
+    assert slash_commands.missing_mode_tools("rigorous", {"run_semantic_query"}) == []
+
+
+def test_approval_normalization_rejects_unknown_instead_of_defaulting():
+    """审批档位未知值必须抛错（调用方转 400）：静默回落默认档 = 用户以为在逐条确认。"""
+    assert slash_commands.normalize_approval("solo", "ask") == "ask"
+    assert slash_commands.normalize_approval("solo", "auto") == "auto"
+    assert slash_commands.normalize_approval("solo", "") == slash_commands.APPROVAL_AUTO
+    with pytest.raises(ValueError):
+        slash_commands.normalize_approval("solo", "unknown-level")
+    # 不带审批档位的模式一律归一为空串（严谨/探索根本不写 SQL）
+    assert slash_commands.normalize_approval("rigorous", "ask") == ""
+    assert slash_commands.normalize_approval("explore", "auto") == ""
+
+
+def test_rigorous_mode_expands_semantic_playbook_and_blocks_rival():
     prompt = compose_system_prompt(
         None, [], username="u", user_role="admin",
         skills=list(PLAYBOOK), capabilities=_caps(KNOWLEDGE, SEMANTIC),
-        question="随便问问", chat_mode="knowledge")
-    assert "### 技能:知识问答" in prompt
-    assert "### 技能:数据分析" not in prompt
-    assert "## 本轮用户指定操作" in prompt and "快速问答" in prompt
+        question="随便问问", chat_mode="rigorous")
+    assert "### 技能:数据分析" in prompt
+    assert "### 技能:知识问答" not in prompt
+    assert "## 本轮用户指定操作" in prompt and "严谨" in prompt
 
 
 def test_unbound_mode_skill_still_states_the_fact():
     """用户**显式切到**某模式但剧本没绑：仍按作业要求执行，并把“未绑定”写进提示词告知用户。"""
     prompt = compose_system_prompt(
         None, [], username="u", user_role="admin",
-        skills=[_skill("knowledge-qa")], capabilities=_caps(KNOWLEDGE, SEMANTIC),
-        question="活跃客户近 7 天趋势", chat_mode="analysis")
-    assert "## 问答模式未绑定剧本（深度分析）" in prompt
+        skills=[_skill("data-analysis")], capabilities=_caps(SEMANTIC),
+        question="活跃客户近 7 天趋势", chat_mode="solo")
+    assert "## 问答模式未绑定剧本（SOLO）" in prompt
     assert "## 本轮用户指定操作" in prompt
 
 
 def test_default_mode_is_first_option_and_still_carries_its_own_requirements():
-    """默认项 = 快速问答 = 清单第一项，且默认也注入自己的作业要求。
+    """默认项 = 严谨 = 清单第一项，且默认也注入自己的作业要求。
 
-    旧写法把默认模式短路成“不注入作业要求”：那时默认项还是数据分析（=存量现状）。
-    默认项换成快速问答后继续短路，界面就写着“快速问答”而实际按老路跑（空承诺）。
+    旧写法把默认模式短路成“不注入作业要求”：默认项换了以后继续短路，
+    界面就写着“严谨”而实际按老路跑（空承诺）。
     """
     assert slash_commands.MODE_DEFAULT == slash_commands.list_modes()[0]["key"]
-    assert slash_commands.MODE_DEFAULT == "knowledge"
+    assert slash_commands.MODE_DEFAULT == "rigorous"
 
     for skills in ([_skill("metadata-manager")], [_skill("data-analysis")]):
         prompt = compose_system_prompt(
             None, [], username="u", user_role="viewer",
             skills=skills, capabilities=_caps(SEMANTIC),
-            question="随便问问", chat_mode="knowledge")
+            question="随便问问", chat_mode="rigorous")
         # 作业要求照注入（名称必须兜得住能力）
-        assert "## 本轮用户指定操作" in prompt and "快速问答" in prompt
+        assert "## 本轮用户指定操作" in prompt and "严谨" in prompt
         # 但默认模式不因“剧本没绑”逐轮骚扰用户：没人选它，存量 AS-BOT 普遍未绑
         assert "问答模式未绑定剧本" not in prompt
         assert "用户指定技能未生效" not in prompt
@@ -324,27 +345,23 @@ def test_no_mode_at_all_keeps_legacy_prompt_shape():
     assert "问答模式未绑定剧本" not in prompt
 
 
-def test_explicit_deep_analysis_mode_injects_its_requirements():
-    """显式选深度分析：注入全量能力的作业要求（它不再是默认项，不再被短路成“无要求”）。
-
-    深度分析是用户主动选的，所以剧本没绑时仍会如实提醒（见
-    test_unbound_mode_skill_still_states_the_fact）；绑了就强制展开正文。
-    """
+def test_explicit_explore_mode_injects_its_requirements():
+    """显式选探索：注入自主探索的作业要求；绑了剧本就强制展开正文。"""
     prompt = compose_system_prompt(
         None, [], username="u", user_role="viewer",
         skills=[_skill("metadata-manager")], capabilities=_caps(SEMANTIC),
-        question="随便问问", chat_mode="analysis")
-    assert "## 本轮用户指定操作" in prompt and "深度分析" in prompt
+        question="随便问问", chat_mode="explore")
+    assert "## 本轮用户指定操作" in prompt and "探索" in prompt
 
     bound = compose_system_prompt(
         None, [], username="u", user_role="admin",
         skills=list(PLAYBOOK), capabilities=_caps(KNOWLEDGE, SEMANTIC),
-        question="活跃客户近 7 天趋势", chat_mode="analysis")
+        question="活跃客户近 7 天趋势", chat_mode="explore")
     assert "### 技能:数据分析" in bound
     assert "### 技能:知识问答" not in bound      # 互斥组只展开一份
 
 
-@pytest.mark.parametrize("mode", ["analysis", "knowledge", ""])
+@pytest.mark.parametrize("mode", ["rigorous", "explore", "solo", ""])
 def test_known_mode_passes_assertion(mode):
     from backend.modules.mind.api.chat import _assert_chat_mode
     _assert_chat_mode(mode)                # 空 = 未选入口，合法
@@ -356,7 +373,7 @@ def test_unknown_mode_is_rejected_at_api_entry():
         _assert_chat_mode("do-anything")
     assert exc.value.status_code == 400 and "问答入口" in exc.value.detail
     # 拒回时把可选模式用业务名说清楚（候选来自同一份 MODES，不写死旧名）
-    assert "深度分析" in exc.value.detail and "快速问答" in exc.value.detail
+    assert "严谨" in exc.value.detail and "探索" in exc.value.detail
 
 
 def test_shipped_playbooks_are_mutually_exclusive_by_config():

@@ -346,6 +346,23 @@ export function applyStreamEvent(
           : undefined,
       };
 
+    case 'sql_approval':
+      // SOLO档 审批档下 execute_sql 挂起：只带审批单 id / digest / 治理结论档位，
+      // **SQL 不进 SSE 也不进消息**（审批卡走专用 REST 取）。与 ask_user 同范式：
+      // 不在这里把 loading 置 false（本流还没收尾），用户决定后作为**系统事件**回灌。
+      return {
+        message: isAssistant
+          ? {
+              ...last!,
+              pendingApproval: {
+                approval_id: Number(data?.approval_id) || 0,
+                digest: String(data?.digest || ''),
+                verdict: String(data?.verdict || ''),
+              },
+            }
+          : undefined,
+      };
+
     case 'context':
       // CLI autoCompact 正在进行/已压缩：进度条走 indeterminate 动画。
       // 压缩后的占用数值由 done 事件带回（回合中间发控制请求会抢同一读流，不值得冒险）
@@ -445,6 +462,8 @@ export function finalizeAssistantMessage(args: {
     // 选项卡必须在 done 定稿时**继承**：这里构造的是一条全新消息，漏了这一行，
     // 用户刚要点选项时卡片就在 done 事件里凭空消失（提问内容还在，但点不动了）。
     pendingAsk: existing?.pendingAsk,
+    // 审批卡同口径继承（漏了就是 done 一到、用户还没来得及点执行，卡片就没了）
+    pendingApproval: existing?.pendingApproval,
     // 报告入口标记(服务端判定, 只有真产出过数据/分析的回合才给按钮)
     reportable: doneData.reportable,
     reportable_reason: doneData.reportable_reason,

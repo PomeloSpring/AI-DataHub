@@ -127,6 +127,11 @@
     "sectionFallback": "Answer",
     "assembling": "Assembling the deliverable document…"
   },
+  "cases": {
+    "title": "Dig deeper",
+    "hint": "Pick one to fill the input box, then send",
+    "pending": "Preparing follow-up directions…"
+  },
   "capacity": {
     "queued": "High traffic right now. You are #{{position}} in the queue{{estimate}}",
     "queuedEstimate": ", about {{seconds}}s estimated",
@@ -681,6 +686,25 @@
     "modeSwitchAria": "Switch between Query (data Q&A) and Studio modes",
     "modeQueryHint": "Data Q&A",
     "modeExtraHint": "Dev & system capabilities",
+    "handoff": {
+      "dialogTitle": "Bring the current Query conversation into \"{{name}}\"?",
+      "dialogBody": "Switching modes starts a new conversation. The {{turns}} Q&A turns and {{charts}} charts from this Query session can be carried over for further development.",
+      "dialogNote": "Carried content is shown above the input box and can be edited; it is sent together with what you type in the input box (nothing runs automatically). You can also switch without carrying it over.",
+      "carry": "Carry over",
+      "skip": "Switch without carrying",
+      "header": "Here are the existing Q&A turns (with charts) from the Query session. Please continue development based on them:",
+      "turnTitle": "Turn {{n}}",
+      "question": "Question",
+      "answer": "Answer",
+      "noAnswer": "(no answer for this turn yet)",
+      "droppedTurns": "{{dropped}} earlier turns were not carried over (only the latest {{max}} turns are kept); see the original Query conversation for the full history.",
+      "answerTruncated": "(this answer exceeds {{max}} characters and was truncated; see the original Query conversation for the full text.)",
+      "chartRowsTruncated": "(this chart has {{total}} rows; only the first {{kept}} are kept; see the original Query conversation for the full data.)",
+      "carried": "Carried over {{turns}} Q&A turns and {{charts}} charts (editable here; sent together with the input box content)",
+      "truncatedNote": "Some content was truncated: {{dropped}} turns not carried, {{answers}} answers over the length limit, {{charts}} charts over the row limit; see the original Query conversation for the full content.",
+      "editorAria": "Carried Query content (editable)",
+      "remove": "Remove carried content"
+    },
     "inputPlaceholderExtra": "Describe the task for \"{{name}}\"…",
     "welcomeSubExtra": "Currently in \"{{name}}\" mode: capabilities follow this assistant's tool grants; writes are permission-gated",
     "selectModel": "Select model",
@@ -786,6 +810,8 @@
     "agentContinuing": "The agent is continuing the analysis...",
     "taskCancelledMarker": "🚫 Task cancelled",
     "askSendTimeout": "The previous turn has not finished, so your choice was not sent (a new message cannot be sent while that stream is still running). Please resend the choice in the input box shortly.",
+        "systemEventNoConversation": "A system event must belong to an existing conversation; please ask a question first",
+        "systemEventDefaultNote": "A system event was delivered",
     "evaluateFailed": "The full evaluation could not run; this turn's conclusion is shown based on the part already retrieved",
     "deleteTurnBusy": "A task is running this turn; stop it before deleting records",
     "deleteTurnNotOwn": "You can only delete your own questions (the answer is deleted along with it)",
@@ -805,6 +831,8 @@
     "report": "[Full-page report]",
     "reportTitle": "[Full-page report: {{title}}]",
     "reportPending": "[Full-page report being generated]",
+    "cases": "[Analysis cases] ",
+    "casesPending": "[Analysis cases being generated]",
     "untitledDoc": "Untitled document"
   },
   "designCard": {
@@ -861,5 +889,58 @@
     "pngUnmeasurable": "Cannot measure the diagram label geometry, PNG export is unavailable. Please use \"Download SVG\" instead",
     "pngForeignObjectLeft": "The diagram still has HTML labels that cannot be converted, PNG export is unavailable. Please use \"Download SVG\" instead",
     "fullscreenTitle": "Flowchart"
-  }
+  },
+    "sqlApproval": {
+      "title": "SQL pending approval #{{id}}",
+      "loading": "Loading the SQL awaiting approval…",
+      "loadFailed": "Failed to load the approval request{{reason}}",
+      "sqlLabel": "SQL to be executed (as written, before governance rewriting)",
+      "verdict": {
+        "ok": "Governance pre-check: passed",
+        "warn": "Governance pre-check: warnings, manual confirmation required",
+        "blocked": "Governance pre-check: rejected by guardrails, cannot run",
+        "unknown": "Governance pre-check: verdict unavailable"
+      },
+      "warningsLabel": "Governance warnings",
+      "securityLabel": "Security check",
+      "limitLabel": "LIMIT",
+      "deniedTablesLabel": "Unauthorized tables",
+      "hiddenColumnsLabel": "Blocked columns",
+      "maskedColumnsLabel": "Masked columns",
+      "rowFilterLabel": "Row-level filtered tables",
+      "policiesLabel": "Governance policies hit",
+      "digestLabel": "Approval fingerprint",
+      "handled": "This approval has already been handled (status: {{status}})",
+      "approve": "Run",
+      "reject": "Reject",
+      "submitting": "Working…",
+      "blockedNoApprove": "Rejected by guardrails, cannot run",
+      "note": "On approval the server re-validates before running; on rejection the model picks another approach instead of retrying the same SQL.",
+      "noDigest": "The approval card has not loaded the SQL fingerprint yet, please retry",
+      "failed": "Failed to submit the decision, please retry",
+      "noFollowup": "The decision was recorded but the server returned no follow-up text, please ask again",
+      "systemNote": {
+        "rejected": "Execution of this SQL was rejected; the model will pick another approach",
+        "executed": "SQL approved and executed ({{rows}} rows returned)",
+        "file": "Full result: {{file}}",
+        "fileError": "Full result not written to disk: {{reason}}"
+      }
+    },
+    "thinkMode": {
+      "label": "Thinking mode",
+      "pickAria": "Select thinking mode",
+      "none": "Not set",
+      "unavailable": "Unavailable: {{reason}}",
+      "tagRigorous": "Accuracy",
+      "tagExplore": "Balanced",
+      "tagSolo": "Freedom",
+      "unavailableShort": "Unavailable",
+      "fallbackNote": "This assistant is not authorized for any thinking mode, so no mode is set for this turn",
+      "approvalLabel": "SQL approval",
+      "approvalAuto": "Auto approve",
+      "approvalAsk": "Ask every time",
+      "approvalAutoHint": "Runs when the governance pre-check passes; warnings still pause for your confirmation",
+      "approvalAskHint": "Every SQL pauses until you review it on the approval card",
+      "switchedTo": "Thinking mode switched to {{mode}}"
+    }
 }

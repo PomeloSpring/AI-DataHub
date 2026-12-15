@@ -84,9 +84,16 @@ class SendMessageRequest(BaseModel):
     cloud_files: Optional[list[dict]] = []
     # `/` 选中的指令 key（只接受 slash_commands 已登记项，未知 key 直接拒）
     slash_command: Optional[str] = ""
-    # 输入框快速入口（slash_commands.MODES：analysis / knowledge）：只决定本轮主路走哪份
-    # 作业细则，不是权限开关，也不屏蔽另一条路的能力（数据分析照样可以检索知识库）。
+    # 输入框思考模式（slash_commands.MODES：rigorous / explore / solo）：钉本轮剧本 + 允许哪条
+    # 取数通道（严谨/探索运行期硬禁 check_sql / execute_sql）。它**不放大任何权限**，
+    # 缺准入工具时在入口 403 显式拒（见 _assert_mode_capability）。
     chat_mode: Optional[str] = ""
+    # SOLO 的 SQL 审批档位（auto / ask）：用户自选、随请求上送、落审计。未知值 400 显式拒。
+    sql_approval: Optional[str] = ""
+    # 系统事件回灌（**不是用户输入**）：SOLO SQL 审批结果这类由系统产生的内容走这里。
+    # 服务端把它注入回合提示词的「系统事件」段，**不进「用户问题」槽位、不落会话消息历史**，
+    # 前端据此渲染系统提示条而不是用户气泡。question 与 system_event 至少要有一个非空。
+    system_event: Optional[str] = ""
     # Studio `@` 选中的具体目标资源 [{kind, id, name}]（看板/数据集/知识库/本体对象）。
     # 发送时服务端按可见性**重新查一遍**并取权威 name（前端递来的 name 不可信，
     # 它会进提示词，伪造名字等于让模型认错对象）；查不到即 400，不静默丢掉目标。
@@ -158,6 +165,57 @@ def _assert_chat_mode(mode: str) -> None:
                             detail=f"未知的问答入口「{mode}」，请重新选择（可选：{names}）")
 
 
+def _assert_mode_capability(mode: str, policy) -> None:
+    """模式准入裁决（fail-closed）：本会话生效策略里缺该模式要求的工具即 403。
+
+    位置必须在 `preflight_request` **之后**：用的是本轮解析出的同一份 `policy.allowed`，
+    不另造第二套「谁能用什么」判断。缺工具时**点名缺哪个**，不静默降级成
+    “少几个工具也能跑”（那等于用户选了 SOLO 却拿到一个写不了 SQL 的 SOLO）。
+    """
+    if not mode:
+        return
+    from backend.modules.mind.execution import slash_commands
+
+    if policy is None:
+        raise HTTPException(status_code=403, detail="当前会话未解析出生效策略，无法进入该思考模式")
+    missing = slash_commands.missing_mode_tools(
+        mode, slash_commands.tool_suffixes(policy.allowed))
+    if not missing:
+        return
+    label = slash_commands.label_for_mode(mode)
+    raise HTTPException(
+        status_code=403,
+        detail=f"「{label}」模式本次不可用：缺少 {'、'.join(missing)} 工具授权，"
+               "请联系管理员在「AS-BOT 配置」里授权后重试")
+
+
+def _assert_sql_approval(mode: str, approval: str) -> None:
+    """未知 SQL 审批档位显式拒（400）：静默回落默认档 = 用户以为在逐条确认而实际自动执行。"""
+    if not approval:
+        return
+    from backend.modules.mind.execution import slash_commands
+    try:
+        slash_commands.normalize_approval(mode, approval)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+#: 系统事件单次上限：审批结果回灌带前 N 行预览，20K 字符足够且不至于刷爆回合提示词。
+MAX_SYSTEM_EVENT_CHARS = 20000
+
+
+def _assert_turn_payload(question: str, system_event: str) -> None:
+    """本轮内容校验：问题与系统事件不能同时为空；系统事件长度有上限。
+
+    空问题 + 空事件 = 没有任何可下发的内容，必须 400（不得起一个空回合）。
+    """
+    if not str(question or "").strip() and not str(system_event or "").strip():
+        raise HTTPException(status_code=400, detail="本轮内容为空（问题与系统事件都没给）")
+    if len(str(system_event or "")) > MAX_SYSTEM_EVENT_CHARS:
+        raise HTTPException(status_code=400,
+                            detail=f"系统事件过长（上限 {MAX_SYSTEM_EVENT_CHARS} 字符）")
+
+
 def _resolve_studio_targets(raw: Optional[list[dict]], user: UserInfo, *,
                             workspace_id: int = 0, as_bot_key: str = "") -> list[dict]:
     """Studio `@` 目标资源的发送时复验（**两条发送入口共用**，不得各自实现一遍）。
@@ -202,9 +260,14 @@ async def chat_send_stream(
     req = await parse_send_request(request, SendMessageRequest, user_id=int(user["user_id"]))
     _assert_slash_command(req.slash_command or "")
     _assert_chat_mode(req.chat_mode or "")
+    _assert_sql_approval(req.chat_mode or "", req.sql_approval or "")
+    _assert_turn_payload(req.question or "", req.system_event or "")
     # preflight 已经解析过一次生效策略，直接透传给漏斗（不重复查权限/工具配置）
     policy = await run_in_threadpool(preflight_request, req, user)
     _assert_capability_allowed(req.slash_command or "", policy)
+    # 模式准入与能力项同一位置（preflight 之后、开流之前）：403 要以 HTTP 错误回到用户，
+    # 而不是变成“发出去了但模型拿不到 SQL 工具”。
+    _assert_mode_capability(req.chat_mode or "", policy)
     studio_targets = _resolve_studio_targets(
         req.studio_targets, user, workspace_id=req.workspace_id or 0,
         as_bot_key=req.as_bot_key or "")
@@ -234,6 +297,8 @@ async def chat_send_stream(
             selected_scenes=list(req.selected_scenes or []),
             slash_command=req.slash_command or "",
             chat_mode=req.chat_mode or "",
+            sql_approval=req.sql_approval or "",
+            system_event=req.system_event or "",
             studio_targets=studio_targets,
             policy=policy,
         ),
@@ -262,6 +327,11 @@ def list_chat_as_bots(
     `resolve_as_bots(..., as_bot_key=...)` 在每轮起点与每次工具调用时 fail-closed 复核。
     """
     from backend.modules.mind.execution import as_bots as as_bot_service
+
+    # workspace_id=0（侧边 bot 等全局入口）→ 解析为用户默认工作空间，与建会话同口径。
+    # 不解析的话 authorize_workspace 对非 admin 直接 403，侧边 bot 就拿不到「有没有
+    # Studio 授权」这个判据（入口显隐会退化成“猜”）。
+    workspace_id = int(workspace_id or 0) or resolve_user_default_workspace_id(user["user_id"])
 
     # 缓存 key 必须带 user_id：解析走的是该用户的**全部角色**（get_user_roles），
     # 而 user.role 只是主角色名；只按 role 名缓存会让同主角色不同角色组合的用户
@@ -400,6 +470,7 @@ def list_chat_slash_options(
     capabilities_hidden = 0
     capabilities_error = ""
     _scope = False
+    _allowed: set = set()
     try:
         from backend.modules.mind.execution.function_tools import (
             FUNCTION_ACTION_SPECS, qualified_tool_name)
@@ -445,11 +516,81 @@ def list_chat_slash_options(
     except Exception as e:  # noqa: BLE001 — 场景候选不可用不能拖死整个面板，但必须可诊断
         logger.warning("slash-options 分析场景候选加载失败（技能与任务仍可用）: %s", e)
 
+    # 思考模式候选：逐档带**准入事实**（available + reason + 缺的工具名），与发送时
+    # `_assert_mode_capability` 用的是同一个 `missing_mode_tools` —— 不给“点了会被拒”的假选项。
+    # 能力清单加载失败时 fail-closed：全部置灰并如实给原因，不把“查不到”伪装成“你没工具”。
+    if capabilities_error:
+        modes = [{**m, "available": False, "missing_tools": [],
+                  "reason": capabilities_error,
+                  "requires_tools": slash_commands.mode_requires_tools(m["key"]),
+                  "deny_tools": slash_commands.mode_deny_tools(m["key"]),
+                  "approval": str((slash_commands.mode_spec(m["key"]) or {}).get("approval") or "")}
+                 for m in slash_commands.list_modes()]
+    else:
+        modes = slash_commands.list_modes_for(slash_commands.tool_suffixes(_allowed))
+
     return {"skills": skills, "tasks": tasks, "commands": slash_commands.list_commands(),
-            "modes": slash_commands.list_modes(), "scenes": scenes,
+            "modes": modes, "scenes": scenes,
             "scenes_hidden": scenes_hidden,
             "capabilities": capabilities, "capabilities_hidden": capabilities_hidden,
             "capabilities_error": capabilities_error}
+
+
+# ── SOLO SQL 审批（专用 REST：SQL 不进 SSE / 聊天历史 / 普通图表响应）─────────
+
+@router.get("/sql-approvals/{approval_id}")
+def get_sql_approval(
+    approval_id: int,
+    conversation_id: int = Query(0, description="当前会话 id（传了就校审批单归属该会话）"),
+    user: UserInfo = Depends(get_current_user),
+):
+    """审批卡预览面：base SQL + 治理结论（**不含**改写后的 secured SQL 与连接凭据）。
+
+    属主 fail-closed：不存在与不属本人统一 404 —— 区分开等于泄露他人审批单的存在性。
+    权限走会话属主 + pending 归属校验（个人自助面，不新增权限码）。
+    """
+    from backend.modules.mind.execution import sql_approval
+
+    try:
+        return sql_approval.preview(int(approval_id), user_id=int(user["user_id"]),
+                                    conversation_id=int(conversation_id or 0))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+
+
+class SqlApprovalDecisionRequest(BaseModel):
+    # approve / reject
+    decision: str
+    # 预览时拿到的 sql_digest：与库里 SQL 的 digest 不一致即拒（防“看完预览后模型换 SQL”）
+    digest: str
+    conversation_id: Optional[int] = 0
+
+
+@router.post("/sql-approvals/{approval_id}/decide")
+def decide_sql_approval(
+    approval_id: int,
+    req: SqlApprovalDecisionRequest,
+    user: UserInfo = Depends(get_current_user),
+):
+    """用户决定：approve → 服务端**重新校验**后执行；reject → 记账拒绝。
+
+    **必须是同步 def**（跑在线程池）：复验要同步调治理预检与全平台唯一取数执行口，
+    在事件循环里嵌套执行会报错或静默换一条执行路径。
+    响应里的 `followup` 是服务端生成的回灌文案：前端把它作为**系统事件**上送
+    （`system_event` 字段，不占「用户问题」槽位、不渲染成用户气泡），不引入同流 resume。
+    """
+    from backend.modules.mind.execution import sql_approval
+
+    try:
+        return sql_approval.decide(
+            int(approval_id), user_id=int(user["user_id"]),
+            username=str(user.get("username") or ""), user_role=str(user.get("role") or ""),
+            decision=str(req.decision or ""), digest=str(req.digest or ""),
+            conversation_id=int(req.conversation_id or 0))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
 # ── Studio 输入框「@」目标资源（先选类型 → 输入名称搜索，不展开全量）─────────────

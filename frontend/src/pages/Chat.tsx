@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import { useState, useRef, useEffect, useMemo, useCallback, Fragment } from 'react';
 import { useParams, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -7,9 +7,63 @@ import {
   MoreHorizontal, Pencil, Check, Cpu,
   Loader2, Maximize2, Minimize2, Paperclip, FileText, Box, FolderOpen,
   Globe, AlertTriangle, Sparkles, Terminal, ListChecks, Archive, Square, Workflow,
-  Search, Wrench, Boxes, PanelLeftClose,
+  Search, Wrench, Boxes, PanelLeftClose, ChevronDown, Target, Compass, Zap, ShieldCheck,
 } from 'lucide-react';
 import { toast } from '@/lib/toast';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+
+/**
+ * 思考模式三档的视觉口径：配色只表达这档在「自由度 ↔ 准确度」轴上的位置 ——
+ * 严谨=青（准确度优先）、探索=琥珀（均衡）、SOLO=品红（自由度优先）。
+ *
+ * 底面一律走主题令牌（`bg-card` / `bg-popover` / `text-foreground`），九套主题换肤时跟着走；
+ * 档位色只落在**描边 + 淡色底 + 图标 + 光晕**上，不抢主题底色，也不用写死的深色舱。
+ * 文字永远 `text-foreground`（不拿霓虹色当字，浅底上读不清）；图标用饱和色。
+ * 键来自服务端 `slash_commands.MODES`；未知键走中性主色，不静默冒充某一档。
+ */
+const MODE_VISUAL: Record<string, {
+  icon: typeof Target;
+  trigger: string;
+  iconColor: string;
+  itemActive: string;
+  dot: string;
+}> = {
+  rigorous: {
+    icon: Target,
+    trigger: 'border-cyan-500/45 bg-cyan-500/10 text-foreground shadow-[0_0_10px_-4px_rgba(34,211,238,0.5)] hover:bg-cyan-500/15',
+    iconColor: 'text-cyan-500',
+    itemActive: 'bg-cyan-500/10 text-foreground ring-1 ring-inset ring-cyan-500/35',
+    dot: 'bg-cyan-500 shadow-[0_0_8px_rgba(34,211,238,0.9)]',
+  },
+  explore: {
+    icon: Compass,
+    trigger: 'border-amber-500/45 bg-amber-500/10 text-foreground shadow-[0_0_10px_-4px_rgba(251,191,36,0.5)] hover:bg-amber-500/15',
+    iconColor: 'text-amber-500',
+    itemActive: 'bg-amber-500/10 text-foreground ring-1 ring-inset ring-amber-500/35',
+    dot: 'bg-amber-500 shadow-[0_0_8px_rgba(251,191,36,0.9)]',
+  },
+  solo: {
+    icon: Zap,
+    trigger: 'border-fuchsia-500/45 bg-fuchsia-500/10 text-foreground shadow-[0_0_10px_-4px_rgba(232,121,249,0.5)] hover:bg-fuchsia-500/15',
+    iconColor: 'text-fuchsia-500',
+    itemActive: 'bg-fuchsia-500/10 text-foreground ring-1 ring-inset ring-fuchsia-500/35',
+    dot: 'bg-fuchsia-500 shadow-[0_0_8px_rgba(232,121,249,0.9)]',
+  },
+};
+const MODE_VISUAL_FALLBACK = {
+  icon: Sparkles,
+  trigger: 'border-border bg-card text-foreground shadow-sm hover:bg-accent',
+  iconColor: 'text-primary',
+  itemActive: 'bg-accent text-foreground ring-1 ring-inset ring-border',
+  dot: 'bg-primary',
+};
+const modeVisual = (key: string) => MODE_VISUAL[key] || MODE_VISUAL_FALLBACK;
+/** 轴上的位置短标签（只给 2~4 个字，不写整句说明）；未知键不显示。 */
+const MODE_TAG_KEYS = {
+  rigorous: 'thinkMode.tagRigorous',
+  explore: 'thinkMode.tagExplore',
+  solo: 'thinkMode.tagSolo',
+} as const;
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
@@ -39,7 +93,7 @@ import WaitingIndicator from '../components/chat/WaitingIndicator';
 import SlashCommandMenu, {
   slashQueryOf, stripSlashToken, useSlashMenu, recordSlashUsage,
   slashTriggerHint, slashTriggerNote, CAPABILITY_KEY_PREFIX,
-  type SlashItem, type SlashOptionsPayload, type SlashSkillOption,
+  type SlashItem, type SlashOptionsPayload, type SlashSkillOption, type SlashModeOption,
 } from '../components/chat/SlashCommandMenu';
 import MessageActions from '../components/chat/MessageActions';
 import TurnNavigator, { jumpToTurnAnchor } from '../components/chat/TurnNavigator';
@@ -72,6 +126,8 @@ import ScenarioEditorDialog, {
   useScenarioFormOptions, type ScenarioPrefill,
 } from '../components/ScenarioEditorDialog';
 import { t as tr } from '@/i18n/runtime';
+// 问数 → Studio 的会话交接：切换模式会新开会话并清空消息，内容必须先在切换前构建好
+import { buildHandoffDraft, renderHandoffText, type HandoffDraft } from '@/lib/chatHandoff';
 
 // 附件类别文案只存 key，渲染期经 t() 取（模块顶层常量会冻结语言）
 const CATEGORY_LABEL_KEYS: Record<string, 'page.category.image' | 'page.category.table' | 'page.category.document' | 'page.category.model3d'> = {
@@ -142,6 +198,11 @@ export default function Chat() {
   // 候选只在挂载与工作空间变化时拉一次，后续过滤在本地做（不每敲一个字就多一次往返）。
   // 类别栏与栏内高亮位由 useSlashMenu 管（←→ 切类别、↑↓ 选条目），页面不再自己数下标。
   const [slashOptions, setSlashOptions] = useState<SlashOptionsPayload | null>(null);
+  // 思考模式下拉：开合只影响这个局部，不动输入框焦点
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  // 切档瞬间的“闪一下”反馈：纯 CSS 过渡（不写页面级 @keyframes），重复点击只保留最后一次
+  const [modeFlash, setModeFlash] = useState(false);
+  const modeFlashTimer = useRef<number | undefined>(undefined);
   const [slashError, setSlashError] = useState('');
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   // 输入框 `@` 文件引用：候选 = 归档资产（账号级跨工作空间）+ 本会话工作区文件。
@@ -192,6 +253,14 @@ export default function Chat() {
   // 删除单轮（提问+其回答）与「/清空当前会话」的确认态：destructive 动作走 Dialog，不用原生 confirm
   const [deleteTurnIdx, setDeleteTurnIdx] = useState<number | null>(null);
   const [clearConfirm, setClearConfirm] = useState(false);
+  // 从问数切到 Studio 的交接：切换即新开会话（会话与 AS-BOT 一一绑定，后端对中途换 bot 恒 409），
+  // 当前消息会被清空 —— 问过的问题与生成的图表是接下来开发的起点，所以先问用户要不要带过去。
+  // 草稿在**点 Tab 的那一刻**构建（确认期间消息可能还在流式变化，快照才是对话框里展示的那一份）。
+  const [handoffAsk, setHandoffAsk] = useState<{ key: string; label: string; draft: HandoffDraft } | null>(null);
+  // 已带入的内容：挂在输入卡片上方的可编辑块，发送时与输入框里写的要求一并发出。
+  // **不能预填进输入框**：输入框是单行 <input>，浏览器会把换行全部剥掉 ——
+  // ```chart 围栏被压成一行后图表就废了（静默改内容，比不带更坏）。
+  const [handoff, setHandoff] = useState<{ text: string; draft: HandoffDraft } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // 首页/阅读页带入的问题（sessionStorage 一次性契约）：挂载时只取进 state，不在那一步写输入框——
@@ -213,7 +282,7 @@ export default function Chat() {
     deleteConversations, deleteTurn, clear,
     // 分页读窗口：长会话首屏只拿最近一页，“加载更早消息”往前翻
     hasMoreEarlier, loadingEarlier, messageTotal, loadEarlierMessages,
-    sendMessage, cancelMessage, respondToAsk, cancelAsk, updateMessageFeedback, setViewMode, analyzeData, predictData,
+    sendMessage, cancelMessage, respondToAsk, cancelAsk, decideSqlApproval, updateMessageFeedback, setViewMode, analyzeData, predictData,
     saveMessageDoc,
     saveMessageReportDraft,
     stopping,
@@ -325,6 +394,60 @@ export default function Chat() {
   }, [modeTabs, selectedAsBotKey]);
   const extraMode = activeModeTab?.kind === 'extra';
 
+  /**
+   * 模式切换入口：问数 → Studio 时先问要不要把当前问数内容带过去。
+   *
+   * 只在「问数 → 额外授权模式」且切换确实会清空消息时才问（未绑定 AS-BOT 的历史会话
+   * 切换只是绑定、消息留着，不需要交接）；其余切换保持原有直接切换，不打扰。
+   */
+  const requestModeSwitch = (tab: { key: string; label: string; kind: 'query' | 'extra' }) => {
+    const curKey = selectedAsBotKey || modeTabs?.[0]?.key || '';
+    if (tab.key === curKey) return;
+    const { messages: msgs, currentConvId: convId, selectedAsBotKey: boundKey } = useChatStore.getState();
+    // 与 chatStore.setSelectedAsBotKey 同口径：未绑定 AS-BOT 的历史会话切换后消息仍在
+    const keepsMessages = convId != null && !boundKey;
+    const clearHandoff = () => { setHandoff(null); };
+    if (extraMode || tab.kind !== 'extra' || keepsMessages) {
+      clearHandoff();
+      setSelectedAsBotKey(tab.key);
+      return;
+    }
+    const draft = buildHandoffDraft(msgs);
+    if (!draft.turns.length) {
+      // 没有任何可带的内容（空会话/全是空占位气泡）：不弹框，直接切
+      clearHandoff();
+      setSelectedAsBotKey(tab.key);
+      return;
+    }
+    setHandoffAsk({ key: tab.key, label: tab.label, draft });
+  };
+
+  /** 确认切换：带入 = 先渲染交接文本再切（切换会清空消息，顺序不能反）。 */
+  const applyModeSwitch = (carry: boolean) => {
+    const ask = handoffAsk;
+    if (!ask) return;
+    setHandoffAsk(null);
+    setHandoff(null);
+    setSelectedAsBotKey(ask.key);
+    if (!carry) return;
+    const text = renderHandoffText(ask.draft, {
+      header: t('page.handoff.header'),
+      turnTitle: n => t('page.handoff.turnTitle', { n }),
+      question: t('page.handoff.question'),
+      answer: t('page.handoff.answer'),
+      noAnswer: t('page.handoff.noAnswer'),
+      droppedTurns: (dropped, max) => t('page.handoff.droppedTurns', { dropped, max }),
+      answerTruncated: max => t('page.handoff.answerTruncated', { max }),
+      chartRowsTruncated: (kept, total) => t('page.handoff.chartRowsTruncated', { kept, total }),
+    });
+    setHandoff({ text, draft: ask.draft });
+    // 光标落在输入框：用户接着写自己的开发要求（带入内容已在卡片上方，可改可删）
+    requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
+  /** 移除带入内容：只撤掉带入块，不动输入框里用户自己写的字。 */
+  const removeHandoff = () => setHandoff(null);
+
   // 会话右侧栏（产物 + 关键知识）：偏好按模式分键存（问数默认收起 / Studio 默认展开），
   // 所以声明必须落在 extraMode 之后 —— 初值要读对模式的键，切模式时再读回该模式的偏好。
   const sidePanelKey = extraMode ? SIDE_PANEL_KEY_STUDIO : SIDE_PANEL_KEY;
@@ -348,6 +471,27 @@ export default function Chat() {
   // （判定留在导航唯一一处，两处各算一遍必然漂移）。
   const studioCapability = useChatModeStore(s => s.capability);
   const setStudioCapability = useChatModeStore(s => s.setCapability);
+  // 思考模式档位（自由度 ↔ 准确度三档）与SOLO档的 SQL 审批档位：每轮随请求上送、不落会话。
+  // 选项与可用性全部来自服务端同源清单（/chat/slash-options 的 modes），前端不写死档位。
+  const thinkMode = useChatModeStore(s => s.thinkMode);
+  const setThinkMode = useChatModeStore(s => s.setThinkMode);
+  const sqlApproval = useChatModeStore(s => s.sqlApproval);
+  const setSqlApproval = useChatModeStore(s => s.setSqlApproval);
+  const modeOptions = slashOptions?.modes || [];
+  const selectedMode = modeOptions.find(m => m.key === thinkMode);
+  /** 只有带审批档位的那一档（SOLO）才渲染 SQL 审批开关；其余档位根本不写 SQL。 */
+  const selectedModeApproval = selectedMode?.approval || '';
+  /** 触发胶囊与下拉共用当前档的视觉；回落态（未指定档位）走中性色。 */
+  const activeVisual = modeVisual(thinkMode);
+  const ActiveIcon = activeVisual.icon;
+  /** 切档：关下拉 + 触发一次闪光反馈（380ms 后收掉） */
+  const switchMode = (key: string) => {
+    setThinkMode(key);
+    setModeMenuOpen(false);
+    setModeFlash(true);
+    if (modeFlashTimer.current) window.clearTimeout(modeFlashTimer.current);
+    modeFlashTimer.current = window.setTimeout(() => setModeFlash(false), 380);
+  };
   // 内容条目就地编辑：编辑器只挂载在打开时（关着也挂会每次进页面都白拉一次栏目/标签）
   const [articleEditorOpen, setArticleEditorOpen] = useState(false);
   const [editingArticleSlug, setEditingArticleSlug] = useState('');
@@ -431,6 +575,17 @@ export default function Chat() {
           capabilities_hidden: data?.capabilities_hidden || 0,
           capabilities_error: data?.capabilities_error || '',
         });
+        // 档位可用性由服务端逐档裁决（与发送时 403 同一个判定）：当前选中档不可用时落到第一个
+        // 可用档；一档都不可用就置空（本轮不指定模式）并由输入框显式写原因 —— 不静默降级。
+        const modes = (data?.modes || []) as SlashModeOption[];
+        if (modes.length) {
+          const cur = useChatModeStore.getState().thinkMode;
+          const stillOk = modes.some(m => m.key === cur && m.available !== false);
+          if (!stillOk) {
+            const first = modes.find(m => m.available !== false);
+            useChatModeStore.getState().setThinkMode(first ? first.key : '');
+          }
+        }
       })
       .catch((e: any) => {
         if (cancelled) return;
@@ -852,6 +1007,7 @@ export default function Chat() {
         loadSystemConfig();
         loadWorkspaceConfig(wsId);
         setInput(''); setPendingAtts([]); setRenamingId(null); setConversationsOpen(false);
+        setHandoff(null);
       }
       if (wsId) void loadConversations();
     }
@@ -883,8 +1039,9 @@ export default function Chat() {
       scrollToBottom('auto');
       // 图表/图片异步渲染撑高容器后再补一次瞬时定位, 确保真正贴底。
       requestAnimationFrame(() => scrollToBottom('auto'));
-    } else if (newMessage && lastMsg?.role === 'user') {
-      // 新增的是**自己刚发的提问** → 强制跟随到底部（即便此刻正停在历史里翻看）。
+    } else if (newMessage && (lastMsg?.role === 'user' || lastMsg?.role === 'system')) {
+      // 新增的是**自己刚发的提问**或**系统事件提示条**（审批结果回灌）→ 强制跟随到底部
+      // （即便此刻正停在历史里翻看）。
       // 助手消息入列不再走这一支：以前只看 length 增加就抢跳，生成中途会把上翻的人拽回去。
       setStick(true);
       scrollToBottom('smooth');
@@ -1175,15 +1332,18 @@ export default function Chat() {
   };
 
   const handleSend = () => {
-    if ((!input.trim() && pendingAtts.length === 0 && cloudRefs.length === 0) || loading) return;
+    const carried = handoff?.text.trim() || '';
+    if ((!input.trim() && pendingAtts.length === 0 && cloudRefs.length === 0 && !carried) || loading) return;
     // 用户已经在框里自己发了 → 首页带入的待发句不再自动补发（否则本轮结束后凭空多出一问）
     if (pendingAsk && !pendingAsk.sent) setPendingAsk(null);
 
     const attachments = pendingAtts.length > 0 ? pendingAtts : undefined;
-    const questionText = input.trim()
+    const typed = input.trim()
       || (cloudRefs.length
         ? t('page.analyzeRefsQuestion', { files: cloudRefs.map(c => c.filename).join(t('page.listSeparator')) })
-        : t('page.analyzeAttachmentsQuestion'));
+        : (pendingAtts.length ? t('page.analyzeAttachmentsQuestion') : ''));
+    // 带入内容与本轮要求拼成同一个问题：换行必须保留（图表围栏靠换行识别）
+    const questionText = [carried, typed].filter(Boolean).join('\n\n');
 
     // 未选技能/场景/指令/引用文件时不传第四个参数（保持与旧调用形同，也不往请求体里塞空字段）
     const opts: NonNullable<Parameters<typeof sendMessage>[3]> = {
@@ -1202,6 +1362,8 @@ export default function Chat() {
     setInput('');
     setPendingAtts([]);
     setPickedSkills([]);
+    // 带入内容随本轮发出去了：带入块一并收掉（不留在卡片上指向已发送的旧文本）
+    setHandoff(null);
     setPickedScenes([]);
     setPickedCommand('');
     setSlashQuery(null);
@@ -1724,6 +1886,41 @@ export default function Chat() {
           ? 'border-amber-500/40 focus-within:border-amber-500 focus-within:ring-amber-500/15'
           : 'border-border/70 focus-within:border-primary/50 focus-within:ring-primary/10'
       }`}>
+        {/* 从问数带过来的内容：可编辑块（换行必须保留 —— 图表围栏靠换行识别，单行输入框会把它压扁），
+            并给出可见的条数/图表数、截断说明与「移除」出口（不静默带着走）。 */}
+        {handoff && (
+          <div className="mx-3 mt-2 rounded-lg border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium">
+                {t('page.handoff.carried', { turns: handoff.draft.turns.length, charts: handoff.draft.chartCount })}
+              </span>
+              <button
+                type="button"
+                className="underline underline-offset-2 text-muted-foreground hover:text-destructive"
+                onClick={removeHandoff}
+              >
+                {t('page.handoff.remove')}
+              </button>
+            </div>
+            {(handoff.draft.droppedTurns > 0 || handoff.draft.truncatedAnswers > 0 || handoff.draft.truncatedCharts > 0) && (
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                {t('page.handoff.truncatedNote', {
+                  dropped: handoff.draft.droppedTurns,
+                  answers: handoff.draft.truncatedAnswers,
+                  charts: handoff.draft.truncatedCharts,
+                })}
+              </p>
+            )}
+            <textarea
+              value={handoff.text}
+              onChange={e => setHandoff(prev => (prev ? { ...prev, text: e.target.value } : prev))}
+              rows={8}
+              aria-label={t('page.handoff.editorAria')}
+              className="mt-2 w-full max-h-48 resize-y overflow-auto whitespace-pre-wrap break-words rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed"
+            />
+          </div>
+        )}
+
         {/* Pending attachments preview bar */}
         {pendingAtts.length > 0 && (
           <div className="flex items-center gap-2 px-3 pt-3 flex-wrap">
@@ -1857,9 +2054,104 @@ export default function Chat() {
 
         {/* 卡片底行：左侧工具、右侧上下文占用小徽标 + 发送（千问/Qoder 同构） */}
         <div className="flex items-center gap-1 px-2 pb-2">
-          {/* 问答模式入口已撤（用户拍板：不区分快速问答/深度分析）：对话回到单一主路。
-              前端不再上送 chat_mode（服务端收到空 = 不注入任何模式作业要求 = 存量行为），
-              chatStore 也不再保留 chatMode 状态：没入口的开关与读不到的字段都是死配置。 */}
+          {/* 思考模式（自由度 ↔ 准确度三档）：下拉切换，一档一色（深色舱 + 霓虹描边 + 光晕）。
+              选项与可用性都来自服务端同源清单；不可用档位置灰并标「不可用」，原因写在 title 里，
+              不给“点了会被 403 拒”的假选项。口径说明只在 hover 时给，不占输入区。 */}
+          {modeOptions.length > 0 && (
+            <Popover open={modeMenuOpen} onOpenChange={setModeMenuOpen}>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  aria-label={t('thinkMode.pickAria')}
+                  aria-haspopup="listbox"
+                  aria-expanded={modeMenuOpen}
+                  disabled={loading}
+                  title={selectedMode?.description || ''}
+                  className={`flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-xs transition-all duration-300 ${activeVisual.trigger} ${
+                    modeFlash ? 'scale-105 ring-2 ring-white/25' : ''
+                  }`}
+                >
+                  <ActiveIcon className={`h-3.5 w-3.5 shrink-0 ${activeVisual.iconColor}`} />
+                  <span className="font-medium tracking-wide">
+                    {thinkMode ? (selectedMode?.label || thinkMode) : t('thinkMode.none')}
+                  </span>
+                  <ChevronDown className={`h-3 w-3 opacity-70 transition-transform duration-200 ${modeMenuOpen ? 'rotate-180' : ''}`} />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent
+                align="start"
+                side="top"
+                className="w-56 animate-pop-in border-border bg-popover p-1.5 text-popover-foreground shadow-lg"
+              >
+                <div role="listbox" aria-label={t('thinkMode.pickAria')} className="space-y-1">
+                  {modeOptions.map(m => {
+                    const unavailable = m.available === false;
+                    const active = m.key === thinkMode;
+                    const visual = modeVisual(m.key);
+                    const Icon = visual.icon;
+                    const tagKey = MODE_TAG_KEYS[m.key as keyof typeof MODE_TAG_KEYS];
+                    return (
+                      <button
+                        key={m.key}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        disabled={unavailable}
+                        title={unavailable ? t('thinkMode.unavailable', { reason: m.reason || '' }) : m.description}
+                        onClick={() => switchMode(m.key)}
+                        className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-all duration-200 ${
+                          active ? visual.itemActive : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+                        } ${unavailable ? 'cursor-not-allowed opacity-45' : ''}`}
+                      >
+                        <Icon className={`h-3.5 w-3.5 shrink-0 ${visual.iconColor}`} />
+                        <span className="flex-1 text-xs font-medium">{m.label}</span>
+                        {unavailable ? (
+                          <span className="text-[10px] text-destructive">{t('thinkMode.unavailableShort')}</span>
+                        ) : tagKey ? (
+                          <span className="text-[10px] tracking-wider text-muted-foreground">{t(tagKey)}</span>
+                        ) : null}
+                        {active && <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${visual.dot}`} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </PopoverContent>
+            </Popover>
+          )}
+          {/* SOLO 档的 SQL 审批档位：与模式并排常驻（不进下拉），用户自选、随请求上送、落审计。
+              只有带审批档位的模式才渲染 —— 严谨/探索 运行期硬禁 execute_sql，摆个没用的开关是空承诺。 */}
+          {selectedModeApproval && (
+            <div
+              role="group"
+              aria-label={t('thinkMode.approvalLabel')}
+              className="flex h-8 shrink-0 items-center gap-0.5 rounded-full border border-border bg-muted/40 p-0.5"
+            >
+              <ShieldCheck className="ml-1.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />
+              {(['auto', 'ask'] as const).map(level => {
+                const on = sqlApproval === level;
+                return (
+                  <button
+                    key={level}
+                    type="button"
+                    aria-pressed={on}
+                    disabled={loading}
+                    title={level === 'auto' ? t('thinkMode.approvalAutoHint') : t('thinkMode.approvalAskHint')}
+                    onClick={() => setSqlApproval(level)}
+                    className={`h-7 rounded-full px-2.5 text-xs transition-all duration-200 disabled:cursor-not-allowed ${
+                      on ? 'bg-foreground text-background' : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    {level === 'auto' ? t('thinkMode.approvalAuto') : t('thinkMode.approvalAsk')}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {modeOptions.length > 0 && thinkMode === '' && (
+            <span className="shrink-0 text-xs text-muted-foreground" role="status">
+              {t('thinkMode.fallbackNote')}
+            </span>
+          )}
           <Button variant="ghost" size="icon" className="h-9 w-9 shrink-0 rounded-full text-muted-foreground hover:text-foreground" disabled={loading}
             title={t('page.uploadTitle')}
             onClick={() => fileInputRef.current?.click()}>
@@ -1915,7 +2207,7 @@ export default function Chat() {
           ) : (
             <Button onClick={handleSend} size="icon" aria-label={t('page.send')} title={t('page.send')}
               className="h-8 w-8 rounded-full shrink-0"
-              disabled={!input.trim() && pendingAtts.length === 0 && cloudRefs.length === 0}>
+              disabled={!input.trim() && pendingAtts.length === 0 && cloudRefs.length === 0 && !handoff?.text.trim()}>
               <Send className="h-4 w-4" />
             </Button>
           )}
@@ -2247,7 +2539,7 @@ export default function Chat() {
                       role="tab"
                       aria-selected={active}
                       title={tab.hint || undefined}
-                      onClick={() => setSelectedAsBotKey(tab.key)}
+                      onClick={() => requestModeSwitch(tab)}
                       className={`inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
                         active
                           ? (tab.kind === 'extra'
@@ -2412,8 +2704,26 @@ export default function Chat() {
           )}
           <div className={CHAT_COLUMN} data-chat-column style={motionCss}>
           {messages.map((msg, idx) => (
+            <Fragment key={idx}>
+            {/* 档位切换标记：本轮档位与上一轮不同才画线（store 负责判定与落库）。
+                档位名取服务端同源清单的 label，不拿内部 key 当文案给用户看。 */}
+            {msg.modeSwitch && (
+              <div
+                className="my-4 flex items-center gap-3 text-[11px] text-muted-foreground"
+                data-mode-switch={`${msg.modeSwitch.from}->${msg.modeSwitch.to}`}
+                role="separator"
+              >
+                <span className="h-px flex-1 border-t border-dashed border-border/70" />
+                <span className="flex shrink-0 items-center gap-1.5">
+                  <Zap className="h-3 w-3" />
+                  {t('thinkMode.switchedTo', {
+                    mode: modeOptions.find(m => m.key === msg.modeSwitch!.to)?.label || msg.modeSwitch.to,
+                  })}
+                </span>
+                <span className="h-px flex-1 border-t border-dashed border-border/70" />
+              </div>
+            )}
             <ChatMessageItem
-              key={idx}
               msg={msg}
               idx={idx}
               isLast={idx === messages.length - 1}
@@ -2437,6 +2747,7 @@ export default function Chat() {
               }}
               onAskRespond={respondToAsk}
               onAskCancel={cancelAsk}
+              onSqlApprovalDecide={decideSqlApproval}
               onRetryTurn={retryTurn}
               onResend={q => { void sendMessage(q); }}
               onSwitchModel={openModelPicker}
@@ -2448,6 +2759,7 @@ export default function Chat() {
               onOpenDoc={setDocEditorIdx}
               renderActions={renderMessageActions}
             />
+            </Fragment>
           ))}
 
           {/* 待自动发送的那一句：与真实用户气泡同款（右靠、主色底），下面接一条“在准备什么”的状态。
@@ -2599,6 +2911,31 @@ export default function Chat() {
               {batchDeleting && <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />}
               {t('page.confirmDelete')}
             </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* 问数 → Studio 交接确认：切换即新开会话并清空当前消息，先问要不要把问过的问题与
+          生成的图表带过去。带入 = 内容落到输入卡片上方的可编辑块，用户确认后才发
+          （Studio 有写工具，绝不自动开跑）；不带入 = 只切换；取消 = 什么都不发生。 */}
+      <Dialog open={!!handoffAsk} onOpenChange={(open) => { if (!open) setHandoffAsk(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t('page.handoff.dialogTitle', { name: handoffAsk?.label || '' })}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-2 text-sm">
+            <p>
+              {t('page.handoff.dialogBody', {
+                turns: handoffAsk?.draft.turns.length || 0,
+                charts: handoffAsk?.draft.chartCount || 0,
+              })}
+            </p>
+            <p className="text-xs text-muted-foreground">{t('page.handoff.dialogNote')}</p>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" size="sm" onClick={() => setHandoffAsk(null)}>{t('common:action.cancel')}</Button>
+            <Button variant="ghost" size="sm" onClick={() => applyModeSwitch(false)}>{t('page.handoff.skip')}</Button>
+            <Button size="sm" onClick={() => applyModeSwitch(true)}>{t('page.handoff.carry')}</Button>
           </div>
         </DialogContent>
       </Dialog>

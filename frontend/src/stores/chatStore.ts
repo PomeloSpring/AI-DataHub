@@ -255,7 +255,14 @@ export interface ChatReportDraft {
 }
 
 export interface ChatMessage {
-  role: 'user' | 'assistant';
+  /**
+   * 消息角色。
+   *
+   * `system` = **系统事件提示条**（如 SOLO 档 SQL 审批结果回灌）：由系统产生、不是用户说的话，
+   * 渲染成居中的系统提示而不是用户气泡。它的 `content` 只是给人看的摘要；给模型的事件正文走
+   * 请求体 `system_event`（服务端注入回合提示词的「系统事件」段），**不进 history**。
+   */
+  role: 'user' | 'assistant' | 'system';
   content: string;
   attachments?: AttachmentInfo[];  // Multimodal attachments uploaded with this message
   question?: string;  // Original user question (for assistant messages)
@@ -342,6 +349,30 @@ export interface ChatMessage {
     question: string;
     options: string[];
   };
+  /**
+   * SOLO档 SQL 审批卡（`sql_approval=ask` 档下 execute_sql 挂起）。
+   *
+   * **只带审批单 id / digest / 治理结论档位**：SQL 本身不进 SSE、不进聊天历史，
+   * 由审批卡走专用 REST（`GET /chat/sql-approvals/{id}`）取（护栏 §7）。
+   * 决定由 store 的 `decideSqlApproval` 调专用 REST；结果作为**系统事件**回灌
+   * （不占「用户问题」槽位、不渲染成用户气泡）。
+   */
+  pendingApproval?: {
+    approval_id: number;
+    digest: string;
+    verdict: string;
+  };
+  /**
+   * 本轮思考模式档位 key（rigorous / explore / solo；不写 = 本轮不指定模式）。
+   * 随消息落库：回放历史时仍能看出"这一轮是在哪一档下问的"。
+   */
+  chatMode?: string;
+  /**
+   * 相对上一轮的档位切换标记：渲染成对话历史里的虚线分隔（"思考模式切换至 X"）。
+   * 只在本轮档位与上一轮**都存在且不同**时才写 —— 首次发问（无上一轮）与回落空档
+   * （一档都不可用）不画线，否则用户会把"会话刚开始"误读成"模式变过"。
+   */
+  modeSwitch?: { from: string; to: string };
   // 输入框 `/` 显式选中的技能名、分析场景 id 与快捷指令 key（随会话消息落库，回放时仍能看到“本轮用了什么”）
   // scenes 必须记：服务端把场景方案注入提示词后，答案看不出“按哪个场景做的”，
   // 不记下来就无法核对“选了没生效”（与 skills/command 同口径）。
@@ -546,7 +577,13 @@ interface ChatState {
                 opts?: { forceAgent?: boolean; skills?: string[]; scenes?: string[]; command?: string;
                          cloudFiles?: CloudFileRef[];
                          /** Studio `@` 指定的目标资源；服务端按可见性复验并取权威 name */
-                         studioTargets?: { kind: string; id: string | number; name: string }[] }) => Promise<void>;
+                         studioTargets?: { kind: string; id: string | number; name: string }[];
+                         /**
+                          * **系统事件**（不是用户输入）：审批结果这类系统产生的内容走这里 ——
+                          * 不建用户气泡、不占「用户问题」槽位，服务端把它注入回合提示词的
+                          * 「系统事件」段。`systemNote` 是给人看的那条系统提示（落库 + 渲染）。
+                          */
+                         systemEvent?: string; systemNote?: string }) => Promise<void>;
   cancelMessage: () => void;
   /** 拉本会话最近一次上下文占用（切换/新建会话与回合结束后重拉）。 */
   loadContextUsage: (conversationId: number | null) => Promise<void>;
@@ -567,6 +604,15 @@ interface ChatState {
   respondToAsk: (requestId: string, response: string) => Promise<void>;
   /** 放弃本次提问：只清掉选项卡（不改正文、不发新消息）。 */
   cancelAsk: (requestId: string) => void;
+  /**
+   * SQL 审批卡决定：调**专用 REST**（不走 SSE），成功后把服务端生成的回灌文案作为
+   * **系统事件**上送（不占「用户问题」槽位、不渲染成用户气泡；与 ask_user 的普通消息
+   * 范式不同，因为审批结果是系统产生的内容、不是用户说的话）。
+   *
+   * `digest` 必须是审批卡上**实际预览到的那一条**的指纹：服务端据此防“看完预览后 SQL 被换掉”。
+   * 失败（digest 不一致 / 复验不过 / 已处理）显式报错且**不清卡**，用户可改选或重试。
+   */
+  decideSqlApproval: (approvalId: number, decision: 'approve' | 'reject', digest: string) => Promise<void>;
   updateMessageFeedback: (idx: number, feedback: 'up' | 'down' | undefined, expectedTable?: string, messageUuid?: string) => void;
   /**
    * 写回某条回答的文档并持久化（「转文档编辑」的自动保存走这里）。
@@ -605,6 +651,30 @@ export function hasModelStats(stats?: {
   if (!stats) return false;
   return (Number(stats.num_turns) || 0) + (Number(stats.tool_call_count) || 0)
     + (Number(stats.duration_ms) || 0) > 0;
+}
+
+/**
+ * SQL 审批结果回灌的**系统提示**（给人看的那一条）。
+ *
+ * 审批结果是系统产生的内容、不是用户说的话：这里只给可读摘要（拒绝 / 行数 / 结果文件 /
+ * 落盘失败原因），给模型的完整事件正文是服务端返回的 `followup`，走请求体 `system_event`。
+ * 结果文件写不进去时**必须显式说**（服务端已把原因带回来），不能只显示“已执行”。
+ */
+export function approvalSystemNote(data: any): string {
+  const status = String(data?.status || '');
+  if (status === 'rejected') return i18n.t('chat:sqlApproval.systemNote.rejected');
+  const parts = [i18n.t('chat:sqlApproval.systemNote.executed', {
+    rows: Number(data?.row_count || 0),
+  })];
+  if (data?.result_file) {
+    parts.push(i18n.t('chat:sqlApproval.systemNote.file', { file: String(data.result_file) }));
+  }
+  if (data?.result_file_error) {
+    parts.push(i18n.t('chat:sqlApproval.systemNote.fileError', {
+      reason: String(data.result_file_error),
+    }));
+  }
+  return parts.join(' · ');
 }
 
 /** 长会话详情页首屏只读最近这么多条（更早的按需“加载更早消息”）。 */
@@ -1248,6 +1318,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
       toast.error(i18n.t('chat:store.stoppingWait'));
       return;
     }
+    // 系统事件回合（审批结果回灌等）：**没有用户问题**，不建用户气泡、不占「用户问题」槽位。
+    const systemEvent = String(opts?.systemEvent || '').trim();
+    const systemNote = String(opts?.systemNote || '').trim();
+    if (systemEvent && !state.currentConvId) {
+      // 系统事件必须挂在已有会话上：没有会话就没有"上一轮问题"可继续，凭空建一个
+      // 空会话只会留下一条没有任何用户提问的记录。
+      toast.error(i18n.t('chat:store.systemEventNoConversation'));
+      return;
+    }
+    // 本轮没跑出来时把**用户问题**送回输入框；系统事件回合没有用户问题可回填
+    // （事件正文不是用户输入，塞回输入框等于诱导用户把它当问题重发）。
+    const restoreDraft = () => (
+      systemEvent ? get().draftRestore : { question, attachments: attachments || [] }
+    );
     const abortController = new AbortController();
     set({ loading: true, abortController });
     let convId = state.currentConvId;
@@ -1314,36 +1398,55 @@ export const useChatStore = create<ChatState>((set, get) => ({
       size: c.size,
       origin: 'cloud' as const,
     }));
-    const userMsg: ChatMessage = {
-      role: 'user',
-      content: question,
-      ...(attachments?.length || cloudAtts.length
-        ? {
-            attachments: [
-              ...(attachments || []).map(a => ({ filename: a.filename, category: a.category, size: a.size, blobUrl: a.blobUrl })),
-              ...cloudAtts,
-            ],
-          }
-        : {}),
-      ...(opts?.skills?.length ? { skills: opts.skills } : {}),
-      ...(opts?.scenes?.length ? { scenes: opts.scenes } : {}),
-      ...(opts?.command ? { command: opts.command } : {}),
-      // Studio `@` 目标同口径随消息记下来：否则 chip 一清空就无从核对模型照做没有
-      ...(opts?.studioTargets?.length ? { studioTargets: opts.studioTargets } : {}),
-    };
+    const curMode = useChatModeStore.getState().thinkMode || '';
+    // 上一轮实际用的档位：从后往前找最后一条记了档位的消息（历史老消息没记就继续往前找）。
+    const prevMode = [...(state.messages || [])].reverse().find(m => m.chatMode)?.chatMode || '';
+    const modeSwitch = curMode && prevMode && curMode !== prevMode
+      ? { from: prevMode, to: curMode }
+      : undefined;
+    const userMsg: ChatMessage = systemEvent
+      ? {
+          role: 'system',
+          // 只放给人看的摘要；给模型的事件正文走请求体 system_event，不落这条消息
+          content: systemNote || i18n.t('chat:store.systemEventDefaultNote'),
+        }
+      : {
+        role: 'user',
+        content: question,
+        ...(attachments?.length || cloudAtts.length
+          ? {
+              attachments: [
+                ...(attachments || []).map(a => ({ filename: a.filename, category: a.category, size: a.size, blobUrl: a.blobUrl })),
+                ...cloudAtts,
+              ],
+            }
+          : {}),
+        ...(opts?.skills?.length ? { skills: opts.skills } : {}),
+        ...(opts?.scenes?.length ? { scenes: opts.scenes } : {}),
+        ...(opts?.command ? { command: opts.command } : {}),
+        // Studio `@` 目标同口径随消息记下来：否则 chip 一清空就无从核对模型照做没有
+        ...(opts?.studioTargets?.length ? { studioTargets: opts.studioTargets } : {}),
+        // 本轮思考模式档位 + 切换标记：落库后回放仍能看到“这一轮是在哪一档下问的”
+        ...(curMode ? { chatMode: curMode } : {}),
+        ...(modeSwitch ? { modeSwitch } : {}),
+      };
     const currentMessages = state.messages;
 
     // Create abort controller for cancellation
     set({ loading: true, loadingStep: i18n.t('chat:store.analyzingIntent'), messages: [...currentMessages, userMsg], abortController });
 
-    const history = currentMessages.map(m => ({
-      role: m.role,
-      content: m.content,
-      sql: m.sql,
-      result: m.result ? { row_count: m.result.row_count, elapsed_ms: m.result.elapsed_ms } : undefined,
-      feedback: m.feedback,
-      expected_table: m.expected_table,
-    }));
+    const history = currentMessages
+      // 系统事件提示条不是对话内容：给模型的事件正文由服务端注入回合提示词，
+      // 把这条摘要当 history 上送会让模型以为用户说过这句话。
+      .filter(m => m.role !== 'system')
+      .map(m => ({
+        role: m.role,
+        content: m.content,
+        sql: m.sql,
+        result: m.result ? { row_count: m.result.row_count, elapsed_ms: m.result.elapsed_ms } : undefined,
+        feedback: m.feedback,
+        expected_table: m.expected_table,
+      }));
 
     const startTime = Date.now();
     const token = localStorage.getItem('token');
@@ -1352,6 +1455,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     let apiEndpoint: string;
     const requestBody: any = {
       question,
+      // 系统事件（**不是用户输入**）：审批结果这类系统产生的内容走这里，服务端注入回合
+      // 提示词的「系统事件」段，不占「用户问题」槽位。普通提问不带这个键。
+      ...(systemEvent ? { system_event: systemEvent } : {}),
       history,
       // 站点已选时不传 datasource_id（会话作用域由站点决定，避免默认源静默压过站点）
       datasource_id: state.selectedSiteCode ? 0 : state.selectedDsId,
@@ -1380,9 +1486,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ...(opts?.studioTargets?.length
         ? { studio_targets: opts.studioTargets.map(t => ({ kind: t.kind, id: t.id, name: t.name })) }
         : {}),
-      // 问答模式（快速问答/深度分析）入口已撤（用户拍板不区分）：不再上送 chat_mode。
-      // 服务端收到空 = 不注入任何模式的作业要求 = 存量单一主路；保留字段只会让人
-      // 以为还能靠它切行为（chatStore 里的 chatMode 状态已一并删除，不留死配置）。
+      // 思考模式档位（rigorous / explore / solo）与SOLO档的 SQL 审批档位（auto / ask）：
+      // **每轮上送**、用户可逐轮切换（档位存在 chatModeStore，不持久化到会话）。
+      // 空串 = 本轮不指定模式（当前 AS-BOT 一档都不可用时的显式回落，输入框会写明原因，
+      // 不是静默降级）；服务端对未知档位显式 400 拒。
+      chat_mode: useChatModeStore.getState().thinkMode || '',
+      sql_approval: useChatModeStore.getState().sqlApproval || 'auto',
     };
 
     if (state.pipelineMode) {
@@ -1552,7 +1661,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           return { messages: msgs, loading: false, loadingStep: '', abortController: null,
             capacity: IDLE_CAPACITY, contextCompacting: false,
             // 本轮没跑出来：问题与待发附件送回输入框，不让用户重新打一遍
-            draftRestore: { question, attachments: attachments || [] } };
+            draftRestore: restoreDraft() };
         });
         // 同异常收场：有正文就落库，不让刷新后连「跑到哪断的」都看不到
         if (streamingText) {
@@ -1609,7 +1718,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           capacity: capacityExhausted
             ? { ...state.capacity, phase: 'exhausted', reason: doneError } : IDLE_CAPACITY,
           draftRestore: doneError && (!partialText.trim() || doneData.retryable === true)
-            ? { question, attachments: attachments || [] } : state.draftRestore,
+            ? restoreDraft() : state.draftRestore,
         };
       });
 
@@ -1660,7 +1769,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           return { messages: msgs, loading: false, loadingStep: '', abortController: null,
             capacity: IDLE_CAPACITY, contextCompacting: false,
             // 断连/解析异常同样不能把问题丢在错误气泡里让用户重打
-            draftRestore: { question, attachments: attachments || [] } };
+            draftRestore: restoreDraft() };
         });
         // 已输出的正文是用户资产：本轮失败也要落库，刷新后仍能看到中断前的内容
         if (errorMsg.content.trim()) {
@@ -1800,6 +1909,51 @@ export const useChatStore = create<ChatState>((set, get) => ({
     );
     set({ messages: msgs });
     if (state.currentConvId) void saveMessages(state.currentConvId, msgs);
+  },
+
+  decideSqlApproval: async (approvalId, decision, digest) => {
+    const state = get();
+    if (!approvalId) return;
+    // 审批对象指纹必须由审批卡给出：拿不到就不提交，先显式说清原因
+    if (!digest) {
+      toast.error(i18n.t('chat:sqlApproval.noDigest'));
+      return;
+    }
+    let data: any;
+    try {
+      const resp = await client.post(`/chat/sql-approvals/${approvalId}/decide`, {
+        decision, digest, conversation_id: state.currentConvId || 0,
+      });
+      data = resp?.data;
+    } catch (e: any) {
+      // 硬阻断（digest 不一致 / 复验不过 / 已处理 / 过期）一律显式报错，**不清卡**：
+      // 用户还能改成拒绝或重看预览；悄悄把卡抹掉等于把一次失败演成“没这回事”。
+      toast.error(e?.response?.data?.detail || i18n.t('chat:sqlApproval.failed'));
+      return;
+    }
+    // 决定不属于这条回答的内容：先清卡并落库（刷新后不再把已处理的卡显示回来）
+    const msgs = get().messages.map(m =>
+      m.pendingApproval?.approval_id === approvalId ? { ...m, pendingApproval: undefined } : m
+    );
+    set({ messages: msgs });
+    if (state.currentConvId) void saveMessages(state.currentConvId, msgs);
+    const followup = String(data?.followup || '').trim();
+    if (!followup) {
+      // 服务端没给回灌文案就不能假装成功：显式报错，让用户自己决定怎么继续
+      toast.error(i18n.t('chat:sqlApproval.noFollowup'));
+      return;
+    }
+    // 审批结果是**系统事件**，不是用户输入：系统提示条只放可读摘要（行数 / 结果文件 /
+    // 落盘失败原因），给模型的完整事件正文是服务端返回的 followup，走 system_event。
+    const idle = await waitUntilIdle(() => get().loading || get().stopping);
+    if (!idle) {
+      toast.error(i18n.t('chat:store.askSendTimeout'));
+      return;
+    }
+    await get().sendMessage('', undefined, undefined, {
+      systemEvent: followup,
+      systemNote: approvalSystemNote(data),
+    });
   },
 
   setViewMode: (idx, mode) => {

@@ -45,8 +45,25 @@ export interface SlashSceneOption { key: string; name: string; description: stri
  * key = `capability:<action_key>`，选中后作为 `slash_command` 上送。
  */
 export interface SlashCapabilityOption { key: string; label: string; description: string; read_only: boolean }
-/** 快速入口（与服务端 slash_commands.MODES 同 key）：由输入卡片底行渲染，不进 `/` 分栏。 */
-export interface SlashModeOption { key: string; label: string; description: string }
+/**
+ * 思考模式候选（与服务端 slash_commands.MODES 同 key）：由输入卡片底行渲染，不进 `/` 分栏。
+ *
+ * 准入事实由服务端逐档下发（`list_modes_for`，与发送时 `_assert_mode_capability` 同一个判定）：
+ * `available=false` 时前端**只置灰 + 给原因**，不给“点了会被 403 拒”的假选项。
+ */
+export interface SlashModeOption {
+  key: string; label: string; description: string;
+  /** 服务端准入裁决：false = 本会话策略缺该档要求的工具 */
+  available?: boolean;
+  /** 不可用原因（点名缺哪个工具）；可用时为空串 */
+  reason?: string;
+  missing_tools?: string[];
+  requires_tools?: string[];
+  /** 本轮硬禁的工具（运行期 before_tool 真门控），仅供提示 */
+  deny_tools?: string[];
+  /** 该档是否带 SQL 审批子开关（只有 SOLO档 有；空串 = 没有） */
+  approval?: string;
+}
 export interface SlashOptionsPayload {
   skills: SlashSkillOption[];
   tasks: SlashTaskOption[];

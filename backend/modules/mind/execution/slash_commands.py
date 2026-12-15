@@ -54,6 +54,14 @@ COMMANDS = [
 
 _COMMAND_KEYS = {c["key"] for c in COMMANDS}
 
+#: SQL 审批档位（SOLO档专属，**用户自选**、随请求上送、落审计）：
+#: - `auto`：治理预检通过（verdict=ok）即执行；`warn`/`blocked` 仍强制人工确认 / 硬拒；
+#: - `ask`：每一条 execute_sql 都挂起为待审批，用户在审批卡上看过 SQL 与治理结论后决定。
+#: 默认 `auto` 保持SOLO档现状行为；用户主动切 `ask` 才逐条确认。
+APPROVAL_AUTO = "auto"
+APPROVAL_ASK = "ask"
+APPROVAL_KEYS = (APPROVAL_AUTO, APPROVAL_ASK)
+
 #: Studio `/` 面板的能力项 key 前缀（key = `capability:<action_key>`）。
 #: 能力清单是**实时策略产物**（角色权限码 × 菜单功能权限 × 权限点 ai_access × 涉密上界），
 #: 不在 COMMANDS 里写死静态清单——写死必然与 `tool_policy.resolve_policy` 漂移，
@@ -173,71 +181,110 @@ def capability_directive(key: str) -> str:
     return "\n".join(lines)
 
 
-# ── 快速入口（问答模式）：与 `/` 同源登记，前端选择框与提示词要求一体两面 ────────────
-#: 两个模式是**包含关系**（快速问答 ⊂ 深度分析），差异落在两处：
-#:   ① 作业深度：快速问答一轮内出结论，不做多轮下钻/归因链；深度分析不限（现状全量）。
-#:   ② 副作用面：快速问答不做平台操作（建任务/改本体/发布看板），深度分析按权限码照常裁决。
-#: 现状口径（重要）：本切换目前**只决定提示词里的作业要求与展开哪份剧本**，工具侧硬门控
-#: （按模式 deny_tools / 收紧工具轮次上限 / 按模式定模型与执行层）尚未接线——不要误以为
-#: 选快速问答就真拿不到取数/操作系统工具。能力剖面属于待落地项，不得在此提前承诺。
-#: `skill` 指向对应作业剧本（绑定该剧本时强制展开正文；未绑定则只按下面的要求执行
-#: 并显式告知用户剧本未绑定，不静默当成已生效）。
-#: 清单顺序 = 前端选择框选项顺序（真值源只此一处，前端兜底清单必须同序）：轻任务在前。
-#: 默认项 = 清单第一项（快速问答，用户拍板）；两者必须一致，否则“默认选中第二项”会
-#: 让输入框初屏与候选顺序互相矛盾。MODE_DEFAULT 同时是服务端对“未传模式”的解释口径。
+# ── 思考模式（自由度 ↔ 准确度三档）：与 `/` 同源登记，前端选择框 / 提示词边界 / 运行期门控三面一体 ──
+#: 三档沿**自由度 ↔ 准确度**这一根轴排开（严谨 ⊂ 探索 ⊂ SOLO）：
+#:   自由度越高，模型自己拍板的越多；准确度的保障就越依赖治理预检与人工审批。
+#:   - 严谨（rigorous）：准确度优先 —— 口径/维度/时间窗不明确就先问清，不猜；
+#:   - 探索（explore）：均衡 —— 仍在语义层内，但在真实候选里自主选最贴近的口径并回显假设；
+#:   - SOLO（solo）：自由度优先 —— 可写只读 SQL，准确度由治理预检 + 用户审批兜底。
+#: 差异落在三处，且三处都由本表同源驱动（提示词边界段、运行期门控、API 准入、`/slash-options` 灰显
+#: 共用同一份数据，不得另写第二套清单）：
+#:   ① 钉哪份剧本（`skill`）：模式 = 用户显式指定剧本，等同 `/` 点名；
+#:   ② 允许哪条取数通道（`deny_tools`）：严谨/探索**运行期硬禁** check_sql / execute_sql，
+#:      只走语义层；SOLO不禁，但仍必须先 check_sql 预检再 execute_sql（护栏 §6）；
+#:   ③ 准入门槛（`requires_tools`）：与本会话生效策略 `policy.allowed` 比对，缺一即 403。
+#: 现状口径（重要）：`deny_tools` 是**真门控**（`secure_sdk.before_tool` 按模式 deny），
+#: 不再是"只影响提示词措辞"。但模式**不放大任何权限** —— 被禁的工具只是本轮不可用，
+#: 没授权的工具在任何模式下都调不到（授权唯一裁决点仍是 AS-BOT 逐工具授权）。
+#: `approval` 只对SOLO有意义：SQL 执行前要不要人工确认（**用户自选**，随请求上送，落审计）。
+#: 清单顺序 = 前端选择框选项顺序（真值源只此一处，前端兜底清单必须同序）：默认项在前。
+#: `MODE_DEFAULT` 同时是服务端对"未传模式"的解释口径，必须与清单第一项一致。
 MODES = [
     {
-        "key": "knowledge",
-        "label": "快速问答",
-        "description": "知识检索 + 查数 + 分析，一轮内给结论；不擅自猜测、不多轮下钻，也不执行平台操作",
-        "skill": "knowledge-qa",
+        "key": "rigorous",
+        "label": "严谨",
+        "description": "准确度优先：口径/维度/时间窗不明确就先问清，不猜、不擅自补默认值（只走语义层取数）",
+        "skill": "data-analysis",
+        "requires_tools": ["run_semantic_query"],
+        "deny_tools": ["check_sql", "execute_sql"],
+        "approval": "",
         "i18n": {
-            "label": {"en-US": "Quick Answer"},
-            "description": {"en-US": "Knowledge lookup + data query + analysis, conclusion in one turn; no guessing, no multi-turn drill-down, no platform mutations"},
+            "label": {"en-US": "Rigorous"},
+            "description": {"en-US": "Accuracy first: ask when metric/dimension/time window is unclear; no guessing, no silent defaults (semantic layer only)"},
         },
     },
     {
-        "key": "analysis",
-        "label": "深度分析",
-        "description": "当前全量能力：多轮取数、下钻归因、跨站对比与图表产出（耗时较长）",
+        "key": "explore",
+        "label": "探索",
+        "description": "准确度与自由度均衡：仍是语义层取数，但可在真实候选里自主选最贴近的口径并回显假设，不为每个可推断项打断你",
         "skill": "data-analysis",
+        "requires_tools": ["run_semantic_query"],
+        "deny_tools": ["check_sql", "execute_sql"],
+        "approval": "",
         "i18n": {
-            "label": {"en-US": "Deep Analysis"},
-            "description": {"en-US": "Full capability today: multi-turn queries, drill-down attribution, cross-site comparison and charts (takes longer)"},
+            "label": {"en-US": "Explore"},
+            "description": {"en-US": "Balanced: still semantic-layer only, but picks the closest real candidate and states its assumptions instead of asking about every inferable detail"},
+        },
+    },
+    {
+        "key": "solo",
+        "label": "SOLO",
+        "description": "自由度优先：语义层覆盖不到的形状可写只读 SQL（需 SQL 与元数据工具全授权）；准确度由治理预检与你的审批兜底",
+        "skill": "pro-analysis",
+        "requires_tools": ["execute_sql", "check_sql", "list_datasources",
+                           "get_table_schema", "search_metadata"],
+        "deny_tools": [],
+        "approval": APPROVAL_AUTO,
+        "i18n": {
+            "label": {"en-US": "SOLO"},
+            "description": {"en-US": "Freedom first: read-only SQL for shapes the semantic layer cannot express (requires all SQL + metadata tools); accuracy is backed by governance pre-checks and your approval"},
         },
     },
 ]
-MODE_DEFAULT = "knowledge"
+MODE_DEFAULT = "rigorous"
 
 _MODE_SKILL = {m["key"]: m["skill"] for m in MODES}
 _MODE_LABEL = {m["key"]: m["label"] for m in MODES}
+_MODE_SPEC = {m["key"]: m for m in MODES}
 
+#: 作业要求只写**红线**与**从属关系**（可执行细则单一归口到技能正文，避免常驻段与正文
+#: 双写同一规则产生互斥指令）：取数通道与禁用工具由提示词的「本轮模式与能力边界」段
+#: 按本表同源生成，这里不重复列举工具名。三档都必须**条件式**生效 —— Chat 是通用入口，
+#: Studio 还要建大屏/改本体/写内容，无条件注入查数消歧要求会污染其他域。
 _MODE_DIRECTIVES = {
-    "knowledge": (
-        "用户把输入框的问答模式切到「快速问答」，本轮以**一次到位的结论**为目标。\n"
+    "rigorous": (
+        "用户把输入框的思考模式切到「严谨」（准确度优先）。\n"
         "要求：\n"
-        "- 先检索再作答：概念与口径用 knowledge_search（当前知识来源为 QMind 云端知识库，"
-        "本地术语表与图谱作兜底，兜底命中要如实说明）；名称/别名/枚举以 get_metrics、"
-        "get_glossary 实时目录为权威；\n"
-        "- 需要数字就取数（语义层 run_semantic_query 或受治理 execute_sql），但本轮以一到两次"
-        "查询为限，取到就下结论；\n"
-        "- 不猜测：口径未登记就直说未登记，不得用常识、系统表或物理元数据充数；\n"
-        "- 不做多轮下钻与归因链：用户要继续深挖时，说明可切到「深度分析」；\n"
-        "- 本轮不做平台操作（不建定时任务、不改本体/字典、不建或发布看板与大屏）："
-        "需要时明确告知用户切到「深度分析」再做。"
+        "- 若本轮主任务是查数分析：口径、维度、时间窗、站点任一缺失或多义，先用 ask_user "
+        "一次问清（给 2~4 个真实候选），**不要先按某个默认值跑出结果再解释**；\n"
+        "- 取数通道与本轮禁用工具以「本轮模式与能力边界」段为准；\n"
+        "- 非查数任务（建大屏 / 改本体 / 写内容 / 知识问答）不受本模式约束，按各自剧本与权限码作业。"
     ),
-    "analysis": (
-        "用户把输入框的问答模式切到「深度分析」，本轮按全量能力作业。\n"
+    "explore": (
+        "用户把输入框的思考模式切到「探索」（准确度与自由度均衡）。\n"
         "要求：\n"
-        "- 需要数字/趋势/对比/归因时按语义层或受治理 SQL 取数，可多轮下钻与跨站扇出，并回显所用口径；\n"
-        "- 模式切换不限制检索：遇到不认识的术语或口径仍应先查知识库再取数；\n"
-        "- 平台写动作仍由菜单与功能权限码裁决（无码即拒，拒因转述给用户），不因选了深度分析而绕过。"
+        "- 若本轮主任务是查数分析：可自主探索下钻，不必为每个可推断的项打断用户 —— 在**真实候选**里"
+        "选最贴近的口径/维度/时间窗，先取数后**回显所用口径与假设**；\n"
+        "- 只有口径不存在、选错会使结论反向、站点未选或涉及破坏性动作时才 ask_user；\n"
+        "- 红线不因模式放宽：不得编造不存在的对象/指标/维度名；名称解析失败或模糊时仍回抛候选，"
+        "**绝不静默绑定**；\n"
+        "- 若本轮已载入《技能详细指引》，其「探索模式例外」小节为作业细则的权威口径；"
+        "取数通道与本轮禁用工具以「本轮模式与能力边界」段为准。"
+    ),
+    "solo": (
+        "用户把输入框的思考模式切到「SOLO」（自由度优先）。\n"
+        "要求：\n"
+        "- 若本轮主任务是查数分析：语义层表达不了的形状（多表 JOIN、窗口函数、未建模对象）"
+        "可写只读 SELECT/WITH，**必须先 check_sql 预检再 execute_sql**；\n"
+        "- 不绕过本体去查已治理对象；不得把裸 SQL 塞进语义 intent；\n"
+        "- 审批档位以「本轮模式与能力边界」段为准：需要人工确认时 SQL 会挂起等用户批准，"
+        "被拒要如实说明并换方案，**不得原样重试同一条 SQL**。"
     ),
 }
 
 
 def list_modes() -> list[dict]:
-    """快速入口清单（给前端渲染切换按钮；label/description 面向用户，按请求语言下发）。"""
+    """思考模式清单（给前端渲染切换按钮；label/description 面向用户，按请求语言下发）。"""
     out = []
     for m in MODES:
         row, _missing = i18n.localize_row(m, "", ("label", "description"))
@@ -245,20 +292,143 @@ def list_modes() -> list[dict]:
     return out
 
 
+def list_modes_for(allowed_suffixes) -> list[dict]:
+    """带准入事实的模式清单（`/slash-options` 专用）：逐档给 `available` + `reason`。
+
+    不给“点了会被拒”的假选项：缺工具的档位如实置灰并**点名缺哪个工具**，
+    判定与发送时 `_assert_mode_capability` 用的是同一个 `missing_mode_tools`。
+    """
+    out = []
+    for row in list_modes():
+        key = row["key"]
+        missing = missing_mode_tools(key, allowed_suffixes)
+        spec = mode_spec(key) or {}
+        out.append({
+            **row,
+            "available": not missing,
+            "missing_tools": missing,
+            "reason": (f"缺少 {'、'.join(missing)} 工具授权" if missing else ""),
+            "requires_tools": mode_requires_tools(key),
+            "deny_tools": mode_deny_tools(key),
+            "approval": str(spec.get("approval") or ""),
+        })
+    return out
+
+
+def mode_spec(key: str) -> dict | None:
+    """模式 key → 原始登记项（含 requires_tools / deny_tools / approval）；未知返回 None。"""
+    return _MODE_SPEC.get(str(key or "").strip().lower())
+
+
+def mode_requires_tools(key: str) -> list[str]:
+    """该模式的准入门槛工具后缀（与 `policy.allowed` 的后缀比对）；未知模式返回空表。"""
+    spec = mode_spec(key)
+    return [str(t).strip() for t in (spec or {}).get("requires_tools") or [] if str(t).strip()]
+
+
+def mode_deny_tools(key: str) -> list[str]:
+    """该模式**本轮硬禁**的工具后缀（运行期 `before_tool` 按此 deny）；未知模式返回空表。
+
+    只表达"本轮不可用"，不表达"没授权" —— 授权仍由 AS-BOT 逐工具授权唯一裁决。
+    """
+    spec = mode_spec(key)
+    return [str(t).strip() for t in (spec or {}).get("deny_tools") or [] if str(t).strip()]
+
+
+def mode_supports_approval(key: str) -> bool:
+    """该模式是否带 SQL 审批档位（只有SOLO档有；严谨/探索根本不写 SQL）。"""
+    spec = mode_spec(key)
+    return bool((spec or {}).get("approval"))
+
+
+def deny_reason_for_tool(mode: str, tool_name: str) -> str:
+    """本轮模式是否硬禁该工具；**禁则返回拒绝原因，放行返回空串**。
+
+    判定只此一份，`secure_sdk.before_tool`（`PreToolUse`）调它，不另写清单
+    （否则提示词说禁、门控放行就是口径漂移）。
+    模式只是"本轮走哪条取数通道"的开关：只**收窄**本轮能力、不放大，
+    授权仍由 AS-BOT 逐工具授权唯一裁决。
+    """
+    deny = set(mode_deny_tools(mode))
+    if not deny:
+        return ""
+    suffix = str(tool_name or "").strip().rsplit("__", 1)[-1].strip()
+    if suffix not in deny:
+        return ""
+    label = label_for_mode(mode)
+    return (f"本轮为「{label}」模式，只走语义层取数（run_semantic_query），因此 {suffix} 在本轮不可用。"
+            f"需要自由 SQL 请让用户把输入框的模式切到「{sql_mode_label()}」；"
+            "不要改用别的通道冒充已取数，也不要声称已执行过 SQL。")
+
+
+def normalize_approval(mode: str, approval: str) -> str:
+    """归一 SQL 审批档位：模式不支持 → 空串；未传 → 该模式登记的默认档；未知值 → 抛 ValueError。
+
+    未知值必须显式拒（调用方转 400），不能静默回落默认档 —— 那等于用户以为开了"每次询问"
+    而实际在自动执行。
+    """
+    spec = mode_spec(mode)
+    if not spec or not spec.get("approval"):
+        return ""
+    raw = str(approval or "").strip().lower()
+    if not raw:
+        return str(spec.get("approval") or APPROVAL_AUTO)
+    if raw not in APPROVAL_KEYS:
+        raise ValueError(f"未知的 SQL 审批档位「{approval}」（可选：{'、'.join(APPROVAL_KEYS)}）")
+    return raw
+
+
+def missing_mode_tools(mode: str, allowed_suffixes) -> list[str]:
+    """该模式准入还缺哪些工具后缀（**准入裁决与 `/slash-options` 灰显共用同一函数**）。
+
+    `allowed_suffixes` 传本会话生效策略的工具后缀集合（`mcp__<server>__<tool>` 取末段）。
+    缺工具即不可用：不静默降级成"少几个工具也能跑"，也不给用户一个点了会被拒的 假选项。
+    """
+    available = {str(s).strip() for s in (allowed_suffixes or set()) if str(s).strip()}
+    return [t for t in mode_requires_tools(mode) if t not in available]
+
+
+def tool_suffixes(names) -> set[str]:
+    """qualified 工具名（`mcp__<server>__<tool>`）→ 末段工具名集合。
+
+    模式准入、运行期门控、提示词边界段三处比的都是**末段工具名**；抽成一个函数
+    是为了三处不会各写一份 `rsplit("__", 1)[-1]` 而在边界上（无 `__` 的裸名）漂移。
+    """
+    out: set[str] = set()
+    for name in (names or ()):
+        suffix = str(name or "").strip().rsplit("__", 1)[-1].strip()
+        if suffix:
+            out.add(suffix)
+    return out
+
+
 def is_known_mode(key: str) -> bool:
-    return str(key or "") in _MODE_SKILL
+    return str(key or "").strip().lower() in _MODE_SKILL
 
 
 def skill_for_mode(key: str) -> str:
     """模式对应的作业剧本名；未知模式返回空串（由调用方按默认模式处理）。"""
-    return _MODE_SKILL.get(str(key or ""), "")
+    return _MODE_SKILL.get(str(key or "").strip().lower(), "")
 
 
 def label_for_mode(key: str) -> str:
     """模式的业务名（提示词与错误文案用它，不把内部 key 直接面用户）。"""
-    return _MODE_LABEL.get(str(key or ""), str(key or ""))
+    raw = str(key or "").strip().lower()
+    return _MODE_LABEL.get(raw, str(key or ""))
+
+
+def sql_mode_label() -> str:
+    """唯一允许自由 SQL 的那一档的业务名（提示词/拒绝原因里指路用，不写死字面量）。
+
+    真值源仍是 `MODES`：带 `approval` 的那一档才允许自由 SQL。表里没有这样的档位时
+    返回空串，调用方应据此不指路（而不是硬编码一个名字上去）。
+    """
+    for m in MODES:
+        if m.get("approval"):
+            return str(m.get("label") or "")
+    return ""
 
 
 def mode_directive(key: str) -> str:
     """把模式翻译成提示词作业要求；未知/空模式返回空串。"""
-    return _MODE_DIRECTIVES.get(str(key or ""), "")
+    return _MODE_DIRECTIVES.get(str(key or "").strip().lower(), "")

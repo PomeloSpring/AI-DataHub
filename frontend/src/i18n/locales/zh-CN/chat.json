@@ -127,6 +127,11 @@
     "sectionFallback": "回答",
     "assembling": "正在组装交付文档…"
   },
+  "cases": {
+    "title": "可以继续深挖",
+    "hint": "点一条填入输入框，确认后发送",
+    "pending": "正在准备可继续的分析方向…"
+  },
   "capacity": {
     "queued": "当前使用人数较多，你在第 {{position}} 位{{estimate}}",
     "queuedEstimate": "，预计约 {{seconds}} 秒",
@@ -669,6 +674,25 @@
     "modeSwitchAria": "切换 Query 问数与 Studio 模式",
     "modeQueryHint": "数据问数",
     "modeExtraHint": "开发与系统能力",
+    "handoff": {
+      "dialogTitle": "把当前问数内容带到「{{name}}」？",
+      "dialogBody": "切换模式会新开一个会话。当前问数会话里的 {{turns}} 轮问答与 {{charts}} 张图表可以带过去继续开发。",
+      "dialogNote": "带入的内容会显示在输入框上方，可直接修改；发送时与你在输入框里写的要求一并发出（不会自动开跑）。也可以选择不带入，直接切换。",
+      "carry": "带入这些内容",
+      "skip": "不带入，直接切换",
+      "header": "以下是 Query 问数会话里已有的问答（含图表），请基于它们继续开发：",
+      "turnTitle": "第 {{n}} 轮",
+      "question": "问题",
+      "answer": "回答",
+      "noAnswer": "（本轮暂无回答）",
+      "droppedTurns": "更早的 {{dropped}} 轮未带入（只保留最近 {{max}} 轮），完整记录见原问数会话。",
+      "answerTruncated": "（该轮回答超过 {{max}} 字，已截断；完整正文见原问数会话。）",
+      "chartRowsTruncated": "（该图表共 {{total}} 行数据，仅保留前 {{kept}} 行；完整数据见原问数会话。）",
+      "carried": "已带入 {{turns}} 轮问数内容、{{charts}} 张图表（可在此直接修改，发送时与输入框内容一并发出）",
+      "truncatedNote": "有内容被截断：未带入 {{dropped}} 轮、{{answers}} 条回答超长、{{charts}} 张图表超行数；完整内容见原问数会话。",
+      "editorAria": "带入的问数内容（可编辑）",
+      "remove": "移除带入内容"
+    },
     "inputPlaceholderExtra": "输入你要交给「{{name}}」的任务…",
     "welcomeSubExtra": "当前为「{{name}}」模式：可用能力以该助手的工具授权为准，写操作按权限码把关",
     "selectModel": "选择模型",
@@ -774,6 +798,8 @@
     "agentContinuing": "Agent 正在继续分析...",
     "taskCancelledMarker": "🚫 任务已取消",
     "askSendTimeout": "上一轮仍未收尾，你的选择没有发出去（不能在同一轮流未结束时发新消息）。请稍后在输入框里重发这个选择。",
+        "systemEventNoConversation": "系统事件需要挂在已有会话上，请先发起一次提问",
+        "systemEventDefaultNote": "系统事件已回灌",
     "evaluateFailed": "完整评估未能运行，本轮结论仍按已取到的部分显示",
     "deleteTurnBusy": "本轮任务进行中，请先停止后再删除记录",
     "deleteTurnNotOwn": "只能删除你自己的提问（会连同该问题的回答一起删）",
@@ -793,6 +819,8 @@
     "report": "【整页报告】",
     "reportTitle": "【整页报告：{{title}}】",
     "reportPending": "【整页报告生成中】",
+    "cases": "【分析案例】",
+    "casesPending": "【分析案例生成中】",
     "untitledDoc": "未命名文档"
   },
   "designCard": {
@@ -849,5 +877,58 @@
     "pngUnmeasurable": "无法测量图表标签尺寸，无法导出 PNG，请改用「下载 SVG」",
     "pngForeignObjectLeft": "图表仍有无法转换的 HTML 标签，无法导出 PNG，请改用「下载 SVG」",
     "fullscreenTitle": "流程图"
-  }
+  },
+    "sqlApproval": {
+      "title": "SQL 待审批 #{{id}}",
+      "loading": "正在读取待审批的 SQL…",
+      "loadFailed": "读取审批单失败{{reason}}",
+      "sqlLabel": "待执行的 SQL（原样，未含治理改写）",
+      "verdict": {
+        "ok": "治理预检：通过",
+        "warn": "治理预检：有提醒，需人工确认",
+        "blocked": "治理预检：被护栏拒绝，不可执行",
+        "unknown": "治理预检：结论未取到"
+      },
+      "warningsLabel": "治理提醒",
+      "securityLabel": "安全校验",
+      "limitLabel": "LIMIT",
+      "deniedTablesLabel": "越权表",
+      "hiddenColumnsLabel": "被屏蔽列",
+      "maskedColumnsLabel": "脱敏列",
+      "rowFilterLabel": "行级过滤表",
+      "policiesLabel": "命中的治理策略",
+      "digestLabel": "审批对象指纹",
+      "handled": "该审批单已处理（状态：{{status}}）",
+      "approve": "执行",
+      "reject": "拒绝",
+      "submitting": "处理中…",
+      "blockedNoApprove": "治理预检被护栏拒绝，不可执行",
+      "note": "批准后服务端会重新校验再执行；拒绝后模型会换方案，不会原样重试。",
+      "noDigest": "审批卡还没读到 SQL 指纹，请稍后重试",
+      "failed": "审批提交失败，请重试",
+      "noFollowup": "审批已处理，但服务端没有返回回灌内容，请重新提问",
+      "systemNote": {
+        "rejected": "已拒绝执行这条 SQL，模型会换一种方案",
+        "executed": "SQL 审批已通过并执行完成（返回 {{rows}} 行）",
+        "file": "完整结果：{{file}}",
+        "fileError": "完整结果未落盘：{{reason}}"
+      }
+    },
+    "thinkMode": {
+      "label": "思考模式",
+      "pickAria": "选择思考模式",
+      "none": "未指定",
+      "unavailable": "不可用：{{reason}}",
+      "tagRigorous": "准确优先",
+      "tagExplore": "均衡",
+      "tagSolo": "自由优先",
+      "unavailableShort": "不可用",
+      "fallbackNote": "当前助手未授权任何思考模式所需工具，本轮不指定模式",
+      "approvalLabel": "SQL 审批",
+      "approvalAuto": "自动审批",
+      "approvalAsk": "每次询问",
+      "approvalAutoHint": "治理预检通过即执行；有提醒仍会挂起等你确认",
+      "approvalAskHint": "每条 SQL 都挂起，等你在审批卡上看过后再决定",
+      "switchedTo": "思考模式切换至「{{mode}}」"
+    }
 }

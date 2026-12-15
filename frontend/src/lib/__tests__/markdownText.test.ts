@@ -121,3 +121,32 @@ describe('下载与展示辅助', () => {
     expect(formatDocTime('not-a-date')).toBe('');
   });
 });
+
+describe('分析案例入口（```cases）复制与转文档', () => {
+  const casesBlock = [
+    '```cases',
+    '{"items":[{"label":"按渠道拆解","question":"按渠道拆解累计使用人数并解释差异原因"},'
+    + '{"label":"按月看趋势","question":"按月看累计使用人数的变化趋势"}]}',
+    '```',
+  ].join('\n');
+
+  it('复制保留问句本身（粘出去仍能直接发问），不漏 JSON 源码', () => {
+    const text = markdownToPlainText(casesBlock);
+    expect(text).toContain('【分析案例】');
+    expect(text).toContain('按渠道拆解累计使用人数并解释差异原因');
+    expect(text).toContain('按月看累计使用人数的变化趋势');
+    expect(text).not.toContain('"items"');
+    expect(text).not.toContain('"question"');
+  });
+
+  it('label 与 question 相同时只留问句，不重复拼一遍', () => {
+    const text = markdownToPlainText('```cases\n{"items":[{"question":"按渠道拆解累计使用人数"}]}\n```');
+    expect(text).toBe('【分析案例】按渠道拆解累计使用人数');
+  });
+
+  it('转文档初稿给引用行占位，不把围栏 JSON 整坨带进正文', () => {
+    const out = markdownForDocument(casesBlock);
+    expect(out).toContain('> 【分析案例】');
+    expect(out).not.toContain('"items"');
+  });
+});

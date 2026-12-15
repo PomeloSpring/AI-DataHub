@@ -1151,18 +1151,49 @@ describe('回合耗时口径与中止回合信息', () => {
     } finally { vi.unstubAllGlobals() }
   })
 
-  it('问答模式入口已撤：请求体不再上送 chat_mode（服务端收到空 = 存量单一主路）', async () => {
+  it('思考模式与 SQL 审批档位随每轮请求上送（默认严谨 + 自动审批）', async () => {
     const fetchMock = vi.fn(async () => sse([
       ['done', { intent: 'agent', reply: '口径如下', handled_by: 'agent' }],
     ]))
     vi.stubGlobal('fetch', fetchMock)
+    const prev = useChatModeStore.getState()
     try {
+      useChatModeStore.setState({ thinkMode: 'rigorous', sqlApproval: 'auto' })
       await useChatStore.getState().sendMessage('活跃客户是什么口径')
       const body = JSON.parse(((fetchMock.mock.calls[0] as any[])[1] as any).body)
-      // 不上送而不是上送一个默认值：上送就等于“前端还在分快速/深度”，只是把选择隐去了
-      expect(body).not.toHaveProperty('chat_mode')
-      expect(useChatStore.getInitialState()).not.toHaveProperty('chatMode')
-    } finally { vi.unstubAllGlobals() }
+      expect(body.chat_mode).toBe('rigorous')
+      expect(body.sql_approval).toBe('auto')
+
+      // 用户切档后下一轮就按新档上送：每轮上送、不落会话（刷新回默认档）
+      useChatModeStore.getState().setThinkMode('solo')
+      useChatModeStore.getState().setSqlApproval('ask')
+      await useChatStore.getState().sendMessage('再查一次')
+      const body2 = JSON.parse(((fetchMock.mock.calls[1] as any[])[1] as any).body)
+      expect(body2.chat_mode).toBe('solo')
+      expect(body2.sql_approval).toBe('ask')
+    } finally {
+      useChatModeStore.setState({ thinkMode: prev.thinkMode, sqlApproval: prev.sqlApproval })
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('一档都不可用时上送空模式（本轮不指定）而不是静默默认档', async () => {
+    const fetchMock = vi.fn(async () => sse([
+      ['done', { intent: 'agent', reply: '口径如下', handled_by: 'agent' }],
+    ]))
+    vi.stubGlobal('fetch', fetchMock)
+    const prev = useChatModeStore.getState()
+    try {
+      // 前端在 /slash-options 回来后把档位置空（并显式写原因）：上送必须是空串，
+      // 不能替用户挑一个默认档 —— 那等于悄悄替他选了“准确度优先”。
+      useChatModeStore.getState().setThinkMode('')
+      await useChatStore.getState().sendMessage('活跃客户是什么口径')
+      const body = JSON.parse(((fetchMock.mock.calls[0] as any[])[1] as any).body)
+      expect(body.chat_mode).toBe('')
+    } finally {
+      useChatModeStore.setState({ thinkMode: prev.thinkMode, sqlApproval: prev.sqlApproval })
+      vi.unstubAllGlobals()
+    }
   })
 
   it('/ 选中的分析场景随请求上送 selected_scenes；没选就不带空字段', async () => {
@@ -1755,4 +1786,128 @@ describe('deleteTurn（删除一轮问答）', () => {
     expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('只能删除你自己的提问'), expect.anything());
     expect(mockClient.put).not.toHaveBeenCalled();
   });
+})
+
+/**
+ * 审批结果**不是用户输入**（用户拍板）：回灌走系统事件通道。
+ *
+ * 三条不变量：
+ * 1. 审批后**不新增用户气泡** —— 新增的是 `role='system'` 的系统提示条；
+ * 2. 请求体里 `question` 为空、事件正文在 `system_event`（服务端注入回合提示词的
+ *    「系统事件」段，不占「用户问题」槽位）；
+ * 3. 系统提示条只放可读摘要，**不含**服务端 followup 的原始预览 JSON，也不进 history
+ *    （否则模型会把它当成用户说过的话）。
+ */
+describe('SQL 审批结果作为系统事件回灌（不做用户输入）', () => {
+  function sse(events: Array<[string, unknown]>) {
+    const enc = new TextEncoder()
+    const chunks = events.map(([ev, data]) => `event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`)
+    let i = 0
+    return {
+      ok: true,
+      body: {
+        getReader: () => ({
+          read: async () => (i < chunks.length
+            ? { done: false, value: enc.encode(chunks[i++]) }
+            : { done: true, value: undefined }),
+          cancel: async () => {},
+        }),
+      },
+    }
+  }
+
+  const PENDING: ChatMessage[] = [
+    { role: 'user', content: '近30天订单数' },
+    { role: 'assistant', content: '有一条 SQL 待你确认',
+      pendingApproval: { approval_id: 5, digest: 'd1', verdict: 'warn' } },
+  ]
+
+  beforeEach(() => {
+    useChatStore.setState({
+      currentConvId: 7, messages: PENDING.map(m => ({ ...m })),
+      loading: false, stopping: false, abortController: null,
+      pipelineMode: null, selectedDsId: 0, selectedModelId: null,
+      selectedWorkspaceId: 0, executorSessionId: null,
+    })
+    mockClient.post.mockReset()
+    mockClient.put.mockReset()
+    mockClient.put.mockResolvedValue({ data: {} })
+  })
+
+  it('批准后不新增用户气泡，事件走 system_event 且 question 为空', async () => {
+    mockClient.post.mockResolvedValue({ data: {
+      status: 'executed', id: 5, verdict: 'ok', row_count: 12, columns: ['a'],
+      truncated: false, result_file: 'sql-approvals/approval-5.csv', result_file_error: '',
+      followup: '〔SQL 审批结果〕审批单 #5 已由用户批准并执行完成。\n- 前 1 行预览：\n```json\n[{"a":1}]\n```',
+    } })
+    const fetchMock = vi.fn(async () => sse([['done', { intent: 'agent', reply: '结果如下', handled_by: 'agent' }]]))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      await useChatStore.getState().decideSqlApproval(5, 'approve', 'd1')
+      const msgs = useChatStore.getState().messages
+      // 1. 不新增用户气泡
+      expect(msgs.filter(m => m.role === 'user')).toHaveLength(1)
+      // 2. 新增的是系统提示条，且只放摘要（不含 followup 原始预览）
+      const sys = msgs.find(m => m.role === 'system')
+      expect(sys).toBeDefined()
+      expect(sys!.content).toContain('12')
+      expect(sys!.content).not.toContain('〔SQL 审批结果〕')
+      expect(sys!.content).not.toContain('```json')
+      // 审批卡已清
+      expect(msgs.some(m => m.pendingApproval)).toBe(false)
+      // 3. 请求体：问题槽位为空，事件正文在 system_event
+      const body = JSON.parse(((fetchMock.mock.calls[0] as any[])[1] as any).body)
+      expect(body.question).toBe('')
+      expect(body.system_event).toContain('〔SQL 审批结果〕')
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it('拒绝后同样走系统事件通道（不变成一条用户提问）', async () => {
+    mockClient.post.mockResolvedValue({ data: {
+      status: 'rejected', id: 5,
+      followup: '〔SQL 审批结果〕审批单 #5 已被用户**拒绝执行**。',
+    } })
+    const fetchMock = vi.fn(async () => sse([['done', { intent: 'agent', reply: '好的，换个方案', handled_by: 'agent' }]]))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      await useChatStore.getState().decideSqlApproval(5, 'reject', 'd1')
+      const msgs = useChatStore.getState().messages
+      expect(msgs.filter(m => m.role === 'user')).toHaveLength(1)
+      expect(msgs.find(m => m.role === 'system')?.content).toContain('拒绝')
+      const body = JSON.parse(((fetchMock.mock.calls[0] as any[])[1] as any).body)
+      expect(body.question).toBe('')
+      expect(body.system_event).toContain('拒绝执行')
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it('系统提示条不进 history（模型只从系统事件段看到事件正文）', async () => {
+    useChatStore.setState({ messages: [
+      { role: 'user', content: '近30天订单数' },
+      { role: 'assistant', content: '有一条 SQL 待你确认' },
+      { role: 'system', content: 'SQL 审批已通过并执行完成（返回 12 行）' },
+    ] as ChatMessage[] })
+    const fetchMock = vi.fn(async () => sse([['done', { intent: 'agent', reply: '好', handled_by: 'agent' }]]))
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      await useChatStore.getState().sendMessage('再帮我看看趋势')
+      const body = JSON.parse(((fetchMock.mock.calls[0] as any[])[1] as any).body)
+      expect(body.history.map((h: any) => h.role)).toEqual(['user', 'assistant'])
+      // 普通提问不带 system_event（不是系统事件回合）
+      expect(body.system_event).toBeUndefined()
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it('没有会话时拒绝发系统事件（不凭空建一个没有用户提问的空会话）', async () => {
+    useChatStore.setState({ currentConvId: null, messages: [] })
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      await useChatStore.getState().sendMessage('', undefined, undefined, {
+        systemEvent: '〔SQL 审批结果〕…', systemNote: '已执行',
+      })
+      expect(toast.error).toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(useChatStore.getState().messages).toEqual([])
+    } finally { vi.unstubAllGlobals() }
+  })
 });

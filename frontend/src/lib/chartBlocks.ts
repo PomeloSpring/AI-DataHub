@@ -29,6 +29,13 @@ export type ChartSegment =
   | { kind: 'report'; docId: string; bodyKind: string; title?: string }
   /** 流式期间 ` ```report ` 围栏尚未闭合：渲染进度占位，**不得**把半途 JSON 当代码块念给用户 */
   | { kind: 'report-pending'; bodyKind?: string }
+  /**
+   * 分析案例入口：模型视情况在回答**末尾**给出的「可继续深挖」方向。
+   * 块内只有问句（用户点一下就填进输入框），**不带数据与结论**；渲染成可点击入口。
+   */
+  | { kind: 'cases'; items: { label: string; question: string }[] }
+  /** 流式期间 ` ```cases ` 围栏尚未闭合：半份 JSON 点不了也读不懂，同样换占位 */
+  | { kind: 'cases-pending' }
   | { kind: 'raw'; text: string }; // 解析失败 → 原样代码文本
 
 // 匹配 ```chart ... ``` 围栏(语言标注为 chart,大小写不敏感)
@@ -46,6 +53,8 @@ const DESIGN_FENCE = /```design[ \t]*\r?\n([\s\S]*?)```/gi;
 // 匹配 ```report ... ``` 围栏(交付文档引用 JSON: {"doc_id":"...","body_kind":"html|spec","title":"..."})
 // 正文不在消息里：渲染机把整份文档落成受管对象，此处只携引用，组件按 doc_id 取回后渲染
 const REPORT_FENCE = /```report[ \t]*\r?\n([\s\S]*?)```/gi;
+// 匹配 ```cases ... ``` 围栏(分析案例入口 JSON: {"items":[{"label":"...","question":"..."}]})
+const CASES_FENCE = /```cases[ \t]*\r?\n([\s\S]*?)```/gi;
 
 /** 把 rows(数组的数组 或 对象的数组)归一化为对象数组。 */
 export function normalizeRows(columns: string[], rawRows: any[]): Record<string, any>[] {
@@ -187,12 +196,39 @@ export function parseReportBody(body: string): ChartSegment {
   }
 }
 
-/** 把整段回答文本切分为 markdown / chart / mermaid / artifact / sql / graph / design / report / raw 交替片段。
+/**
+ * 解析 ```cases 块 body(JSON)→ cases 段或 raw 段(降级)。
+ *
+ * 只认「能独立发问的完整问句」：`question` 缺失/空的条目点不了，按无效丢弃；
+ * 一条都不剩时整块降级 raw（让用户看到模型到底输出了什么），**不静默丢块**。
+ * 条数不在这里截断：模型多写了几条就照实渲染出来，悄悄砍掉等于把模型的输出改掉。
+ */
+export function parseCasesBody(body: string): ChartSegment {
+  const text = body.trim();
+  try {
+    const obj = JSON.parse(text);
+    const rawItems = obj?.items;
+    if (!Array.isArray(rawItems)) throw new Error('missing items');
+    const items = rawItems
+      .filter((it: any) => it && typeof it.question === 'string' && it.question.trim())
+      .map((it: any) => {
+        const question = it.question.trim();
+        const label = typeof it.label === 'string' && it.label.trim() ? it.label.trim() : question;
+        return { label, question };
+      });
+    if (!items.length) throw new Error('no askable item');
+    return { kind: 'cases', items };
+  } catch {
+    return { kind: 'raw', text };
+  }
+}
+
+/** 把整段回答文本切分为 markdown / chart / mermaid / artifact / sql / graph / design / report / cases / raw 交替片段。
  *  同一回答内相同 design_id 只保留第一个 design 块(重复引用不重复弹卡片)。
  *
- *  `streaming=true` 时额外处理未闭合的 ` ```report ` 围栏：引用块虽然小（正文不在块里），
+ *  `streaming=true` 时额外处理未闭合的 ` ```report ` / ` ```cases ` 围栏：引用块虽然小（正文不在块里），
  *  但把半途 JSON 当代码块逐字滑给用户同样是在展示一个还不存在的东西 —— 改为进度占位。
- *  只对 report 做这件事：其余块（chart/mermaid）未闭合时保持既有行为，不拿本次改动改它们。 */
+ *  只对这两类做这件事：其余块（chart/mermaid）未闭合时保持既有行为，不拿本次改动改它们。 */
 export function splitChartBlocks(text: string, streaming = false): ChartSegment[] {
   const segs: ChartSegment[] = [];
   if (!text) return segs;
@@ -208,6 +244,7 @@ export function splitChartBlocks(text: string, streaming = false): ChartSegment[
     { regex: GRAPH_FENCE, kind: 'graph' },
     { regex: DESIGN_FENCE, kind: 'design' },
     { regex: REPORT_FENCE, kind: 'report' },
+    { regex: CASES_FENCE, kind: 'cases' },
   ];
 
   // 收集所有匹配
@@ -251,6 +288,8 @@ export function splitChartBlocks(text: string, streaming = false): ChartSegment[
       } else {
         segs.push(seg);
       }
+    } else if (match.kind === 'cases') {
+      segs.push(parseCasesBody(match.body));
     } else if (match.kind === 'report') {
       const seg = parseReportBody(match.body);
       if (seg.kind === 'report') {
@@ -270,20 +309,25 @@ export function splitChartBlocks(text: string, streaming = false): ChartSegment[
     segs.push({ kind: 'markdown', text: src.slice(last) });
   }
   if (streaming) {
-    return collapsePendingReportFence(segs);
+    return collapsePendingFence(segs);
   }
   return segs;
 }
 
-/** 流式收尾：末段 markdown 里挂着未闭合的 ` ```report ` 围栏时，拆成进度占位。 */
-export function collapsePendingReportFence(segs: ChartSegment[]): ChartSegment[] {
+/**
+ * 流式收尾：末段 markdown 里挂着未闭合的 ` ```report ` / ` ```cases ` 围栏时，拆成进度占位。
+ *
+ * 只对这两类做：引用块与案例块都是「等它完整才有意义」的东西，把半途 JSON 当代码块
+ * 逐字滑给用户，是在展示一个还不存在的东西。其余块（chart/mermaid）未闭合时保持既有行为。
+ */
+export function collapsePendingFence(segs: ChartSegment[]): ChartSegment[] {
   const tail = segs[segs.length - 1];
   if (!tail || tail.kind !== 'markdown') return segs;
-  const open = tail.text.search(/(^|\n)```report[ \t]*\r?\n/i);
-  if (open < 0) return segs;
-  const before = tail.text.slice(0, open);
+  const m = /(?:^|\n)```(report|cases)[ \t]*\r?\n/i.exec(tail.text);
+  if (!m) return segs;
+  const before = tail.text.slice(0, m.index);
   const out = segs.slice(0, -1);
   if (before.trim()) out.push({ kind: 'markdown', text: before });
-  out.push({ kind: 'report-pending' });
+  out.push(m[1].toLowerCase() === 'cases' ? { kind: 'cases-pending' } : { kind: 'report-pending' });
   return out;
 }

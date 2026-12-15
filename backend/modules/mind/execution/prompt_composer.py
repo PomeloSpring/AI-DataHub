@@ -11,7 +11,7 @@ from backend.common import as_bot_config_cache as config_cache
 from backend.common import i18n
 from backend.modules.mind.execution import slash_commands
 from backend.modules.mind.execution.chart_contract import (
-    chart_contract_text, granted_render_tools, render_contract_text)
+    CASES_CONTRACT, chart_contract_text, granted_render_tools, render_contract_text)
 
 logger = logging.getLogger(__name__)
 
@@ -43,9 +43,8 @@ SEMANTIC_QUERY_RULES = """## 数据查询规范（统一语义层）
   **服务端解析**裁决（精确名→别名→模糊回抛候选），解析不过会回抛近似候选，照它转给用户选择，不臆造、不重试猜名。
   `knowledge_search` 对口径解释、业务背景、数据集参数清单权威，标「外部只读语料」的库只作背景与资料事实；
   `doc_stale=true` 时不得据文档发明名称（拿不准就回抛候选）；返回 `hit_object_keys` 时优先直接以其 key 作为 object。
-- **系统工具边界**：`get_metrics`（指标定义）、`get_glossary`（术语）、`query_by_tags`（标签查询）是**系统工具**
-  （操作指标/术语/标签时查定义、看口径、维护字典用），**取数问答与口径解释都不得调用**；只有用户明确要
-  操作指标/术语/标签（建/改口径、别名、维护字典）时才按系统工具流程使用。
+- **系统工具边界**：`get_glossary`、`query_by_tags` 是**系统工具**，取数问答不调用。`get_metrics` 只读指标/维度目录、
+  **不返回数据行**：拿不准名称或要确认「有没有这个指标/维度」时用它发现；取数仍走 `run_semantic_query` / `query_dataset`。
 - **业务本体路由**（`routes[]` 是「概念 → 目标源本体」的路由索引，本身不提供数据）：
   ① `target_object_key` 作 object；无该字段用 `hit_object_keys`；两者都无则是**源级路由**——先用
      `datasource` 定源，再在源内用知识检索定位对象；
@@ -70,8 +69,8 @@ SEMANTIC_QUERY_RULES = """## 数据查询规范（统一语义层）
 - **工具返回字段怎么用**（契约，不是可选提示）：
   ① 目录/检索为空：先怀疑「关键词不对或未建模」，换业务词重查一次，**不得**断言「该对象不存在」。
      目录按**角色授权集**收口、不受会话站点影响；**不得**因「没选源/选了某站」判定业务本体不可用而跳过语义层手写 SQL；
-  ② 对象绑定查询数据集（`bind_kind=dataset`，承载漏斗/留存等语义层编译不出的形状）：用 intent 的 `params`
-     按数据集声明传参（参数名/类型以 `knowledge_search` 回的数据集参数清单为准，缺失或多余都会被拒绝执行）；
+  ② 语义层编译不出的序列形状（漏斗/留存/会话序列/沉默分层）走 `list_datasets` + `query_dataset` 按声明传参；
+     本平台**无对象绑定数据集**（`bind_kind=dataset` 零个），别用 intent 的 `params` 传模板参数；
   ③ 数据集回 `available_datasources` 且多于 1 个源：本次取数必须定源——用户已说站点就传 `site`（站点业务名），
      已知具体源就传 `datasource`（源业务名），两者都不得传 id；服务端回「无法确定取哪个」时按候选名 `ask_user`，
      **不得猜源、不得换源重试**；候选之外的源 = 无权或该数据集不适用，如实告知；
@@ -632,8 +631,30 @@ def _routing_lines(skills: list, capabilities: dict | None) -> list[str]:
         "需管理员在「AS-BOT 配置」里绑定对应技能。"]
 
 
+def _ref_advertise(skill: dict) -> str:
+    """技能附带**参考剧本**的 advertise 片段（渐进披露第三层的索引）。
+
+    只列 key + when，**不列内容**：内容按 key 经 `load_skill_guide(name=…, ref=key)` 取回，
+    用到才付字数。理由同正文不常驻：把「能力地图/口径族/探索约定」这类只在特定问题下才
+    需要的长文塞进清单或正文，等于让所有回合都为可能不发生的问题付费。
+
+    没声明 `refs` 的技能回空串（不编造一份剧本）；`when` 缺失时只列 key。
+    """
+    refs = [r for r in (skill.get("refs") or [])
+            if isinstance(r, dict) and str(r.get("key") or "").strip()]
+    if not refs:
+        return ""
+    items = []
+    for r in refs:
+        key = str(r.get("key")).strip()
+        when = str(r.get("when") or "").strip()
+        items.append(f"{key}（{when}）" if when else key)
+    return (f"；参考剧本 {len(refs)} 份：{'、'.join(items)}，"
+            "需要时用 `load_skill_guide(name=…, ref=key)` 取回")
+
+
 def _skill_lines(skills: list, loaded: list, reasons: dict) -> list[str]:
-    """已绑定技能清单行: 名称 + description(定位行) + 未展开正文时的显式原因。
+    """已绑定技能清单行: 名称 + description(定位行) + 参考剧本索引 + 未展开正文时的显式原因。
 
     description 只用于让模型知道“这份技能是干什么的”（定位）；作业口径一律在正文里，
     正文本轮未到时由原因行写明去处（先取回 / 随工具附带 / 未授权），不得让人只看概述就动手。
@@ -652,6 +673,7 @@ def _skill_lines(skills: list, loaded: list, reasons: dict) -> list[str]:
         # 模型会写出工具不认的名字（实测：传「数据分析」被拒，而 display_name 是「数据分析（语义层）」）。
         label = f"{name}〔{key}〕" if key and key != name else name
         line = f"- {label}" + (f"：{desc}" if desc else "")
+        line += _ref_advertise(s)
         if key not in loaded_names:
             line += (f"（本轮未展开作业细则，**不得只凭上面这一行动手产出**；"
                      f"原因：{reasons.get(key, '本轮未命中')}）")
@@ -1221,6 +1243,94 @@ def studio_target_turn_directive(studio_targets: list | None) -> str:
     )
 
 
+def _mode_boundary_lines(mode: str, capabilities: dict | None, sql_approval: str = "",
+                         body_loaded: bool = False, include_body_hint: bool = True) -> list[str]:
+    """「本轮模式与能力边界」段：模式是什么、允许哪条取数通道、本轮禁用哪些工具、审批档位。
+
+    `include_body_hint=False` 给回合提示词用（见 `mode_turn_directive`）：那里没有
+    《技能详细指引》正文可指，不写"见下方"这种在本轮语境下悬空的指路。
+
+    全部由服务端事实生成（`slash_commands` 模式表 + 本会话工具清单），**不手写第二套清单**：
+    提示词说“可用”而 `before_tool` 拒（或反过来）都是空承诺/口径漂移。
+    只写**边界与地图**，不写具体做法 —— 做法单一归口到技能正文（常驻段与正文双写同一规则
+    会变成互斥指令，模型倒向哪边只取决于读到先后）。
+
+    禁用工具只列**真正在册**的（`deny_tools ∩ 本会话工具`）：列一个本来就没有的工具，
+    会让模型以为“被模式没收了能力”，实际它压根没授权。
+    """
+    spec = slash_commands.mode_spec(mode)
+    if not spec:
+        return []
+    label = slash_commands.label_for_mode(mode)
+    available = _session_tool_suffixes(capabilities)
+    deny = set(slash_commands.mode_deny_tools(mode))
+    denied = sorted(t for t in deny if t in available)
+    missing = slash_commands.missing_mode_tools(mode, available)
+
+    lines = [f"## 本轮模式与能力边界（{label}）"]
+    lines.append(f"- 本轮模式：{label}（用户在本轮输入框显式选择）。模式只决定**取数通道与消歧方式**，"
+                 "**不放大任何权限**：没授权的工具在任何模式下都调不到。")
+    if missing:
+        # 准入本应由 API 入口 403 拦掉；这里是纵深：真走到这里必须让模型如实说明，
+        # 不得假装已按该模式执行（no-silent-degradation）。
+        lines.append(f"- **本轮模式准入未满足**：缺少 {'、'.join(missing)} 工具授权。"
+                     "不得声称已按该模式作业；请如实告知用户需管理员在「AS-BOT 配置」里授权这些工具。")
+    sql_channel = "execute_sql" in available and "execute_sql" not in deny
+    if sql_channel:
+        lines.append("- 本轮取数通道：语义层 `run_semantic_query`（主路）+ 受治理只读 SQL"
+                     "（`check_sql` 预检 → `execute_sql`，仅用于语义层表达不了的形状）。")
+    else:
+        lines.append("- 本轮取数通道：**只有语义层** `run_semantic_query`。")
+    if denied:
+        lines.append(f"- 本轮禁用工具（在册但本模式不可用）：{'、'.join(denied)}。")
+        lines.append(f"  - 原因：本模式只走语义层取数；需要自由 SQL 时请用户把模式切到「{slash_commands.sql_mode_label()}」。")
+        lines.append("  - 替代路径：改用 `run_semantic_query`；语义层确实表达不了时如实说明，"
+                     "不得改用别的通道冒充已取数。")
+    if spec.get("approval"):
+        # 未知档位直接抛（调用方已在上游 400），不静默回落默认档：
+        # 那等于用户以为在逐条确认而实际自动执行。
+        level = slash_commands.normalize_approval(mode, sql_approval)
+        if level == slash_commands.APPROVAL_ASK:
+            lines.append("- SQL 审批档位：**每次询问**。你调 `execute_sql` 不会立即执行，"
+                         "而是挂起为待审批，等用户在审批卡上看过 SQL 与治理结论后决定。")
+            lines.append("  - 用户批准后结果会作为**系统事件**进来（系统产生的内容，**不是用户说的话**，"
+                         "也不占「用户问题」槽位）；被拒要如实说明并换方案，"
+                         "**不得原样重试同一条 SQL**。")
+            lines.append("  - 挂起期间不要再调其他工具，直接收尾并告诉用户“有一条 SQL 待你确认”。")
+        else:
+            lines.append("- SQL 审批档位：**自动审批**。治理预检通过（verdict=ok）即执行；"
+                         "`warn`/`blocked` 仍会挂起待人工确认或被硬拒。")
+    if include_body_hint:
+        if body_loaded:
+            lines.append("- 本轮作业细则见下方《技能详细指引》（该剧本已按本轮模式展开）。")
+        else:
+            lines.append("- 本轮**未**载入该模式的作业剧本（未绑定到当前 AS-BOT 或能力不足）；"
+                         "按上方边界与红线作业，并在回答中如实说明剧本未绑定。")
+    return lines
+
+
+def mode_turn_directive(mode: str, capabilities: dict | None, sql_approval: str = "") -> str:
+    """回合提示词里的模式边界复述（与系统提示词段**同一函数生成**，不写第二套措辞）。
+
+    为什么必须落回合提示词：claude 后端 `--resume` 恢复会话时**不重新应用**每轮新写的
+    系统提示词 —— 2026-12-15 实测（会话 f318e7c6…）：用户在输入框切到 SOLO 后，本轮
+    `runtime/system-prompt.md` 已是 SOLO，但 CLI 转录里仍只有首轮的「严谨」，模型据此
+    坚持"我这轮收到的模式标注仍是严谨"。模式是**每轮随请求上送**的，不能被 resume
+    链路里那条旧系统提示词压住。这与 `scene_turn_directive` / `studio_target_turn_directive`
+    是同一个教训：只写进系统提示词不够，必须落在回合提示词末尾。
+
+    未知/未指定模式返回空串（不拼空行）；审批档位未知值由上游 400 拦掉，这里照实抛出。
+    """
+    if not slash_commands.mode_spec(mode):
+        return ""
+    lines = _mode_boundary_lines(mode, capabilities, sql_approval=sql_approval,
+                                 include_body_hint=False)
+    if len(lines) <= 1:
+        return ""
+    return ("## 本轮模式（以本条为准，覆盖会话历史里的旧模式说明）\n"
+            + "\n".join(lines[1:]))
+
+
 def compose_system_prompt(
     default_as_bot: dict | None,
     as_bots: list[dict],
@@ -1242,6 +1352,7 @@ def compose_system_prompt(
     pinned_skills: list | None = None,
     user_directive: str = "",
     chat_mode: str = "",
+    sql_approval: str = "",
     skill_state: dict | None = None,
     ui_locale: str = "",
     studio_targets: list | None = None,
@@ -1274,10 +1385,14 @@ def compose_system_prompt(
             在提示词里显式标注（见 _select_skill_bodies 规则 4）。
         user_directive: 本轮 `/` 指令翻译出的作业要求（slash_commands.directive_for），
             空串不注入。它只描述“用户要求做什么”，不绕过任何工具侧权限裁决。
-        chat_mode: 输入框快速入口（slash_commands.MODES：analysis / knowledge）。它只决定
-            **本轮主路**：对应剧本已绑定时强制展开其正文，并注入一段作业要求；未绑定时
-            只按作业要求执行并显式告知用户剧本未绑定。它不是权限开关，也不屏蔽另一条路的
-            能力（数据分析照样可以检索知识库）。
+        chat_mode: 输入框思考模式（slash_commands.MODES：rigorous / explore / solo）。它决定
+            **本轮主路**：对应剧本已绑定时强制展开其正文、注入作业要求与「本轮模式与能力边界」段
+            （取数通道 / 本轮禁用工具 / 审批档位），未绑定时只按作业要求执行并显式告知用户剧本未绑定。
+            模式**不放大任何权限**，也不改变 AS-BOT 逐工具授权；严谨/探索对 SQL 工具的禁用是
+            运行期真门控（secure_sdk.before_tool 按同一份模式表 deny）。
+        sql_approval: SOLO 的 SQL 审批档位（auto / ask，用户自选、随请求上送、落审计）。
+            空串 = 用模式登记的默认档；未知值由 normalize_approval 抛错（上游已 400）。
+            非 SOLO 模式忽略本参数。
         ui_locale: 使用者当前界面语言（Accept-Language 解析结果，只影响叙述文字）。
             回复语言口径唯一在 backend/common/i18n.resolve_reply_language：**提问语言优先、
             界面语言兜底、两者都无 → 默认中文**（定时分析/评测等无人值守链路不传本参）。
@@ -1371,6 +1486,16 @@ def compose_system_prompt(
             f"- 用户本轮把问答模式切到「{mode_label}」，但 "
             f"`{mode_skill}` 剧本尚未绑定到当前 AS-BOT。本轮仍按下面的作业要求执行，"
             "并在回答末尾如实告知用户：如需按标准作业细则作答，请管理员在「AS-BOT 配置」里绑定该剧本。")
+
+    # 本轮模式的能力边界（取数通道 / 本轮禁用工具 / 审批档位）：与运行期门控同源生成，
+    # 必须排在作业要求之前 —— 模型先知道“能用什么”，再看“该怎么干”。
+    boundary_lines = _mode_boundary_lines(
+        mode, capabilities, sql_approval=sql_approval,
+        body_loaded=bool(mode_skill) and any(
+            mode_skill in (_skill_key(s), str(s.get("display_name") or ""), str(s.get("name") or ""))
+            for s in skill_bodies))
+    if boundary_lines:
+        sections.append("\n".join(boundary_lines))
 
     # 本轮用户显式发起的作业要求（问答模式 + `/` 指令，先于通用规则；权限仍由工具侧裁决）
     directive = "\n\n".join(x for x in (
@@ -1524,6 +1649,11 @@ def compose_system_prompt(
     # 图表契约:任一生效 AS-BOT 开启图表即注入
     if any(w.get("chart_enabled") for w in as_bots) or default_as_bot is None:
         sections.append(chart_contract_text())
+
+    # 分析案例入口（常驻、不看能力叠加）：回答末尾的可点击「继续深挖」入口。
+    # 前端把 ```cases 块渲染成按钮，点击把 question 填进输入框；不常驻注入 = 模型永远不会输出它
+    # （与图表/渲染机不同：本块不依赖任何工具授权，哪种会话都能给）。
+    sections.append(CASES_CONTRACT)
 
     # 交付形态渲染机契约：按已授权的渲染机逐段注入（只勾了图表机就不能承诺整页文档）。
     # 判定口径只一处（chart_contract.granted_render_tools）：另写一套必然与工具清单漂移。

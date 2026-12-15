@@ -101,6 +101,12 @@ async def execute_sql(args):
     if not ok:
         return _text({"error": f"护栏: {msg}"}, is_error=True)
 
+    # SOLO SQL 审批闸门（ask 档挂起 / auto 档 warn 强制人工 / blocked 硬拒）。
+    # 返回 None = 放行执行；返回 MCP 文本壳 = 本次不执行（硬拒或挂起）。
+    gate = await _sql_approval_gate(args, ctx, sql)
+    if gate is not None:
+        return gate
+
     # 多站一次调用内并发扇出（性能护栏）：SDK/MCP 工具分发层会把同一轮的并行工具调用
     # 串行执行（实测取证已完成，探针脚本已下线：并发墙钟≈单条最大、
     # 串行墙钟≈Σ 单条），所以"少发几条、在服务端并发"才是有效解法。
@@ -185,6 +191,69 @@ async def execute_sql(args):
                             columns=names, rows=records, row_count=row_count,
                             truncated=truncated, source="execute_sql")
     return _text(payload)
+
+
+async def _sql_approval_gate(args, ctx, sql: str):
+    """SOLO SQL 审批闸门：返回 None = 放行执行；返回 MCP 文本壳 = 硬拒或挂起待审批。
+
+    口径（全部由 `slash_commands` 模式表驱动，不写第二套清单）：
+    - 非 SOLO（含未传模式的存量/无人值守链路）→ 不引入审批，行为与改造前逐字一致；
+    - `blocked` → **硬拒**（不可批：即使人工批准也不放行，护栏 §6）；
+    - `ask` 档、或 `auto` 档遇到 `warn` → 挂起为 pending，用户在审批卡上看过 SQL 与
+      治理结论后决定（`warn` 强制人工：SLS 默认时间窗 / 缺 LIMIT / huge 全扫都是错数风险）；
+    - `auto` 档 + `warn` 都没有 → 直接执行（SOLO 现状行为）。
+    """
+    from backend.modules.mind.execution import slash_commands
+    from backend.modules.mind.execution import sql_approval
+
+    extra = getattr(ctx, "extra", None) or {}
+    mode = str(extra.get("chat_mode") or "").strip().lower()
+    spec = slash_commands.mode_spec(mode)
+    if not spec or not spec.get("approval"):
+        return None
+    try:
+        level = slash_commands.normalize_approval(mode, extra.get("sql_approval") or "")
+    except ValueError as exc:
+        # 未知档位不静默回落默认档：那等于用户以为在逐条确认而实际自动执行。
+        return _text({"error": str(exc)}, is_error=True)
+
+    if _batch_names(args.get("sites")) or _batch_names(args.get("datasources")):
+        # 一次审批只对应一条 SQL 与一个数据源；扇出无法在审批卡上如实预览。
+        return _text({
+            "error": "人工审批不支持多站/多源扇出：一次审批只对应一条 SQL 与一个数据源。",
+            "hint": "请去掉 sites/datasources 逐条执行，或把审批档位切到「自动审批」后再扇出。",
+        }, is_error=True)
+
+    payload, is_error = _check_sql_payload(args, ctx)
+    if is_error:
+        return _text(payload, is_error=True)
+    verdict = str(payload.get("verdict") or "")
+    if verdict == "blocked":
+        return _text({**payload, "error": "治理预检被护栏拒绝，不得执行（人工审批也不放行）"},
+                     is_error=True)
+    if level == slash_commands.APPROVAL_AUTO and verdict == "ok":
+        return None
+
+    try:
+        ds_id = _resolve_datasource_arg(args, ctx, _sql_table_hint(sql))
+        approval_id, digest = await _create_pending_async(sql_approval, ctx, sql, ds_id, payload)
+    except Exception as exc:  # noqa: BLE001 — 挂起失败必须显式拒，不静默变成“直接执行”
+        logger.error("SQL 审批挂起失败: %s", exc)
+        return _text({"error": f"提交审批失败，本条 SQL 未执行：{exc}"}, is_error=True)
+    sql_approval.register_event(extra, approval_id, digest, verdict)
+    # 回给模型的内容**不含 SQL**（用户看的是审批卡），也不含 approval_id（模型用不上）。
+    return _text({
+        "pending": True,
+        "verdict": verdict,
+        "warnings": payload.get("warnings") or [],
+        "message": sql_approval.PENDING_RESULT_TEXT,
+    })
+
+
+async def _create_pending_async(sql_approval, ctx, sql: str, datasource_id, check_payload: dict):
+    """落 pending 审批单（DB 写，放线程池，不阻塞事件循环）。"""
+    return await asyncio.to_thread(
+        sql_approval.create_pending, ctx, sql, datasource_id, check_payload)
 
 
 def _batch_names(value) -> list:
@@ -295,23 +364,35 @@ async def _execute_sql_fanout(args, ctx, sql: str, sites: list, sources: list):
 
 
 async def check_sql(args):
-    """SQL 治理预检: 只判断安全与权限, 不执行、不返回数据行。
+    """SQL 治理预检（工具入口）：只判断安全与权限, 不执行、不返回数据行。
 
     供 nl2sql 路径在 execute_sql 前自检: 只读性/DDL-DML/多语句/LIMIT/huge 全扫,
     以及当前身份对引用表的表级/列级(隐藏/脱敏)/行级(RLS)权限预览。
     """
+    payload, is_error = _check_sql_payload(args)
+    return _text(payload, is_error=is_error)
+
+
+def _check_sql_payload(args, ctx=None) -> tuple[dict, bool]:
+    """预检结论本身（不包 MCP 文本壳）：返回 (payload, is_error)。
+
+    抽出来是为了让 **SQL 审批闸门**复用同一份判据（挂起时落库、决定时复验）——
+    审批路径若另写一套预检，两边口径必然漂移（一边判 ok 另一边判 blocked）。
+    `ctx` 显式传入时用于审批复验（那时不在工具回合里，没有上下文变量）。
+    """
     from backend.modules.mind.execution.sdk_tools.context import get_execution_context
     from backend.core.query_executor import validate_sql
 
-    ctx = get_execution_context()
+    if ctx is None:
+        ctx = get_execution_context()
     sql = (args.get("sql") or "").strip()
     if not sql:
-        return _text({"error": "sql is required"}, is_error=True)
+        return {"error": "sql is required"}, True
     try:
         ds_id = _resolve_datasource_arg(args, ctx, _sql_table_hint(sql))
     except Exception as e:
         # 名解析失败的可操作错误(含候选名)原样返回给 LLM，引导询问用户，不掩盖
-        return _text({"error": str(e)}, is_error=True)
+        return {"error": str(e)}, True
 
     warnings: list[str] = []
 
@@ -409,7 +490,7 @@ async def check_sql(args):
     else:
         verdict = "ok"
 
-    return _text({
+    return {
         "executed": False,
         "verdict": verdict,
         "security": security,
@@ -418,7 +499,7 @@ async def check_sql(args):
         "permission": permission,
         "warnings": warnings,
         "guidance": _check_sql_guidance(verdict),
-    })
+    }, False
 
 
 def _check_sql_guidance(verdict: str) -> str:

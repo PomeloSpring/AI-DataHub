@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseChartBody, parseArtifactBody, parseDesignBody, parseReportBody, normalizeRows, splitChartBlocks } from '../chartBlocks';
+import { parseChartBody, parseArtifactBody, parseDesignBody, parseReportBody, parseCasesBody, normalizeRows, splitChartBlocks } from '../chartBlocks';
 
 describe('splitChartBlocks', () => {
   it('提取 chart 块并保留其余 markdown', () => {
@@ -241,5 +241,73 @@ describe('chart 引用形态（render_chart 渲染机）', () => {
     ].join('\n');
     const segs = splitChartBlocks(text);
     expect(segs.map(s => s.kind)).toEqual(['markdown', 'chart-ref', 'markdown', 'chart']);
+  });
+});
+
+describe('分析案例入口（```cases）', () => {
+  const items = [
+    { label: '按渠道拆解', question: '按渠道拆解累计使用人数并解释差异原因' },
+    { label: '按时间看趋势', question: '按月看累计使用人数的变化趋势' },
+  ];
+
+  it('合法块解析成 cases 段，label 与 question 原样保留', () => {
+    const seg = parseCasesBody(JSON.stringify({ items })) as any;
+    expect(seg.kind).toBe('cases');
+    expect(seg.items).toEqual(items);
+  });
+
+  it('label 缺省或空白时回落问句本身（按钮不能没有可读文字）', () => {
+    const seg = parseCasesBody(JSON.stringify({
+      items: [{ question: '按渠道拆解累计使用人数' }, { label: '   ', question: '按月看趋势' }],
+    })) as any;
+    expect(seg.kind).toBe('cases');
+    expect(seg.items.map((it: any) => it.label)).toEqual(['按渠道拆解累计使用人数', '按月看趋势']);
+  });
+
+  it('question 缺失/空的条目点不了，按无效丢弃，其余照常保留', () => {
+    const seg = parseCasesBody(JSON.stringify({
+      items: [{ label: '没有问句' }, { label: '空问句', question: '   ' }, items[0]],
+    })) as any;
+    expect(seg.kind).toBe('cases');
+    expect(seg.items).toEqual([items[0]]);
+  });
+
+  it('一条都不剩时整块降级 raw（不静默丢块：用户得看到模型到底输出了什么）', () => {
+    expect(parseCasesBody('{"items":[]}').kind).toBe('raw');
+    expect(parseCasesBody('{"items":[{"label":"只有标题"}]}').kind).toBe('raw');
+  });
+
+  it('缺 items / 非法 JSON → 降级 raw', () => {
+    expect(parseCasesBody('{"cases":[]}').kind).toBe('raw');
+    expect(parseCasesBody('{ not json }').kind).toBe('raw');
+  });
+
+  it('splitChartBlocks 识别回答末尾的 cases 围栏，其余正文仍是 markdown', () => {
+    const text = `结论如下。\n\`\`\`cases\n${JSON.stringify({ items })}\n\`\`\``;
+    const segs = splitChartBlocks(text);
+    expect(segs.map(s => s.kind)).toEqual(['markdown', 'cases']);
+    expect((segs[1] as any).items).toEqual(items);
+  });
+
+  it('条数不在解析层截断：模型多写了几条就照实渲染（悄悄砍掉等于改模型的输出）', () => {
+    const many = Array.from({ length: 4 }, (_, i) => ({ label: `方向${i}`, question: `第 ${i} 个深挖问句` }));
+    const seg = parseCasesBody(JSON.stringify({ items: many })) as any;
+    expect(seg.items).toHaveLength(4);
+  });
+
+  it('流式模式下未闭合的 cases 围栏换成进度占位，不漏半份 JSON', () => {
+    const segs = splitChartBlocks('结论如下。\n```cases\n{"items":[{"label":"按渠道', true);
+    expect(segs.map(s => s.kind)).toEqual(['markdown', 'cases-pending']);
+    expect(JSON.stringify(segs)).not.toContain('items');
+  });
+
+  it('流式模式下已闭合的 cases 块照常规渲染（不拿占位顶替成品）', () => {
+    const text = `\`\`\`cases\n${JSON.stringify({ items })}\n\`\`\``;
+    expect(splitChartBlocks(text, true).map(s => s.kind)).toEqual(['cases']);
+  });
+
+  it('非流式（历史回放）不受占位影响：未闭合就照旧当正文', () => {
+    const segs = splitChartBlocks('```cases\n{"items":[]}', false);
+    expect(segs.every(s => s.kind !== 'cases-pending')).toBe(true);
   });
 });

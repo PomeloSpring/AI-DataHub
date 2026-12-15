@@ -174,6 +174,8 @@ class ChatService:
         selected_scenes: Optional[list] = None,
         slash_command: str = "",
         chat_mode: str = "",
+        sql_approval: str = "",
+        system_event: str = "",
         studio_targets: Optional[list] = None,
     ):
         """Stream a query through the qoder execution layer (agent dispatch).
@@ -183,8 +185,10 @@ class ChatService:
         供工具侧域约束裁决(assert_ontology_draft_scope)；不进 LLM 视野。
         selected_skills / slash_command: 聊天输入框 `/` 选中的技能名与指令 key（只接受
             服务端已登记的指令，见 slash_commands）；它们只影响提示词组装，不影响权限裁决。
-        chat_mode: 输入框快速入口（analysis / knowledge，见 slash_commands.MODES）：只决定
-            本轮主路展开哪份作业细则，不是权限开关，也不屏蔽另一条路的能力。
+        chat_mode: 输入框思考模式（rigorous / explore / solo，见 slash_commands.MODES）：钉本轮剧本
+            与允许的取数通道（严谨/探索运行期硬禁 check_sql / execute_sql），**不放大任何权限**。
+        sql_approval: SOLO 的 SQL 审批档位（auto / ask，用户自选、随请求上送、落审计）：
+            ask 档下 execute_sql 挂起为 pending，用户在审批卡上看过后决定。
         studio_targets: Studio `@` 选中的具体目标资源（已在 API 入口按可见性复验并取权威
             name，见 studio_targets.resolve）；只写进提示词的「本轮用户指定的目标资源」段，
             不改变任何权限裁决 —— 模型能不能操作它仍由工具侧权限码裁决。
@@ -247,6 +251,8 @@ class ChatService:
                 selected_scenes=selected_scenes,
                 slash_command=slash_command,
                 chat_mode=chat_mode,
+                sql_approval=sql_approval,
+                system_event=system_event,
                 studio_targets=studio_targets,
             )
             try:
@@ -294,6 +300,8 @@ class ChatService:
         selected_scenes: Optional[list] = None,
         slash_command: str = "",
         chat_mode: str = "",
+        sql_approval: str = "",
+        system_event: str = "",
         studio_targets: Optional[list] = None,
     ):
         """Agent 模式执行层派发.
@@ -380,9 +388,17 @@ class ChatService:
                     # 强制注入方案，无权/不存在的连同原因回传给用户（见 secure_sdk + prompt_composer）。
                     ("selected_scenes", [str(s).strip() for s in (selected_scenes or []) if str(s).strip()]),
                     ("slash_directive", _slash_directive(slash_command)),
-                    # 问答模式（深度分析/快速问答）：只带 key，由 secure_sdk 同源翻译为
-                    # 作业要求与对应剧本名（避免两套措辞漂移）；不进工具入参/LLM 直接视野。
+                    # 思考模式（严谨/探索/SOLO）：只带 key，由 secure_sdk 同源翻译为
+                    # 作业要求、对应剧本名与「本轮模式与能力边界」段（避免两套措辞漂移）；
+                    # 不进工具入参/LLM 直接视野。模式准入已在 API 入口 403 裁决。
                     ("chat_mode", str(chat_mode or "")),
+                    # SOLO 的 SQL 审批档位（auto / ask）：审批闸门与提示词边界段同源消费；
+                    # 挂起时随审批单落库（落审计），不进工具入参。
+                    ("sql_approval", str(sql_approval or "")),
+                    # 系统事件回灌（**不是用户输入**）：审批结果这类系统产生的内容由
+                    # secure_sdk.build_turn_prompt 注入回合提示词的「系统事件」段，
+                    # 不进「用户问题」槽位、不落会话消息历史。
+                    ("_system_event", str(system_event or "").strip()),
                     # Studio `@` 选中的具体目标资源（已在 API 入口按可见性复验并取权威 name）：
                     # 只影响提示词的「本轮用户指定的目标资源」段，不参与任何权限裁决。
                     ("studio_targets", list(studio_targets or [])),
@@ -399,6 +415,11 @@ class ChatService:
         )
 
         # ── 前置意图漏斗 ────────────────────────────────────
+        # 系统事件回合（审批结果回灌等）**没有用户问题可判**：漏斗按"问题"路由会把空问题
+        # 当成寒暄/无效输入拦掉，回灌就永远到不了模型。所以这类回合显式绕过漏斗直派 agent
+        # （只关分流，不关任何取数/权限护栏）。
+        if str(system_event or "").strip():
+            force_agent = True
         # policy 由 preflight 解析后透传；内部调用方(本体生成等)不带时在这里补解析。
         if policy is None and not force_agent:
             try:
@@ -603,6 +624,16 @@ class ChatService:
                             "request_id": ev.get("request_id", ""),
                             "question": ev.get("question", ""),
                             "options": ev.get("options") or [],
+                        })
+                    elif ev.get("type") == "sql_approval":
+                        # SOLO 审批档下 execute_sql 挂起：只透出**审批单 id + digest + 治理结论档位**，
+                        # SQL 由前端走专用 REST（GET /chat/sql-approvals/{id}）取 ——
+                        # SQL 不进 SSE、不进聊天历史（护栏 §7）。用户决定后作为**系统事件**回灌
+                        # （不占「用户问题」槽位、不渲染成用户气泡）。
+                        yield _sse_event("sql_approval", {
+                            "approval_id": int(ev.get("approval_id") or 0),
+                            "digest": str(ev.get("digest") or ""),
+                            "verdict": str(ev.get("verdict") or ""),
                         })
                     elif ev.get("type") == "done":
                         result = ev.get("result")

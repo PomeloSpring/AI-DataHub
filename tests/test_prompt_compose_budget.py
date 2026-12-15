@@ -219,7 +219,11 @@ def test_prompt_size_guardrail_multi_skill_role():
     # 2026-12-07 拍板：新增常驻「平台请求与反馈渠道（不得编造入口）」513 字符，换来“不再为
     # “提工单/报缺陷”编造系统内不存在的入口”（实测缺陷：系统配置/个人设置根本没有反馈入口），
     # 按精确增量 16,000→16,700（实测 16,472，余量 ~230）。不是瘦身失败。
-    assert len(empty) < 16_700, f"空输入 system_prompt 回涨到 {len(empty)} 字符"
+    # 2026-12-14 拍板：新增常驻「分析案例入口」338 字符（+2 分隔符 = 精确增量 340），换来“回答末尾的
+    # 「继续深挖」方向变成可点击入口（点一下把完整问句填进输入框）”——此前模型只能把下一步写成正文里
+    # 的一句话，用户得自己重打一遍；图上下钻也因取值 bug 只能输出 `0=[object Object]`。按精确增量
+    # 16,700→17,040（实测 16,910，余量与改前一致）。不是瘦身失败。
+    assert len(empty) < 17_040, f"空输入 system_prompt 回涨到 {len(empty)} 字符"
 
     analysis = compose_system_prompt(None, [], username="u", user_role="admin",
                                      skills=skills, capabilities=caps, question="看下趋势")
@@ -227,7 +231,8 @@ def test_prompt_size_guardrail_multi_skill_role():
     # 正文退出提示词后的实测基线：25,973（全量正文）→ 15,146（本轮之前）→ 14,126（去重后）。
     # 上限按 ~17% 余量取 16,500；再涨说明往常驻指令里堆料，必须显式拍板。
     # 2026-12-07 同上一条拍板（+513 后实测 16,446）：16,500→16,700。
-    assert len(analysis) < 16_700, f"分析回合 system_prompt 回涨到 {len(analysis)} 字符"
+    # 2026-12-14 同上一条拍板（+340 后实测 16,884）：16,700→17,040。
+    assert len(analysis) < 17_040, f"分析回合 system_prompt 回涨到 {len(analysis)} 字符"
 
 
 def test_safety_sections_never_dropped_by_slimming():
@@ -351,7 +356,8 @@ def test_shipped_skill_bodies_keep_traffic_prompt_within_guardrail():
     assert {k for k, v in reasons.items() if v.startswith("命中 ")} == {"data-analysis", "arms-observability"}
     # 实测基线：25,000+（两剧本常驻）→ 12,415（正文退出）→ 11,560（常驻段去重后）。
     # 2026-12-07 拍板：+513（平台请求与反馈渠道常驻段）后实测 13,280，13,000→13,400。
-    assert len(prompt) < 13_400, f"两个分析剧本命中的 system_prompt 回涨到 {len(prompt)} 字符"
+    # 2026-12-14 拍板（+340 后实测 13,728）：13,400→13,740（余量仍只有 12 字符，再涨必须再拍板）。
+    assert len(prompt) < 13_740, f"两个分析剧本命中的 system_prompt 回涨到 {len(prompt)} 字符"
 
     # 生产同形：加上知识库段与站点拓扑段（聚合态的逐站规则 ③ 是最长的一条注入项），护栏必须跟着抬
     rich_caps = _caps(*[f"mcp__datahub_semantic__{n}" for n in (
@@ -366,7 +372,8 @@ def test_shipped_skill_bodies_keep_traffic_prompt_within_guardrail():
                                        skills=skills, capabilities=rich_caps, quick_paths=[],
                                        site_code="global", authorized_sites=sites, question=question)
     assert "## 数据源拓扑" in prod_shape and "运营知识库" in prod_shape, "生产同形载荷未注入拓扑/知识库段"
-    assert len(prod_shape) < 15_300, f"生产同形载荷（含拓扑与知识库）回涨到 {len(prod_shape)} 字符"
+    # 2026-12-14 拍板（+340 后实测 15,556）：15,300→15,640。
+    assert len(prod_shape) < 15_640, f"生产同形载荷（含拓扑与知识库）回涨到 {len(prod_shape)} 字符"
 
     # 多源知识检索注入段必须真的在载荷里（写了但被条件分支吞掉 = 白付字数也白拍板）
     assert "（平台同步语料）" in prod_shape, "知识库归属标注未按 provider 派生（措辞回潮或注入被吞）"
@@ -396,7 +403,8 @@ def test_multi_kb_prompt_shape_stays_within_guardrail():
                                   knowledge_bases=kbs, skills=skills, capabilities=rich_caps,
                                   quick_paths=[], site_code="", question=question)
     assert "（外部只读语料）" in shape, "外部语料没被标注归属（模型会拿它当口径权威）"
-    assert len(shape) < 14_500, f"两库同绑的生产同形回涨到 {len(shape)} 字符"
+    # 2026-12-14 拍板（+340 后实测 14,640）：14,500→14,840。
+    assert len(shape) < 14_840, f"两库同绑的生产同形回涨到 {len(shape)} 字符"
     # 每多一个已接入库的增量必须是个位数级（标签写法漂移会先在这里暴露）
     single = compose_system_prompt(None, [], username="u", user_role="operator",
                                    knowledge_bases=kbs[:1], skills=skills, capabilities=rich_caps,
@@ -563,6 +571,33 @@ def test_multi_site_skills_probe_before_fanout():
     assert "先用一个目标站点试取" in bodies["screen-builder"]
     for name in ("data-analysis", "platform-request-log", "screen-builder"):
         assert "试取不通过" in bodies[name] and "停止扩散" in bodies[name]
+
+
+def test_cases_contract_is_resident_and_matches_frontend_shape():
+    """分析案例入口必须**常驻**（不看角色与能力叠加），且块形状与前端解析口径一致。
+
+    2026-12-14 拍板新增（+338 字符，护栏同步抬升）：回答末尾的「继续深挖」方向做成可点击入口，
+    用户点一下就把完整问句填进输入框；不常驻注入 = 模型永远不会输出它（前端渲染面已就位）。
+    锁四件事：段在、```cases 形状与 `splitChartBlocks` 的 `items[].question` 一致、
+    不与 ask_user 混用（那是缺口径时问人）、条数不在常驻段另立一套（剧本正文已有口径，
+    同一事实双写会变成互斥指令）。
+    """
+    from backend.modules.mind.execution.chart_contract import CASES_CONTRACT
+
+    prompt = compose_system_prompt(None, [], username="u", user_role="viewer",
+                                   capabilities=_caps())
+    assert "# 分析案例入口" in prompt, "分析案例入口必须常驻（不看角色与能力叠加）"
+    assert "```cases" in prompt and '"items"' in prompt and '"question"' in prompt
+    # 块形状与前端 `splitChartBlocks` 的 `parseCasesBody` 一致：items[].question 必须是可独立发问的完整问句
+    assert '"label"' in CASES_CONTRACT and "能独立发问的完整问句" in CASES_CONTRACT
+    # 不得与 ask_user 混用（那是缺口径/多义时问人）
+    assert "缺口径或多义用 ask_user 问人" in CASES_CONTRACT
+    # 不得把「事实型/解释型」也拉进来塞推销入口（与常驻「回答体量必须匹配问题」同向）
+    assert "事实型/解释型回答、已答完的问题一律不输出" in CASES_CONTRACT
+    # 条数不得在常驻段另立一套：剧本正文已有「至多 2 个值得继续深挖的方向」，
+    # 常驻段只给外层上限并让路给剧本口径（同一事实两处各写一个数 = 互斥指令）
+    assert "至多 2 个" not in CASES_CONTRACT
+    assert "剧本有口径按剧本" in CASES_CONTRACT
 
 
 if __name__ == "__main__":

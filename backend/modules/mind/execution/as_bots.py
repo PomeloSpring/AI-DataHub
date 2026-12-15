@@ -464,6 +464,10 @@ def load_skills(skill_names: list[str]) -> list[dict]:
       - `starter`:      该技能的**预制对话模板**（一句话起手式，Studio 空态技能卡片点一下就填进
         输入框，用户改完再发）。事实源是 SKILL.md frontmatter，这里只透出；没写 = 空串
         （前端据此把卡片置灰并写明原因，不编造一句）。
+      - `refs`:         参考剧本清单 `[{key, file, when}]`（渐进披露第三层）：由
+        `prompt_composer._skill_lines` advertise（附带 N 份参考剧本：key（when）），
+        模型按 `load_skill_guide(name=..., ref=key)` 取回。结构与路径安全由
+        `skill_loader._skill_refs` 在装载时就校验并告警，这里只透出已通过的项。
     description 只作清单里的定位行（不再承担“浓缩契约”职责：口径由正文常驻承担）。
     加载失败或技能不存在时跳过该项(行为容错)。
     """
@@ -496,6 +500,8 @@ def load_skills(skill_names: list[str]) -> list[dict]:
                 "triggers": _name_list(cfg.get("triggers"), name, "triggers") if isinstance(cfg, dict) else [],
                 "attach_scope": _name_list(cfg.get("attach_scope"), name, "attach_scope") if isinstance(cfg, dict) else [],
                 "exclusive_group": str((cfg.get("exclusive_group") if isinstance(cfg, dict) else "") or ""),
+                # 参考剧本（渐进披露第三层）：已由 skill_loader 校验过结构与路径安全。
+                "refs": [r for r in (skill.get("refs") or []) if isinstance(r, dict)],
             })
     return out
 

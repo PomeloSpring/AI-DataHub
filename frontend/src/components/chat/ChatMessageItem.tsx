@@ -38,6 +38,7 @@ import SqlCard from '../SqlCard';
 import { toCsv } from '@/lib/dataGrid';
 import { formatDateTime } from '@/lib/format';
 import StageCard from './StageCard';
+import SqlApprovalCard from './SqlApprovalCard';
 import BotAvatar from './BotAvatar';
 import WaitingIndicator from './WaitingIndicator';
 import MessageActions from './MessageActions';
@@ -126,6 +127,11 @@ export interface ChatMessageItemProps {
   /** ask_user 交互卡：作答 / 取消（不传 = 不渲染交互卡） */
   onAskRespond?: (requestId: string, response: string) => void;
   onAskCancel?: (requestId: string) => void;
+  /**
+   * SOLO档 SQL 审批卡：执行 / 拒绝（不传 = 不渲染审批卡）。
+   * digest 必须由卡片给出 —— 批准的对象是卡片上实际预览到的那条 SQL（防 TOCTOU）。
+   */
+  onSqlApprovalDecide?: (approvalId: number, decision: 'approve' | 'reject', digest: string) => void;
   /** 重试最后一轮（服务端递回原文原样重发）；不传 = 错误卡只给「重发本轮提问」 */
   onRetryTurn?: () => void;
   /** 重发指定问题（错误卡回溯 / 结果卡重跑 / 转深度分析共用） */
@@ -146,7 +152,7 @@ export default function ChatMessageItem({
   msg, idx, isLast = false, loading = false, stopping = false, conversationId = null,
   containerRef, enterClass = '', compact = false,
   brokenAtts, onAttBroken, slashOptions, onPreview3d, onDeleteTurn,
-  onDrill, saveReportOf, onDeepAnalysis, onAskRespond, onAskCancel,
+  onDrill, saveReportOf, onDeepAnalysis, onAskRespond, onAskCancel, onSqlApprovalDecide,
   onRetryTurn, onResend, onSwitchModel, onViewModeChange,
   savingResult = false, onSaveResult, onAnalyze, onPredict, onOpenDoc, renderActions,
 }: ChatMessageItemProps) {
@@ -172,6 +178,21 @@ export default function ChatMessageItem({
   const turnTimeText = msg.time_basis === 'backfill'
     ? t('page.msgTimeUnknown')
     : formatDateTime(msg.created_at);
+
+  // 系统事件提示条（SQL 审批结果回灌等）：**不是用户说的话** —— 居中一行、不带头像与气泡。
+  // 渲染成用户气泡会让用户以为是自己发的，也会让模型把它当成用户的新指令。
+  if (msg.role === 'system') {
+    return (
+      <div ref={containerRef} className={`flex justify-center ${compact ? 'mb-3' : 'mb-5'}`}>
+        <div
+          className="max-w-[78%] rounded-full bg-muted px-3 py-1.5 text-xs text-muted-foreground"
+          title={msg.content}
+        >
+          {msg.content}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -481,6 +502,16 @@ export default function ChatMessageItem({
                   </Button>
                 </div>
               </div>
+            )}
+
+            {/* SOLO档 SQL 审批卡：SQL 不走 SSE，由卡片自己走专用 REST 取（护栏 §7） */}
+            {msg.pendingApproval && onSqlApprovalDecide && (
+              <SqlApprovalCard
+                approvalId={msg.pendingApproval.approval_id}
+                conversationId={conversationId}
+                verdict={msg.pendingApproval.verdict}
+                onDecide={onSqlApprovalDecide}
+              />
             )}
             {msg.error && (
               <div className={`rounded-xl border border-destructive/40 bg-destructive/5 px-4 py-3 shadow-sm ${enterClass}`}>

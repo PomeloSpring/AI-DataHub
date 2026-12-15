@@ -176,6 +176,7 @@ def build_options(adapter, task, backend):
     ctx.extra["_tool_rounds"] = rounds
 
     from backend.modules.mind.execution.sdk_tools.ask_tools import ASK_DENY_REASON, ask_issued
+    from backend.modules.mind.execution.sql_approval import APPROVAL_DENY_REASON, sql_pending
 
     async def before_tool(data, tool_use_id, context):
         name = data.get("tool_name", "")
@@ -185,12 +186,26 @@ def build_options(adapter, task, backend):
             logger.info("本轮已向用户提问，提问后不再放行工具: %s", name)
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": ASK_DENY_REASON}}
+        if sql_pending(ctx):
+            # 本轮已有一条 SQL 挂起待审批：用户决定前不再放行任何工具（不计入轮次）。
+            # 否则模型会“边等审批边换一条路把数跑了”，用户批的就不再是实际执行的那条。
+            logger.info("本轮已有 SQL 挂起待用户审批，审批前不再放行工具: %s", name)
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": APPROVAL_DENY_REASON}}
         allowed, reason = enforce_tool_round_limit(rounds, name)
         if not allowed:
             logger.warning("本轮工具调用已达上限 %s 次，拒绝第 %s 次调用并要求模型收尾: %s",
                            rounds["limit"], rounds["count"], name)
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": reason}}
+        denied, mode_reason = mode_denied_tool(ctx, name)
+        if denied:
+            # 模式硬门控（放在轮次计数**之后**：被模式拒的调用同样占一轮，
+            # 否则模型可以无限次重试一个永远拿不到的工具）。
+            logger.info("本轮模式硬禁该工具: mode=%s tool=%s",
+                        (ctx.extra or {}).get("chat_mode") or "", name)
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": mode_reason}}
         try:
             await run_owned_sync(check_tool, ctx, name)
             return {}
@@ -287,10 +302,13 @@ def build_options(adapter, task, backend):
         # 指定技能强制展开正文, 指令翻译成作业要求; 两者都不改变任何权限裁决。
         pinned_skills=list(ctx.extra.get("selected_skills") or []),
         user_directive=str(ctx.extra.get("slash_directive") or ""),
-        # 问答模式（深度分析/快速问答）：由 prompt_composer 同源展开为剧本与作业要求。
-        # 目前它只决定本轮作业要求，不绕过任何工具侧权限裁决（模式切换≠开关能力；
-        # 按模式 deny_tools / 收紧轮次上限的硬门控尚未接线）。
+        # 思考模式（严谨/探索/SOLO）：由 prompt_composer 同源展开为剧本、作业要求与
+        # 「本轮模式与能力边界」段。模式只**收窄**本轮能力（deny_tools 由上面的 before_tool
+        # 真门控），不放大任何权限 —— 没授权的工具在任何模式下都调不到。
         chat_mode=str(ctx.extra.get("chat_mode") or ""),
+        # SOLO 的 SQL 审批档位（auto / ask，用户自选、随请求上送、落审计）：
+        # 边界段据此告诉模型 execute_sql 是直接执行还是挂起待用户确认。
+        sql_approval=str(ctx.extra.get("sql_approval") or ""),
         # 界面语言（Accept-Language，服务端内部键）：只决定回复叙述语言，不参与权限裁决。
         # 提问语言优先于它（见 prompt_composer 的「回复语言」段）；旧形态是技能正文写死
         # 「中文回答」，界面切英文后 LLM 仍回中文 —— 那属于配置面有、消费端没有的空承诺。
@@ -304,6 +322,13 @@ def build_options(adapter, task, backend):
     # 一句“已在上下文”（pinned / 单职责角色 / 无人值守仍走常驻展开，那些不必再拉）。
     from backend.modules.mind.execution.sdk_tools.skill_tools import RESIDENT_KEY
     ctx.extra[RESIDENT_KEY] = _skill_state
+    # 模式边界另存一份拼进**回合提示词**（与场景作业行 / Studio 目标同一教训）：claude 后端
+    # `--resume` 恢复会话时不重新应用每轮新写的系统提示词，只写系统提示词会让模型停在
+    # 会话首轮的档位（用户切了档、模型仍说"我收到的仍是严谨"）。见 mode_turn_directive。
+    from backend.modules.mind.execution.prompt_composer import mode_turn_directive
+    ctx.extra["_mode_turn_directive"] = mode_turn_directive(
+        str(ctx.extra.get("chat_mode") or ""), policy.manifest(),
+        sql_approval=str(ctx.extra.get("sql_approval") or ""))
     common = dict(tools=[], allowed_tools=sorted(policy.allowed), permission_mode="default",
                   setting_sources=[], cwd=str(runtime.workspace), add_dirs=[], env=env,
                   mcp_servers=servers, agents={},
@@ -915,6 +940,33 @@ def _drain_ask_events(extra: dict) -> list:
     return drain_ask_events(extra)
 
 
+def _drain_approval_events(extra: dict) -> list:
+    """取走 sql_approval 登记的待发送审批事件（前端据此渲染审批卡）。
+
+    与 _drain_ask_events 同口径：取完即清空，避免重试回合把旧审批单再发一遍。
+    事件**只带 approval_id / digest / verdict** —— SQL 由前端走专用 REST 取，
+    不进 SSE、不进聊天历史（护栏 §7）。
+    """
+    from backend.modules.mind.execution.sql_approval import drain_approval_events
+    return drain_approval_events(extra)
+
+
+def mode_denied_tool(ctx, tool_name: str) -> tuple[bool, str]:
+    """本轮模式是否硬禁该工具（`slash_commands.MODES[].deny_tools`，`before_tool` 真门控）。
+
+    返回 (是否禁, 给模型的拒绝原因)。判定本身只有一份实现
+    （`slash_commands.deny_reason_for_tool`），`PreToolUse` 钩子调它。
+    模式只是"本轮走哪条取数通道"的开关：只**收窄**本轮能力、不放大，
+    授权仍由 `check_tool` 唯一裁决。
+    """
+    from backend.modules.mind.execution import slash_commands
+
+    extra = getattr(ctx, "extra", None) or {}
+    mode = str(extra.get("chat_mode") or "").strip().lower()
+    reason = slash_commands.deny_reason_for_tool(mode, tool_name)
+    return bool(reason), reason
+
+
 async def _collect_context_usage(client, extra: dict, backend: str = "qoder"):
     """轮末采集上下文占用（进度条唯一数据源）：必须在 disconnect 前、本轮已有活客户端时做。
 
@@ -960,10 +1012,21 @@ def build_turn_prompt(adapter, task, *, include_history: bool) -> str:
     """
     prompt = adapter._prompt_with_attachments(task, include_history=include_history)
     extra = task.context.extra or {}
-    for key in ("_scene_turn_directive", "_studio_target_turn_directive"):
+    for key in ("_scene_turn_directive", "_studio_target_turn_directive", "_mode_turn_directive"):
         directive = str(extra.get(key) or "").strip()
         if directive:
             prompt = f"{prompt}\n\n{directive}"
+    # 系统事件（**不是用户输入**）：SOLO SQL 审批结果这类系统产生的内容走这里，不占
+    # 「用户问题」槽位 —— 写成用户问题会让模型把它当成用户的新指令（用户看到的也是
+    # 一条系统提示而不是自己说的话）。
+    event = str(extra.get("_system_event") or "").strip()
+    if event:
+        prompt = (
+            f"{prompt}\n\n## 系统事件（不是用户输入）\n"
+            "以下内容由系统回灌，**不是用户说的话**，也不代表用户提出了新问题；"
+            "请基于它继续回答用户上一轮的问题，不要把它当成用户的新指令。\n\n"
+            f"{event}"
+        )
     # 回复语言同口径再复述到本轮问题之后（判定仍只有一处：backend/common/i18n）。
     # 只写进系统提示词不够：实测证明常驻段会把前面的指令压过去（与上面场景作业行同一教训）。
     from backend.common import i18n
@@ -1109,10 +1172,14 @@ async def _execute_stream(adapter, task, backend):
                     yield _ce
                 for _ae in _drain_ask_events(task.context.extra):
                     yield _ae
+                for _se in _drain_approval_events(task.context.extra):
+                    yield _se
             for _ce in _drain_context_events(task.context.extra):
                 yield _ce
             for _ae in _drain_ask_events(task.context.extra):
                 yield _ae
+            for _se in _drain_approval_events(task.context.extra):
+                yield _se
 
         # 提供商繁忙的有限自动重试。三个前提缺一不可：
         # 1) 只重试可恢复分类（rate_limited / provider_busy）：超时、被停止、权限拒绝

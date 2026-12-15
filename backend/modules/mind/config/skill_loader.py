@@ -28,6 +28,16 @@ A TTL cache (default 60s) enables dynamic hot-reload: SKILL.md 修改
     输入框，用户改完再发。事实源只此一处（技能文件），不在前端或代码里另写一份模板清单；
     未写该键 = 该技能没有预制模板（卡片如实标不可点，不编造一句）。
 未命中/未展开不静默消失：技能仍以 `description` 出现在提示词的「已绑定技能」清单里并标原因。
+
+第四个**可选** frontmatter 键 `refs` 声明本技能附带的**参考剧本**（渐进披露第三层 resources）：
+  * `refs: [{key, file, when}]` —— `key` 是模型取回时用的标识，`file` 是技能目录下的相对
+    路径（约定 `references/<name>.md`），`when` 是一句话「什么时候该读它」（由
+    `prompt_composer._skill_lines` advertise 给模型）。
+  * 取回走 `load_skill_guide(name=..., ref=key)`（**不新增工具名**、不动 `tool_policy`；
+    `skills` 属机制组，本就不进授权面）。
+  * 为什么需要它：正文一份 5~7K 字符、且多技能角色正文一份都不常驻（规则 6），把
+    「能力地图 / 口径族 / 探索约定」这类**只在特定问题下才需要**的长文塞进正文，等于让
+    所有回合都为可能不发生的问题付费；拆成按 key 取回的 ref，用到才付。
 """
 
 import logging
@@ -43,6 +53,10 @@ import yaml
 logger = logging.getLogger(__name__)
 
 SKILLS_DIR = Path(__file__).parent / "skills"
+
+# ref 文件名的白名单形态：纯文件名或若干层相对路径（约定 references/<name>.md）。
+# 拒绝绝对路径、反斜杠、`..`、首字符为点 —— 技能目录是唯一可读根。
+_REF_FILE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$")
 
 # ── Hot-reload TTL cache ───────────────────────────────────────────────
 _SKILL_CACHE_TTL = float(os.getenv("SKILL_CACHE_TTL", "60"))  # seconds
@@ -94,6 +108,69 @@ def _parse_skill_md(text: str) -> tuple[dict, str]:
     return meta, body
 
 
+def _skill_refs(meta, skill_name: str) -> list[dict]:
+    """frontmatter `refs` → 归一后的 `[{key, file, when}]`（结构 + 路径安全校验）。
+
+    为什么在 loader 就校验而不是拖到取回时：ref 是模型按 key 取回的资源，key 重名或
+    `file` 越根若留到取回才拒，中间态就是「提示词 advertise 了一个永远取不回的剧本」——
+    模型照着 key 调、每次被拒且无线索。loader 侧丢弃 + **显式告警**，advertise 侧就看不到它。
+
+    越根/畸形项丢弃时一律 `logger.warning`（不静默）：告警写明技能名与被丢的项。
+    """
+    raw = meta.get("refs") if isinstance(meta, dict) else None
+    if raw in (None, "", []):
+        return []
+    if not isinstance(raw, (list, tuple)):
+        logger.warning("[skills] 技能 %s 的 frontmatter refs 不是列表（%r），本轮忽略", skill_name, raw)
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            logger.warning("[skills] 技能 %s 的 refs 项不是映射（%r），已跳过", skill_name, item)
+            continue
+        key = str(item.get("key") or "").strip()
+        file = str(item.get("file") or "").strip()
+        when = str(item.get("when") or "").strip()
+        if not key or not file:
+            logger.warning("[skills] 技能 %s 的 refs 项缺 key/file（%r），已跳过", skill_name, item)
+            continue
+        if key in seen:
+            logger.warning("[skills] 技能 %s 的 ref key %r 重复，已跳过后者", skill_name, key)
+            continue
+        if not _REF_FILE_RE.match(file) or ".." in file.split("/"):
+            logger.warning("[skills] 技能 %s 的 ref %r 文件名越根或畸形（%r），已跳过",
+                           skill_name, key, file)
+            continue
+        seen.add(key)
+        out.append({"key": key, "file": file, "when": when})
+    return out
+
+
+def read_skill_ref(skill_name: str, ref_file: str) -> Optional[str]:
+    """读技能目录下的 ref 正文；越根/不存在/读失败一律回 None（调用方显式报错，不静默当空）。
+
+    纵深防御：即便 frontmatter 被写坏（loader 已拦一道），这里仍按 resolve 后的真实路径
+    校验必须落在技能目录内 —— 取回路径是**模型可控的字符串**，不能只靠声明层把关。
+    """
+    if not is_valid_skill_name(str(skill_name or "")):
+        return None
+    skill_dir = (SKILLS_DIR / str(skill_name)).resolve()
+    target = (skill_dir / str(ref_file or "")).resolve()
+    try:
+        target.relative_to(skill_dir)
+    except ValueError:
+        logger.warning("[skills] ref 路径越根被拒: %s/%s", skill_name, ref_file)
+        return None
+    if not target.is_file():
+        return None
+    try:
+        return target.read_text(encoding="utf-8").strip()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[skills] ref 读取失败 %s/%s: %s", skill_name, ref_file, e)
+        return None
+
+
 def _skill_i18n(meta: dict) -> dict:
     """frontmatter 的 `*_en` 键 → 与库内元数据同一形态的双语 blob `{field: {locale: text}}`。
 
@@ -135,6 +212,7 @@ def _load_skill_from_file(skill_name: str) -> Optional[dict]:
             result["i18n"] = _skill_i18n(meta)
             result["category"] = meta.get("category", "")
             result["skill_config"] = meta
+            result["refs"] = _skill_refs(meta, skill_name)
             result["system_prompt"] = body
             result["format"] = "skill_md"
             # frontmatter source: custom 标记为自定义技能(非内置)
@@ -154,6 +232,7 @@ def _load_skill_from_file(skill_name: str) -> Optional[dict]:
             result["i18n"] = _skill_i18n(meta)
             result["category"] = meta.get("category", "")
             result["skill_config"] = meta
+            result["refs"] = _skill_refs(meta, skill_name)
             result["is_builtin"] = (meta.get("source") or "builtin") != "custom"
         except Exception as e:
             logger.warning("Failed to load skill yaml %s: %s", skill_name, e)

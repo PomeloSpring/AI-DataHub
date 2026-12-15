@@ -94,6 +94,12 @@ TOOL_SERVER_TOOLS = {
         # 多跳业务网络（结构理解，与知识检索/语义查询同卡）：知识库只给 1 跳关系语义，
         # 跨对象/多跳问题靠它；只读结构、不返回数据行。
         "traverse_business_network",
+        # 查询数据集（预制 SQL + field_config mini-MDL）：语义层单层/两层聚合表达不了的
+        # 序列型问题（会话内页面序列、用户级最后活跃/沉默分层、同期群留存、13 步窗口漏斗）
+        # 只能走这条通道 —— 实现与 resource_guard 的「逐查询自解析源」处理早已就位，
+        # 此前只差授权面登记：未登记时 tool_policy.normalize_tools 直接抛
+        # 「存在未知业务工具」，任何 AS-BOT 都授权不到，模型于是只能说「语义层没有这个指标」。
+        "list_datasets", "query_dataset",
     ]),
     "ontology": ("datahub_ontology", [
         "search_ontology", "get_ontology_model", "list_ontology_models",
