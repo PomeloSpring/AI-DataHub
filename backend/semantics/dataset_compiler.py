@@ -64,6 +64,133 @@ _GRAIN_PG = {"second": "YYYY-MM-DD HH24:MI:SS", "minute": "YYYY-MM-DD HH24:MI",
 # 正文尾部行数上限（flat 形态下要把外层 limit 合进正文自身的 LIMIT）
 _TRAILING_LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)(\s+OFFSET\s+\d+)?\s*$", re.IGNORECASE)
 
+# CTE 名（可带引号/反引号/方括号）与 CTE 头关键字，用于顶层 WITH 拆分（见 _split_top_level_with）
+_CTE_NAME_RE = re.compile(r'"[^"]*"|`[^`]*`|\[[^\]]*\]|[A-Za-z_][\w$]*')
+_RECURSIVE_RE = re.compile(r"RECURSIVE\b", re.IGNORECASE)
+_AS_RE = re.compile(r"AS\b", re.IGNORECASE)
+_MATERIALIZED_RE = re.compile(r"(?:NOT\s+)?MATERIALIZED\b", re.IGNORECASE)
+_MAIN_QUERY_RE = re.compile(r"(?:SELECT|\()", re.IGNORECASE)
+
+
+def _skip_noise(sql: str, i: int) -> int:
+    """跳过空白与注释，返回下一个有效字符下标（越界则返回 len(sql)）。"""
+    n = len(sql)
+    while i < n:
+        if sql[i].isspace():
+            i += 1
+        elif sql.startswith("--", i):
+            j = sql.find("\n", i)
+            i = n if j < 0 else j + 1
+        elif sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        else:
+            break
+    return i
+
+
+def _match_paren(sql: str, i: int) -> int:
+    """`sql[i]` 是 `(`，返回配对 `)` 的下标；配不上返回 -1。
+
+    只做词法扫描（引号/反引号/注释/嵌套括号），**不解析不重渲染**：
+    护栏 §7 明确不得对探针 tuned 的语义 SQL 做整句 AST 重渲染（SLS 不认同义改写）。
+    """
+    n = len(sql)
+    if i >= n or sql[i] != "(":
+        return -1
+    depth = 0
+    while i < n:
+        ch = sql[i]
+        if ch in "'\"`":
+            quote = ch
+            i += 1
+            while i < n:
+                if sql[i] == "\\" and quote != "`":
+                    i += 2
+                    continue
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:   # 转义的同种引号
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if sql.startswith("--", i):
+            j = sql.find("\n", i)
+            i = n if j < 0 else j + 1
+            continue
+        if sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _split_top_level_with(body: str) -> Optional[tuple[str, str]]:
+    """把正文顶层 `WITH a AS (...), b AS (...) <主查询>` 拆成 `(WITH 前缀, 主查询)`。
+
+    SLS/Presto 端点拒绝**子查询里**带 WITH 的正文（实测报 `logstore <cte> does not exist`），
+    而平台内可信任预制 SQL 的典型形状（漏斗/两级聚合）恰好都是 WITH 开头；外层要投影/过滤/
+    排序时又必须包裹正文。拆开就能两头满足：CTE 前缀留在语句最前，外层只包裹主查询。
+
+    认不出的形状（不是顶层 WITH / CTE 头不认 / 主查询不是 SELECT）→ 返回 None：
+    调用方保持原包裹形态，**不猜不改写**（能跑通的通道不重接，报错就让它报错）。
+    """
+    s = body.lstrip()
+    head = re.match(r"WITH\b", s, re.IGNORECASE)
+    if not head:
+        return None
+    i = head.end()
+    j = _skip_noise(s, i)
+    m = _RECURSIVE_RE.match(s, j)
+    if m:
+        i = m.end()          # 注意：match(s, pos) 的 end() 已是绝对下标，不能再 + j
+    while True:
+        i = _skip_noise(s, i)
+        nm = _CTE_NAME_RE.match(s, i)
+        if not nm:
+            return None
+        i = nm.end()
+        j = _skip_noise(s, i)
+        if j < len(s) and s[j] == "(":          # CTE 列清单 name (c1, c2)
+            k = _match_paren(s, j)
+            if k < 0:
+                return None
+            i = k + 1
+            j = _skip_noise(s, i)
+        m = _AS_RE.match(s, j)
+        if not m:
+            return None
+        i = m.end()
+        j = _skip_noise(s, i)
+        m = _MATERIALIZED_RE.match(s, j)
+        if m:
+            i = m.end()
+            j = _skip_noise(s, i)
+        if j >= len(s) or s[j] != "(":
+            return None
+        k = _match_paren(s, j)
+        if k < 0:
+            return None
+        i = k + 1
+        j = _skip_noise(s, i)
+        if j < len(s) and s[j] == ",":
+            i = j + 1
+            continue
+        prefix = s[:j].rstrip()
+        main = s[j:].strip().rstrip(";").rstrip()
+        if not prefix or not _MAIN_QUERY_RE.match(main):
+            return None
+        return prefix, main
+
 
 class DatasetCompileError(ValueError):
     """数据集编译拒绝（参数非法/无本方言正文/缺 SQL）。调用方必须原样暴露给用户。"""
@@ -236,6 +363,16 @@ def _flat_detail_sql(rendered: str, limit: Any, upper: int = MAX_LIMIT) -> str:
     return f"{body[:m.start()].rstrip()} {merged}"
 
 
+def hoist_top_level_with(sql: str) -> tuple[str, str]:
+    """供上层**二次包裹**时复用：`(WITH 前缀, 主查询)`；不是顶层 WITH 时返回 `("", sql)`。
+
+    `dataset_service._query_sql` 叠加数据集行范围 scope 时要把编译产物再包一层子查询，
+    对 SLS/Presto 而言同样不能让 WITH 掉进子查询（同一限制，见 `_split_top_level_with`）。
+    """
+    parts = _split_top_level_with(sql)
+    return parts if parts else ("", sql)
+
+
 def compile_dataset(
     ds: dict,
     *,
@@ -302,9 +439,18 @@ def compile_dataset(
     # 而平台内可信任预制 SQL 的典型形状（漏斗/两级聚合）恰好都是 WITH 开头。
     # 因此本引擎下、且外层不需要投影/过滤/排序（明细形状）时直接把正文当查询发出：
     # 行数上限与包裹版同义。其他引擎维持包裹不动（能跑通的通道不重接，与上面
-    # ascii_out 同一处置纪律）；需要外层投影时仍走包裹（那种组合报错就报错，
-    # 由建模者为该引擎补可包裹的正文，不在编译器里默默改口径）。
+    # ascii_out 同一处置纪律）。需要外层投影/过滤/排序时仍需包裹正文，但子查询内不能带 WITH
+    # —— 2026-12-15 现网实测（数据集 #4 的下钻形状）：这种组合原本 100% 报
+    # `logstore <cte> does not exist`，带 field_config 的 SLS 数据集因此永远只能看明细、
+    # 一传维度就取不到数；改为把顶层 WITH 提到语句最前（见下），而不是默默改口径。
     flat_detail = ascii_out
+    # 顶层 WITH 上提：外层要投影/过滤/排序时必须包裹正文，而 SLS/Presto 拒子查询内的 WITH。
+    # 能拆则把 CTE 前缀提到语句最前、外层只包裹主查询；拆不出（非顶层 WITH / 形状不认 / 非 SLS）
+    # 则保持整段包裹——行为与改前完全一致，不猜不改写。
+    hoisted = _split_top_level_with(rendered) if flat_detail else None
+    with_head = hoisted[0] if hoisted else ""
+    if hoisted:
+        inner = f"(\n{hoisted[1]}\n) AS _ds_base"
     alias_of: dict[str, str] = {}
     _slot = [0]
 
@@ -370,7 +516,7 @@ def compile_dataset(
             if order_by:
                 parts.append(f"ORDER BY {order_by}")
             parts.append(f"LIMIT {_clamp_limit(limit, upper)}")
-            out.sql = "\n".join(parts)
+            out.sql = "\n".join(([with_head] if with_head else []) + parts)
         else:
             out.warnings.append("数据集字段声明上未解析出任何维度/度量, 回落明细形状")
             out.sql = (_flat_detail_sql(rendered, limit, upper) if flat_detail
@@ -383,11 +529,19 @@ def compile_dataset(
                 "数据集未声明字段定义(field_config), 忽略 dimensions/measures: "
                 "聚合形状由正文决定, 请在字段定义里声明维度/度量")
         where = _where_from(mdl, filters, out) if not mdl.empty else None
-        if flat_detail and where is None and not order:
+        # 2026-12-15 现网缺陷（数据集 #4「用户近3个月关键路径转换率」）：
+        # `_where_from` 在"没有可渲染的过滤条件"时返回空串而不是 None，于是带 field_config 的
+        # SLS 数据集即使本次不传任何过滤也被判成"需要外层 WHERE"→ 走包裹形态 →
+        # 正文里的 WITH 被塞进子查询 → SLS/Presto 报 `logstore <cte> does not exist`，
+        # 数据集明明能跑（#31 同正文形状实测 8 行）却 100% 取不到数，还被认证成了假背书。
+        # 空串与 None 在这里同义（都表示"外层无 WHERE"），用真值判据统一两处口径。
+        if flat_detail and not where and not order:
             out.sql = _flat_detail_sql(rendered, limit, upper)
         else:
             out.sql = f"SELECT * FROM {inner}" + (f"\nWHERE {where}" if where else "") \
                 + f"\nLIMIT {_clamp_limit(limit, upper)}"
+            if with_head:
+                out.sql = f"{with_head}\n{out.sql}"
 
     out.resolved_tables = _touched(rendered, family, out)
     return out

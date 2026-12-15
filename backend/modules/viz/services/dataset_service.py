@@ -1628,7 +1628,7 @@ def _explain_sql_dataset(ds: dict, params: dict, identity: dict) -> dict:
     if scopes:
         where = _build_where(scopes)
         limit = min(int(params.get("limit") or _DEFAULT_LIMIT), _MAX_LIMIT)
-        sql = f"SELECT * FROM ({sql}) AS _ds_scoped{where} LIMIT {limit}"
+        sql = _scoped_sql(sql, where, limit)
     ok, msg = validate_sql(sql)
     if not ok:
         raise ValueError(f"SQL 校验失败: {msg}")
@@ -2403,7 +2403,7 @@ def _query_sql(ds: dict, params: dict, scopes: list[dict], identity: dict) -> di
     if scopes:
         where = _build_where(scopes)
         limit = min(int(params.get("limit") or _DEFAULT_LIMIT), _MAX_LIMIT)
-        sql = f"SELECT * FROM ({sql}) AS _ds_scoped{where} LIMIT {limit}"
+        sql = _scoped_sql(sql, where, limit)
 
     total = None
     page = _paging_request(ds, params)
@@ -2571,6 +2571,20 @@ def _apply_server_pagination(sql: str, page_size: int, page_num: int,
     # 没有顶层 ORDER BY 就如实回 false，由前端在分页条上说出“翻页可能重行/漏行”
     return (f"{base} LIMIT {int(page_size)} OFFSET {page_offset}", total,
             _has_top_level_order_by(base))
+
+
+def _scoped_sql(sql: str, where: str, limit: int) -> str:
+    """行范围 scope 以子查询包裹叠加（只收紧不放宽）。
+
+    SLS/Presto 拒子查询内的 WITH：编译产物若是顶层 WITH 形状（漏斗/两级聚合），
+    必须把 CTE 前缀提到语句最前，否则一配 scope 就 100% 报 `logstore <cte> does not exist`
+    （2026-12-15 实测；执行口与 explain 口共用本函数，保证“所见即所执行”）。
+    """
+    from backend.semantics.dataset_compiler import hoist_top_level_with
+
+    head, main = hoist_top_level_with(sql)
+    return (f"{head}\n" if head else "") + \
+        f"SELECT * FROM ({main}) AS _ds_scoped{where} LIMIT {limit}"
 
 
 def _build_where(filters: list[dict]) -> str:

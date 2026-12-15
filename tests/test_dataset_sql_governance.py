@@ -22,7 +22,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from backend.modules.viz.services import dataset_registry as reg
 from backend.semantics import planner
-from backend.semantics.dataset_compiler import DatasetCompileError, compile_dataset
+from backend.semantics.dataset_compiler import (
+    DatasetCompileError, _split_top_level_with, compile_dataset, hoist_top_level_with,
+)
 from backend.semantics.models import Guardrail, ResolvedBinding, SemanticQuery
 
 # ── 夹具：跨引擎漏斗数据集 ──────────────────────────────────────
@@ -547,3 +549,113 @@ class TestDatasetFieldAliases:
                               args={"start_date": "2024-01-01"},
                               measures=["不存在的别名"], db_type="mysql")
         assert out.unresolved and out.unresolved[0]["reason"] == "dataset_field_unresolved"
+
+
+# ── 7. SLS/Presto 拒子查询内的 WITH：flat 判据 + 顶层 WITH 上提（2026-12-15 现网缺陷）──
+# 现网证据：数据集 #4（13 步漏斗，WITH 正文 + field_config）认证后仍 100% 报
+# `logstore stage_counts does not exist`，而 #31（同正文、无 field_config）实测能跑 8 行。
+# 两个原因：① `_where_from` 无过滤时返回空串而非 None → 带 field_config 就走包裹；
+# ② 包裹形态把 WITH 塞进子查询 → SLS 拒。下钻（传维度）是 #4 的存在意义，必须能跑。
+
+_SLS_CTE_BODY = (
+    'WITH user_funnel AS (\n'
+    '  SELECT "pcId", window_funnel(CAST(${window_sec} AS BIGINT), "timestamp", '
+    "ARRAY[\"event_name\" = '/scanBegin/', \"event_name\" = '/scanEnd/']) AS level\n"
+    '  FROM observability_rum\n'
+    '), stage_counts AS (\n'
+    '  SELECT level, count(*) AS user_count FROM user_funnel GROUP BY level\n'
+    ')\n'
+    'SELECT level AS step_name, user_count FROM stage_counts ORDER BY level LIMIT 1000'
+)
+
+_SLS_FIELDS = [
+    {"field": "step_name", "label": "步骤名", "role": "dimension"},
+    {"field": "user_count", "label": "到达用户数", "role": "measure", "agg": "SUM"},
+]
+
+
+def _sls_ds(**over):
+    row = _ds(
+        sql_query=_SLS_CTE_BODY,
+        sql_bodies=json.dumps({"sls": _SLS_CTE_BODY}),
+        variables=json.dumps({"window_sec": {"type": "int", "default": 1800}}),
+        field_config=json.dumps(_SLS_FIELDS, ensure_ascii=False),
+        touched_tables=json.dumps(["observability_rum"]),
+    )
+    row.update(over)
+    return row
+
+
+def _wrapped_region(sql: str) -> str:
+    """`FROM (` 与 `) AS _ds_base` 之间的子查询正文。"""
+    head = sql.split("FROM (", 1)
+    assert len(head) == 2, f"没有包裹子查询: {sql[:120]}"
+    return head[1].rsplit(") AS _ds_base", 1)[0]
+
+
+class TestSlsTopLevelWith:
+    def test_detail_shape_with_field_config_stays_flat(self):
+        """带 field_config 但本次不传维度/过滤 → 明细形状直发（空 where 不等于“需要外层 WHERE”）。"""
+        out = compile_dataset(_sls_ds(), args={"window_sec": 1800}, db_type="sls")
+        assert out.sql.lstrip().upper().startswith("WITH ")
+        assert "_ds_base" not in out.sql, "无外层投影/过滤/排序时不得包裹（WITH 会被 SLS 拒）"
+
+    def test_projection_hoists_top_level_with(self):
+        """带维度下钻 → CTE 前缀提到语句最前，外层只包裹主查询（子查询内无 WITH）。"""
+        out = compile_dataset(_sls_ds(), args={"window_sec": 1800},
+                              dimensions=["步骤名"], measures=["到达用户数"], db_type="sls")
+        assert out.sql.lstrip().upper().startswith("WITH USER_FUNNEL")
+        assert "_ds_base" in out.sql
+        assert "WITH" not in _wrapped_region(out.sql).upper(), "子查询里仍有 WITH → SLS 必拒"
+        assert "GROUP BY" in out.sql.upper()
+
+    def test_filters_and_order_keep_outer_clauses_with_hoisted_cte(self):
+        out = compile_dataset(_sls_ds(), args={"window_sec": 1800},
+                              dimensions=["步骤名"],
+                              filters=[{"field": "步骤名", "op": "eq", "value": "scanBegin"}],
+                              order=[{"by": "步骤名", "desc": False}], db_type="sls")
+        assert out.sql.lstrip().upper().startswith("WITH ")
+        assert "WITH" not in _wrapped_region(out.sql).upper()
+        assert "WHERE" in out.sql.upper() and "ORDER BY" in out.sql.upper()
+
+    def test_non_sls_engines_keep_full_body_wrapped(self):
+        """MySQL/Doris 不受该限制：整段正文照旧包裹，行为零变化（能跑通的通道不重接）。"""
+        out = compile_dataset(_sls_ds(sql_bodies=json.dumps({"generic": _SLS_CTE_BODY})),
+                              args={"window_sec": 1800}, dimensions=["步骤名"], db_type="mysql")
+        assert out.sql.lstrip().upper().startswith("SELECT ")
+        assert "WITH" in _wrapped_region(out.sql).upper()
+
+
+class TestSplitTopLevelWith:
+    def test_multiple_ctes_and_comments(self):
+        body = ('WITH /* 注释 */ a AS (SELECT 1 AS x -- 行尾\n), '
+                'b (y) AS (SELECT 2) SELECT * FROM a JOIN b ON 1=1')
+        head, main = _split_top_level_with(body)
+        assert head.rstrip().endswith("(SELECT 2)") and main.startswith("SELECT * FROM a")
+
+    def test_quotes_and_parens_in_literals_do_not_break_scan(self):
+        body = ("WITH a AS (SELECT '((' AS p, \") )\" AS q, 'it''s' AS r) "
+                "SELECT * FROM a")
+        head, main = _split_top_level_with(body)
+        assert main == "SELECT * FROM a" and head.startswith("WITH a AS (")
+
+    def test_unrecognized_shapes_return_none(self):
+        assert _split_top_level_with("SELECT 'WITH a AS (1)' AS t") is None
+        assert _split_top_level_with("WITH a AS (SELECT 1) DELETE FROM t") is None
+        assert _split_top_level_with("WITH a AS SELECT 1") is None
+        assert hoist_top_level_with("SELECT 1") == ("", "SELECT 1")
+
+
+class TestScopedWrapHoistsCte:
+    def test_scope_wrap_keeps_cte_out_of_subquery(self):
+        from backend.modules.viz.services import dataset_service
+
+        sql = dataset_service._scoped_sql(_SLS_CTE_BODY, " WHERE `step_name` = 'scanBegin'", 20)
+        assert sql.startswith("WITH user_funnel AS (")
+        assert "WITH" not in sql.split("FROM (", 1)[1].upper()
+
+    def test_scope_wrap_unchanged_for_plain_select(self):
+        from backend.modules.viz.services import dataset_service
+
+        sql = dataset_service._scoped_sql("SELECT a FROM t LIMIT 5", "", 20)
+        assert sql == "SELECT * FROM (SELECT a FROM t LIMIT 5) AS _ds_scoped LIMIT 20"
