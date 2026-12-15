@@ -31,6 +31,38 @@ const WIDGET_KEYS = ['backgroundColor', 'textColor', 'borderColor', 'borderWidth
   'borderRadius', 'padding', 'fontSize', 'fontWeight', 'opacity', 'boxShadow', 'verticalAlign', 'horizontalAlign',
   // 紧凑排版旋钮: 控件内层 input 与 label 真实消费(见 DashboardChart 控件分支), 漏登记会被入库即剥
   'lineHeight', 'height', 'gap', 'labelWidth'];
+/**
+ * 图形样式（画布类产物）旋钮 = **第三套命名空间**，与 chart_style / widget_style 并列且不得混挂
+ * （`.qoder/rules/ui-vis-library-style.md` §1）。
+ *
+ * 为什么字号/间距/圆角也要进令牌而不只是配色：用户反馈「Qoder 画布比我们好看」，差距一半在配色、
+ * 一半在**同一套排版语汇**（节点尺寸一致、字号四档、编号圆徽统一、图例分栏）。这些若留给模型每次
+ * 手搓，同一轮对话里的三张图就会各画各的 —— 令牌化之后模型只写拓扑与语义档位。
+ *
+ * 漏登记这里的后果与 VISUAL_KEYS/WIDGET_KEYS 同族：入库即剥，表现为「改了图形字模画布没反应」。
+ */
+const DIAGRAM_KEYS = [
+  // 节点几何与描边
+  'nodeFill', 'nodeStroke', 'nodeTextColor', 'nodeRadius', 'nodeStrokeWidth', 'nodePadding',
+  'nodeMinWidth', 'nodeMinHeight', 'nodeShadow',
+  // 字号阶梯（统一观感的主力旋钮）
+  'titleFontSize', 'titleFontWeight', 'nodeFontSize', 'labelFontSize', 'legendFontSize', 'fontFamily',
+  // 连线与连线标签
+  'edgeColor', 'edgeWidth', 'edgeDash', 'edgeCurvature', 'arrowSize',
+  'edgeLabelBg', 'edgeLabelColor', 'edgeLabelFontSize',
+  // 转移编号圆徽（状态机/流程图的「① 开始处理」）
+  'badgeBg', 'badgeColor', 'badgeSize',
+  // 泳道与分组容器
+  'laneBg', 'laneStroke', 'laneRadius', 'laneTitleColor', 'laneTitleFontSize', 'lanePadding',
+  'groupBg', 'groupStroke', 'groupTextColor', 'groupTitleFontSize',
+  // 画布底、网格与图例排布
+  'background', 'gridColor', 'legendColumns', 'ranksep', 'nodesep',
+];
+/** 状态语义档位：模型只标 `kind`，颜色/形状由字模决定（禁止 spec 里角色值）。 */
+const DIAGRAM_STATE_KINDS = ['start', 'normal', 'decision', 'pending', 'terminal', 'error'] as const;
+const DIAGRAM_STATE_KEYS = ['fill', 'stroke', 'text', 'dash', 'shape'];
+export type DiagramKind = 'flowchart' | 'state_machine' | 'architecture' | 'sequence' | 'mindmap';
+export type DiagramStateKind = typeof DIAGRAM_STATE_KINDS[number];
 const safeString = (v: string) => !/url\s*\(|javascript:|expression\s*\(|<|>|[;{}]/i.test(v);
 function safeValue(v: unknown): any {
   if (typeof v === 'string') return safeString(v) && v.length < 2048 ? v : undefined;
@@ -52,12 +84,53 @@ export function visualConfig(config: any) {
   if (config?.axisStyle) result.axisStyle = pick(config.axisStyle, ['gridColor']);
   return result;
 }
+/**
+ * 图形样式净化：标量走 DIAGRAM_KEYS 白名单，`stateKinds` 是唯一的嵌套结构（按档位深合并）。
+ *
+ * 为什么单独一个净化器而不是往 pick 里加嵌套支持：`sanitizeStyle` 对未知键是**剥**，
+ * 直接把 stateKinds 交给 pick 会被整段丢掉（与动效字模四段结构同一类“存了不生效”缺陷）。
+ */
+export function sanitizeDiagram(style: any): Record<string, any> {
+  const out = pick(style, DIAGRAM_KEYS);
+  const source = style?.stateKinds;
+  const kinds: Record<string, any> = {};
+  if (source && typeof source === 'object' && !Array.isArray(source)) {
+    for (const k of DIAGRAM_STATE_KINDS) {
+      const v = source[k];
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        const sub = pick(v, DIAGRAM_STATE_KEYS);
+        if (Object.keys(sub).length) kinds[k] = sub;
+      }
+    }
+  }
+  if (Object.keys(kinds).length) out.stateKinds = kinds;
+  return out;
+}
+/** 档位子段必须**逐键**合并：整段覆盖会让主题包只改 start 时把字模的 terminal 一起抹掉。 */
+function mergeDiagramTokens(...layers: Record<string, any>[]): Record<string, any> {
+  const out: Record<string, any> = {};
+  const kinds: Record<string, any> = {};
+  for (const layer of layers) {
+    if (!layer) continue;
+    for (const [k, v] of Object.entries(layer)) {
+      if (k === 'stateKinds') continue;
+      if (v !== undefined) out[k] = v;
+    }
+    for (const [k, sub] of Object.entries(layer.stateKinds || {})) {
+      kinds[k] = { ...(kinds[k] || {}), ...(sub as Record<string, any>) };
+    }
+  }
+  if (Object.keys(kinds).length) out.stateKinds = kinds;
+  return out;
+}
 export function sanitizeStyle(style: any): Record<string, any> {
   const result = pick(style, TOP_KEYS);
   if (style?.config) result.config = visualConfig(style.config);
   // 控件样式字模的旋钮走 WIDGET_KEYS 白名单（backgroundColor/height/gap/labelWidth…）；
   // 不登记就会被入库即剥，表现为“选了控件字模没反应”。
   if (style?.widgetStyle) result.widgetStyle = pick(style.widgetStyle, WIDGET_KEYS);
+  // 图形样式字模（diagram_style）走第三套命名空间，含 stateKinds 深结构，需自己的净化器
+  if (style?.diagramStyle) result.diagramStyle = sanitizeDiagram(style.diagramStyle);
   if (style?.grid) {
     const g = style.grid;
     result.grid = pick(g, ['canvasW', 'canvasH', 'cols']);
@@ -82,6 +155,8 @@ export const COMPONENT_SLOT: Partial<Record<VisCategory, string>> = {
   decoration_frame: 'decoration', layout_template: 'layout', chart_style: 'chartStyle',
   // 控件样式字模：写 style_config.widgetStyle 段，汇入 cfg.widgetStyle（与图表 config 分命名空间）
   widget_style: 'widgetStyle',
+  // 图形样式字模：写 style_config.diagramStyle 段，由 resolveDiagramStyle 单点消费
+  diagram_style: 'diagramStyle',
   theme_pack: 'themePack',
   // 动效预设：板级挂载（入场/切板/图表入场由 lib/motion 统一解析），不属单图旋钮
   motion_preset: 'motion',
@@ -110,6 +185,8 @@ export function sanitizePack(style: any): Record<string, any> {
     decoration: toCardStyle(s.decoration || {}),
     charts: map(s.charts, visualConfig),
     widgets: map(s.widgets, (v) => pick(v, WIDGET_KEYS)),
+    // 画布类产物（流程图/状态机/架构图/时序图/脑图）的排版语汇：与 charts/widgets 同层、不同命名空间
+    diagrams: map(s.diagrams, sanitizeDiagram),
   };
 }
 /**
@@ -378,6 +455,85 @@ export function resolveChartDesign(config: any = {}, screen: ReturnType<typeof r
   if (merged.colorScheme?.length) visual.palette = merged.colorScheme;
   if (merged.axisStyle?.gridColor || merged.gridColor) visual.gridColor = merged.axisStyle?.gridColor || merged.gridColor;
   return { config: merged, visual, missing, widget: { ...packWidget, ...componentWidget } };
+}
+
+/**
+ * 画布样式的**内置基线**：仅在主题包没有 `diagrams` 段（存量 tp_* 尚未补配）时使用。
+ *
+ * 故意不写色值而引用 globals.css 的语义令牌（`hsl(var(--card))` 这类）：
+ * 基线只负责“不花屏且跟随主题”，真正的风格统一必须由字模库 `tp_*.diagrams` 承担。
+ * 代价是导出独立 SVG / iframe 场景拿不到主文档变量，那一路必须先把令牌解析成实色
+ * （见 components/DiagramCanvas 的 resolveDiagramColors）。
+ */
+export const DEFAULT_DIAGRAM_STYLE: Record<string, any> = {
+  nodeFill: 'hsl(var(--card))', nodeStroke: 'hsl(var(--border))', nodeTextColor: 'hsl(var(--foreground))',
+  nodeRadius: 10, nodeStrokeWidth: 1, nodePadding: 14, nodeMinWidth: 136, nodeMinHeight: 52,
+  nodeShadow: '0 1px 2px hsl(var(--foreground)/0.10)',
+  titleFontSize: 14, titleFontWeight: 600, nodeFontSize: 13, labelFontSize: 12, legendFontSize: 12,
+  edgeColor: 'hsl(var(--chart-8))', edgeWidth: 1.4, edgeCurvature: 0.5, arrowSize: 7,
+  edgeLabelBg: 'hsl(var(--card))', edgeLabelColor: 'hsl(var(--muted-foreground))', edgeLabelFontSize: 11,
+  // 编号圆徽用主色 soft 底：与系统 soft badge 同一画法，而不是灰底黑字（跟节点同色就分不清谁是编号）
+  badgeBg: 'hsl(var(--primary)/0.10)', badgeColor: 'hsl(var(--primary))', badgeSize: 16,
+  laneBg: 'hsl(var(--muted)/0.35)', laneStroke: 'hsl(var(--border))', laneRadius: 10,
+  laneTitleColor: 'hsl(var(--muted-foreground))', laneTitleFontSize: 12, lanePadding: 22,
+  groupBg: 'hsl(var(--muted)/0.25)', groupStroke: 'hsl(var(--border))',
+  groupTextColor: 'hsl(var(--muted-foreground))', groupTitleFontSize: 12,
+  background: 'transparent', gridColor: 'hsl(var(--border))', legendColumns: 2,
+  // 沿流向要容得下“一条线 + 一个动作标签”，垂直流向只要不贴边：旧值 56/28 直接导致字叠字
+  ranksep: 92, nodesep: 40,
+  /* 语义档位 = 系统图表色板的既有分工（不是外部抄来的配色）：
+     chart-1/primary 入口、chart-3 进行中、chart-5 判定、chart-2 完成、destructive 异常。
+     只改描边/文字/形状，底色一律留给 card —— 与看板卡片“白底 + 语义色强调”同一语言。 */
+  stateKinds: {
+    start: { fill: 'hsl(var(--primary)/0.08)', stroke: 'hsl(var(--primary))', text: 'hsl(var(--primary))', shape: 'pill' },
+    normal: { shape: 'rect' },
+    decision: { stroke: 'hsl(var(--chart-5))', text: 'hsl(var(--chart-5))', shape: 'diamond' },
+    pending: { fill: 'hsl(var(--chart-3)/0.08)', stroke: 'hsl(var(--chart-3))', text: 'hsl(var(--chart-3))', shape: 'rect' },
+    terminal: { fill: 'hsl(var(--chart-2)/0.08)', stroke: 'hsl(var(--chart-2))', text: 'hsl(var(--chart-2))', shape: 'pill' },
+    error: { fill: 'hsl(var(--destructive)/0.08)', stroke: 'hsl(var(--destructive))', text: 'hsl(var(--destructive))', shape: 'rect' },
+  },
+};
+
+export interface DiagramStyleInput {
+  /** 图型档：主题包可按图型差异配（如时序图字号更小） */
+  kind?: string;
+  /** 挂载的 diagram_style 字模引用（code 或 id） */
+  ref?: unknown;
+  snapshot?: VisSnapshot;
+  /** 单卡显式覆盖（只接受 DIAGRAM_KEYS 旋钮名，不接受 spec 里的色值） */
+  overrides?: Record<string, any>;
+}
+
+/**
+ * 图形样式解析（唯一入口）：主题包 `diagrams.default` < `diagrams.<kind>` < diagram_style 字模 < 显式覆盖。
+ *
+ * 与控件样式同一优先级口径（规则 §1：实现只此一处），消费方一律经
+ * `hooks/useChartDesign.diagramStyle()`，不得在组件里另拼一套。
+ *
+ * `source` 是给调用方的诚实记账：主题包缺 `diagrams` 段时回 `baseline`（内置基线），
+ * 调用方需据此提示“当前未按字模库主题”，不得静默当成已按主题（规则 §4）。
+ */
+export function resolveDiagramStyle(
+  design: ReturnType<typeof resolveDashboardDesign>,
+  items: VisComponent[],
+  opts: DiagramStyleInput = {},
+): { style: Record<string, any>; missing: string[]; source: 'pack' | 'baseline' } {
+  const missing: string[] = [];
+  const pack = (design.pack?.diagrams || {}) as Record<string, any>;
+  const kind = String(opts.kind || '').trim();
+  const layers: Record<string, any>[] = [pack.default || {}, pack[kind] || {}];
+  if (opts.ref != null || opts.snapshot) {
+    const comp = resolveComponent(opts.ref, opts.snapshot, items);
+    if (!comp && opts.ref != null) missing.push(String(opts.ref));
+    layers.push(comp?.diagramStyle || {});
+  }
+  layers.push(sanitizeDiagram(opts.overrides || {}));
+  const merged = mergeDiagramTokens(...layers);
+  const hasPackTokens = Object.keys(pack).length > 0;
+  // 字模库有 diagrams 段时，内置基线只作**逐键兜底**（新字模可以只改配色不改字号阶梯）；
+  // 完全没有时整体回落基线并标注来源，供调用方显式提示。
+  const style = hasPackTokens ? mergeDiagramTokens(DEFAULT_DIAGRAM_STYLE, merged) : { ...DEFAULT_DIAGRAM_STYLE, ...merged };
+  return { style, missing, source: hasPackTokens ? 'pack' : 'baseline' };
 }
 // 仅在完全没有持久外观时读取旧本机偏好；返回值只用于渲染，不参与保存。
 export function legacyCanvasFilters(filters: any = {}) {

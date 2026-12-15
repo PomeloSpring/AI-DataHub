@@ -2,7 +2,8 @@ import { useMemo } from 'react';
 import { useVisLibrary } from './useVisLibrary';
 import { useEffectiveTheme } from '../stores/themeStore';
 import {
-  legacyCanvasFilters, resolveChartDesign, resolveDashboardDesign, visualConfig,
+  legacyCanvasFilters, resolveChartDesign, resolveDashboardDesign, resolveDiagramStyle, visualConfig,
+  type DiagramStyleInput,
 } from '@/lib/dashboardDesign';
 
 /**
@@ -36,6 +37,16 @@ export function useChartDesign(opts?: { filters?: any }) {
         config: resolved.config,
         visual: { ...resolved.visual, viewBg: visualConfig(resolved.config).cardBg || resolved.visual.viewBg },
       };
+    },
+    /**
+     * 画布类产物（流程图/状态机/架构图/时序图/脑图）的图形样式。
+     *
+     * 与 chartStyle 同为唯一消费入口（规则 §1）：DiagramCanvas 与 MermaidBlock 都经这里取，
+     * 于是两条渲染通道天然同色板同字号。`source='baseline'` 代「主题包尚未配 diagrams 段」，
+     * 调用方需可见提示，不得静默当成已按主题（规则 §4）。
+     */
+    diagramStyle(opts: DiagramStyleInput = {}): { style: Record<string, any>; missing: string[]; source: 'pack' | 'baseline' } {
+      return resolveDiagramStyle(design, items, opts);
     },
   }), [items, design]);
 }

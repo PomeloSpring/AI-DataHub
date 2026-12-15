@@ -6,6 +6,10 @@ export const VIS_CATEGORIES = [
   // （所以它不进 sanitizePack，也不由 tp_* 携带，解析唯一入口见 lib/motion.ts）
   { id: 'motion_preset', label: '动效预设' },
   { id: 'chart_style', label: '图表样式' }, { id: 'widget_style', label: '控件样式' },
+  // 图形样式：画布类产物（流程图/状态机/架构图/时序图/脑图）的排版语汇字模。
+  // 与 chart_style/widget_style 是三套命名空间，旋钮各走各的白名单（见 lib/dashboardDesign.ts）；
+  // 后端 vis_library_service.CATEGORIES 必须同批登记，否则新建该分类字模必然 400。
+  { id: 'diagram_style', label: '图形样式' },
   { id: 'screen_background', label: '大屏背景' },
   { id: 'kpi_card', label: 'KPI 卡片' }, { id: 'layout_template', label: '布局模板' },
   { id: 'decoration_frame', label: '装饰边框' }, { id: 'color_theme', label: '配色主题' },

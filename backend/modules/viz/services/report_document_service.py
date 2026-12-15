@@ -36,7 +36,9 @@ RENDER_DOC_MAX_CHARS = int(os.getenv("RENDER_DOC_MAX_CHARS", "200_000"))
 _MAX_INLINE_HEX_COLORS = 24
 
 DOC_KINDS = ("doc", "chart")
-BODY_KINDS = ("html", "spec", "chart-data")
+# diagram = 画布图（流程/状态机/架构/时序/脑图）的拓扑 spec：正文只存形状，
+# 配色与排版在渲染时从 UI 字模库解析（不落主题快照，改字模存量图跟着变）。
+BODY_KINDS = ("html", "spec", "chart-data", "diagram")
 
 
 class RenderDocumentError(ValueError):

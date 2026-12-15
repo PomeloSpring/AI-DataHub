@@ -657,6 +657,118 @@ async def render_report(args):
     })
 
 
+# ── render_diagram（画布图）：拓扑由模型给，配色与排版由字模库决定 ──────────────
+
+#: spec 允许出现在工具入参里的图型/语义档位（与 viz.services.diagram_spec 同一份清单）
+_DIAGRAM_TOP_KEYS = ("kind", "title", "orientation", "lanes", "groups", "nodes", "edges", "legend", "notes")
+
+
+def _resolve_diagram_style(ref: str) -> tuple[str, list[str]]:
+    """把模型给的图形样式名（业务名或 code）解析成字模 code；不可用则回可用清单。
+
+    口径与 render_report 的 `template` 一致：**只接受业务名**，不可用不猜 id、
+    也不静默忽略（静默忽略等于用户点名了样式而图没照它画）。
+    """
+    name = str(ref or "").strip()
+    if not name:
+        return "", []
+    from backend.modules.viz.services.vis_library_service import is_usable, vis_library_service
+
+    row = vis_library_service.get_component_by_code(name) or {}
+    if not row:
+        row = next((c for c in (vis_library_service.list_components("diagram_style") or [])
+                    if str(c.get("name") or "").strip() == name), {})
+    if row and is_usable(row):
+        return str(row.get("code") or ""), []
+    available = [str(c.get("name") or c.get("code") or "") for c in
+                 (vis_library_service.list_components("diagram_style") or []) if is_usable(c)][:8]
+    reason = (f"图形样式「{name}」不可用（不存在或已下架/禁用）"
+              + ("；当前可用：" + "、".join(available) if available else "；字模库暂无 diagram_style 字模"))
+    return "", [reason]
+
+
+async def render_diagram(args):
+    """交付画布图（流程/状态机/架构/时序/脑图）：校验通过落成受管文档对象，回引用 id（不回正文）。
+
+    与 render_html 的关键区别：**不存主题快照**。画布样式在渲染时从字模库解析
+    （`ui-vis-library-style.md` §3），所以改字模/切主题会让存量画布即时换装；
+    也正因如此，spec 里一旦允许色值就会开出第二套样式源 —— 服务端硬拒。
+    """
+    started = time.time()
+    ctx = _ctx()
+    user_id, workspace_id, conversation_id = _identity(ctx)
+    title = str(args.get("title") or "").strip()
+
+    def fail(reason: str, blockers=None, notes=None):
+        _record_channel(ctx, channel="diagram", doc_id="", status="error",
+                        blockers=blockers or [reason], notes=notes, started_at=started)
+        return _text({"error": reason,
+                      "how_to_fix": "按原因修 spec 后重试（只改拓扑，不要加颜色/尺寸）；"
+                                    "确实不是示意图能表达的内容，改用 render_chart 或表格",
+                      }, is_error=True)
+
+    raw = args.get("spec")
+    if not isinstance(raw, dict) or not raw:
+        # 兼容模型把字段平铺到顶层的写法（不猜内容，只搬运同名键）
+        raw = {k: args.get(k) for k in _DIAGRAM_TOP_KEYS if args.get(k) is not None}
+    if not isinstance(raw, dict) or not raw:
+        return fail("缺少画布内容 spec（需 {kind, nodes, edges, ...}）")
+    if title and not str(raw.get("title") or "").strip():
+        raw = {**raw, "title": title}
+
+    from backend.modules.viz.services.diagram_spec import validate_diagram_spec
+
+    spec, errors, notes = validate_diagram_spec(raw)
+    if errors:
+        return fail("画布 spec 未通过校验（不会落库，也不会画半张图）：\n- " + "\n- ".join(errors),
+                    errors, notes)
+
+    # 用户点名样式（或本轮想套某套图形字模）时解析成字模引用；不可用直接拒，不静默按主题包画
+    style_ref, style_errors = _resolve_diagram_style(str(args.get("style") or ""))
+    if style_errors:
+        return fail(style_errors[0], style_errors, notes)
+    if style_ref:
+        spec = {**spec, "style_ref": style_ref}
+    if int(user_id or 0) <= 0:
+        return fail("无可信身份，不能生成交付文档")
+
+    from backend.modules.viz.services import report_document_service as docs
+
+    doc_id = str(args.get("doc_id") or "").strip()
+    try:
+        saved = docs.save_document(
+            conversation_id=conversation_id, user_id=user_id, workspace_id=workspace_id,
+            kind="doc", body_kind="diagram", title=str(spec.get("title") or title or "画布图"),
+            body=json.dumps(spec, ensure_ascii=False), theme=None,
+            message_uuid=_message_uuid(), doc_id=doc_id or None, warnings=notes)
+    except docs.RenderDocumentError as exc:
+        return fail(f"画布未能落库：{exc.message}", None, notes)
+    except Exception:  # noqa: BLE001 — 错因进日志，对外给可操作文案
+        logger.exception("[render_diagram] 画布落库失败")
+        return fail("画布落库失败（服务端日志有详情），请稍后重试或改用表格/文字", None, notes)
+
+    _record_channel(ctx, channel="diagram", doc_id=saved["doc_id"], status="success",
+                    notes=notes, started_at=started)
+    return _text({
+        "doc_id": saved["doc_id"],
+        "body_kind": "diagram",
+        "title": spec.get("title") or title,
+        "kind": spec.get("kind"),
+        "node_count": len(spec.get("nodes") or []),
+        "edge_count": len(spec.get("edges") or []),
+        "digest": saved["digest"],
+        "size_chars": saved["size_chars"],
+        "notes": notes,
+        "style": style_ref,
+        "style_note": ("配色与排版由挂载的图形样式字模 + 系统主题决定，不随本图存快照；切主题/改字模即时生效"
+                       if style_ref else
+                       "配色与排版由系统主题（UI 字模库主题包 diagrams 段）决定，不随本图存快照；切主题/改字模即时生效"),
+        "next": "在回答正文输出一个 ```report 代码块引用它（严格 JSON、无多余文本）："
+                '{"doc_id": "%s", "body_kind": "diagram", "title": "%s"}' % (saved["doc_id"], spec.get("title") or title),
+        "note_detail": "不要把 spec 的 JSON 再贴一遍：前端按引用取回并用平台组件绘制（可缩放/全屏/导出 SVG与PNG）。",
+    })
+
+
 TOOL_SPECS = [
     {
         "name": "render_chart",
@@ -740,6 +852,35 @@ TOOL_SPECS = [
             "doc_id": Annotated[Optional[str], "修订已有报告时传回原 doc_id；新建则留空"],
         },
         "handler": render_report,
+    },
+    {
+        "name": "render_diagram",
+        "description": (
+            "交付**画布图**的渲染机：你只交拓扑 spec（节点/连线/泳道/分组/图例），"
+            "服务端校验后落成受管文档对象，前端用平台组件绘制（自动布局、可缩放/全屏/导出 SVG与PNG）。"
+            "适用：业务流程、状态机（多泳道 + 带编号转移）、系统架构分层、时序交互、思维导图。"
+            "比 ```mermaid 更合适的原因：本通道能控制排版语汇（字号阶梯、节点尺寸、编号圆徽、图例分排）"
+            "且会当场拒收非法 spec（悬空端点/超预算）；mermaid 只适合本通道不覆盖的形状（甘特/类图/ER）。"
+            "硬约束：spec 里**不得出现任何颜色/尺寸/字体字面值**（配色唯一真值源是 UI 字模库，"
+            "写了会被拒）；节点只标语义档位 kind=start|normal|decision|terminal|error。"
+            "不适用：可比较的数据分布（用 render_chart）、需要真底图的地理关系。"
+            "画布图是**片段**，可与报告共存；同一份图要修订就带原 doc_id 再调。"
+            "成功后在回答里输出 ```report 引用块（body_kind=diagram），不要把 spec JSON 再贴一遍。"
+        ),
+        "schema": {
+            "title": Annotated[str, "图标题（业务表述，展示在卡片头）"],
+            "spec": Annotated[Optional[dict],
+                              "画布拓扑：{kind: flowchart|state_machine|architecture|sequence|mindmap, "
+                              "orientation?: TB|LR, lanes?: [{key,label}], groups?: [{key,label}], "
+                              "nodes: [{key,label,sub?,kind?,lane?,group?}], "
+                              "edges: [{from,to,label?,num?,style?: solid|dashed}], "
+                              "legend?: [{num,text}], notes?: [文字说明]}"],
+            "style": Annotated[Optional[str],
+                               "可选：图形样式字模（diagram_style）的**业务名**（不是 id）；"
+                               "留空=跟随系统主题。不可用会回可用清单，不得猜名字"],
+            "doc_id": Annotated[Optional[str], "修订同一张图时传回原 doc_id；新建则留空"],
+        },
+        "handler": render_diagram,
     },
 ]
 

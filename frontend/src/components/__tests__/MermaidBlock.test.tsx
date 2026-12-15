@@ -42,13 +42,22 @@ const mermaidState = vi.hoisted(() => ({
   outcomes: [] as (Error | null)[],
   initializeCalls: [] as any[],
   renderIds: [] as string[],
+  /** 送进 mermaid 的源码：锁"主题按 front matter 注入"这条链路（改全局 initialize 会串色） */
+  renderCodes: [] as string[],
+}));
+
+// 字模库替身：主题接线要读字模，而全局 zustand 单例在整文件跑完后会带着上一次用例的
+// error 状态串进来（表现为"降级提示"抢了"未注入提示"的位置）。这里给固定态，用例互不干扰。
+vi.mock('@/hooks/useVisLibrary', () => ({
+  useVisLibrary: () => ({ items: [], loading: false, error: null, loaded: true, refresh: () => {} }),
 }));
 
 vi.mock('mermaid', () => ({
   default: {
     initialize: (config: any) => { mermaidState.initializeCalls.push(config); },
-    render: async (id: string) => {
+    render: async (id: string, code: string) => {
       mermaidState.renderIds.push(id);
+      mermaidState.renderCodes.push(code);
       // 复刻真实 mermaid：先在 body 建临时容器，成功自己清掉，**失败原样留下**
       //（线上左下角堆叠的英文报错就是这些残留）
       const temp = document.createElement('div');
@@ -591,5 +600,36 @@ describe('渲染失败：异常日志不许上页面', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('主题同源：mermaid 按图注入字模库令牌', () => {
+  beforeEach(() => {
+    mermaidState.outcomes = [];
+    mermaidState.renderIds = [];
+    mermaidState.renderCodes = [];
+    mermaidState.initializeCalls = [];
+    mermaidSvg.current = REAL_SVG;
+  });
+  afterEach(() => cleanup());
+
+  it('普通图：渲染前注入 front matter（theme=base + themeVariables），而不是改全局 initialize', async () => {
+    render(<MermaidBlock code="graph TD; A-->B" />);
+    await act(async () => {});
+    const sent = mermaidState.renderCodes[0] || '';
+    expect(sent.startsWith('---\nconfig:')).toBe(true);
+    expect(sent).toContain("theme: 'base'");
+    expect(sent).toContain('themeVariables:');
+    expect(sent).toContain('graph TD; A-->B');
+    // 主题按图走，全局配置不得被逐图改写（并发多图会互相覆盖）
+    expect(mermaidState.initializeCalls.length).toBeLessThanOrEqual(1);
+  });
+
+  it('图自带 front matter 时不覆盖，并在卡片上说明未套用系统主题', async () => {
+    const own = '---\ntitle: 自带配置\n---\ngraph TD; A-->B';
+    const { getByText } = render(<MermaidBlock code={own} />);
+    await act(async () => {});
+    expect(mermaidState.renderCodes[0]).toBe(own);
+    expect(getByText('该图自带配色配置，未套用系统主题（不覆盖图内设置）')).toBeTruthy();
   });
 });

@@ -14,13 +14,14 @@
  *    **不得**回退渲染源码或显示空白（no-silent-degradation）。
  * 3. 体检的非阻断提示（warnings）要看得见：用户有权知道这份文档处于什么状态。
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download, FileText, FolderPlus, Maximize2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import ReportDoc from './ReportDoc';
+import DiagramCanvas from '@/components/DiagramCanvas';
 import {
   getRenderDocument, renderDocumentErrorText, type RenderDocument,
 } from '@/api/renderDocument';
@@ -90,11 +91,22 @@ export default function ReportCard({ docId, bodyKind, title, onDrill, saveReport
     URL.revokeObjectURL(url);
   };
 
-  // 形态分派：html 只能进隔离 iframe，spec 走平台组件逐章渲染（富图型与下钻不缩水）
+  // 形态分派：html 只能进隔离 iframe，spec 走平台组件逐章渲染（富图型与下钻不缩水），
+  // diagram 走 DiagramCanvas：画布产物必须吃字模库主题包实时换装，进 iframe 就丢掉了主题联动
   const kind = doc ? doc.body_kind : bodyKind;
-  const unsupported = !!doc && kind !== 'html' && kind !== 'spec';
+  const unsupported = !!doc && kind !== 'html' && kind !== 'spec' && kind !== 'diagram';
+  const diagramSpec = useMemo(() => {
+    if (!doc || doc.body_kind !== 'diagram') return null;
+    try {
+      return JSON.parse(doc.body);
+    } catch {
+      // 文档体不是合法 JSON：显式报错而不是静默空白（no-silent-degradation）
+      return { __bad: true };
+    }
+  }, [doc]);
   // 首屏占位用块内声明的形态（文档取回后以后端为准）：两者不一致时后端赢，不得拿声明值当事实
-  const formLabel = (form: string) => (form === 'html' ? t('reportCard.formHtml') : form === 'spec' ? t('reportCard.formSpec') : form);
+  const formLabel = (form: string) => (form === 'html' ? t('reportCard.formHtml') : form === 'spec' ? t('reportCard.formSpec')
+    : form === 'diagram' ? t('reportCard.formDiagram', { defaultValue: '画布图' }) : form);
 
   return (
     <div className="my-3 rounded-lg border bg-card overflow-hidden">
@@ -150,6 +162,10 @@ export default function ReportCard({ docId, bodyKind, title, onDrill, saveReport
         </div>
       ) : kind === 'spec' ? (
         <ReportDoc doc={doc} onDrill={onDrill} />
+      ) : kind === 'diagram' ? (
+        diagramSpec && !diagramSpec.__bad
+          ? <div className="px-2 py-2"><DiagramCanvas spec={diagramSpec} styleRef={diagramSpec.style_ref} /></div>
+          : <div className="px-3 py-3 text-xs text-destructive">{t('reportCard.diagramBroken', { defaultValue: '画布内容损坏，无法渲染（请用最新数据重新生成）' })}</div>
       ) : (
         <div className="px-2 pb-2">
           {doc.warnings && doc.warnings.length > 0 && (
@@ -173,7 +189,9 @@ export default function ReportCard({ docId, bodyKind, title, onDrill, saveReport
             </DialogHeader>
             {kind === 'spec'
               ? <div className="flex-1 min-h-0 overflow-auto"><ReportDoc doc={doc} onDrill={onDrill} /></div>
-              : <HtmlFrame doc={doc} tall />}
+              : kind === 'diagram' && diagramSpec && !diagramSpec.__bad
+                ? <div className="flex-1 min-h-0 overflow-auto"><DiagramCanvas spec={diagramSpec} styleRef={diagramSpec.style_ref} /></div>
+                : <HtmlFrame doc={doc} tall />}
           </DialogContent>
         </Dialog>
       )}

@@ -13,9 +13,10 @@ ExecutionContextVar 注入(见 context.py)。
              只落库+审计, 图谱/上云级联由用户在建模页显式触发)
 - memory:   save_memory / list_memory / delete_memory
             (用户记忆: 只读写本人行的稳定偏好/口径, 不返回业务数据行, 严禁存会话上下文)
-- render:   render_html / render_chart / render_report
+- render:   render_html / render_chart / render_report / render_diagram
             (交付形态**渲染机**: 模型自选通道, 服务端只拒「HTML 做不到/会泄露」的能力硬门,
-             不替模型判「该不该用整份文档」; 正文落 adh_render_documents, 消息内只留引用块)
+             不替模型判「该不该用整份文档」; 正文落 adh_render_documents, 消息内只留引用块;
+             render_diagram 只存拓扑 spec、**不存主题快照**，画布样式渲染时从字模库解析)
 - skills:   load_skill_guide
             (技能作业细则的**按需加载口** = 渐进披露第二层: 「已绑定技能」清单常驻一句话
              description，本轮触发词命中里**得分最高的一份正文照常常驻**，其余由模型判断需要时
@@ -134,8 +135,9 @@ TOOL_SERVER_TOOLS = {
     # 出站只给业务名形态 + 新鲜度，不出 datasource_id/生成 SQL/内部 id（护栏 §7）。
     "lineage": ("datahub_lineage", ["get_lineage"]),
     "memory": ("datahub_memory", ["save_memory", "list_memory", "delete_memory"]),
-    # 交付形态渲染机（模型自选通道，服务端只设能力硬门）：三个形态都已接线。
-    "render": ("datahub_render", ["render_chart", "render_html", "render_report"]),
+    # 交付形态渲染机（模型自选通道，服务端只设能力硬门）：四个形态都已接线。
+    # render_diagram = 画布图（流程/状态机/架构/时序/脑图），与 render_chart 同为**片段**（不占主交付物名额）。
+    "render": ("datahub_render", ["render_chart", "render_html", "render_report", "render_diagram"]),
     # 技能细则按需加载（渐进披露）：只读方法文字，不返回数据行。
     "skills": ("datahub_skills", ["load_skill_guide"]),
     # 向用户提问并给候选选项：不读数据源、不返回数据行、不做写动作。

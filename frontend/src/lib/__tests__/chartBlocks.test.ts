@@ -207,6 +207,24 @@ describe('report 交付块（渲染机引用）', () => {
   });
 });
 
+describe('diagram 围栏（画布图 spec）', () => {
+  it('解析出 diagram 段并带 title', () => {
+    const md = ['前文', '```diagram', '{"kind":"flowchart","title":"发布流程","nodes":[{"key":"a","label":"A"}],"edges":[]}', '```', '后文'].join('\n');
+    const segs = splitChartBlocks(md);
+    const seg = segs.find((s) => s.kind === 'diagram') as any;
+    expect(seg).toBeTruthy();
+    expect(seg.spec.kind).toBe('flowchart');
+    expect(seg.title).toBe('发布流程');
+    // 前后正文不得被吞掉
+    expect(segs.filter((s) => s.kind === 'markdown')).toHaveLength(2);
+  });
+
+  it('非 JSON 退成 raw（不把坏块当图表渲染）', () => {
+    const segs = splitChartBlocks('```diagram\nnot json\n```');
+    expect(segs[0].kind).toBe('raw');
+  });
+});
+
 describe('chart 引用形态（render_chart 渲染机）', () => {
   it('chart_ref 块解析成 chart-ref 段（数据不在消息里）', () => {
     const seg = parseChartBody('{"chart_ref":"c1","title":"月度订单量"}');

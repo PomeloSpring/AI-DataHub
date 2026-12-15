@@ -86,6 +86,9 @@ function segmentPlaceholder(seg: ChartSegment): string {
       return i18n.t('chat:copy.casesPending');
     case 'sql':
       return seg.code;      // SQL 卡片展示的就是语句本身
+    case 'diagram':
+      // 画布图在纯文本里画不出来：给可读占位（粘出去仍能看懂这里原本有一张图），不漏 JSON 源码
+      return seg.title ? i18n.t('chat:copy.diagramTitle', { title: seg.title }) : i18n.t('chat:copy.diagram');
     case 'raw':
       return seg.text;      // 解析失败的块：原样文本仍是用户看到的内容
     default:

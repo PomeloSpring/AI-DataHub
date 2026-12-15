@@ -25,6 +25,14 @@ CATEGORIES = {
     "chart_style", "screen_background", "kpi_card",
     "layout_template", "decoration_frame", "color_theme",
     "theme_pack",
+    # 控件样式与地图瓦片：前端 api/visLibrary.ts 的 VIS_CATEGORIES 一直有这两项，
+    # 管理页分类下拉直接取它 ⇒ 用户能选、保存却被这里判「未知字模类别」400，
+    # 与 report_template 那次同族（配置功能看得见但配不出东西）。补齐才是同一口径。
+    "widget_style", "map_tile",
+    # 图形样式：画布类产物（流程图/状态机/架构图/时序图/脑图）的排版语汇字模，
+    # 与 chart_style/widget_style 是三套并列命名空间（旋钮白名单各自一份，
+    # 见前端 lib/dashboardDesign.ts 的 DIAGRAM_KEYS）；主题包 tp_*.diagrams 段承担图型级差异。
+    "diagram_style",
     # 动效预设(入场/图表/切板/正文出现效果): 与主题包正交 —— 主题管配色与版式,
     # 动效管时间维度, 每套主题都能搭任意预设。段值键清单见前端 lib/motion.ts 同名契约,
     # 漏登记这里的后果是「新建动效字模必然 400 未知字模类别」。

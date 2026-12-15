@@ -1,11 +1,16 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import mermaid from 'mermaid';
-import { Download, FileCode, Image as ImageIcon, Loader2, Maximize2, Minimize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
+import { AlertTriangle, Download, FileCode, Image as ImageIcon, Loader2, Maximize2, Minimize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { toast } from '@/lib/toast';
 import { hasForeignObject, SvgRasterUnsupportedError, toStandaloneSvg } from '@/lib/svgRaster';
+import { useChartDesign } from '@/hooks/useChartDesign';
+import { useVisLibrary } from '@/hooks/useVisLibrary';
+import {
+  applyMermaidTheme, detectMermaidKind, mermaidThemeVariables, resolveDiagramColors,
+} from '@/lib/diagramTheme';
 
 // 初始化 mermaid 配置
 mermaid.initialize({
@@ -241,6 +246,23 @@ export default function MermaidBlock({ code, title }: Props) {
   const cardRef = useRef<HTMLDivElement>(null);
   const fullRef = useRef<HTMLDivElement>(null);
 
+  /**
+   * 主题同源：图形令牌取自字模库（经 useChartDesign.diagramStyle，与自绘画布同一入口），
+   * 以 **front matter 按图注入**而不是改全局 `mermaid.initialize` —— 后者会让一条回答里
+   * 多个图并发渲染时互相覆盖配置（initialize 是全局态）。
+   *
+   * `injected=false` 时不静默：卡片顶部给一行可诊断提示（原因见 applyMermaidTheme 三条规则）。
+   */
+  const { diagramStyle } = useChartDesign();
+  const { error: libError, refresh: refreshLib } = useVisLibrary();
+  const themed = useMemo(() => {
+    const kind = detectMermaidKind(code);
+    const { style } = diagramStyle({ kind });
+    // mermaid 把颜色写进 SVG 表现属性，`var()` 在表现属性里不生效 ⇒ 必须先解析成实色
+    const applied = applyMermaidTheme(code, mermaidThemeVariables(resolveDiagramColors(style)));
+    return { ...applied, kind };
+  }, [code, diagramStyle]);
+
   /** 失败原因只给**可操作的中文分类**：原文（英文 + 内部资源 URL）留给控制台。 */
   const describeRenderError = (e: any): string => {
     const message = String(e?.message || e || '');
@@ -258,7 +280,7 @@ export default function MermaidBlock({ code, title }: Props) {
       // 每次渲染独立 id：mermaid 按 id 建/清临时容器，撞 id 会互相删掉对方的
       const id = `mermaid-${Math.random().toString(36).slice(2, 9)}`;
       try {
-        const renderedSvg = await renderWithRetry(id, code);
+        const renderedSvg = await renderWithRetry(id, themed.code);
         if (mounted) {
           setSvg(renderedSvg);
           setLoading(false);
@@ -277,7 +299,7 @@ export default function MermaidBlock({ code, title }: Props) {
 
     render();
     return () => { mounted = false; };
-  }, [code]);
+  }, [themed.code]);
 
   // 全屏态：ESC 收起 + 锁住页面滚动（否则全屏层下面还能滚，回答会跟着跑）
   useEffect(() => {
@@ -457,6 +479,23 @@ export default function MermaidBlock({ code, title }: Props) {
 
       {/* 无标题时工具条直接浮在图上，会压住流程图右上角——把内容区顶部让出来 */}
       <div ref={cardRef} className={`overflow-auto px-3 pb-3 ${title ? 'pt-3' : 'pt-11'}`} style={{ minHeight: 100 }}>
+        {/* 主题未按上时必须**看得见**（ui-vis-library-style §4）：静默按默认主题画完再声称
+            “已统一风格”是假成功。字模库加载失败给重试入口；图自带配置只说明原因不代做主。 */}
+        {libError && (
+          <div className="mb-2 flex items-center gap-2 rounded border border-destructive/30 bg-destructive/5 px-2 py-1 text-[11px] text-destructive">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="flex-1">{t('mermaid.themeDegraded')}</span>
+            <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" onClick={() => void refreshLib()}>
+              {t('mermaid.themeRetry')}
+            </Button>
+          </div>
+        )}
+        {!libError && !themed.injected && (
+          <div className="mb-2 flex items-center gap-2 rounded bg-muted/50 px-2 py-1 text-[11px] text-muted-foreground">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="flex-1">{t('mermaid.themeSkipped')}</span>
+          </div>
+        )}
         {loading ? (
           <div className="flex items-center justify-center h-32 text-muted-foreground text-sm">{t('mermaid.rendering')}</div>
         ) : error ? (

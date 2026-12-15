@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { FileText, MessageSquare } from 'lucide-react';
 import ChartPicker from './ChartPicker';
 import MermaidBlock from './MermaidBlock';
+import DiagramCanvas from './DiagramCanvas';
 import ArtifactCard from './ArtifactCard';
 import SqlCard from './SqlCard';
 import GraphCard from './GraphCard';
@@ -157,6 +158,10 @@ export default function MarkdownWithCharts({ text, className, conversationId, on
         }
         if (seg.kind === 'mermaid') {
           return <RevealBlock key={i} show={!!revealCls} className={revealCls} style={blockStyle()}><MermaidBlock code={seg.code} title={seg.title} /></RevealBlock>;
+        }
+        if (seg.kind === 'diagram') {
+          // 画布图：拓扑在块里、样式在字模库（主题包 diagrams 段 / diagram_style 字模）
+          return <RevealBlock key={i} show={!!revealCls} className={revealCls} style={blockStyle()}><DiagramCanvas spec={seg.spec} /></RevealBlock>;
         }
         if (seg.kind === 'sql') {
           return <RevealBlock key={i} show={!!revealCls} className={revealCls} style={blockStyle()}><SqlCard code={seg.code} /></RevealBlock>;

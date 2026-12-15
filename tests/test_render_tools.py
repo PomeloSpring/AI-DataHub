@@ -673,7 +673,10 @@ def test_load_document_distinguishes_missing_and_forbidden(ctx, store, spans):
 def test_render_group_registers_only_wired_tools():
     from backend.modules.mind.execution.sdk_tools import TOOL_SERVER_TOOLS, build_tool_servers
     assert TOOL_SERVER_TOOLS["render"][0] == "datahub_render"
-    assert TOOL_SERVER_TOOLS["render"][1] == ["render_chart", "render_html", "render_report"]
+    # 四个形态都已接线（render_diagram = 画布图，handler + 前端渲染面 + 引用块同批落地）；
+    # 这条断言是阶段门：新增形态若只有清单没有实现，会在这里红。
+    assert TOOL_SERVER_TOOLS["render"][1] == [
+        "render_chart", "render_html", "render_report", "render_diagram"]
     out = build_tool_servers("qoder", None, selection={"render": ["render_html"]})
     assert out["allowed_tools"] == ["mcp__datahub_render__render_html"]
     both = build_tool_servers("qoder", None, selection={"render": ["render_chart", "render_html"]})

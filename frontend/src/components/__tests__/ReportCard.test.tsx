@@ -20,6 +20,15 @@ vi.mock('../chat/ReportDoc', () => ({
   default: () => <div data-testid="spec-doc">结构化章节</div>,
 }));
 
+// 画布本体的布局/主题解析在 DiagramCanvasTheme.test.tsx 里逐条锁定；
+// 本文件只锁“形态分派与 props 透传”，用探针替身把断言集中在接线本身。
+vi.mock('../DiagramCanvas', () => ({
+  default: ({ spec, styleRef }: any) => (
+    <div data-testid="diagram-canvas-probe"
+      data-probe={JSON.stringify({ kind: spec?.kind, styleRef })} />
+  ),
+}));
+
 const HTML_BODY = '<html><head><style>:root{--primary:#4f46e5}</style></head>'
   + '<body><h1>订单分析报告</h1><svg><path d="M0"/></svg></body></html>';
 
@@ -172,5 +181,48 @@ describe('ReportCard 存报告草稿入口', () => {
     get.mockResolvedValue({ data: doc({ body_kind: 'spec', body: JSON.stringify({ sections: [] }) }) });
     render(<ReportCard docId="doc123" bodyKind="spec" saveReport={{ onSave: () => {} }} />);
     expect(await screen.findByRole('button', { name: /存为报告草稿/ })).toBeInTheDocument();
+  });
+});
+
+/**
+ * 画布图（body_kind=diagram）的分派口径 —— 锁“不进 iframe、样式随主题实时解析”。
+ *
+ * 为什么单列：diagram 若被当成 html 塞进 sandbox iframe，就吃不到字模库主题包
+ * （切主题不换装，违反 ui-vis-library-style §1 的“唯一消费入口”）；若被当成
+ * unsupported 形态，则用户只看到一个空壳卡片。两者都是“交付了但没渲染”。
+ */
+const DIAGRAM_BODY = JSON.stringify({
+  kind: 'state_machine', title: '案例状态流转',
+  nodes: [{ key: 'a', label: '待处理' }, { key: 'b', label: '已完成', kind: 'terminal' }],
+  edges: [{ from: 'a', to: 'b', num: 1 }],
+  legend: [{ num: 1, text: '完成案例：人工完成或自动到期' }],
+  style_ref: 'ds_compact',
+});
+
+describe('ReportCard 画布图形态分派', () => {
+  it('diagram 走 DiagramCanvas（不吃 iframe 隔离），并把 style_ref 透传给字模解析', async () => {
+    get.mockResolvedValue({ data: doc({ body_kind: 'diagram', body: DIAGRAM_BODY, theme: null }) });
+    render(<ReportCard docId="doc456" bodyKind="diagram" title="案例状态流转" />);
+    const canvas = await screen.findByTestId('diagram-canvas-probe');
+    expect(JSON.parse(canvas.getAttribute('data-probe') || '{}')).toMatchObject({
+      kind: 'state_machine', styleRef: 'ds_compact',
+    });
+    // 关键：不得同时出现 iframe（进了 sandbox 就不会随主题换装）
+    expect(screen.queryByTitle('案例状态流转')).toBeNull();
+    expect(document.querySelector('iframe[data-probe]')).toBeNull();
+  });
+
+  it('文档体不是合法 JSON → 显式报错文案，不留空白卡片', async () => {
+    get.mockResolvedValue({ data: doc({ body_kind: 'diagram', body: '{broken' }) });
+    render(<ReportCard docId="doc456" bodyKind="diagram" title="案例状态流转" />);
+    expect(await screen.findByText(/画布内容损坏/)).toBeInTheDocument();
+    expect(screen.queryByTestId('diagram-canvas-probe')).toBeNull();
+  });
+
+  it('diagram 不再被归入 unsupported 形态（未接线形态才报不支持）', async () => {
+    get.mockResolvedValue({ data: doc({ body_kind: 'diagram', body: DIAGRAM_BODY }) });
+    render(<ReportCard docId="doc456" bodyKind="diagram" title="案例状态流转" />);
+    await screen.findByTestId('diagram-canvas-probe');
+    expect(screen.queryByText(/暂不支持的交付形态/)).toBeNull();
   });
 });

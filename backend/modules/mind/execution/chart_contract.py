@@ -198,6 +198,29 @@ RENDER_REPORT_SECTION = """\
 5. `template` 传报告模板的**业务名**（不是 id）；模板不可用会回可用清单，不得猜名字（模板只定版式，不代你写结论）。
 """
 
+RENDER_DIAGRAM_SECTION = """\
+## 画布图（render_diagram）
+适用：业务流程、状态机（多泳道 + 带编号转移）、系统架构分层、时序交互、思维导图。
+本通道由平台绘制（自动布局、可缩放/全屏/导出 SVG与PNG），比 ```mermaid 更能控制排版语汇
+（字号阶梯、节点尺寸、编号圆徽、图例分排）；mermaid 只留给本通道不覆盖的形状（甘特/类图/ER）。
+1. 调 `render_diagram(title, spec)`。spec 只交**拓扑**：
+   `{kind, orientation?, lanes?[{key,label}], groups?, nodes:[{key,label,sub?,kind?,lane?,group?}],
+   edges:[{from,to,label?,num?,style?}], legend?[{num,text}], notes?}`；
+   节点 kind 取 start|normal|decision|terminal|error（语义档位，不是颜色）。
+2. 成功后在回答正文输出一个 ```report 代码块引用它（严格 JSON、无多余文本）：
+
+```report
+{"doc_id": "<渲染机返回的 id>", "body_kind": "diagram", "title": "案例订单状态流转"}
+```
+
+3. 硬约束：spec 里不得出现颜色/尺寸/字体字面值 —— 配色与排版由系统主题（UI 字模库）决定，
+   写了会被拒收；这也是"改字模后存量图跟着变"的前提。
+4. 端点悬空、节点/连线超预算、泳道或分组未登记 → 当场拒收并回原因，按原因改完重调，
+   不得声称"图已生成"（回执里没有 doc_id 就是没生成）。
+5. 画布图是片段，可与报告共存；一张图讲不清就拆成两张（如"案例状态机"与"订单状态机"），
+   不要往一张图里塞 40+ 节点。
+"""
+
 RENDER_CONTRACT_TAIL = """\
 ## 共同纪律
 - 回执里没有 id 就是没生成：不得向用户声称已生成，也不得静默换成另一种形态或部分内容。
@@ -218,6 +241,7 @@ RENDER_CONTRACT_SECTIONS = {
     "render_chart": RENDER_CHART_SECTION,
     "render_html": RENDER_HTML_SECTION,
     "render_report": RENDER_REPORT_SECTION,
+    "render_diagram": RENDER_DIAGRAM_SECTION,
 }
 
 

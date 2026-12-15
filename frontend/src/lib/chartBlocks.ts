@@ -21,6 +21,11 @@ export type ChartSegment =
   /** 渲染机（render_chart）产出的图表引用：数据在受管文档对象里，不在消息里 */
   | { kind: 'chart-ref'; chartRef: string; title?: string }
   | { kind: 'mermaid'; code: string; title?: string }
+  /**
+   * 内联画布图（流程/状态机/架构/时序/脑图）：块里只有**拓扑 spec**，配色与排版由字模库决定。
+   * 与 `report(body_kind=diagram)` 的区别：引用形态走受管文档，内联形态给“顺手画一张”的轻量场景。
+   */
+  | { kind: 'diagram'; spec: Record<string, any>; title?: string }
   | { kind: 'artifact'; type: 'excel' | 'pdf' | 'html' | 'md' | 'png' | 'jpg' | 'gif' | 'webp' | 'csv'; filename: string; content?: string; path?: string; theme?: string; description?: string }
   | { kind: 'sql'; code: string }
   | { kind: 'graph'; title?: string; nodes: { id: string; label?: string; type?: string }[]; edges: { source: string; target: string; label?: string }[] }
@@ -42,6 +47,8 @@ export type ChartSegment =
 const CHART_FENCE = /```chart[ \t]*\r?\n([\s\S]*?)```/gi;
 // 匹配 ```mermaid ... ``` 围栏
 const MERMAID_FENCE = /```mermaid[ \t]*\r?\n([\s\S]*?)```/gi;
+// 匹配 ```diagram ... ``` 围栏(画布图拓扑 spec JSON，样式不进块)
+const DIAGRAM_FENCE = /```diagram[ \t]*\r?\n([\s\S]*?)```/gi;
 // 匹配 ```artifact ... ``` 围栏
 const ARTIFACT_FENCE = /```artifact[ \t]*\r?\n([\s\S]*?)```/gi;
 // 匹配 ```sql ... ``` 围栏(SQL 卡片:复制/在 Playground 打开)
@@ -100,6 +107,23 @@ export function parseChartBody(body: string): ChartSegment {
     };
   } catch {
     return { kind: 'raw', text };
+  }
+}
+
+/** 解析 ```diagram 块 body(JSON 拓扑) → diagram 段。
+ *  这里**不做结构校验**（悬空端点/超预算/混入色值统一由 lib/diagramSpec 判并显式报错），
+ *  只判“是不是 JSON 对象”：结构错退成 raw 会把可修的错当成“不认识的语言标签”。 */
+export function parseDiagramBody(body: string): ChartSegment {
+  try {
+    const obj = JSON.parse(body);
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new Error('not an object');
+    return {
+      kind: 'diagram',
+      spec: obj as Record<string, any>,
+      title: typeof obj.title === 'string' ? obj.title : undefined,
+    };
+  } catch {
+    return { kind: 'raw', text: body };
   }
 }
 
@@ -239,6 +263,7 @@ export function splitChartBlocks(text: string, streaming = false): ChartSegment[
   const fences: { regex: RegExp; kind: string }[] = [
     { regex: CHART_FENCE, kind: 'chart' },
     { regex: MERMAID_FENCE, kind: 'mermaid' },
+    { regex: DIAGRAM_FENCE, kind: 'diagram' },
     { regex: ARTIFACT_FENCE, kind: 'artifact' },
     { regex: SQL_FENCE, kind: 'sql' },
     { regex: GRAPH_FENCE, kind: 'graph' },
@@ -271,6 +296,8 @@ export function splitChartBlocks(text: string, streaming = false): ChartSegment[
       segs.push(parseChartBody(match.body));
     } else if (match.kind === 'mermaid') {
       segs.push({ kind: 'mermaid', code: match.body.trim() });
+    } else if (match.kind === 'diagram') {
+      segs.push(parseDiagramBody(match.body));
     } else if (match.kind === 'artifact') {
       segs.push(parseArtifactBody(match.body));
     } else if (match.kind === 'sql') {
