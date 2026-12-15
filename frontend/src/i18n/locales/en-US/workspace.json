@@ -448,13 +448,15 @@
     "introNote": "Only stable preferences/definitions/habits are stored; conversation context is not.",
     "fixed": {
       "title": "Fixed preferences",
-      "desc": "One value per item; saving overwrites the previous value",
+      "desc": "One value per item; saving overwrites it. Query definitions you don't state fall back to these values and get called out in the answer.",
       "setPlaceholder": "Set {{label}}",
       "unset": "Not set",
       "slot": {
         "business_domain": "Business domain",
-        "preferred_chart": "Default chart",
+        "default_site": "Default site",
+        "default_time_window": "Default time range",
         "default_time_grain": "Time granularity",
+        "preferred_chart": "Default chart",
         "output_format": "Output format",
         "number_precision": "Number precision",
         "role_context": "Role context"

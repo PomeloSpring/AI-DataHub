@@ -33,7 +33,15 @@ UID = 7
 # ── 模型定义 ────────────────────────────────────────────────────
 
 def test_fixed_slots_count():
-    assert len(FIXED_SLOTS) == 6
+    assert len(FIXED_SLOTS) == 8
+
+
+def test_query_default_slots_are_declared_slots():
+    """取数缺省槽位必须真存在于 FIXED_SLOTS（prompt 注入与前端清单同源，漂移即空承诺）。"""
+    assert set(memory_service.QUERY_DEFAULT_SLOTS) <= set(FIXED_SLOTS)
+    # 区间与粒度必须分槽：“近 3 个月”存进粒度槽 = 下游拿不到可用缺省（实测缺陷）
+    assert "default_time_window" in memory_service.QUERY_DEFAULT_SLOTS
+    assert FIXED_SLOTS["default_time_window"] != FIXED_SLOTS["default_time_grain"]
 
 
 def test_tool_layer_reuses_service_constants():
@@ -316,15 +324,18 @@ def test_memory_lines_injects_fixed_and_floating(monkeypatch):
     save_entry(UID, "correction", "GMV 指已支付未退款金额")
     save_entry(UID, "workflow", "每周一查华东区周报")
     text = _user_memory_lines(UID)
-    assert "用户记忆" in text and "非会话上下文" in text
+    assert "用户固定偏好" in text and "取值依据" in text
     assert "业务域: 华东区销售" in text
     assert "默认图表: 柱状图" in text
     assert "[correction] GMV 指已支付未退款金额" in text
     assert "[workflow] 每周一查华东区周报" in text
+    # 不能退回“只列清单”：旧段把偏好当背景资料 → 用户存了区间而模型照发无时间窗查询
+    assert "必须按它取值" in text and "覆盖" in text
 
 
-def test_memory_lines_hard_cap_800(monkeypatch):
-    """记忆段硬上限 800 字符（固定槽位优先保留，浮动条目截断）。"""
+def test_memory_lines_hard_cap(monkeypatch):
+    """记忆段有硬上限（固定槽位与裁决句优先保留，浮动条目按序截断），不得不截。"""
+    from backend.modules.mind.execution.prompt_composer import MEMORY_SECTION_MAX_CHARS
     table = _FakeTable()
     _patch_conn(monkeypatch, table)
     save_entry(UID, "business_domain", "A" * 50)
@@ -333,8 +344,22 @@ def test_memory_lines_hard_cap_800(monkeypatch):
     for i in range(2):
         save_entry(UID, "workflow", f"习惯{i}" + "y" * 280)
     text = _user_memory_lines(UID)
-    assert len(text) <= 800
+    assert len(text) <= MEMORY_SECTION_MAX_CHARS
     assert "业务域" in text
+    # 2026-12-15 拍板 800→1000：两个新取数缺省槽 + “要不要存为偏好”裁决句不得
+    # 把最该跨会话生效的口径纠错提前截掉
+    assert MEMORY_SECTION_MAX_CHARS == 1000
+
+
+def test_persist_offer_only_when_saving_is_possible(monkeypatch):
+    """“问用户要不要存为偏好”只在能取数且真装了 save_memory 时注入（否则是空承诺）。"""
+    _patch_conn(monkeypatch, _FakeTable())
+    with_offer = _user_memory_lines(UID, offer_persist=True)
+    without = _user_memory_lines(UID, offer_persist=False)
+    assert "存为" in with_offer and "ask_user" in with_offer and "默认统计区间" in with_offer
+    assert "存为" not in without
+    # 空偏好 + 无可存工具 = 零膨胀（不注入任何引导）
+    assert without == ""
 
 
 def test_memory_lines_db_error_does_not_break_prompt(monkeypatch):

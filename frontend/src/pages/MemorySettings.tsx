@@ -33,8 +33,10 @@ interface MemoryData {
 // 显示名渲染期按 slot key 走语言包，未登记的 key 回退 label（兜底用 key 本身，不硬编码中文）
 const FIXED_SLOT_DEFS = [
   { key: 'business_domain', label: 'business_domain' },
-  { key: 'preferred_chart', label: 'preferred_chart' },
+  { key: 'default_site', label: 'default_site' },
+  { key: 'default_time_window', label: 'default_time_window' },
   { key: 'default_time_grain', label: 'default_time_grain' },
+  { key: 'preferred_chart', label: 'preferred_chart' },
   { key: 'output_format', label: 'output_format' },
   { key: 'number_precision', label: 'number_precision' },
   { key: 'role_context', label: 'role_context' },

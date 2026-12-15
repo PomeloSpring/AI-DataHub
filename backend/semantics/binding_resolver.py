@@ -310,17 +310,30 @@ def _enrich_from_data_product(conn, binding: ResolvedBinding, warnings: list) ->
 
 def _resolve_key_by_alias(conn, object_key: str, datasource_id: int,
                           warnings: list) -> str:
-    """把 object_ref 里的别名/历史写法归一到 canonical 对象 key。
+    """把 object_ref 里的别名/历史写法/业务显示名归一到 canonical 对象 key。
 
     背景：合并重复对象后，历史写法（`casefile` / `CaseFile`）不再是 object_key，
     但仍作为别名留在 `case_file.aliases` 里。若不在解析前归一，检索/LLM 传旧写法
     会直接 "no binding found"，看起来像能力倒退。
 
+    **候选集 = object_key + display_name + aliases**（2026-12-15 补 display_name）。
+    历史缺陷（会话 1783069459386）：`equipment_operation_log` 的 display_name=「设备操作日志」
+    而未写进 aliases，三级解析（bindings / objects_inline / canonical JSON）又只比
+    `key`/`name`，于是用业务中文名点名直接回「对象未绑定到任何物理表」——绑定行其实
+    `status='active'` 好好在库里。而隔壁「云平台设备操作日志」只因把显示名冗余拄进了
+    aliases 就能解出来——能不能用中文名点名对象成了登记的运气，而不是口径。
+    模型从知识库/目录看到的就是显示名，因此**显示名必须是合法入口**。
+
     口径（宁缺勿错，ontology-modeling §7）：
     - **唯一命中**才改写；
-    - 同一别名命中多个对象 → 不归一，把候选写进 warnings 由调用方确认；
+    - 同一名称命中多个对象 → 不归一，把候选写进 warnings 由调用方确认；
     - 无命中 → 原样返回，交给后续三级解析。
     对象 key 本身也会参与比对，所以传 canonical key 时归一为无操作。
+
+    候选行仍按**生效源**（或全局 ds=0）收窄：不按全库加载。否则聚合态下系统对象
+    （ds=0：用户/数据源/角色…）会与业务模型同名别名跨域碰撞，把本来能解的系统域
+    查询抬成歧义（口径分裂比缺口径更糟）；未定源的情形由 `semantic_query` 的
+    `no_source` fail-loud 先接住，不靠这里猜。
     """
     want = str(object_key or "").strip().lower()
     if not want:
@@ -328,7 +341,7 @@ def _resolve_key_by_alias(conn, object_key: str, datasource_id: int,
     try:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT object_key, aliases FROM adh_ontology_objects "
+                "SELECT object_key, display_name, aliases FROM adh_ontology_objects "
                 "WHERE is_active = 1 AND (datasource_id = %s OR datasource_id = 0)",
                 (datasource_id or 0,),
             )
@@ -339,7 +352,7 @@ def _resolve_key_by_alias(conn, object_key: str, datasource_id: int,
 
     hits: list[str] = []
     for r in rows:
-        candidates = [str(r.get("object_key") or "")]
+        candidates = [str(r.get("object_key") or ""), str(r.get("display_name") or "")]
         candidates += [a for a in str(r.get("aliases") or "").split(",")]
         if want in {c.strip().lower() for c in candidates if c.strip()}:
             hits.append(str(r.get("object_key") or ""))

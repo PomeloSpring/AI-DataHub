@@ -361,6 +361,54 @@ def test_explicit_explore_mode_injects_its_requirements():
     assert "### 技能:知识问答" not in bound      # 互斥组只展开一份
 
 
+def test_explore_mode_overrides_the_ambiguity_gates():
+    """探索档必须让常驻“多义先问”口径让路。
+
+    实测缺陷（2026-12-15 会话 e9116be1…）：用户显式选「探索」，但放宽只写在技能正文，
+    而「取数前语义确认」与「取数执行最后检查」两段常驻严格闸门排在它之后（越靠末尾越赢），
+    模型仍逐项 ask_user（用户原话：“不是让 llm 自己去探索吗”）。
+    """
+    kwargs = dict(username="u", user_role="admin", skills=list(PLAYBOOK),
+                  capabilities=_caps(KNOWLEDGE, SEMANTIC),
+                  question="过滤掉测试数据和已删除的企业")
+    explore = compose_system_prompt(None, [], chat_mode="explore", **kwargs)
+
+    assert "## 探索档消歧让路" in explore
+    # 位置就是修复本身：让路段必须在两段严格闸门与收尾复述之后
+    assert explore.index("## 取数前语义确认") < explore.index("## 探索档消歧让路")
+    assert explore.index("## 数据查询规范") < explore.index("## 探索档消歧让路")
+    tail = explore[explore.index("## 取数执行最后检查"):]
+    assert "语义不完整先问" not in tail, "收尾复述仍在把让路段压回去"
+    assert "探索档消歧" in tail and "ask_user" in tail
+    # 放宽不等于失护：红线与“先查再问”必须同段在场
+    assert "不得编造对象/指标/维度名" in explore
+    assert "先查再问" in explore
+
+    # 其余档位 = 存量严格口径（零行为变化、零字数成本）
+    for mode in ("rigorous", "solo", ""):
+        strict = compose_system_prompt(None, [], chat_mode=mode, **kwargs)
+        assert "探索档消歧" not in strict, f"{mode} 不该拿到探索档让路条款"
+        assert "语义不完整先问" in strict
+
+
+def test_relaxed_disambiguation_has_a_single_source():
+    """措辞单一真值源在 slash_commands：composer 不得手写第二份（两处各写必漂移）。
+
+    同时锁住旧缺陷不回潮：放宽口径不得再回抄到 data-analysis 正文（正文只在探索档被钉选时
+    常驻，与让路段并存就是两条互斥指令）。
+    """
+    import inspect
+
+    from backend.modules.mind.config.skill_loader import load_skill
+
+    composer_src = inspect.getsource(compose_system_prompt)
+    assert "slash_commands.disambiguation_section(" in composer_src
+    assert "slash_commands.disambiguation_tail(" in composer_src
+    body = (load_skill("data-analysis") or {}).get("system_prompt") or ""
+    assert "探索模式例外" not in body, "正文里的第二份放宽口径已退役（真值源在模式让路段）"
+    assert "探索档消歧让路" in body          # 正文只留指路，不留副本
+
+
 @pytest.mark.parametrize("mode", ["rigorous", "explore", "solo", ""])
 def test_known_mode_passes_assertion(mode):
     from backend.modules.mind.api.chat import _assert_chat_mode

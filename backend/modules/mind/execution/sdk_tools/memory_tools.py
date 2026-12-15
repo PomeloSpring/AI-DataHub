@@ -95,6 +95,9 @@ TOOL_SPECS = [
         "description": (
             "保存用户记忆（跨会话稳定偏好/口径/习惯）。固定槽位("
             + "/".join(FIXED_SLOTS.keys()) + ")同名覆盖；"
+            "这些值会在用户本轮没指定口径时被当作缺省取用，所以槽位语义要对上："
+            "统计区间（如「近 3 个月」）→ default_time_window，分组粒度（按天/按月）→ default_time_grain，"
+            "两者不得混填；站点→ default_site。"
             f"浮动条目(correction=口径纠错/workflow=工作习惯)两类合计上限 {FLOATING_LIMIT} 条，"
             "超限先用 delete_memory 清理。传 id 则更新该条浮动条目(id 来自 list_memory)。"
             "严禁记录会话状态/临时上下文(\"正在做 X\"/\"上次问了 Y\"/本次提问内容)与查询结果数值——"

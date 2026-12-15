@@ -182,6 +182,14 @@ class SemanticQuery(BaseModel):
     workspace_id: int = 0
     user_id: int = 0
     dry_run: bool = Field(False, description="只编译不执行, 供 Playground/审计预演")
+    confirm_unbounded_join: bool = Field(
+        False,
+        description="已探量并确认可以在本次范围上跑跨对象关联（LLM 通道专用）。"
+                    "未收窄（无 time_window/time_range/绝对区间，且谓词不在主对象自身维度上）"
+                    "的跨对象 JOIN 在 run_semantic_query 会被回抛 needs_probe："
+                    "先调 probe_object_scale 拿真实量级；量级可接受再带本字段=true 重试。"
+                    "看板/报表等非 LLM 通道不读本字段（形状由人或配置定义）。",
+    )
 
 
 # ── 解析产物 ────────────────────────────────────────────────────

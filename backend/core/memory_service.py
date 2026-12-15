@@ -26,12 +26,19 @@ logger = logging.getLogger(__name__)
 # 固定槽位定义（slot_key → 显示名）；数量恒定 → prompt 注入长度可预算
 FIXED_SLOTS = {
     "business_domain": "业务域",
-    "preferred_chart": "默认图表",
+    "default_site": "默认站点",
+    "default_time_window": "默认统计区间",
     "default_time_grain": "时间粒度",
+    "preferred_chart": "默认图表",
     "output_format": "输出格式",
     "number_precision": "数字精度",
     "role_context": "角色背景",
 }
+
+# **取数口径类**槽位（单一真源）：本轮用户没指定时必须按它取值，而不是当背景资料。
+# 历史缺陷：只有 `default_time_grain`（粒度）而没有区间/站点槽位，用户把「近 3 个月」
+# 存进了粒度槽，模型既不拿它当区间也无从纠正——平台型缺省值必须有对得上的槽位承接。
+QUERY_DEFAULT_SLOTS = ("default_site", "default_time_window", "default_time_grain")
 
 # 浮动条目类别（slot_key → 显示名），共享 FLOATING_LIMIT 上限
 FLOATING_CATEGORIES = {

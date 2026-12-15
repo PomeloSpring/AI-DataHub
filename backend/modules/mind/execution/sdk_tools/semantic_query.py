@@ -238,24 +238,75 @@ def _sanitize_execute_error(se, db_type: str = "") -> str:
     return _sanitize_execute_reason(reason, getattr(se, "blocked_at", "") or "", db_type)
 
 
-async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
-    """执行单个 intent, 返回 (结果 payload, is_error). 由单发/批量入口共用.
+def _exec_failure_category(se, db_type: str = "") -> str:
+    """取本次执行失败的错因类别（类别随异常带走，不做第二遍判定的原则同 governed_query）。
 
-    datasource_id 对 LLM 是黑盒: 一律以执行上下文(会话选定的数据源)为权威,
-    仅当上下文缺失时才回落到显式入参(供非 chat 的程序化调用路径)。
+    为何必须单独交给 LLM：`error` 已是中文文案，模型（与 Chat 组件、用例）拿它反推
+    类别必失配。旧写法语义路只回文本不回类别，而 `execute_sql`/`check_sql` 同族入口
+    早已回 `failure_category`——同一个错在两条取数通道上一个可机器读、一个不可（口径漂移）。
+    调用方不得拿译文再分类：`execute_plan` 已在原始异常仍在手上时把类别写进
+    `detail['failure_category']`；只有真没带（旁路旧调用）才按原文就地判一次。
+    """
+    detail = getattr(se, "detail", None) or {}
+    category = str(detail.get("failure_category") or "").strip()
+    if category:
+        return category
+    if (getattr(se, "blocked_at", "") or "") != "execute":
+        return ""
+    from backend.semantics.contract import classify_exec_failure
+
+    reason = getattr(se, "reason", "") or getattr(se, "message", "") or ""
+    return classify_exec_failure(str(reason), db_type)[0]
+
+
+def unbounded_join_probe_payload(q, join_refs: list[str]) -> dict:
+    """未收窄的跨对象关联：不静默下发、也不静默拒绝，把“先确认量级”这一步交回模型。
+
+    现网取证（会话 1783069459386）：`扫描作业会话 × Equipment.设备型号` 两次都进执行段
+    并各烧满 30s 读超时（一次无过滤、一次把过滤加在 JOIN 右侧），对外文案是
+    “连接/凭据暂不可用，建议稍后重试”，于是模型用**同一姿势**隔 1 分钟重发——60s 白耗。
+    为什么不拿元数据 size_class 当闸门（用户 2026-12-15 拍板）：那是同步快照（实测
+    9M 行表被标成 small/2274 行），拿它裁决等于用一个陈旧值去拦另一个错；取数策略的
+    决策依据必须是**本次真实量级**。
+    不降级：本门不回退旧形状、不给“看起来能用”的结果，只是要求多走一步显式确认
+    （护栏 no-silent-degradation §1）。
+    """
+    refs = "、".join(join_refs[:5]) or "其他对象"
+    return {
+        "object": q.object,
+        "needs_probe": True,
+        "joined_objects": join_refs[:8],
+        "error": (f"本次查询要把其他对象的字段（{refs}）关联进来聚合，但没有收窄范围："
+                  "既无时间条件，过滤条件也全部落在关联侧而不是主对象自身维度上。"
+                  "这种形状在明细表上必然全表扫，已拒绝对下发而不先确认数据量级"
+                  "（这**不是**对象未建模、也**不是**数据源故障）。"),
+        "hint": ("① 先调 probe_object_scale（object 传本对象，带同样的 site/datasource）拿真实量级；"
+                 "② 根据量级选策略：补 time_window/time_range 收窄统计区间（最常用）、"
+                 "或把 filters 落在主对象自己已登记的维度上、或分步取数（先拿主对象维度成员清单"
+                 "再用 in 过滤）、或改走已把关联列冗余到主对象的预制数据集；"
+                 "③ 探量结果确实可控（或用户明确要全量历史）时，在 intent 里带 "
+                 "confirm_unbounded_join=true 重试本次意图（该标记会随意图落审计）。"),
+        "retry_with": "probe_object_scale 后补 time_window/time_range，或 confirm_unbounded_join=true",
+    }
+
+
+async def _resolve_effective_source(payload: dict, ctx) -> tuple[str, dict | None]:
+    """把 payload 的 `site`/`datasource`/会话源/对象部署事实 解析成生效 datasource_id（原地写回）。
+
+    返回 `(auto_source_note, error_payload)`：`error_payload` 非空即调用方直接返回它。
+
+    为何要抽出来共用：`probe_object_scale` 与 `run_semantic_query` 必须用**同一套定源
+    口径**，否则会出现“探量探到 A 源、取数打到 B 源”的量级误判（探量的全部意义就没了）。
+
+    数据源寻址(v0.6): `site`(站点业务名/代码) > `datasource`(源业务名) > 会话生效源。
+    两者都由服务端在**角色授权集**内解析(waker-datasource-domain §2, 复用
+    query_tools._resolve_datasource_arg / site_service.resolve_site_to_source)。
+    禁止消费 LLM 传的数值 datasource_id(黑盒): 瞎猜的 id 会让 resolve_binding 扫错
+    范围, 误报 "object 'case' 未绑定到任何物理表"。服务端内部调用(eval/playground)
+    直传 id 不受限。多站点 = LLM 逐站编排(各带 site)。
     """
     from backend.semantics.binding_resolver import resolve_binding
-    from backend.semantics.intent import parse_intent
-    from backend.semantics.planner import plan
 
-    payload = dict(raw_payload or {})
-
-    # 数据源寻址(v0.6): `site`(站点业务名/代码) > `datasource`(源业务名) > 会话生效源。
-    # 两者都由服务端在**角色授权集**内解析(waker-datasource-domain §2, 复用
-    # query_tools._resolve_datasource_arg / site_service.resolve_site_to_source)。
-    # 禁止消费 LLM 传的数值 datasource_id(黑盒): 瞎猜的 id 会让 resolve_binding 扫错
-    # 范围, 误报 "object 'case' 未绑定到任何物理表"。服务端内部调用(eval/playground)
-    # 直传 id 不受限。多站点 = LLM 逐站编排(各带 site)。
     site_arg = str(payload.get("site") or "").strip()
     ds_arg = str(payload.get("datasource") or "").strip()
     if ctx is not None and (site_arg or ds_arg):
@@ -263,10 +314,10 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
         try:
             payload["datasource_id"] = int(_resolve_datasource_arg(payload, ctx) or 0)
         except (ValueError, PermissionError) as exc:
-            return ({"error": str(exc),
-                     "hint": "site 传「数据源拓扑」段里的站点业务名(如 '中国'/'日本'), "
-                             "datasource 传该段（或 list_datasources，若已授权）里的源业务名; "
-                             "不确定就问用户, 不要猜。"}, True)
+            return "", {"error": str(exc),
+                        "hint": "site 传「数据源拓扑」段里的站点业务名(如 '中国'/'日本'), "
+                                "datasource 传该段（或 list_datasources，若已授权）里的源业务名; "
+                                "不确定就问用户, 不要猜。"}
     elif ctx:
         payload["datasource_id"] = int(ctx.datasource_id or 0)
     if ctx:
@@ -296,7 +347,7 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
             if _auto_id:
                 payload["datasource_id"] = _auto_id
             elif len(_cands) > 1:
-                return (ambiguous_source_payload(_probe_obj, _cands), True)
+                return auto_source_note, ambiguous_source_payload(_probe_obj, _cands)
 
     # fail-loud: 业务会话未确定数据源时明确报错, 不下探 resolve_binding(datasource_id=0)
     # 把"未选源"误报成"对象未绑定"（系统域 ds=0 是合法系统域, 不拦）。
@@ -311,13 +362,35 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
     if not int(payload.get("datasource_id") or 0) and ctx is not None:
         from backend.modules.mind.execution.sdk_tools.scoped_metadata import system_scope
         if not system_scope(ctx):
-            return (unresolved_source_payload(ctx, _peek_intent_object(payload)), True)
+            return auto_source_note, unresolved_source_payload(ctx, _peek_intent_object(payload))
         _probe_obj = _peek_intent_object(payload)
         if _probe_obj:
             _probe, _ = await asyncio.to_thread(resolve_binding, _probe_obj,
                                                 datasource_id=0)
             if _probe is None:
-                return (unresolved_source_payload(ctx, _probe_obj), True)
+                return auto_source_note, unresolved_source_payload(ctx, _probe_obj)
+
+    return auto_source_note, None
+
+
+async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
+    """执行单个 intent, 返回 (结果 payload, is_error). 由单发/批量入口共用.
+
+    datasource_id 对 LLM 是黑盒: 一律以执行上下文(会话选定的数据源)为权威,
+    仅当上下文缺失时才回落到显式入参(供非 chat 的程序化调用路径)。
+    """
+    from backend.semantics.binding_resolver import resolve_binding
+    from backend.semantics.intent import parse_intent
+    from backend.semantics.planner import plan
+
+    payload = dict(raw_payload or {})
+
+    # 定源口径与 probe_object_scale 同一份实现（不得第二套）。
+    site_arg = str(payload.get("site") or "").strip()
+    ds_arg = str(payload.get("datasource") or "").strip()
+    auto_source_note, src_err = await _resolve_effective_source(payload, ctx)
+    if src_err is not None:
+        return (src_err, True)
 
     q, err, notes = parse_intent(payload)
     if err:
@@ -420,6 +493,24 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
             },
         }, True)
 
+    # 未收窄的跨对象关联：先要量级（见 `unbounded_join_probe_payload` 的现网取证）。
+    # 判据 = 编译产物里真的出现了 JOIN（resolved_tables > 1）+ 本次未收窄 + 调用方未显式
+    # 确认。`dry_run` 不拦（预演不碰数据源，拿形状/合法性是本它的职责）。
+    from backend.semantics.planner import _join_unbounded_scan
+
+    if (len(getattr(p, "resolved_tables", None) or []) > 1 and not q.dry_run
+            and not getattr(q, "confirm_unbounded_join", False)
+            and _join_unbounded_scan(q, binding)):
+        from backend.semantics.planner import _split_qualified
+        join_refs: list[str] = []
+        for _n in [*q.dimensions, *q.metrics, *[f.dim for f in q.filters]]:
+            _o, _r = _split_qualified(_n)
+            if _o and _o not in join_refs:
+                join_refs.append(_o)
+        _record_semantic_phase("semantic_execute", time.perf_counter(), status="blocked",
+                               output_text="blocked_at=needs_probe")
+        return unbounded_join_probe_payload(q, join_refs), True
+
     # Phase 6.4：执行段统一经 semantics.execute.execute_plan（护栏 §1 统一执行口）；
     # 上方 bind/plan 间的 L2 职责（资源护栏/别名回流）保持不变。
     from backend.semantics.contract import SemanticError
@@ -449,7 +540,9 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
         # 执行阶段原始引擎错因写进管理端 trace(对外仍只回脱敏文案), 供区分
         # 编译缺陷/连接故障/权限拦截 —— 否则日志滚后无法回溯本轮问答。
         record_execute_error("run_semantic_query", e)
-        safe_error = _sanitize_execute_error(e, _effective_db_type(q.datasource_id))
+        _db_type = _effective_db_type(q.datasource_id)
+        safe_error = _sanitize_execute_error(e, _db_type)
+        _category = _exec_failure_category(e, _db_type)
         _record_semantic_phase(
             "semantic_execute", execution_started, status="error",
             output_text=f"blocked_at={str(e.blocked_at or '')[:80]}",
@@ -476,6 +569,10 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
         }
         if (e.detail or {}).get("proposed_edit"):
             payload_out["proposed_edit"] = e.detail["proposed_edit"]
+        if _category:
+            # 与 query_tools（execute_sql/check_sql）同口径：错因类别随结果带走，
+            # 模型据此改姿势（收窄区间/换源/改重写），不再拿中文文案反推事实。
+            payload_out["failure_category"] = _category
         return payload_out, True
     except Exception as exc:  # noqa: BLE001 — 观测后仍交给现有上层异常处理
         _record_semantic_phase("semantic_execute", execution_started, status="error",
@@ -533,6 +630,147 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
 
 
 _MAX_BATCH = 8
+
+#: 探量的读超时预算（秒）。**故意低于**取数侧缺省 30s（`datasource_db.DEFAULT_READ_TIMEOUT_SEC`）：
+#: 探量是“先看多大再决定怎么查”的辅助步骤，不能比取数本身更贵、更不能把天花板抬高
+#: （护栏 §5：“分析面不得自带更长预算”）。传短值 = 收紧，不是批处理后门。
+#: 25 是实测定出来的，不是拍的：prd-cn 上 9,155,280 行的会话影子表，
+#: `COUNT(*) + 3 个时间分桶` 真实耗时 15.0s，单 `COUNT(*)` 冷跑 >45s 才超时；
+#: 早先定 12s 会让“最该探的那张大表”必然超时——探量工具恰恰在它要解决的问题上失效，
+#: 模型拿到 query_timeout 后只能猜。仍与取数天花板取小，只收紧不抬高。
+_PROBE_TIMEOUT_SEC = 25
+
+
+def _probe_guidance(total, buckets: dict, time_dim: str, reliable_total: bool) -> str:
+    """根据实测量级给下一步策略（档位写死在文案里，不让模型自己编阈值）。"""
+    if not reliable_total:
+        return ("日志服务类源的全表计数不可信（无时间谓词时只返默认窗），已只给分桶数："
+                "按分桶量级判断即可，不要拿它说“总共只有这么多”。")
+    base = int(total if total is not None else (max(buckets.values()) if buckets else 0))
+    if base <= 0:
+        return ("计数为 0：先确认时间窗/站点选对了没有（按已登记时间维分桶也为 0 才可能是真没数据），"
+                "不得直接对用户说“无数据”。")
+    if base < 100_000:
+        return (f"量级约 {base:,} 行：直接聚合可接受，按原意图取数即可（仍建议带上用户问到的时间条件）。")
+    if base < 5_000_000:
+        return (f"量级约 {base:,} 行：必须收窄后再聚合——带 time_window/time_range"
+                + (f"（本对象已登记时间维：{time_dim}）" if time_dim else "（本对象未登记时间维，先确认时间列）")
+                + "，或先用主对象低基数维度分组；跨对象 JOIN 请分步取（先拿维度成员再 in）。")
+    return (f"量级约 {base:,} 行：单层聚合必须带时间窗 + 主对象谓词，跨对象 JOIN 在这种量级上必然超时；"
+            "要么改成逐日/逐站分批取，要么如实告知用户该口径需先做物化/预制数据集。")
+
+
+async def probe_object_scale(args):
+    """探**实时**数据量级（总量 + 近 7/30/90 天分桶），供模型先确认量级再定取数策略。
+
+    为何不能用元数据水位代替代：`adh_table_info.est_rows/size_class` 是同步快照（现网实测
+    9M 行的会话影子表被标成 small/2274 行，sync_time 停在半年前），拿它当“能不能全表扫”
+    的依据就是把陈旧值当事实。本工具只经**统一治理执行口**发一条聚合计数（护栏 §1/§2），
+    不返数据行；表引用与时间谓词全复用编译层口径（`planner.build_scale_probe`）。
+    失败不降级：探不到就说探不到（超时/无时间维/数据集不可改写），绝不回 0 冒充空表。
+    """
+    from backend.modules.mind.execution.sdk_tools.context import get_execution_context
+    from backend.semantics.binding_resolver import resolve_binding
+    from backend.semantics.planner import build_scale_probe
+
+    object_ref = str(args.get("object") or "").strip()
+    if not object_ref:
+        return _text({"error": "object 必填（对象 key 或业务显示名）；一次只能探一个对象。"},
+                     is_error=True)
+
+    ctx = get_execution_context()
+    payload: dict = {"object": object_ref}
+    for _k in ("site", "datasource"):
+        if str(args.get(_k) or "").strip():
+            payload[_k] = str(args.get(_k)).strip()
+    auto_note, src_err = await _resolve_effective_source(payload, ctx)
+    if src_err is not None:
+        return _text(src_err, is_error=True)
+    ds_id = int(payload.get("datasource_id") or 0)
+
+    binding, bind_warnings = await asyncio.to_thread(
+        resolve_binding, object_ref, datasource_id=ds_id)
+    if binding is None:
+        return _text({"error": f"object '{object_ref}' 在本次生效数据源上未绑定到任何物理表",
+                      "warnings": bind_warnings,
+                      "hint": "未绑定 ≠ 无数据：先用 get_metrics 带对象名看目录实际有哪些对象，"
+                              "或如实告知用户该站点/源尚未建模；不要据此说“该站无数据”。"},
+                     is_error=True)
+
+    from backend.modules.mind.execution.resource_guard import validate_binding
+    try:
+        await asyncio.to_thread(validate_binding, ctx, binding, ds_id)
+    except PermissionError as exc:
+        return _text({"error": str(exc)}, is_error=True)
+
+    spec = await asyncio.to_thread(build_scale_probe, binding)
+    if not spec.get("ok"):
+        return _text({"object": binding.object_key, "probed": False,
+                      "reason": spec.get("reason") or "无法构造计数语句",
+                      "hint": "如实告知用户探量未完成与原因，不得回“没有数据”，"
+                              "也不得改拿元数据 est_rows/size_class 当量级结论。"},
+                     is_error=True)
+
+    uid = int((ctx.user_id if ctx else 0) or 0)
+    ws = int((ctx.workspace_id if ctx else 0) or 0)
+    uname = str((ctx.username if ctx else "") or "")
+    from backend.core.governed_query import NoIdentityError, governed_execute
+    from backend.common.db.datasource_db import DEFAULT_READ_TIMEOUT_SEC
+    # 只收紧不抬高：探量预算与取数缺省天花板取小（governed_query 的分析面例外仅限这一处）。
+    probe_timeout = min(_PROBE_TIMEOUT_SEC, int(DEFAULT_READ_TIMEOUT_SEC or _PROBE_TIMEOUT_SEC))
+    try:
+        res = await asyncio.to_thread(
+            governed_execute, spec["sql"], ds_id, uid, ws, uname, probe_timeout)
+    except NoIdentityError as exc:
+        # 无可信身份 = 服务侧接线问题，不得回退到无过滤直连（护栏 §2）
+        logger.error("[probe_object_scale] 无可信身份: %s", exc)
+        return _text({"error": "探量需要可信用户身份，本次会话没有拿到（系统侧问题）。"},
+                     is_error=True)
+    except PermissionError as exc:
+        return _text({"error": str(exc)}, is_error=True)
+    except Exception as exc:  # noqa: BLE001 — 错因必须分类交出，不得一律说“稍后重试”
+        from backend.semantics.contract import classify_exec_failure, failure_category_of, failure_hint_for
+        # 类别优先从异常上取：`governed_execute` 已在原始引擎异常还在手上时判过一次并把
+        # 类别写进 `exec_category`，而 `str(exc)` 此时已是翻译好的中文——拿译文再判会全
+        # 部落到 unclassified（实机实测：COUNT(*) 跑超预算被说成“未分类的取数失败”）。
+        category = failure_category_of(exc) or classify_exec_failure(str(exc), binding.db_type or "")[0]
+        error_text = failure_hint_for(category, binding.db_type or "")
+        record_execute_error("probe_object_scale", exc)
+        if category == "query_timeout":
+            next_step = ("连计数都跑不完本身就是一个结论：该对象在此范围上就是大，"
+                         "取数只会更慢——请按时间窗分批取，或如实告知用户该口径需先做物化/预制数据集。")
+        else:
+            next_step = "按错因处置后重试；不得拿元数据 est_rows 充当量级结论。"
+        return _text({"object": binding.object_key, "probed": False,
+                      "failure_category": category, "error": error_text, "hint": next_step},
+                     is_error=True)
+
+    rows = res.get("rows") or []
+    counts = {str(k).lower(): v for k, v in (rows[0].items() if rows else [])}
+    total = counts.get("total_rows")
+    buckets = {w: counts.get(f"last_{w}") for w in (spec.get("buckets") or [])}
+    out = {
+        "object": binding.object_key,
+        "probed": True,
+        "datasource": binding.datasource_name or "",
+        "dialect": spec.get("dialect") or "",
+        "time_dimension": spec.get("time_dim") or "",
+        "total_rows": int(total) if total is not None else None,
+        "total_reliable": bool(spec.get("total_reliable")),
+        "buckets": {k: (int(v) if v is not None else None) for k, v in buckets.items()},
+        "elapsed_ms": res.get("elapsed_ms"),
+        "strategy_guidance": _probe_guidance(total, buckets, spec.get("time_dim") or "",
+                                             bool(spec.get("total_reliable"))),
+    }
+    if auto_note:
+        out["warnings"] = [auto_note]
+    try:
+        from backend import observability
+        observability.record_span(kind="phase", name="probe_object_scale", status="success",
+                                  output_text=f"total={out['total_rows']}; buckets={len(buckets)}")
+    except Exception as exc:  # noqa: BLE001 — 观测旁路不得影响探量
+        logger.debug("[probe_object_scale] phase span ignored: %s", type(exc).__name__)
+    return _text(out)
 
 
 def _rows_chars(rows: list) -> int:
@@ -652,6 +890,32 @@ async def run_semantic_query(args):
     return _text(res, is_error=is_err)
 
 
+# 探量工具单列一份：TOOL_SPECS 的顺序即注册顺序，`run_semantic_query` 必须排首
+# （tests/test_site_scope.py 的入参契约用例按 SEM[0] 取语义取数主路描述，锁“必须暴露 site 业务名”）。
+_PROBE_SCALE_SPEC = {
+    "name": "probe_object_scale",
+    "description": (
+        "Probe the **real-time row scale** of one ontology-bound object: total row count plus "
+        "7d/30d/90d buckets, compiled server-side and executed through the governed query path "
+        "(aggregate only — no data rows are returned). USE THIS BEFORE any heavy aggregate, and "
+        "specifically when `run_semantic_query` answers `needs_probe=true` for an un-narrowed "
+        "cross-object JOIN. The point is to decide the strategy from the ACTUAL size, not from "
+        "stale catalog statistics (adh_table_info.est_rows/size_class is a sync snapshot and can "
+        "be off by three orders of magnitude — it must not be used as the decision basis). "
+        "Input: {object: <object_key or business display name>, site?: <site business name>, "
+        "datasource?: <source business name>}. Never pass a numeric datasource id or any table "
+        "name. If the probe fails (timeout / no registered time dimension / dataset-bound object), "
+        "the tool says so with a reason — do NOT interpret a failed probe as 'no data', and do "
+        "NOT fall back to metadata estimates as if they were the real size."
+    ),
+    "schema": {
+        "object": Annotated[str, "Object key or business display name of the object to size-probe"],
+        "site": Annotated[Optional[str], "Site business name/code (e.g. '中国'/'cn'); same as run_semantic_query"],
+        "datasource": Annotated[Optional[str], "Source business name (for cross-site/ungrouped sources); never a numeric id"],
+    },
+    "handler": probe_object_scale,
+}
+
 TOOL_SPECS = [
     {
         "name": "run_semantic_query",
@@ -679,7 +943,15 @@ TOOL_SPECS = [
             "datasource within your authorized sources) and combine results yourself — sites are NOT a "
             "dimension and \"站点\" in dimensions is rejected. Never guess a site or source name. "
             "Extract all three elements (metrics / dimensions / time) from the question; NEVER drop a "
-            "time expression. Relative rolling windows (e.g. last 7 days) MUST use time_window "
+            "time expression. When the user gave no time range for a time-scoped question, ask_user for it "
+            "(offer 7d/30d/90d/full-history) instead of silently aggregating over the whole table. "
+            "A cross-object reference that compiles to a JOIN is refused while the query is not narrowed "
+            "(no time condition AND every filter sitting on the joined side): the tool then answers "
+            "`needs_probe=true` — call probe_object_scale for the REAL row scale, pick a strategy "
+            "(add time_window/time_range, move the filter onto the main object's own dimension, split the "
+            "query, or use a dataset), and only retry with `confirm_unbounded_join: true` once the probe "
+            "shows the range is acceptable. Never use adh_table_info size_class/est_rows as that evidence. "
+            "Relative rolling windows (e.g. last 7 days) MUST use time_window "
             "(Ns/Nm/Nh/Nd/Nw/NM like '7d','24h','2w','1M'); calendar ranges (e.g. last week / this month / "
             "last quarter) MUST use time_range (today|yesterday|this_week|last_week|this_month|last_month|"
             "this_quarter|last_quarter|this_year|last_year); never hand-computed absolute dates; "
@@ -718,6 +990,7 @@ TOOL_SPECS = [
         },
         "handler": run_semantic_query,
     },
+    _PROBE_SCALE_SPEC,
 ]
 
 READONLY_ANNOTATIONS = {"readOnlyHint": True}

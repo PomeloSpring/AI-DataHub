@@ -40,9 +40,12 @@ def _binding(object_key="case"):
         guardrail=SimpleNamespace(query_mode="local"))
 
 
-def _plan(sql="SELECT 1", provenance=None, warnings=None):
+def _plan(sql="SELECT 1", provenance=None, warnings=None, resolved_tables=None):
     return SimpleNamespace(
         sql=sql, warnings=list(warnings or []), dialect="mysql",
+        # 与 PlannedExecution 真同形：探量门按 resolved_tables>1 判定“本次真出了 JOIN”，
+        # 桩缺这个字段会让门永远不触发（假绿）。
+        resolved_tables=list(resolved_tables or ["t_case"]),
         provenance=provenance if provenance is not None else {},
         guardrail=SimpleNamespace(query_mode="local", size_class="small",
                                   allow_full_scan=False))

@@ -81,14 +81,12 @@ def _exec_category_of(exc) -> str:
 
     两个载体同一含义：`governed_query` 的 `RuntimeError.exec_category`（raw SQL 路）与
     `SemanticError.detail['failure_category']`（语义路）。拿不到时回 ''，由调用方再按原文判。
+    实现单一真源在 `semantics.contract.failure_category_of`（探量工具等同源消费），
+    本处只保留旧调用名，避免两处各写一份 getattr 链而漂移。
     """
-    cat = str(getattr(exc, "exec_category", "") or "").strip()
-    if cat:
-        return cat
-    detail = getattr(exc, "detail", None)
-    if isinstance(detail, dict):
-        return str(detail.get("failure_category") or "").strip()
-    return ""
+    from backend.semantics.contract import failure_category_of
+
+    return failure_category_of(exc)
 
 
 def _exec_fail_text(reason: str, db_type: str = "", category: str = "") -> str:

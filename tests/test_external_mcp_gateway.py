@@ -79,6 +79,9 @@ EXPECTED_GATEWAY_TOOLS = frozenset({
     # semantic
     "get_metrics", "get_glossary", "query_by_tags", "knowledge_search",
     "run_semantic_query", "traverse_business_network", "list_datasets", "query_dataset",
+    # 2026-12-15：与 needs_probe 回抛成对的实时探量（不登记它，外部 agent 收到
+    # 「先探量再定策略」的指引后无工具可用，只能猜或拿元数据快照当结论）
+    "probe_object_scale",
     # ontology：读面 + 建设面
     "search_ontology", "get_ontology_model", "list_ontology_models", "get_metadata_summary",
     "generate_ontology_draft", "save_ontology_draft", "save_ontology_model",
@@ -99,9 +102,9 @@ EXPECTED_GATEWAY_TOOLS = frozenset({
 
 
 def test_gateway_surface_is_exactly_the_registered_whitelist():
-    """网关面必须恰好是登记在册的 42 个：多一个都要人审，不悄悄扩面。"""
+    """网关面必须恰好是登记在册的 43 个：多一个都要人审，不悄悄扩面。"""
     assert set(GATEWAY_TOOLS) == EXPECTED_GATEWAY_TOOLS
-    assert len(GATEWAY_TOOLS) == 42
+    assert len(GATEWAY_TOOLS) == 43
     assert ALL_BARE == set(GATEWAY_TOOLS), (
         f"多登记={sorted(ALL_BARE - set(GATEWAY_TOOLS))} "
         f"白名单未登记={sorted(set(GATEWAY_TOOLS) - ALL_BARE)}")

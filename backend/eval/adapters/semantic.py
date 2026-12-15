@@ -135,7 +135,12 @@ def run_case(case: Case) -> dict:
         q.object, datasource_id=int(q.datasource_id or 0))
     observed["bind_warnings"] = [str(w) for w in (bind_warnings or [])]
     observed["bound"] = binding is not None
-    observed["bound_object_key"] = str(q.object or "")
+    observed["requested_object"] = str(q.object or "")
+    # `bound_object_key` 必须是**解析后**的对象 key，不是请求里那个名字：
+    # 写 `q.object` 会让 `bound_object` 断言变成「输入 == 输入」的恒等式，
+    # 归一环节（key/aliases/display_name 哪一档命中、有没有归一到别的对象）从未被测过。
+    observed["bound_object_key"] = (str(getattr(binding, "object_key", "") or "")
+                                    if binding is not None else observed["requested_object"])
     if binding is None:
         observed["sources"] = {"gate_bucket": "unbound", "resolution_source": "",
                                "governance_bucket": "not_reached"}

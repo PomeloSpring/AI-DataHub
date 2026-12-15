@@ -51,7 +51,7 @@ EXPECTED_KEYS = {
     "intent": {"decision", "label", "label_in", "signals_include", "signals_exclude",
                "handled_by", "reply_contains", "reply_not_contains", "no_leak"},
     "compile": {"ok", "unbound", "intent_rejected", "error_contains",
-                "hint_no_physical", "sql_contains", "resolution_source"},
+                "hint_no_physical", "sql_contains", "sql_forbidden", "resolution_source"},
     "semantic": {
         # 解析/绑定段
         "intent_rejected", "reject_reason_contains", "unbound", "bound_object",
@@ -270,6 +270,12 @@ def check_compile(observed: dict, expected: dict) -> tuple[bool, str]:
     for frag in expected.get("sql_contains") or []:
         if frag not in plan_sql:
             return False, f"SQL 缺少片段 {frag!r}"
+
+    # 与 ``sql_contains`` 对称：形状类改动必须能断言“本层**没**多出什么”
+    # （如 JOIN 才加的表限定不得渗到单表路径），否则只能靠单测守住存量形状。
+    for frag in expected.get("sql_forbidden") or []:
+        if frag in plan_sql:
+            return False, f"SQL 不应出现片段 {frag!r}"
 
     for name, want in (expected.get("resolution_source") or {}).items():
         got = sources.get(name)

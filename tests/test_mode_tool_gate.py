@@ -138,6 +138,23 @@ def test_turn_directive_states_this_turn_mode_and_denied_tools():
     assert "技能详细指引" not in text
 
 
+def test_turn_directive_carries_explore_disambiguation():
+    """探索档的回合提示词末尾必须带上消歧口径（只复述通道 = 模型仍按“先问”跑）。
+
+    历史缺陷：mode_turn_directive 只拼「能力边界」行，放宽措辞全在系统提示词中部，
+    而 claude 后端 --resume 不重新应用每轮新写的系统提示词 → 切了探索仍逐项反问。
+    """
+    caps = _caps("run_semantic_query", "check_sql", "execute_sql")
+    explore = pc.mode_turn_directive("explore", caps)
+
+    assert "探索档消歧" in explore and "ask_user" in explore
+    # 自包含：不得写“见某段”这种在 --resume 回合语境里可能悬空的指路
+    assert "技能详细指引" not in explore
+    # 其余档位不拿探索条款
+    assert "探索档消歧" not in pc.mode_turn_directive("rigorous", caps)
+    assert "探索档消歧" not in pc.mode_turn_directive("solo", caps)
+
+
 def test_turn_directive_differs_per_mode():
     """切档必须真的换内容：严谨与 SOLO 的回合提示词不能长得一样。"""
     caps = _caps("run_semantic_query", "check_sql", "execute_sql", "list_datasources",

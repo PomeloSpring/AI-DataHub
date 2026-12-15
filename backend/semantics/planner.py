@@ -312,6 +312,29 @@ def _split_qualified(name) -> tuple[str, str]:
     return "", s
 
 
+def _join_unbounded_scan(query: SemanticQuery, binding: ResolvedBinding) -> bool:
+    """跨对象 JOIN 的本次查询是否“没收窄”：无时间条件 且 主表侧无有效过滤。
+
+    判据只看请求本身，**不读元数据水位**（`adh_table_info.est_rows/size_class` 是同步快照，
+    会把 9M 行表标成 small/2274 行，拿它当“能不能全表扫”的唯一依据就是拿陈旧值放行错形
+    状）。两条条件：
+      - 时间条件：`time_window` / `time_range` / `time_start` / `time_end` 任一存在即算已收窄；
+      - 主表谓词：filters 里未限定（不带 `对象名.` 前缀）、或限定到**主对象自身**的那条。
+        限定在 JOIN 右侧的过滤不会减少主表扫描量，不算收窄（现网实证：加了
+        `Equipment.设备型号='AS100'` 依旧撞满 30s 读超时）。
+    """
+    if query.time_window or query.time_range or query.time_start or query.time_end:
+        return False
+    main_refs = {_identity(query.object), _identity(binding.object_key)}
+    for f in query.filters or []:
+        obj_ref, rest = _split_qualified(f.dim)
+        if not rest:
+            continue
+        if not obj_ref or _identity(obj_ref) in main_refs:
+            return False
+    return True
+
+
 def _alias_of(name: str) -> str:
     """SELECT AS 用别名: 限定名的 '.' 换 '_'(点号会破坏标识符/ORDER BY)。"""
     return str(name or "").strip().replace(".", "_")
@@ -779,6 +802,25 @@ def plan(query: SemanticQuery, binding: ResolvedBinding,
         if ctx is None:
             return None, rest, False
         return ctx[0], rest, True
+
+    # ①.6 一旦存在 JOIN：主表列也必须带表限定，并显式要求本次查询已收窄范围。
+    #
+    # （a）限定口径：`_ColumnResolver` 原设计是“主表原样、JOIN 侧带别名”，单表下没问题；
+    # 可一旦出现两表同名列（`t_equipment_operation_shadow.serial_number` 与
+    # `t_product_equipment.serial_number`），主表公式 `COUNT(DISTINCT serial_number)` 就是
+    # 非法引用（MySQL 1052 ambiguous）。现网会话 1783069459386：这类错 31ms 即返回，
+    # 却被旧错因口径说成“数据源连接/凭据不可用，稍后重试”——不静默选边是对的（不能猜
+    # 要哪张表的列），但把语句编合法是平台的责任，不是模型的（宁缺勿错 ≠ 不做）。
+    # 限定名用 FROM 里的裸物理表名（不带库名前缀即可解析，与 `_rewrite_join` 同口径）。
+    if join_parts and not resolver._prefix:
+        resolver._prefix = str(binding.physical_table or "").strip()
+
+    # （b）本层**不**按形状猜“能不能跑”：案例×客户这类小维表 JOIN 是合法诉求，而明细大表
+    # 上同样写法会撞 30s 读超时——区分两者的正确依据是**实时量级**，而按 fde-evolution
+    # 与本轮拍板，取数策略由 LLM 根据探量结果决定。因此“未收窄的跨对象 JOIN”是否在
+    # 本轮放行，在工具层（`sdk_tools.semantic_query`）显式裁决并回抛 `needs_probe`；
+    # 看板/报表/eval 等非 LLM 调用方的形状由人/配置定义，不套这道确认门（护栏 §1 的
+    # 治理口、RLS 与 LIMIT 仍然全部施加）。
 
     # ES 无 JOIN(实机 400)：跨对象字段在本引擎根本编译不出来，先拒并说清原因，
     # 不静默丢掉跨对象部分只算本表(那会把“某客户在某设备的操作数”算成全量)。
@@ -1431,6 +1473,69 @@ def _render_window_sql(
     if limit is not None:
         parts.append(f"LIMIT {int(limit)}")
     return "\n".join(parts)
+
+
+def build_scale_probe(binding: ResolvedBinding,
+                      buckets: tuple[str, ...] = ("7d", "30d", "90d")) -> dict:
+    """为「实时探量」生成一条受控计数 SQL 与其口径说明（供 probe_object_scale 消费）。
+
+    为何要放在编译层而不是工具层：表引用形态（`db.table` / 裸表名 / ES 双引号索引）与
+    时间谓词（各引擎的 now()/INTERVAL/内置事件时间列单/epoch 差异）全部已在
+    `_exec_table_ref` / `_ColumnResolver.render_time_window` 里按方言调平；工具层再拼
+    一份就是第二套口径（会错在 ES/SLS/Doris 上）。
+
+    返回 `{ok, sql, dialect, engine, time_dim, buckets, total_reliable, reason}`：
+    - `ok=False` 时 `reason` 说清为何不能探（数据集对象不可改写/未知情形），不回退成 0；
+    - **SLS 不取全表 total**：日志服务类源在无 `__time__` 谓词时只扫自身默认窗（探针实测
+      ≈最近 15 分钟；同表无谓词 37 行 vs 加一年谓词 2200万+ 行），拿它当“这表只有这么点”
+      会把策略判断直接带反（护栏 no-silent-degradation：宁可不给，不给错的）。
+    - 只出聚合计数，不返数据行；时间维业务名用 `_time_dim_label`（不出物理列名）。
+    """
+    dialect = _dialect_of(binding.db_type)
+    engine = sem_dialect.engine_of(binding.db_type)
+    out: dict[str, Any] = {
+        "ok": False, "sql": "", "dialect": dialect, "engine": engine,
+        "time_dim": "", "buckets": [], "total_reliable": True, "reason": "",
+    }
+    if binding.bind_kind == "dataset":
+        out["reason"] = ("该对象绑的是预制数据集（参数化 SQL），不能改写为计数；"
+                         "请用 query_dataset 按其声明的入参取数并看返回行数。")
+        return out
+    if not binding.physical_table:
+        out["reason"] = "该对象没有可解析的物理表绑定，无法探量（这不代表无数据，是未绑定/未部署）。"
+        return out
+
+    warns: list[str] = []
+    resolver = _ColumnResolver(binding, dialect=dialect, engine=engine)
+    table_ref = _exec_table_ref(binding, dialect)
+    cols: list[str] = []
+
+    # 主表时间列：拿不到就当本对象未登记时间维（只给全表量级），不猜列名。
+    _w: list[str] = []
+    time_col = resolver._resolve_time_column_name(None, _w)
+    if time_col:
+        out["time_dim"] = resolver._time_dim_label(time_col)
+
+    # SLS 的全表计数不可信（默认窗陷阱）：只给分桶，不给 total。
+    if engine != "sls":
+        cols.append("COUNT(*) AS total_rows")
+    else:
+        out["total_reliable"] = False
+
+    for w in buckets:
+        cond = resolver.render_time_window(w, None, warns) if time_col else ""
+        if not cond:
+            continue
+        cols.append(f"SUM(CASE WHEN {cond} THEN 1 ELSE 0 END) AS last_{w}")
+        out["buckets"].append(w)
+    if not cols:
+        out["reason"] = ("本对象既取不到可信的全表计数、也没有可用的时间维（未登记事件时间列"
+                         "或时间单位无法确定），无法探量；请先在字典里把时间维绑到有索引的时间列。")
+        return out
+
+    out["sql"] = f"SELECT {', '.join(cols)} FROM {table_ref}"
+    out["ok"] = True
+    return out
 
 
 def _is_agg(expr: str) -> bool:

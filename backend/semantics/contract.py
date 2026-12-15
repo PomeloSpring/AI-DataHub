@@ -55,16 +55,38 @@ EXEC_FAIL_HINT = (
 # 重试永远复现。历史缺陷（会话 1783069459277）：SLS/Presto 方言的 SQL 被选到了本站的
 # MySQL 业务库上，服务端报 1064（能报 1064 就说明连接是通的），而模型拿到“连接失败”文案后
 # 向用户报“数据源在执行阶段连接失败（系统侧问题）+建议稍后重试”——真因被掩成抖动。
+#
+# 2026-12-15 补两类（会话 1783069459386 现网取证）：旧口径把 `timed out` 一律算进
+# `connectivity`，于是「9M 行大表无时间窗聚合撞满读超时」也被说成“连接/凭据暂不可用，
+# 稍后重试”。模型据此认为“再试一次也许就好”，用**同一姿势**（同样不带 time_window、
+# 同样跨对象 JOIN）隔 1 分钟重发，再烧 30s，两轮 60s 白耗后只能 ask_user——而正确处置是
+# 先探量再收窄区间。故把「查询超时」从连接故障里拆出来单独成档，文案给探量/收窄动作。
+# `connectivity` 仍保留**显式连接类**判据（2002/2003/can't connect 等），所以
+# “2003 Can't connect ... (110 Connection timed out)” 这类连不上的抖动不会被抢进超时档。
 _SQL_SHAPE_MARKERS = ("1064", "syntax error", "parse error", "mismatched input",
                       "unexpected token", "not a valid sql")
 _MISSING_OBJECT_MARKERS = ("1146", "1054", "unknown table", "unknown column",
                            "no such table", "no such column", "table not found",
                            "column not found", "does not exist", "doesn't exist",
                            "cannot resolve", "logstore does not exist")
-_CONNECTIVITY_MARKERS = ("2002", "2003", "1045", "access denied", "authentication",
-                         "connection", "connect ", "timed out", "timeout",
-                         "unreachable", "reset by peer", "broken pipe",
-                         "unknownhost", "no route to host", "name or service not known")
+_CONNECTIVITY_MARKERS = ("2002", "2003", "1045", "1040", "access denied", "authentication",
+                         "connection refused", "connection timed out", "connection timeout",
+                         "could not connect", "too many connections", "unreachable",
+                         "reset by peer", "broken pipe",
+                         "unknownhost", "no route to host", "name or service not known",
+                         "can't connect", "cannot connect", "unable to connect")
+# 查询已下发、引擎侧跑不完/被中断：读超时、超语句预算、锁等待、执行中被 kill。
+_QUERY_TIMEOUT_MARKERS = ("timeout", "timed out", "max_execution_time",
+                          "exceeded the maximum", "lock wait timeout",
+                          "lost connection to server during query",
+                          "lost connection to mysql server during query",
+                          "killed", "cancelled by", "canceling statement")
+# 跨对象 JOIN 引入同名列后，主表裸列被引擎判歧义（MySQL 1052 / PG ambiguous column
+# name / Presto "is ambiguous"）。它既不是“列不存在”也不是方言不符：处置方向是给
+# 列加表限定或改问主对象自身维度，而不是换引号写法（历史缺陷：planner 主表列不带
+# 前缀，`COUNT(DISTINCT serial_number)` 与 JOIN 侧同名列撞车，31ms 即错被说成抖动）。
+_AMBIGUOUS_COLUMN_MARKERS = ("1052", "is ambiguous", "ambiguous column",
+                             "column is ambiguous", "ambiguous reference")
 # 聚合形状非法：SELECT 里的非聚合列既没进 GROUP BY 也没套聚合函数（Presto/SLS 与
 # MySQL 严格模式的原始文本）。**单列一类**而不混进 `sql_dialect`：它不是方言问题，
 # 换源/改标识符引号都不会好，处置方向是改聚合声明（历史缺陷 2026-11-13：数据集
@@ -74,37 +96,96 @@ _CONNECTIVITY_MARKERS = ("2002", "2003", "1045", "access denied", "authenticatio
 _GROUP_BY_MARKERS = ("must be an aggregate expression", "not in group by clause",
                      "column must be in the group by", "only_full_group_by")
 
+# 查询超时的对外处置（不含 SQL/表名/主机，护栏 §7）：把“先确认量级再定策略”交给模型。
+QUERY_TIMEOUT_HINT = (
+    "本次查询已下发到数据源，但在读超时预算内没有跑完（这**不是**连接或凭据问题，"
+    "用同样的姿势重试还会超时）。请先用 probe_object_scale 查该对象的数据量级，再据结果定策略："
+    "补 time_window/time_range 收窄统计区间；把过滤条件落在**主对象自己已登记的维度**上"
+    "（跨对象 JOIN 侧的过滤不会减少主表扫描量）；去掉高基数分组或改小 limit；"
+    "量级大到连计数都跑不出来时，如实改走预制数据集/物化通道而不是反复重试语义查询。"
+    "不得据此向用户说“数据源不可用”，也不得回显生成的 SQL。")
+
+AMBIGUOUS_COLUMN_HINT = (
+    "本次查询要关联其他对象的字段，而两张表存在同名列，引擎无法判断该取哪一列"
+    "（这是确定性缺陷，重试不会好）。请改用主对象**自身已登记**的维度/指标提问，"
+    "或去掉跨对象限定名（形如「对象名.业务名」的引用）；不要把物理列名写进意图。"
+    "不得向用户回显生成的 SQL，也不得据此说“数据源不可用”。")
+
+
+def failure_hint_for(category: str, db_type: str = "") -> str:
+    """错因类别 → 对外处置文案（`classify_exec_failure` 的第二返回位，单一实现）。
+
+    为何单独可取：抛错方（`governed_query` / `semantics.execute`）在原始引擎异常还在手上时
+    已把类别写进异常（`exec_category` / `detail['failure_category']`），调用方只该
+    **取类别 + 取文案**，不得拿翻译后的中文再判一遍（判据是 1052/does not exist 这类
+    英文标记，对译文必失配→确定性缺陷被说成“稍后重试”）。
+    未识别类（含 connectivity 与空类别）回 `EXEC_FAIL_HINT`：归类失败不得编造原因。
+    """
+    cat = str(category or "").strip()
+    src = f"（目标源类型：{db_type}）" if db_type else ""
+    if cat == "ambiguous_column":
+        return AMBIGUOUS_COLUMN_HINT
+    if cat == "query_timeout":
+        return QUERY_TIMEOUT_HINT
+    if cat == "missing_object":
+        return (f"目标数据源里没有这条 SQL 引用的表或列{src}。这是确定性失败，重试不会好："
+                "表名/列名请先用 get_table_schema 或 search_metadata 确认（不要把语义对象名当表名用），"
+                "并核对本次选定的数据源/站点是否就是数据所在的那个源。"
+                "不得向用户展示物理表名/列名，也不得据此说“该站点无数据”。")
+    if cat == "sql_shape":
+        return (f"查询的聚合形状被目标数据源拒绝{src}：SELECT 里的非聚合列既没进 GROUP BY，也没套聚合函数。"
+                "这是确定性失败，重试不会好：请核对度量的聚合声明（正文已预聚合的列不要再按维度二次聚合，"
+                "直接取列绘图），或把分组补进正文的聚合口径。不得据此向用户说“数据源不可用”。")
+    if cat == "sql_dialect":
+        return (f"SQL 与目标数据源的方言不匹配{src}，被服务端拒绝。这是确定性失败，重试不会好："
+                "请按目标源方言重写标识符引号、时间列与函数（不同方言系对双引号标识符、"
+                "UNIX 时间函数、内置时间列的写法不同）；若目标源选错了，改用 datasource（业务名）"
+                "显式指向数据真正所在的那个源。不得向用户回显生成的 SQL。")
+    return EXEC_FAIL_HINT
+
+
+def failure_category_of(exc) -> str:
+    """从异常上读**已分好**的错因类别（抛错方在原始引擎异常还在手上时写进来的）。
+
+    两个载体同一含义：`governed_query` 的 `RuntimeError.exec_category`（raw SQL 路）与
+    `SemanticError.detail['failure_category']`（语义路）。拿不到回 ''，由调用方按原文判一次。
+    """
+    cat = str(getattr(exc, "exec_category", "") or "").strip()
+    if cat:
+        return cat
+    detail = getattr(exc, "detail", None)
+    if isinstance(detail, dict):
+        return str(detail.get("failure_category") or "").strip()
+    return ""
+
+
+# 判序即优先级（与 `classify_exec_failure` docstring 一致）：列歧义 → 连接/凭据 → 查询超时
+# → 表/列不存在 → 聚合形状 → 方言/语法。后面的文本常与前面共现，顺序颠倒会误诊。
+_CATEGORY_MARKERS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (_AMBIGUOUS_COLUMN_MARKERS, "ambiguous_column"),
+    (_CONNECTIVITY_MARKERS, "connectivity"),
+    (_QUERY_TIMEOUT_MARKERS, "query_timeout"),
+    (_MISSING_OBJECT_MARKERS, "missing_object"),
+    (_GROUP_BY_MARKERS, "sql_shape"),
+    (_SQL_SHAPE_MARKERS, "sql_dialect"),
+)
+
 
 def classify_exec_failure(reason: str, db_type: str = "") -> tuple[str, str]:
     """按原始异常文本归类执行失败 → (类别, 对外文案)。
 
     对外文案只说类别与下一步，不含 SQL、表名、主机、账号（护栏 §7）；
     认不出来时回 `EXEC_FAIL_HINT`（归类失败不得编造原因）。
-    优先级：连接/凭据类 → 表/列不存在类 → 聚合形状类 → 方言/语法类（后几类文本常共现，
-    先判“不存在”能避免把缺表归成语法错；聚合形状排在方言之前，否则 Presto 那句
-    会被 `syntax error` 类标记误报成“方言不匹配”）。
+    优先级见 `_CATEGORY_MARKERS` 行注：先判“不存在”能避免把缺表归成语法错；聚合形状排在
+    方言之前，否则 Presto 那句会被 `syntax error` 类标记误报成“方言不匹配”；
+    连接类必须排在超时之前，否则 `2003 Can't connect ... Connection timed out` 会被
+    说成“查询跑不完”，而真因是根本没连上。
+    **只能对原始引擎异常调用**：已翻译成中文的文案请走 `failure_category_of`。
     """
     text = str(reason or "").lower()
-    src = f"（目标源类型：{db_type}）" if db_type else ""
-    if any(m in text for m in _CONNECTIVITY_MARKERS):
-        return "connectivity", EXEC_FAIL_HINT
-    if any(m in text for m in _MISSING_OBJECT_MARKERS):
-        return "missing_object", (
-            f"目标数据源里没有这条 SQL 引用的表或列{src}。这是确定性失败，重试不会好："
-            "表名/列名请先用 get_table_schema 或 search_metadata 确认（不要把语义对象名当表名用），"
-            "并核对本次选定的数据源/站点是否就是数据所在的那个源。"
-            "不得向用户展示物理表名/列名，也不得据此说“该站点无数据”。")
-    if any(m in text for m in _GROUP_BY_MARKERS):
-        return "sql_shape", (
-            f"查询的聚合形状被目标数据源拒绝{src}：SELECT 里的非聚合列既没进 GROUP BY，也没套聚合函数。"
-            "这是确定性失败，重试不会好：请核对度量的聚合声明（正文已预聚合的列不要再按维度二次聚合，"
-            "直接取列绘图），或把分组补进正文的聚合口径。不得据此向用户说“数据源不可用”。")
-    if any(m in text for m in _SQL_SHAPE_MARKERS):
-        return "sql_dialect", (
-            f"SQL 与目标数据源的方言不匹配{src}，被服务端拒绝。这是确定性失败，重试不会好："
-            "请按目标源方言重写标识符引号、时间列与函数（不同方言系对双引号标识符、"
-            "UNIX 时间函数、内置时间列的写法不同）；若目标源选错了，改用 datasource（业务名）"
-            "显式指向数据真正所在的那个源。不得向用户回显生成的 SQL。")
+    for markers, category in _CATEGORY_MARKERS:
+        if any(m in text for m in markers):
+            return category, failure_hint_for(category, db_type)
     return "unclassified", EXEC_FAIL_HINT
 
 

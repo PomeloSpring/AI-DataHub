@@ -446,13 +446,15 @@
     "introNote": "记忆只保存稳定偏好/口径/习惯，不会保存会话上下文。",
     "fixed": {
       "title": "固定偏好",
-      "desc": "每项一个值，保存即覆盖旧值",
+      "desc": "每项一个值，保存即覆盖旧值；你没另行说明的取数口径会按这里取值并在回答里注明",
       "setPlaceholder": "设置{{label}}",
       "unset": "未设置",
       "slot": {
         "business_domain": "业务域",
-        "preferred_chart": "默认图表",
+        "default_site": "默认站点",
+        "default_time_window": "默认统计区间",
         "default_time_grain": "时间粒度",
+        "preferred_chart": "默认图表",
         "output_format": "输出格式",
         "number_precision": "数字精度",
         "role_context": "角色背景"

@@ -101,6 +101,12 @@ TOOL_SERVER_TOOLS = {
         # 此前只差授权面登记：未登记时 tool_policy.normalize_tools 直接抛
         # 「存在未知业务工具」，任何 AS-BOT 都授权不到，模型于是只能说「语义层没有这个指标」。
         "list_datasets", "query_dataset",
+        # 实时探量（总量 + 7/30/90 天分桶）：取数策略的决策依据必须是**本次真实量级**，
+        # 不是 `adh_table_info.est_rows/size_class`（同步快照，现网实测 9M 行表被标成
+        # small/2274 行）。与 `run_semantic_query` 的 `needs_probe` 回抛成对：后者拦下
+        # 未收窄的跨对象 JOIN（现网两轮各烧满 30s 读超时），本工具给模型判断所需的数字。
+        # 只经统一治理执行口发聚合计数、不返数据行（护栏 §1/§2）。
+        "probe_object_scale",
     ]),
     "ontology": ("datahub_ontology", [
         "search_ontology", "get_ontology_model", "list_ontology_models",

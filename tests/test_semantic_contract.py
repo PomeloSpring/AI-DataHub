@@ -249,13 +249,21 @@ def test_execute_plan_error_detail_service_payload(monkeypatch):
 
 # ── execute_sql 门面 ─────────────────────────────────────────────
 
+# 桩签名必须与 `semantics.execute.execute_sql` 的真实调用同步（含 `timeout_sec`）。
+# 历史遗留：这里四个桩漏收 `timeout_sec`，真实调用直接 TypeError，而异常文本里带着
+# 参数名 `timeout_sec`——拿它去 `classify_exec_failure` 会因“timeout”字样被判成
+# connectivity/query_timeout，用例“绿在错因上”（假阳性）。同族坑见
+# `tests/test_execute_sql_governance.py:55`。
+
 
 def test_execute_sql_facade_governed_and_serialized(monkeypatch):
     captured = {}
 
-    def fake_exec(sql, datasource_id=None, user_context=None, workspace_id=0):
+    def fake_exec(sql, datasource_id=None, user_context=None, workspace_id=0,
+                  timeout_sec=None):
         captured.update(sql=sql, datasource_id=datasource_id,
-                        user_context=user_context, workspace_id=workspace_id)
+                        user_context=user_context, workspace_id=workspace_id,
+                        timeout_sec=timeout_sec)
         return pd.DataFrame([{"a": 1}]), 5, 1
 
     monkeypatch.setattr("backend.core.query_executor.execute_query_with_permission", fake_exec)
@@ -263,11 +271,13 @@ def test_execute_sql_facade_governed_and_serialized(monkeypatch):
 
     assert captured["sql"] == "SELECT 1 AS a" and captured["datasource_id"] == 7
     assert captured["user_context"]["user_id"] == 9 and captured["workspace_id"] == 3
+    # 分析面不得自带读超时预算（只有数据工程通道能显式下发）
+    assert captured["timeout_sec"] is None
     assert res.rows == [[1]] and res.row_count == 1
 
 
 def test_execute_sql_facade_error_mapping(monkeypatch):
-    def fail(sql, datasource_id=None, user_context=None, workspace_id=0):
+    def fail(sql, datasource_id=None, user_context=None, workspace_id=0, timeout_sec=None):
         raise RuntimeError("Access denied for user 'root'@'10.0.0.9'")
 
     monkeypatch.setattr("backend.core.query_executor.execute_query_with_permission", fail)
@@ -276,7 +286,7 @@ def test_execute_sql_facade_error_mapping(monkeypatch):
     assert ei.value.code is ErrorCode.EXEC_FAILED
     assert "10.0.0.9" not in str(ei.value)
 
-    def denied(sql, datasource_id=None, user_context=None, workspace_id=0):
+    def denied(sql, datasource_id=None, user_context=None, workspace_id=0, timeout_sec=None):
         raise PermissionError("角色无该数据源权限")
 
     monkeypatch.setattr("backend.core.query_executor.execute_query_with_permission", denied)
@@ -305,6 +315,49 @@ def test_classify_exec_failure_distinguishes_deterministic_defects():
         == "missing_object"
 
 
+def test_classify_exec_failure_separates_query_timeout_from_connectivity():
+    """查询超时必须单独成档（会话 1783069459386 现网取证）。
+
+    旧口径把 `timed out` 一律算 connectivity，于是「9M 行大表无时间窗聚合撞满 30s
+    读超时」也被说成“连接/凭据暂不可用，稍后重试”——模型拿不到“该收窄区间”这个
+    事实，用同一姿势隔 1 分钟重发再烧 30s（现网两轮共 60s 白耗后只能 ask_user）。
+    同时连接类必须先判，否则 `2003 Can't connect ... (110 Connection timed out)`
+    会被说成“查询跑不完”（真因是根本没连上）。
+    """
+    cat, hint = contract.classify_exec_failure(
+        "(2013, Lost connection to MySQL server during query (timed out))", "mysql")
+    assert cat == "query_timeout"
+    assert "不是" in hint and "连接或凭据问题" in hint
+    assert "probe_object_scale" in hint and "time_window" in hint
+    assert contract.classify_exec_failure("query exceeded max_execution_time")[0] == "query_timeout"
+    assert contract.classify_exec_failure("Lock wait timeout exceeded")[0] == "query_timeout"
+    # 连不上仍是 connectivity（不得反向把拖动说成“跑不完”）
+    assert contract.classify_exec_failure(
+        "(2003, Can't connect to MySQL server on 'x' (110 'Connection timed out')")[0] \
+        == "connectivity"
+    # 把裸 `connection`/`timeout` 从连接标记里摘掉后，连接**阶段**的失败必须靠显式
+    # 标记接住（否则“没连上/连接满”会被后面的 timeout 档抢走，又回到“跑不完”的误诊）
+    assert contract.classify_exec_failure(
+        "could not connect to server: Connection timed out")[0] == "connectivity"
+    assert contract.classify_exec_failure("(1040, Too many connections)")[0] == "connectivity"
+
+
+def test_classify_exec_failure_recognises_ambiguous_column():
+    """JOIN 同名列歧义必须单档（MySQL 1052 / PG ambiguous column name）。
+
+    它既不是“列不存在”也不是方言不符：处置是改用主对象自身维度，而不是换引号写法。
+    历史缺陷：planner 主表列不带表前缀，`COUNT(DISTINCT serial_number)` 与 JOIN
+    侧同名列撞车，31ms 即错却被说成“稍后重试”。
+    """
+    cat, hint = contract.classify_exec_failure(
+        "(1052, Column 'serial_number' in field list is ambiguous)", "mysql")
+    assert cat == "ambiguous_column"
+    assert "重试不会好" in hint and "同名列" in hint
+    # 护栏 §7：文案不得回显物理列名/SQL
+    assert "serial_number" not in hint
+    assert contract.classify_exec_failure("reference to column is ambiguous")[0] == "ambiguous_column"
+
+
 def test_classify_exec_failure_hint_is_actionable_and_leak_free():
     raw = '(1064, You have an error in your SQL syntax near ' \
           '"SELECT \\"geo.country\\" FROM prd-cn.logstore-rum" at host 10.0.0.9 user root)'
@@ -329,7 +382,7 @@ def test_execute_sql_facade_classifies_before_masking(monkeypatch):
     """分类必须发生在门面里：原始异常一被换成通用文案，上层再怎么分类都分不出来。"""
     monkeypatch.setattr(facade, "lookup_db_type", lambda ds_id: "mysql")
 
-    def fail(sql, datasource_id=None, user_context=None, workspace_id=0):
+    def fail(sql, datasource_id=None, user_context=None, workspace_id=0, timeout_sec=None):
         raise RuntimeError('(1064, You have an error in your SQL syntax near \'"\\"\\""...\')')
 
     monkeypatch.setattr("backend.core.query_executor.execute_query_with_permission", fail)
@@ -347,7 +400,7 @@ def test_execute_sql_facade_connectivity_still_generic(monkeypatch):
     """真抖动（连不上）仍回通用文案 + 稍后重试，不得反向误导成"重写 SQL"。"""
     monkeypatch.setattr(facade, "lookup_db_type", lambda ds_id: "mysql")
 
-    def fail(sql, datasource_id=None, user_context=None, workspace_id=0):
+    def fail(sql, datasource_id=None, user_context=None, workspace_id=0, timeout_sec=None):
         raise RuntimeError("(2003, Can't connect to MySQL server on '10.0.0.9')")
 
     monkeypatch.setattr("backend.core.query_executor.execute_query_with_permission", fail)

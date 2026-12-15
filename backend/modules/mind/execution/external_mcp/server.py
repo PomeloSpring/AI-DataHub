@@ -108,9 +108,11 @@ _GROUP_MODULES = {
 GATEWAY_TOOLS = frozenset({
     # catalog：元数据检索与选源
     "search_metadata", "get_table_schema", "list_datasources",
-    # semantic：语义检索与语义查询
+    # semantic：语义检索与语义查询（`probe_object_scale` 与 `run_semantic_query` 的
+    # needs_probe 回抛成对：不登记它，外部 agent 收到的「先探量」指引就是死胡同）
     "get_metrics", "get_glossary", "query_by_tags", "knowledge_search",
     "run_semantic_query", "traverse_business_network", "list_datasets", "query_dataset",
+    "probe_object_scale",
     # ontology：读面（语义层的权威入口）+ 建设面（对象 / 指标 / 维度 / 草案 / 发布）
     "search_ontology", "get_ontology_model", "list_ontology_models", "get_metadata_summary",
     "generate_ontology_draft", "save_ontology_draft", "save_ontology_model",

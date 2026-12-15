@@ -9,6 +9,7 @@ import logging
 
 from backend.common import as_bot_config_cache as config_cache
 from backend.common import i18n
+from backend.modules.mind.config import loader as prompt_loader
 from backend.modules.mind.execution import slash_commands
 from backend.modules.mind.execution.chart_contract import (
     CASES_CONTRACT, chart_contract_text, granted_render_tools, render_contract_text)
@@ -61,11 +62,8 @@ SEMANTIC_QUERY_RULES = """## 数据查询规范（统一语义层）
   （key 取检索返回的 object/对象 key，如 `user_company_membership.用户类型`）。语义层按本体
   links 的单跳关联自动 JOIN（最多 2 跳）；返回「无关联路径」= 该关系未建模/未配 join，返回「多条同长度
   关联路径」= 口径不唯一——两者都**不得**改用裸 SQL，也不得静默丢掉该维度，按告警给出的候选向用户确认口径。
-- **时间必须落成参数**：相对滚动窗用 `time_window`（`7d`/`24h`/`1M`），日历区间用 `time_range`（只接受
-  `today`/`yesterday`/`this_week`/`last_week`/`this_month`/`last_month`/`this_quarter`/`last_quarter`/
-  `this_year`/`last_year`），两者可配 `time_column`，由语义层按数据源方言编译成时间谓词；按天/按月趋势 =
-  is_time 维度 + `time_grain`；枚举维度结果已自动翻成业务名，结论直接用业务名。**禁止**自行推算绝对
-  日期写进 filters，也不得把问题里的时间词丢掉。
+- **时间必须落成参数**：统计区间的红线与方言无关的写法要求见末尾「平台硬约束」段，
+  参数名与取值以工具定义为准；枚举维度结果已自动翻成业务名，结论直接用业务名。
 - **工具返回字段怎么用**（契约，不是可选提示）：
   ① 目录/检索为空：先怀疑「关键词不对或未建模」，换业务词重查一次，**不得**断言「该对象不存在」。
      目录按**角色授权集**收口、不受会话站点影响；**不得**因「没选源/选了某站」判定业务本体不可用而跳过语义层手写 SQL；
@@ -98,12 +96,11 @@ NL2SQL_QUERY_RULES = """## 数据查询规范（语义层主路 + 受治理 SQL 
   按提示补 `site`（站点业务名）或 `datasource`（源业务名）重试语义层；**不得**据此判定对象未建模/未绑定，
   更不得转去手写 SQL 绕开本体（历史缺陷：一个误写的「未绑定」文案让模型弃语义层去写 SQL，最终三重失败）。
 - SQL 的 FROM 只能是**物理表名**（先用 `get_table_schema`/`search_metadata` 确认），不是本体对象 key；
-  返回 `failure_category=sql_dialect/missing_object/sql_shape` 是**确定性缺陷**（重写或换源；
-  sql_shape = 非聚合列没进 GROUP BY），重试同一句永远不会好。
+  错因类别与处置方向见末尾「平台硬约束」段（确定性缺陷不得说成抖动）。
 - `execute_sql` 规范：业务背景/指标口径/字段含义先用 `knowledge_search` 了解，不靠直接翻表结构猜业务语义；
   只有要把口径落到具体物理表/列时才 `get_table_schema`/`search_metadata`。查询形状（时间/过滤/聚合/JOIN）
-  在语义确认后自主组织，但不包含自行补用户未给的时间、维度或过滤范围；写 SQL 前必须先 `check_sql` 预检、
-  只读 SELECT/WITH、禁 DDL/DML 与多语句；huge 表无过滤谓词的全表扫描会被护栏拒绝，需加 WHERE。
+  在语义确认后自主组织，但不包含自行补用户未给的时间、维度或过滤范围；写 SQL 前必须先 `check_sql` 预检；
+  huge 表无过滤谓词的全表扫描会被护栏拒绝，需加 WHERE。
 - **数据源选择**：`check_sql`/`execute_sql` 默认作用于会话已选源；多源时按「数据源拓扑」段的业务名
   （或 `list_datasources`，仅当已授权）用 `datasource` 参数指定，`routes[].datasource_name` 优先；
   不确定用哪个源就 `ask_user`，**严禁**臆测源名或传数字 id。单源可省略。
@@ -136,6 +133,7 @@ TOOL_ORCHESTRATION_RULES = """## 工具自主编排（按问题选武器，不�
 - 总量/单值用 `dimensions=[]`；趋势/分布/排名/对比未给分组维度 → 从目录/字典/知识库给 2~4 个真实候选并说明差别，
   不得自己补一个“最贴近”的维度。
 - 缺项或多义 → 先 `ask_user` 再取数；无候选就开放式问口径。**不要先按某个默认值跑出结果再解释**——错数比没答案危害大。
+  （统计区间与量级确认属**平台硬约束**，任何模式下都不放宽——见末尾与代码清单同源的硬约束段。）
 - 提问走 `ask_user` 并给 2~4 个真实候选，不写进正文让用户打字；该工具未注册时才写正文并停下等回复。
 - 用户本轮/同一会话已确认且未改口，或会话已选站点、字典唯一精确口径已确定 → 直接做；
   个人记忆不得自动补时间、维度或范围。做完**回显所用口径**。
@@ -166,8 +164,9 @@ DATA_SOURCE_BLACKBOX_RULES = """## 数据源黑盒（强约束）
   **不得**以"治理不允许"为由拒绝——那是与实现矛盾的口径，会让同一段对话前后不一。
   语义层（`run_semantic_query`）的 SQL 由服务端生成、你手里没有：据实说明"这条走语义层，
   SQL 在服务端装配、未下发"，不得为了回答而臆造 SQL，也不得为此改走裸 SQL。
-- 取数一律走受治理入口（`run_semantic_query` 声明式意图；若本会话已授权 `execute_sql`，复杂查询可用其受治理只读执行）；若其返回执行失败提示，按提示向用户
-  说明“数据源当前不可用”，建议稍后重试或联系管理员，不要臆测根因。
+- 取数一律走受治理入口（`run_semantic_query` 声明式意图；若本会话已授权 `execute_sql`，复杂查询可用其受治理只读执行）；
+  执行失败时按工具返回的错因类别如实说明（处置口径见末尾「平台硬约束」段）：只有连接/凭据类才能说
+  “数据源暂不可用、建议稍后重试”，超时与确定性缺陷不得套这句（那会把“该收窄区间”掩成抖动，用户与应用都拿不到事实）。
 - 若任何工具返回中出现 Access denied / Unknown database / catalog not found /
   connection refused / 明文主机端口账号密码等字样，一律视为系统侧问题：只转述
   中性结论，严禁把原始报错或连接信息透传给用户或写入图表/回答。"""
@@ -309,15 +308,20 @@ CAPABILITY_PLAN_RULES = """## 多步平台任务：先取计划再按步执行�
 
 
 MEMORY_RULES = """## 用户记忆读写规范（save_memory / list_memory / delete_memory）
-记忆是**跨会话生效**的稳定画像：它会作为“用户记忆”段注入本用户之后所有会话的提示词。因此：
-- **只记**跨会话稳定事实：常用业务域/默认图表/时间粒度/输出格式/数字精度/角色背景（固定槽位），
+记忆是**跨会话生效**的稳定画像：它会作为“用户固定偏好”段注入本用户之后所有会话的提示词，
+并在**用户本轮没指定口径时被当作缺省值直接取用**（所以写进去的内容会反复影响结果，不是备忘录）。
+- **只记**跨会话稳定事实：常用业务域/默认站点/默认统计区间/时间粒度/默认图表/输出格式/
+  数字精度/角色背景（固定槽位，完整清单以 save_memory 工具描述为准），
   以及口径纠错与工作习惯（浮动条目）。用户表达“我一般/我习惯/以后都用/默认看/我们口径是”这类长期性说法时才写。
+- **槽位语义不要搞混**：区间/长度（“近 3 个月”“最近 30 天”）→ `default_time_window`；
+  分组粒度（按天/按月/按季）→ `default_time_grain`。存错了槽等于没存（下游拿不到可用缺省）。
 - **严禁记录**任何一次会话的状态与临时上下文：“正在做 X”“上次问了 Y”“本次结果”“这个对话里的中间结论”，
   也严禁把查询到的数值/数据行写进记忆（取数必须每次走治理入口实时查询）。服务端会拒绝这类内容。
 - 写入前后都要让用户看得见：保存成功后用一句话复述“已记住：<内容>”，并说明可在“我的记忆”页修改或删除；
   被服务端拒绝时把原因原样告知用户，不换槽位绕过、不静默放弃。
 - 同一槽位重复表达用覆盖；浮动条目两类合计上限 5 条，超限先 list_memory 查看并与用户确认删哪条，再保存。
-- 记忆只属于当前用户，不得声称能读到其他人的记忆；与语义层/字典口径冲突时以**实时语义层目录**为准，记忆只作个人偏好补充。"""
+- 记忆只属于当前用户，不得声称能读到其他人的记忆；其中的取数缺省值只填“用户本轮没说”的空，
+  **用户本轮明示的口径优先**；与语义层/字典口径冲突时以**实时语义层目录**为准。"""
 
 
 LINEAGE_RULES = """## 血缘纪律（get_lineage）
@@ -1129,37 +1133,65 @@ def _knowledge_base_lines(knowledge_bases: list) -> list[str]:
     return lines
 
 
-def _user_memory_lines(user_id: int) -> str:
-    """用户记忆摘要（固定槽位 + 浮动条目），硬上限 800 字符。
+#: 用户固定偏好段的硬上限（字符）。2026-12-15 拍板 800→1000：新增“默认统计区间/默认站点”
+#: 两个取数缺省槽 + “命中空值时问要不要存为偏好”这段裁决句后，旧 800 会把浮动条目（口径纠错）
+#: 提前截掉——那些恰恰是最该跨会话生效的内容。仍封顶（固定槽位 + 裁决句优先保留，
+#: 浮动条目按序追加到上限为止），不得改成不截。
+MEMORY_SECTION_MAX_CHARS = 1000
 
-    空记忆返回空串（零膨胀）；固定槽位优先保留，浮动条目超长截断。
-    内容本身已由 memory_service.validate_content 保证只含跨会话稳定事实，
-    这里不再做二次过滤（标题只用于提醒模型不要把它当会话上下文）。
+
+def _user_memory_lines(user_id: int, *, offer_persist: bool = False) -> str:
+    """用户固定偏好 → 提示词段（每轮注入），硬上限 `MEMORY_SECTION_MAX_CHARS`。
+
+    三个实测缺陷决定了本段怎么写：
+    1. **注入≠生效**：旧段只把偏好当背景资料罗列（标题就叫“稳定偏好，非会话上下文”），
+       MEMORY_RULES 末尾还写着“只作个人偏好补充”——用户存了「近 3 个月」，模型照样发
+       无时间窗的查询。本段因此写成**本轮未指定时的取值依据**（含回显要求）。
+    2. **每轮都在场**：缺省值是取数口径的一部分，不能“本轮命中了某个关键词才注”。
+       调用点无任何模式/AS-BOT/能力前置条件（与末尾「平台硬约束」同一口径）。
+    3. **空值要问“要不要存”**（用户 2026-12-15 口径）：不是指个设置页了事，而是本轮
+       真的用到某个未设置的口径时，**问用户要不要把本轮采用的值存为固定偏好**。
+       该引导只在 `offer_persist`（本会话既能取数又真装了 save_memory）时注入——
+       没工具就让用户“保存”是空承诺（同“提示指向不存在的入口”一类缺陷）。
+
+    内容已由 memory_service.validate_content 保证只含跨会话稳定事实，这里不再二次过滤。
     """
     if not user_id or int(user_id) <= 0:
         return ""
     try:
         from backend.core import memory_service
-        fixed, floating = memory_service.split_entries(memory_service.list_entries(int(user_id)))
-    except Exception:  # noqa: BLE001 — 记忆查询失败不阻断 prompt 组装
+        rows = memory_service.list_entries(int(user_id))
+        fixed, floating = memory_service.split_entries(rows)
+        slot_labels = memory_service.FIXED_SLOTS
+        query_slots = memory_service.QUERY_DEFAULT_SLOTS
+    except Exception:  # noqa: BLE001 — 记忆查询失败不阻断 prompt 组装（但必须留日志）
         logger.warning("[prompt] 用户记忆查询失败, 跳过注入", exc_info=True)
         return ""
-    if not fixed and not floating:
+    if not fixed and not floating and not offer_persist:
         return ""
-    FIXED_SLOTS = memory_service.FIXED_SLOTS
-    fixed_parts = []
-    floating_lines = []
-    for r in fixed:
-        fixed_parts.append(f"{FIXED_SLOTS[r['slot_key']]}: {r['content']}")
-    for r in floating:
-        floating_lines.append(f"- [{r['slot_key']}] {r['content']}")
-    lines = ["## 用户记忆（稳定偏好，非会话上下文）"]
+    fixed_parts = [f"{slot_labels[r['slot_key']]}: {r['content']}" for r in fixed]
+    floating_lines = [f"- [{r['slot_key']}] {r['content']}" for r in floating]
+    lines = ["## 用户固定偏好（本轮未指定时的取值依据，每轮注入）"]
     if fixed_parts:
         lines.append("- " + " | ".join(fixed_parts))
-    # 浮动条目按序追加，总长（含换行）超 800 截断（固定槽位已占位，优先保留）
+    lines.append(
+        "- 这些是该用户**每轮的缺省口径**，不是参考背景：本轮用户没另行指定时必须按它取值"
+        "（默认站点→`site`、默认统计区间→`time_window`/`time_range`、时间粒度→`time_grain`，"
+        "具体取值以工具定义为准），并在结论首行回显「按你的固定偏好：<本轮用了哪几条>」；"
+        "用户本轮明示的口径**覆盖**偏好，不得拿偏好压过本轮说法。")
+    unset = [slot_labels[k] for k in query_slots if k not in {r["slot_key"] for r in fixed}]
+    if offer_persist and unset:
+        lines.append(
+            "- 尚未设值的取数缺省：" + "、".join(unset)
+            + "。本轮**真的需要**其中一个口径而用户没说（已向用户确认或自行选了一档）时，"
+              "在同一个 `ask_user` 里追加一问：「把本轮用的<值>存为你的<槽位名>吗？以后不再问」，"
+              "给「保存 / 只本轮用」两个选项；用户明确同意才调 `save_memory` 写该槽位，"
+              "选“只本轮用”或不答就不写；同一会话同一槽位只问一次，不得每轮追问、"
+              "不得把查询结果或会话临时上下文当作候选值。")
+    # 浮动条目按序追加，总长（含换行）超上限截断（固定槽位与上面的裁决句优先保留）
     total = sum(len(l) for l in lines) + len(lines) - 1  # 含换行符
     for fl in floating_lines:
-        if total + 1 + len(fl) > 800:
+        if total + 1 + len(fl) > MEMORY_SECTION_MAX_CHARS:
             break
         lines.append(fl)
         total += 1 + len(fl)  # +1 = 换行符
@@ -1327,6 +1359,11 @@ def mode_turn_directive(mode: str, capabilities: dict | None, sql_approval: str 
                                  include_body_hint=False)
     if len(lines) <= 1:
         return ""
+    # 消歧口径也必须落回合末尾：边界段只说“模式决定消歧方式”却没说怎么消歧，模型就回落到
+    # 系统提示词里那两段常驻的“多义先问”（实测：切了探索仍逐项反问）。措辞与让路段同源。
+    tail = slash_commands.disambiguation_tail(mode)
+    if tail:
+        lines.append("- " + tail)
     return ("## 本轮模式（以本条为准，覆盖会话历史里的旧模式说明）\n"
             + "\n".join(lines[1:]))
 
@@ -1538,8 +1575,16 @@ def compose_system_prompt(
                 + "\n- 请在回答开头如实告知用户这一事实与原因（可建议换一个场景或请管理员补登记主体/开通权限），"
                   "不得默默换个方案当作已生效。")
 
-    # 用户记忆(稳定偏好/口径/习惯, 非会话上下文): 固定槽位 + 浮动条目, 硬上限 800 字符
-    memory_text = _user_memory_lines(user_id)
+    # 用户固定偏好（稳定口径/习惯，非会话上下文）：固定槽位 + 浮动条目，上限 1000 字符。
+    # **本体每轮注入**，不看模式/AS-BOT/本轮要不要取数（缺省值就是口径的一部分）；
+    # 只有“空值时问用户要不要存”这段要前置条件：既得能取数（否则不会问口径），
+    # 又得真装了 save_memory（否则让用户“保存”是空承诺）——同一判据下面 MEMORY_RULES 复用。
+    has_memory_tools = bool(capabilities) and any(
+        str(t.get("name", "")).endswith("save_memory") for t in (capabilities.get("tools") or []))
+    has_data_tool = bool(capabilities) and any(
+        str(t.get("name", "")).endswith(("run_semantic_query", "execute_sql", "query_dataset"))
+        for t in (capabilities.get("tools") or []))
+    memory_text = _user_memory_lines(user_id, offer_persist=has_data_tool and has_memory_tools)
     if memory_text:
         sections.append(memory_text)
 
@@ -1590,6 +1635,12 @@ def compose_system_prompt(
     # 编排原则与歧义闸门：常驻注入（与角色/工具授权无关，只读身份同样要不猜、会问）
     sections.append(TOOL_ORCHESTRATION_RULES)
     sections.append(NL2SQL_QUERY_RULES if has_execute_sql else SEMANTIC_QUERY_RULES)
+    # 探索档的消歧让路段必须排在上面两段严格闸门**之后**：系统提示词里越靠末尾越赢，
+    # 写在前面等于没写（实测缺陷与措辞真值源见 slash_commands._MODE_DISAMBIG）。
+    # 只在真需要让路的档位注入，其余模式零字数成本、行为零变化。
+    disambig_section = slash_commands.disambiguation_section(mode)
+    if disambig_section:
+        sections.append(disambig_section)
 
     # 平台功能操作维度：仅当本会话真的注册了功能能力工具时才注入，
     # 否则提示词会宣称能操作而工具没有（同 has_execute_sql 的防矛盾思路）。
@@ -1621,8 +1672,6 @@ def compose_system_prompt(
         sections.append(CAPABILITY_PLAN_RULES)
 
     # 记忆读写纪律: 只有本会话真的注册了 save_memory 才注入（不向模型承诺没有的写能力）
-    has_memory_tools = bool(capabilities) and any(
-        str(t.get("name", "")).endswith("save_memory") for t in (capabilities.get("tools") or []))
     if has_memory_tools:
         sections.append(MEMORY_RULES)
 
@@ -1716,10 +1765,22 @@ def compose_system_prompt(
 
     # 尾部复述：取数闸门必须落在工具清单之后，避免中段规则被后续契约压过。
     if has_query_tools:
+        # 收尾复述是整段提示词里最后一条取数指令，它的消歧措辞必须跟本轮模式一致：
+        # 探索档若仍写“语义不完整先问”，前面整段让路条款会被这一行压回去。
+        disambig_line = (slash_commands.disambiguation_tail(mode)
+                         or "语义不完整先问；目录命中不等于用户确认，不自动补维度/时间。")
         sections.append(
             "## 取数执行最后检查（收尾复述）\n"
-            "- 语义不完整先问；目录命中不等于用户确认，不自动补维度/时间。\n"
+            f"- {disambig_line}\n"
             "- 多站先试取一站，通过后自动续取；失败即停，不中途问用户。")
+
+    # 平台硬约束（**无条件**：不看模式、不看 AS-BOT、不看本轮有没有取数工具）。
+    # 真值源在 `mind/config/rules/*.md`（清单 = `loader.PLATFORM_RULE_KEYS`），本模块不抄一份：
+    # 历史缺陷是这类平台级限制散落在常驻段 + 技能正文 + 模式让路段三处，探索档让路段
+    # 一句「本段优先于上方取数前语义确认」就把统计区间一起让掉了（越靠末尾越赢）。
+    # 位置因此必须在模式段与取数收尾复述**之后**，并自带优先级声明；缺文件直接抛
+    # PlatformRulesError（不得降级为无约束运行）。
+    sections.append(prompt_loader.load_platform_rules())
 
     # 尾部复述（recency 最强的位置）之一：技能细则先取后用。中部那条会被后面的
     # 「当前会话实际工具权限」与各类契约段压过（与场景指令同一实测结论）。

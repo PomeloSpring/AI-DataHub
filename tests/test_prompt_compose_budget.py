@@ -223,7 +223,16 @@ def test_prompt_size_guardrail_multi_skill_role():
     # 「继续深挖」方向变成可点击入口（点一下把完整问句填进输入框）”——此前模型只能把下一步写成正文里
     # 的一句话，用户得自己重打一遍；图上下钻也因取值 bug 只能输出 `0=[object Object]`。按精确增量
     # 16,700→17,040（实测 16,910，余量与改前一致）。不是瘦身失败。
-    assert len(empty) < 17_040, f"空输入 system_prompt 回涨到 {len(empty)} 字符"
+    # 2026-12-15 拍板（线上会话 1783069459386 根因）：常驻「取数前语义确认」补两条（+228）：
+    # ①时间敏感问题未给区间必须回时间档候选，②量级靠 probe_object_scale 而不是元数据快照。
+    # 2026-12-15 同批第二次拍板（平台硬约束层落地，净增 1,294）：新增「## 平台硬约束」段
+    # （真源 `mind/config/rules/*.md`，由 loader.load_platform_rules() **无条件**注入，不看模式 /
+    # AS-BOT / 有没有取数工具），同时把常驻段里重复的时间参数枚举与只读条款裁掉（-600 左右）。
+    # 换来的行为：统计区间 / 量级确认 / 只读与统一执行口 / 空结果红线**每轮必然在场**——
+    # 此前它们散在常驻段 + 技能正文 + 模式让路段三处，探索档一句“本段优先于取数前语义确认”
+    # 就把时间窗要求一起让掉了（实测缺陷），而正文在多数回合根本不常驻。
+    # 17,270→18,570（实测 18,432 / 分析回合 18,406，余量与改前同档）。
+    assert len(empty) < 18_570, f"空输入 system_prompt 回涨到 {len(empty)} 字符"
 
     analysis = compose_system_prompt(None, [], username="u", user_role="admin",
                                      skills=skills, capabilities=caps, question="看下趋势")
@@ -232,7 +241,9 @@ def test_prompt_size_guardrail_multi_skill_role():
     # 上限按 ~17% 余量取 16,500；再涨说明往常驻指令里堆料，必须显式拍板。
     # 2026-12-07 同上一条拍板（+513 后实测 16,446）：16,500→16,700。
     # 2026-12-14 同上一条拍板（+340 后实测 16,884）：16,700→17,040。
-    assert len(analysis) < 17_040, f"分析回合 system_prompt 回涨到 {len(analysis)} 字符"
+    # 2026-12-15 同上一条拍板（+228 后实测 17,112）：17,040→17,270。
+    # 2026-12-15 同平台硬约束层拍板（+1,294 后实测 18,406）：17,270→18,570。
+    assert len(analysis) < 18_570, f"分析回合 system_prompt 回涨到 {len(analysis)} 字符"
 
 
 def test_safety_sections_never_dropped_by_slimming():
@@ -247,7 +258,9 @@ def test_safety_sections_never_dropped_by_slimming():
                                    skills=skills, capabilities=caps, question="趋势")
     for must in ("## 数据源黑盒（强约束）", "## 敏感数据合规（强约束，不可协商）",
                  "## 数据查询规范", "名称来源（知识库语料 + 服务端解析裁决）",
-                 "## 平台请求与反馈渠道（不得编造入口）", "# 数据可视化输出约定"):
+                 "## 平台请求与反馈渠道（不得编造入口）", "# 数据可视化输出约定",
+                 # 2026-12-15：平台硬约束段（真源 mind/config/rules/）不得被任何瘦身裁掉
+                 "## 平台硬约束（不随思考模式 / AS-BOT / 模型切换放宽）"):
         assert must in prompt, f"强约束段缺失: {must}"
     # 旧硬口径不得回归：名称来源已改为「知识库语料 + 服务端解析裁决」
     # 2026-11-27 口径迁移（服务端解析裁决），本用例此前仍断言旧标题「名称来源（两处，不必都查）」
@@ -360,7 +373,15 @@ def test_shipped_skill_bodies_keep_traffic_prompt_within_guardrail():
     # 2026-12-15 拍板：ref advertise 行（5 份参考剧本的 key+when 索引，实测净增 263 字符）是
     # ref 机制的必需入口 —— 不付这笔字数，5 份剧本对模型不可达（正文不常驻，模型也不会主动
     # 调 load_skill_guide）。实测 13,991：13,740→14,050（余量 59，再涨必须再拍板）。
-    assert len(prompt) < 14_050, f"两个分析剧本命中的 system_prompt 回涨到 {len(prompt)} 字符"
+    # 2026-12-15 拍板（常驻段补探量/区间必问两条，+228）：实测 14,219，14,050→14,280。
+    # 2026-12-15 同平台硬约束层拍板（+1,294，理由见 test_safety_sections 与本文件首条）：
+    # 实测 15,513，14,280→15,580。
+    # 2026-12-15 用户固定偏好层拍板（+116）：「平台硬约束·统计区间」新增一条取用顺序
+    # （本轮明示 > 固定偏好 > 确认/自选），换来“设了偏好就不再每轮重问、也没设时不拿全表充数”。
+    # 实测 15,629，15,580→15,690（余量 61，再涨必须再拍板）。
+    assert len(prompt) < 15_690, f"两个分析剧本命中的 system_prompt 回涨到 {len(prompt)} 字符"
+
+
 
     # 生产同形：加上知识库段与站点拓扑段（聚合态的逐站规则 ③ 是最长的一条注入项），护栏必须跟着抬
     rich_caps = _caps(*[f"mcp__datahub_semantic__{n}" for n in (
@@ -377,13 +398,50 @@ def test_shipped_skill_bodies_keep_traffic_prompt_within_guardrail():
     assert "## 数据源拓扑" in prod_shape and "运营知识库" in prod_shape, "生产同形载荷未注入拓扑/知识库段"
     # 2026-12-14 拍板（+340 后实测 15,556）：15,300→15,640。
     # 2026-12-15 拍板（同上 ref advertise 净增）：实测 15,819，15,640→15,880（余量 61）。
-    assert len(prod_shape) < 15_880, f"生产同形载荷（含拓扑与知识库）回涨到 {len(prod_shape)} 字符"
+    # 2026-12-15 拍板（同上探量/区间必问 +228）：实测 16,047，15,880→16,110。
+    # 2026-12-15 同平台硬约束层拍板（+1,294）：实测 17,341，16,110→17,410。
+    # 2026-12-15 用户固定偏好层拍板（+116，同「统计区间」取用顺序）：实测 17,457，17,410→17,520。
+    assert len(prod_shape) < 17_520, f"生产同形载荷（含拓扑与知识库）回涨到 {len(prod_shape)} 字符"
 
     # 多源知识检索注入段必须真的在载荷里（写了但被条件分支吞掉 = 白付字数也白拍板）
     assert "（平台同步语料）" in prod_shape, "知识库归属标注未按 provider 派生（措辞回潮或注入被吞）"
     assert "标「外部只读语料」的库只作背景与资料事实" in prod_shape, "双路权威划分缺外部语料裁决"
     # 机制语义归工具描述（每回合随工具定义下发），提示词不得重抄同一句
     assert "并行检索全部已绑定" not in prod_shape, "知识库段重抄了工具描述里的扇出机制（同一文本每回合付两遍）"
+
+
+def test_memory_granted_role_fits_within_guardrail(monkeypatch):
+    """授权了 save_memory 的角色必须单独量一档（此前没有任何预算用例覆盖它 = 没人管膨胀）。
+
+    2026-12-15 偏好层改造：固定偏好段从“背景清单”改成“本轮未指定时的取值依据 + 空值时问要不要存”，
+    MEMORY_RULES 544→787（+243）、段上限 800→1000，且本体每轮注入。
+    最长形状是「槽位全满 + 浮动条目顶到上限」（空槽位只会让段更短：没值可列），
+    实测段体 712 / 整份 17,229，上限 17,300（余量 71）。另证一次“空槽位→存偏好引导”真的进了载荷。
+    """
+    from backend.core import memory_service as ms
+    from backend.modules.mind.execution import prompt_composer as pc
+    from backend.modules.mind.execution.as_bots import load_skills
+
+    full = ([{'id': i, 'slot_key': k, 'entry_no': 1, 'content': '近 3 个月/按天/柱状图/两张图',
+              'source': 'auto'} for i, k in enumerate(ms.FIXED_SLOTS)]
+            + [{'id': 100 + i, 'slot_key': 'correction', 'entry_no': i + 1,
+                'content': f'第{i}条口径纠错' + 'x' * 280, 'source': 'manual'} for i in range(5)])
+    skills = list(load_skills(["data-analysis", "arms-observability", "report-delivery"]))
+    caps = _caps("mcp__datahub_semantic__run_semantic_query", "mcp__datahub_semantic__get_metrics",
+                 "mcp__datahub_memory__save_memory", "mcp__datahub_ask__ask_user")
+
+    def compose(table):
+        monkeypatch.setattr(ms, 'list_entries', lambda uid: table)
+        return pc.compose_system_prompt(None, [], username="u", user_role="viewer", user_id=7,
+                                        skills=skills, capabilities=caps,
+                                        question="官网流量的趋势和占比")
+
+    heaviest = compose(full)
+    # 先证打桩真的注入了（没注入 = 字数假低，拍板作废）
+    assert "用户固定偏好" in heaviest and "用户记忆读写规范" in heaviest
+    assert len(heaviest) < 17_300, f"带固定偏好的分析回合 system_prompt 回涨到 {len(heaviest)} 字符"
+    # 空槽位档：「问用户要不要存为偏好」必须出现（它只在能取数 + 真装了 save_memory 时注入）
+    assert "存为" in compose([])
 
 
 def test_multi_kb_prompt_shape_stays_within_guardrail():
@@ -409,7 +467,10 @@ def test_multi_kb_prompt_shape_stays_within_guardrail():
     assert "（外部只读语料）" in shape, "外部语料没被标注归属（模型会拿它当口径权威）"
     # 2026-12-14 拍板（+340 后实测 14,640）：14,500→14,840。
     # 2026-12-15 拍板（同上 ref advertise）：实测 14,903，14,840→14,960。
-    assert len(shape) < 14_960, f"两库同绑的生产同形回涨到 {len(shape)} 字符"
+    # 2026-12-15 拍板（同上探量/区间必问 +228）：实测 15,131，14,960→15,190。
+    # 2026-12-15 同平台硬约束层拍板（+1,294）：实测 16,425，15,190→16,490。
+    # 2026-12-15 用户固定偏好层拍板（+116，同上「统计区间」取用顺序）：实测 16,541，16,490→16,600。
+    assert len(shape) < 16_600, f"两库同绑的生产同形回涨到 {len(shape)} 字符"
     # 每多一个已接入库的增量必须是个位数级（标签写法漂移会先在这里暴露）
     single = compose_system_prompt(None, [], username="u", user_role="operator",
                                    knowledge_bases=kbs[:1], skills=skills, capabilities=rich_caps,
