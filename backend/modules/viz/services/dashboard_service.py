@@ -2542,6 +2542,13 @@ class ChartService:
 
         from backend.core import viz_query_pool
 
+        # 带 refresh_run_id = 服务端整板刷新批处理（跑在 dashboard_refresh worker 里，
+        # 逐图前还会复查实例是否仍在 running 以支持取消）。它的排队预算必须走批处理口径：
+        # 一块板 19~24 张图排进同一条 4 路通道、单图 15~25s，沿用交互式 60s 预算
+        # 会让尾部图必然“排队超时被取消”（2026-12-15 线上 App·ScanPro 就是这么全 partial 的）。
+        wait_budget = (viz_query_pool.batch_queue_wait_sec()
+                       if refresh_run_id is not None else None)
+
         payloads: dict = {}
         futures: list = []
         busy_reason: str | None = None
@@ -2549,7 +2556,7 @@ class ChartService:
             if busy_reason is not None:
                 continue
             try:
-                futures.append((chart["id"], viz_query_pool.submit(_one, chart)))
+                futures.append((chart["id"], viz_query_pool.submit(_one, chart, wait_budget=wait_budget)))
             except viz_query_pool.VizQueryBusy as exc:
                 # 通道已满：剩下的图如实标未执行，不排进看不见的内部队列
                 busy_reason = str(exc)

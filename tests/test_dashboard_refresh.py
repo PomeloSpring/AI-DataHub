@@ -185,6 +185,99 @@ def test_execute_run_records_partial_and_never_claims_success(monkeypatch):
     args, kwargs = finished[0]
     assert args[1] == "partial"
     assert kwargs["succeeded"] == 1 and kwargs["failed"] == 1
+    # 错因必须随计数上报（线上无 SSH 时 result_summary 是唯一载体），且不得再许诺“卡片里看”
+    assert kwargs["summary"].endswith("1 张失败：失败×1")
+    assert "卡片" not in kwargs["error_message"]
+
+
+def test_failure_reasons_merge_counts_and_strip_leaks():
+    """逐图错因汇总：同类合并计数、最多 3 类、带连接信息的行必须被剔掉。"""
+    payloads = {
+        1: {"error": "看板取数排队超过 60 秒仍未轮到"},
+        2: {"error": "看板取数排队超过 60 秒仍未轮到"},
+        3: {"error": "数据集不存在 host=10.0.0.9 password=x"},
+        4: {"rows": []},
+    }
+    out = svc._failure_reasons(payloads)
+    assert "看板取数排队超过 60 秒仍未轮到×2" in out
+    assert "10.0.0.9" not in out and "password" not in out, "脱敏行不得进对外文案"
+    assert svc._failure_reasons({1: {"rows": []}}) == ""
+
+
+class _ChartCursor:
+    """只认 refresh_all_charts 的那一条 SELECT，其余语句回空。"""
+
+    def __init__(self, rows):
+        self._rows = rows
+        self.rowcount = 1
+        self._result = []
+
+    def execute(self, sql, params=None):
+        self._result = self._rows if "FROM adh_charts" in str(sql) else []
+        return None
+
+    def fetchall(self):
+        return self._result
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class _ChartConn:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def cursor(self):
+        return _ChartCursor(self._rows)
+
+    def commit(self):
+        return None
+
+    def close(self):
+        return None
+
+
+def test_board_refresh_uses_batch_queue_budget(monkeypatch):
+    """整板刷新（带 refresh_run_id）必须走批处理排队预算，不沿用交互式 60s。
+
+    2026-12-15 线上 App·ScanPro（23 图）取证：失败集合恒为按 id 排序的后缀，
+    而这几张逐张重查 1~13s 全部成功——4 路通道 + 60s 交互预算把批处理尾部掐死了。
+    """
+    from concurrent.futures import Future
+
+    import backend.core.viz_query_pool as pool
+    import importlib
+    dash = importlib.import_module("backend.modules.viz.services.dashboard_service")
+
+    charts = [{"id": 1, "name": "a", "chart_type": "bar", "dashboard_id": 10, "workspace_id": 1,
+               "source_type": "dataset", "source_id": 9, "semantic_query": None,
+               "query_source": "raw_sql", "sql_query": None, "config": "{}", "data_cache": None}]
+    monkeypatch.setenv("VIZ_BOARD_REFRESH_QUEUE_WAIT_SEC", "473")
+    monkeypatch.setattr(dash, "check_dashboard_visible", lambda *a, **k: True)
+    monkeypatch.setattr(dash, "get_metadata_conn", lambda: _ChartConn(charts))
+    monkeypatch.setattr(dash, "execute_query", lambda *a, **k: {"id": 5})
+    monkeypatch.setattr(dash, "_invalidate_dashboard_payload", lambda *a, **k: None)
+    monkeypatch.setattr(dash.ChartService, "_refresh_by_channel",
+                        lambda *a, **k: {"columns": [], "rows": []})
+
+    seen = []
+
+    def fake_submit(fn, *args, wait_budget=None, **kwargs):
+        seen.append(wait_budget)
+        fut = Future()
+        fut.set_result(fn(*args, **kwargs))
+        return fut
+
+    monkeypatch.setattr(pool, "submit", fake_submit)
+    dash.chart_service.refresh_all_charts(10, user_id=1, refresh_run_id=5)
+    assert seen == [473.0], "批处理必须拿到自己的排队预算"
+
+    seen.clear()
+    dash.chart_service.refresh_all_charts(10, user_id=1)
+    assert seen == [None], "单图交互式重查仍走交互式预算（不被批处理放宽）"
 
 
 def test_decorate_payload_strips_cache_without_dataset_access(monkeypatch):

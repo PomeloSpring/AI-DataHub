@@ -655,6 +655,30 @@ def _finish_run(run_id: int, status: str, *, error_code: str = "",
         conn.close()
 
 
+def _failure_reasons(payloads: dict, *, limit: int = 3, max_chars: int = 260) -> str:
+    """把逐图错因去重汇总成一句可读文案（失败不得只报数量）。
+
+    线上无 SSH 时，`result_summary` 是用户与运维**唯一**能看到的错因载体：过去只写
+    「N 张失败，详见看板卡片提示」，而失败图不写缓存、卡片上并不显示原因——
+    等于把缺陷藏进计数里（`no-silent-degradation.md`）。这里把同类错因合并计数，
+    并过 `_public_error` 剥掉连接信息，保证对外可读且不泄露。
+    """
+    counts: dict[str, int] = {}
+    for item in payloads.values():
+        if not isinstance(item, dict) or not item.get("error"):
+            continue
+        reason = re.sub(r"\s+", " ", _public_error(item["error"], 120)).strip()
+        reason = reason or "未返回具体原因"
+        counts[reason] = counts.get(reason, 0) + 1
+    if not counts:
+        return ""
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+    text = "；".join(f"{reason}×{n}" for reason, n in ranked)
+    if len(counts) > limit:
+        text += f"（另有 {len(counts) - limit} 类错因，详见服务端日志）"
+    return text[:max_chars]
+
+
 def execute_run(run_id: int, worker_id: str = "") -> dict:
     """Celery 入口：默认参数整板重查，逐图结果落共享缓存。"""
     from backend.modules.viz.services.dashboard_service import chart_service
@@ -703,7 +727,9 @@ def execute_run(run_id: int, worker_id: str = "") -> dict:
         status = "success" if failed == 0 else ("partial" if succeeded else "failed")
         summary = f"图表刷新 {succeeded}/{total} 成功"
         if failed:
-            summary += f"，{failed} 张失败"
+            # 错因必须随计数一起上报：只给“几张失败”让人无从判断是取数坏了还是排队被取消
+            reasons = _failure_reasons(payloads)
+            summary += f"，{failed} 张失败" + (f"：{reasons}" if reasons else "")
         # 取数成功 ≠ 口径正确：有图存在“数据集声明了入参、看板没给值”时，它正按数据集
         # 自身默认值出数（看着正常其实没筛）。整板刷新在 worker 里跑、浏览器拿不到当次
         # 响应，诊断只能随 data_cache 落库 + 在这里汇总成可见文案（no-silent-degradation）
@@ -714,7 +740,7 @@ def execute_run(run_id: int, worker_id: str = "") -> dict:
         _finish_run(int(run_id), status, total=total, succeeded=succeeded, failed=failed,
                     summary=summary,
                     error_code="CHART_FAILED" if failed else "",
-                    error_message="部分图表刷新失败，详见看板卡片提示" if failed else "")
+                    error_message=("部分图表刷新失败，错因见本次刷新结果摘要" if failed else ""))
         return get_run(int(run_id))
     except Exception as exc:  # noqa: BLE001 - 失败必须落实例，不能静默消失
         logger.exception("看板刷新执行失败 run=%s", run_id)

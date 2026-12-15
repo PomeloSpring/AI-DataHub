@@ -37,6 +37,17 @@ DEFAULT_WORKERS = 4
 DEFAULT_MAX_QUEUE = 128
 # 排队预算：等这么久还没轮到就拒（交互式点击的容忍上限量级）。
 DEFAULT_QUEUE_WAIT_SEC = 60.0
+# 整板刷新（服务端批处理）的排队预算，与交互式**必须分开**。
+#
+# 交互式 60s 的语义是「用户的点击早就不新鲜了」；批处理是一块板 19~24 张图一次性
+# 排进同一条 4 路通道，按单图实测 15~25s，尾部图必然等到 60s 之后才轮到——沿用交互
+# 预算等于「大板尾部一定会被自己取消」。2026-12-15 线上 App·ScanPro（23 图）取证：
+# 8 次整板刷新全 partial，失败集合恒为「按 id 排序的后缀」（1/2/5/6 张浮动），
+# 而这 5 张逐张单独重查 1~13s 全部成功 → 错因是排队预算把批处理自己掐死了，不是取数坏了。
+#
+# 批处理的天然上界是 run 租约（`execute_run` 里 10 分钟），默认给 8 分钟，
+# 留出取数收尾与写缓存时间；配 0 = 不设排队上限（由租约与取消检查兜底）。
+DEFAULT_BATCH_QUEUE_WAIT_SEC = 480.0
 
 _BUSY_HINT = ("看板取数通道已满（{inflight} 张图在跑、{queued} 张在排队），本次未发起查询。"
               "请稍后重试；若持续出现，请减少单次刷新的图表数量或调大 VIZ_CHART_WORKERS。")
@@ -86,6 +97,11 @@ def queue_wait_sec() -> float:
     return _env_num("VIZ_CHART_QUEUE_WAIT_SEC", DEFAULT_QUEUE_WAIT_SEC, minimum=0)
 
 
+def batch_queue_wait_sec() -> float:
+    """整板刷新批处理的排队预算（见 `DEFAULT_BATCH_QUEUE_WAIT_SEC` 的取证说明）。"""
+    return _env_num("VIZ_BOARD_REFRESH_QUEUE_WAIT_SEC", DEFAULT_BATCH_QUEUE_WAIT_SEC, minimum=0)
+
+
 _lock = threading.Lock()
 _executor: ThreadPoolExecutor | None = None
 _executor_workers = 0
@@ -107,11 +123,15 @@ def _get_executor() -> ThreadPoolExecutor:
         return _executor
 
 
-def submit(fn: Callable[..., Any], *args, **kwargs) -> Future:
+def submit(fn: Callable[..., Any], *args, wait_budget: float | None = None, **kwargs) -> Future:
     """把一次取数交给专用通道，返回 Future（调用方自取结果）。
 
     满员/超排队上限立即抛 `VizQueryBusy`；排到但已过预算是**执行前**抛
     `VizQueryExpired`（Future 上体现，取结果的调用方会收到它）。
+
+    `wait_budget` 显式覆盖排队预算：交互式留空（走 `VIZ_CHART_QUEUE_WAIT_SEC`），
+    服务端批处理（整板刷新）传 `batch_queue_wait_sec()`——两套语义不同，
+    拿交互预算去卡批处理会让大板尾部图必然被取消。
     """
     global _pending
     global_capacity = workers() + max_queue()
@@ -120,7 +140,7 @@ def submit(fn: Callable[..., Any], *args, **kwargs) -> Future:
             raise VizQueryBusy(busy_message(inflight=workers(), queued=max(0, _pending - workers())))
         _pending += 1
     submitted_at = time.monotonic()
-    budget = queue_wait_sec()
+    budget = queue_wait_sec() if wait_budget is None else float(wait_budget)
 
     def _task() -> Any:
         global _pending
@@ -138,18 +158,18 @@ def submit(fn: Callable[..., Any], *args, **kwargs) -> Future:
     return _get_executor().submit(_task)
 
 
-def run(fn: Callable[..., Any], *args, **kwargs) -> Any:
+def run(fn: Callable[..., Any], *args, wait_budget: float | None = None, **kwargs) -> Any:
     """同步等待版本（服务层内部串行调用、脚本与测试用）。"""
-    return submit(fn, *args, **kwargs).result()
+    return submit(fn, *args, wait_budget=wait_budget, **kwargs).result()
 
 
-async def run_async(fn: Callable[..., Any], *args, **kwargs) -> Any:
+async def run_async(fn: Callable[..., Any], *args, wait_budget: float | None = None, **kwargs) -> Any:
     """异步端点用：把任务放进专用通道，再 await 结果。
 
     关键点是 **await 期间不占 anyio 的共享线程池**：过去 `def` 端点整段（含数据源
     往返的几十秒）都在共享池的一个线程上，一块板 24 张图就把池吃掉大半。
     """
-    future = submit(fn, *args, **kwargs)
+    future = submit(fn, *args, wait_budget=wait_budget, **kwargs)
     return await asyncio.wrap_future(future)
 
 
@@ -157,7 +177,8 @@ def stats() -> dict:
     """运行态（诊断/用例用）：并发度、排队上限、当前在途量。"""
     with _lock:
         return {"workers": workers(), "max_queue": max_queue(),
-                "queue_wait_sec": queue_wait_sec(), "pending": _pending}
+                "queue_wait_sec": queue_wait_sec(), "batch_queue_wait_sec": batch_queue_wait_sec(),
+                "pending": _pending}
 
 
 def reset_for_tests() -> None:
