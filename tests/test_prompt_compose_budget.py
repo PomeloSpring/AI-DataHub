@@ -357,7 +357,10 @@ def test_shipped_skill_bodies_keep_traffic_prompt_within_guardrail():
     # 实测基线：25,000+（两剧本常驻）→ 12,415（正文退出）→ 11,560（常驻段去重后）。
     # 2026-12-07 拍板：+513（平台请求与反馈渠道常驻段）后实测 13,280，13,000→13,400。
     # 2026-12-14 拍板（+340 后实测 13,728）：13,400→13,740（余量仍只有 12 字符，再涨必须再拍板）。
-    assert len(prompt) < 13_740, f"两个分析剧本命中的 system_prompt 回涨到 {len(prompt)} 字符"
+    # 2026-12-15 拍板：ref advertise 行（5 份参考剧本的 key+when 索引，实测净增 263 字符）是
+    # ref 机制的必需入口 —— 不付这笔字数，5 份剧本对模型不可达（正文不常驻，模型也不会主动
+    # 调 load_skill_guide）。实测 13,991：13,740→14,050（余量 59，再涨必须再拍板）。
+    assert len(prompt) < 14_050, f"两个分析剧本命中的 system_prompt 回涨到 {len(prompt)} 字符"
 
     # 生产同形：加上知识库段与站点拓扑段（聚合态的逐站规则 ③ 是最长的一条注入项），护栏必须跟着抬
     rich_caps = _caps(*[f"mcp__datahub_semantic__{n}" for n in (
@@ -373,7 +376,8 @@ def test_shipped_skill_bodies_keep_traffic_prompt_within_guardrail():
                                        site_code="global", authorized_sites=sites, question=question)
     assert "## 数据源拓扑" in prod_shape and "运营知识库" in prod_shape, "生产同形载荷未注入拓扑/知识库段"
     # 2026-12-14 拍板（+340 后实测 15,556）：15,300→15,640。
-    assert len(prod_shape) < 15_640, f"生产同形载荷（含拓扑与知识库）回涨到 {len(prod_shape)} 字符"
+    # 2026-12-15 拍板（同上 ref advertise 净增）：实测 15,819，15,640→15,880（余量 61）。
+    assert len(prod_shape) < 15_880, f"生产同形载荷（含拓扑与知识库）回涨到 {len(prod_shape)} 字符"
 
     # 多源知识检索注入段必须真的在载荷里（写了但被条件分支吞掉 = 白付字数也白拍板）
     assert "（平台同步语料）" in prod_shape, "知识库归属标注未按 provider 派生（措辞回潮或注入被吞）"
@@ -404,7 +408,8 @@ def test_multi_kb_prompt_shape_stays_within_guardrail():
                                   quick_paths=[], site_code="", question=question)
     assert "（外部只读语料）" in shape, "外部语料没被标注归属（模型会拿它当口径权威）"
     # 2026-12-14 拍板（+340 后实测 14,640）：14,500→14,840。
-    assert len(shape) < 14_840, f"两库同绑的生产同形回涨到 {len(shape)} 字符"
+    # 2026-12-15 拍板（同上 ref advertise）：实测 14,903，14,840→14,960。
+    assert len(shape) < 14_960, f"两库同绑的生产同形回涨到 {len(shape)} 字符"
     # 每多一个已接入库的增量必须是个位数级（标签写法漂移会先在这里暴露）
     single = compose_system_prompt(None, [], username="u", user_role="operator",
                                    knowledge_bases=kbs[:1], skills=skills, capabilities=rich_caps,

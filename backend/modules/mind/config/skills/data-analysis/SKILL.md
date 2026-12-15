@@ -7,6 +7,12 @@ category: analysis
 exclusive_group: playbook
 requires_any: [run_semantic_query]
 triggers: [分析, 趋势, 环比, 同比, 增长, 下降, 上升, 波动, 异常, 留存, 漏斗, 转化, 流失, 画像, 分布, 占比, 排名, 对比, 归因, 为什么, 原因, 走势, 拐点, 指标, 统计, 汇总, 多少, 流量, 访问量, 访问, PV, UV, 页面, 渠道, 投放, 新增, 活跃, 复购, 会员, 门店, 工单, 销售, 血缘, 数据来源, 影响面, 多久更新]
+refs:
+  - {key: user-behavior-map, file: references/user-behavior-map.md, when: 拆解用户行为类问题、不确定该用哪类用户数据时}
+  - {key: churn-retention, file: references/churn-retention.md, when: 算流失/沉默/留存/回流口径时}
+  - {key: funnel-path, file: references/funnel-path.md, when: 算漏斗或路径（步骤定义、判序窗口、严格与宽松）时}
+  - {key: exploration-playbook, file: references/exploration-playbook.md, when: 自主探索（先看目录再取数、口径歧义给代理口径并标注）时}
+  - {key: device-scan-quality, file: references/device-scan-quality.md, when: 算作业/设备质量类指标（计数/耗时/比率/消耗）时}
 display_name_en: "Data Analysis"
 description_en: "Semantic-layer business data analysis: metrics, dimensions, drill-down, cross-site comparison and charts via governed queries."
 ---
@@ -21,6 +27,8 @@ description_en: "Semantic-layer business data analysis: metrics, dimensions, dri
 3. **已明确且唯一的别重复问**：用户本轮/同一会话已确认且未改口，或会话已明确选择的站点、字典唯一且精确对应的口径已确定 → 直接做，并在结论里**回显所用口径**；个人记忆不得自动补时间、维度或范围。用户只要总量/单值时 `dimensions=[]`；要趋势/分布/排名/对比但未给分组维度时，给真实候选让用户选，不得自己补“最贴近”的维度。
 
 > 探索预算管「无目的重复」，不管「该做的消歧」：为定口径查一次或问一句不算浪费，反而是最快的路径。
+
+- **参考剧本按需取回**：能力地图（哪类用户问题该用哪个对象/数据集/路径）、流失留存口径族、漏斗与路径口径、自主探索约定、设备扫描质量剧本都不在正文里；需要时用 `load_skill_guide(name='data-analysis', ref=<技能清单行里列出的 key>)` 取回，用到才付字数。剧本只讲**怎么判、怎么算、怎么防错**，不给表名/字段名/具体数值；**它不改变本技能的取数通道**（仍只用 `run_semantic_query`，不写也不执行 SQL），也不提供任何名称——名称一律现查现用。
 
 ## 〇之二、探索模式例外（**仅当**系统提示词「本轮模式与能力边界」段声明本轮为「探索」时生效）
 

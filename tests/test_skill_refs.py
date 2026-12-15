@@ -294,3 +294,33 @@ def test_ref_is_an_optional_parameter_of_the_same_tool():
 def test_guide_tool_description_explains_ref():
     desc = skt.TOOL_SPECS[0]["description"]
     assert "ref" in desc and "参考剧本" in desc
+
+
+# ── 7. pro-analysis 同挂同一份能力地图（2026-12-15 拍板）────────────────────
+# 两个剧本同属 `exclusive_group: playbook`（同一回合只展开一份）。只给 data-analysis 挂
+# refs，走 execute_sql 通道的 pro-analysis 就永远拿不到口径族 —— 同一个问题在两个助手里
+# 会给出两套口径。副本必须与正本逐字一致，否则两份独立演进必然漂移。
+
+
+def test_pro_analysis_declares_the_same_refs_as_data_analysis():
+    base = skill_loader.load_skill("data-analysis")["refs"]
+    copy = skill_loader.load_skill("pro-analysis")["refs"]
+    assert len(base) == 5, "data-analysis 必须声明 5 份参考剧本"
+    assert [(r["key"], r["file"]) for r in copy] == [(r["key"], r["file"]) for r in base]
+
+
+def test_pro_analysis_ref_files_are_identical_copies():
+    for ref in skill_loader.load_skill("pro-analysis")["refs"]:
+        base = skill_loader.read_skill_ref("data-analysis", ref["file"])
+        copy = skill_loader.read_skill_ref("pro-analysis", ref["file"])
+        assert base and copy, f"{ref['key']} 两边都必须读得到（缺一份 = 那个助手永远取不到）"
+        assert base == copy, f"{ref['key']} 副本与正本不一致（两份会各自漂移）"
+
+
+def test_pro_analysis_advertises_the_same_ref_index():
+    skills = as_bots.load_skills(["pro-analysis"])
+    assert skills and len(skills[0]["refs"]) == 5
+    line = pc._skill_lines(skills, [], {})[0]
+    assert "参考剧本 5 份" in line
+    for ref in skills[0]["refs"]:
+        assert ref["key"] in line, "advertise 漏了 key，模型按 key 取回时无从下手"
