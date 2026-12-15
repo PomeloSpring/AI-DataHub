@@ -1142,7 +1142,7 @@ def _business_graph_uris(system_scope_flag: bool) -> list[str]:
 
 
 def _path_view(path: dict) -> dict:
-    """行为路径的业务视图：只保留串联所需字段（数据集提示等取数细节不重复下发）。"""
+    """行为路径的业务视图：串联字段 + 取数落点（dataset_hint / query_object / window_sec）。"""
     details = [s for s in (path.get("step_details") or []) if isinstance(s, dict)]
     details.sort(key=lambda s: s.get("order") or 0)
     steps = [{
@@ -1151,7 +1151,7 @@ def _path_view(path: dict) -> dict:
         "object_key": str(s.get("object_key") or ""),
         "event": str(s.get("event") or ""),
     } for s in details]
-    return {
+    view = {
         "path_key": str(path.get("path_key") or ""),
         "title": str(path.get("title") or ""),
         "ontology": str(path.get("ontology") or ""),
@@ -1160,6 +1160,18 @@ def _path_view(path: dict) -> dict:
         "steps": steps,
         "objects": sorted({s["object_key"] for s in steps if s["object_key"]}),
     }
+    # 取数落点必须随路径下发（2026-12-15 缺陷）：提示词「工具返回字段怎么用」④ 恰恰教模型
+    # 按 `dataset_hint.dataset` + `dataset_hint.params` 取整条路径（或用 `query_object` 走
+    # run_semantic_query）；裁掉这三个字段，模型拿到的是一条**查不到数**的路径。
+    # canonical 没声明就不编造空键 —— 空 dataset_hint 会被读成「有落点但没参数」。
+    if path.get("window_sec") is not None:
+        view["window_sec"] = path["window_sec"]
+    if str(path.get("query_object") or "").strip():
+        view["query_object"] = str(path["query_object"]).strip()
+    hint = path.get("dataset_hint")
+    if isinstance(hint, dict) and hint:
+        view["dataset_hint"] = hint
+    return view
 
 
 def _resolve_network(objects: list[str], max_hops: int, system_scope_flag: bool) -> dict:
@@ -1421,9 +1433,27 @@ async def query_dataset(args):
         }
         result = await asyncio.to_thread(
             dataset_service.query_dataset, int(ds["id"]), params, identity)
-        # 数据源黑盒: 剥离可能出现的 SQL/物理细节
-        for k in ("sql", "base_sql", "secured_sql", "datasource_id", "catalog_ref"):
+        # 数据源黑盒（护栏 §7）：剥离生成 SQL / 内部标识 / **物理表名清单**。
+        # `resolved_tables` 是数据集编译触及的物理表名清单（dataset_service._query_sql 随结果返回），
+        # 2026-12-15 缺陷：黑名单式 pop 漏了它 —— 工具一授权给 AS-BOT，物理表随每次取数下发。
+        # 出站守卫已把它列为禁发键（fail-loud），此处剥离是工具层的第一道。
+        physical_tables = [str(t) for t in (result.get("resolved_tables") or [])]
+        for k in ("sql", "base_sql", "secured_sql", "datasource_id", "catalog_ref",
+                  "resolved_tables", "physical_table", "provenance", "security_context"):
             result.pop(k, None)
+        # 治理串与 run_semantic_query 同源（safe_governance_notes）：物理列名→业务名，
+        # 不自造第二套口径；label_map 取本数据集 field_config 的「字段→业务名」。
+        from backend.semantics.contract import safe_governance_notes as _safe_governance_notes
+        from backend.semantics.sql_params import parse_json_obj
+        fields = parse_json_obj(ds.get("field_config"), []) or []
+        label_map = {str(f.get("field")): str(f.get("label") or f.get("field"))
+                     for f in fields if isinstance(f, dict) and f.get("field")}
+        gov = {k: result.pop(k, None) for k in ("applied_rls", "masked_columns")}
+        if any(gov.values()):
+            result.update(_safe_governance_notes(
+                list(gov.get("applied_rls") or []),
+                list(gov.get("masked_columns") or []),
+                label_map=label_map, redact=physical_tables))
         return _text(result)
     except Exception as e:
         logger.error("query_dataset error: %s", e)
@@ -1555,6 +1585,7 @@ TOOL_SPECS = [
             "**不得**把报错当成「对象之间没关系」。"
             "`truncated`/`truncated_note` 出现时，未下发的对象与关系**不得**断言为无关系。 "
             "多个对象一次带齐（最多 6 个），不要拆成多轮；`max_hops` 1~3（默认 2）。"
+            "`behavior_paths[]` 自带取数落点：`dataset_hint.dataset` + `dataset_hint.params` 用 `query_dataset` 取**整条路径**（`dataset_hint.dimensions/metrics` 可再下钻一层），`query_object` 用 `run_semantic_query`；`window_sec` 是判序窗口。步骤与窗口已按口径声明好，**不得**把各步数据并列起来自己拼转化率（分子分母与样本量都会错）；canonical 未声明落点时不编造空键，此时该路径只能当结构参考。"
         ),
         "schema": {
             "object": Annotated[Optional[str], "单个业务对象名/别名/object key，如「案例」"],

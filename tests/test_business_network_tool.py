@@ -297,6 +297,50 @@ class TestHandler:
         assert out["degraded"] is True
         assert set(out["degraded_reason"]) == {"state_machines", "behavior_paths"}
 
+    def test_path_carries_query_landing_points(self, monkeypatch):
+        """落点必须下发：裁掉 dataset_hint/query_object/window_sec，模型拿到的是查不到数的路径。"""
+        _stub_flows(monkeypatch, paths=[{
+            "path_key": "scan_funnel", "title": "13 步关键路径", "ontology": "联耀",
+            "entity": "用户", "event_time": "事件时间", "window_sec": 1800,
+            "query_object": "app_usage_event",
+            "dataset_hint": {"dataset": "用户近3个月关键路径转换率",
+                             "params": {"start_date": "date", "window_sec": "int"},
+                             "dimensions": ["步骤"], "metrics": ["用户数"], "certified": True},
+            "step_details": [{"order": 1, "name": "开始扫描", "object_key": "app_usage_event",
+                              "event": "scanBegin"}],
+        }])
+        path = _payload(_run({"object": "案例"}, monkeypatch))["behavior_paths"][0]
+        assert path["window_sec"] == 1800
+        assert path["query_object"] == "app_usage_event"
+        assert path["dataset_hint"]["dataset"] == "用户近3个月关键路径转换率"
+        assert path["dataset_hint"]["params"]["start_date"] == "date"
+
+    def test_path_without_landing_point_does_not_fabricate_empty_keys(self, monkeypatch):
+        """canonical 没声明落点就不编造空键（空 dataset_hint 会被读成「有落点但没参数」）。"""
+        _stub_flows(monkeypatch, paths=[{
+            "path_key": "case_order_flow", "title": "案例到订单", "ontology": "联耀",
+            "entity": "案例", "event_time": "创建时间",
+            "step_details": [{"order": 1, "name": "案例立项", "object_key": "case", "event": "立项"}],
+        }])
+        path = _payload(_run({"object": "案例"}, monkeypatch))["behavior_paths"][0]
+        for key in ("window_sec", "query_object", "dataset_hint"):
+            assert key not in path, f"未声明的落点不得编造空键：{key}"
+
+    def test_path_landing_point_passes_outbound_guard(self, monkeypatch):
+        """落点只给业务名与声明层参数，不得带物理表/生成 SQL/内部标识（护栏 §7）。"""
+        from backend.modules.mind.execution.outbound_guard import find_sensitive_hits
+        _stub_flows(monkeypatch, paths=[{
+            "path_key": "scan_funnel", "title": "13 步关键路径", "ontology": "联耀",
+            "entity": "用户", "event_time": "事件时间", "window_sec": 1800,
+            "dataset_hint": {"dataset": "用户近3个月关键路径转换率",
+                             "params": {"start_date": "date"},
+                             "dimensions": ["步骤"], "metrics": ["用户数"], "certified": True},
+            "step_details": [{"order": 1, "name": "开始扫描", "object_key": "app_usage_event",
+                              "event": "scanBegin"}],
+        }])
+        text = _run({"object": "案例"}, monkeypatch)["content"][0]["text"]
+        assert find_sensitive_hits(text) == []
+
 
 # ── 注册契约（面板可见 + 逐工具授权可注册）──────────────────────────
 

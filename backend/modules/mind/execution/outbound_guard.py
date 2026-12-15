@@ -85,6 +85,12 @@ SENSITIVE_OUTPUT_KEYS = (
     # 只看键名不看值（见上方注释），撞名就是全量拒发，而且拒的是整条工具结果。
     "datasource_id", "catalog_ref", "physical_table", "base_sql", "secured_sql",
     "provenance", "security_context",
+    # `resolved_tables` 是数据集编译触及的**物理表名清单**（dataset_service._query_sql
+    # 把它随取数结果一起返回，供前端/审计用）。2026-12-15 缺陷：query_dataset 工具层的
+    # 黑名单式剥离漏了它，工具一授权给 AS-BOT，物理表就随每次取数下发给模型。
+    # 这里列为禁发键 = 纵深防御：任何工具再漏剥都会在出口被整条拒发（fail-loud），
+    # 而不是静默放行。工具层已同步剥离（见 semantic_tools.query_dataset）。
+    "resolved_tables",
 )
 
 # 键名后跟 : 或 = ，容忍引号与空白（匹配 "password": "x" / password=x / 'password' => 'x'）
