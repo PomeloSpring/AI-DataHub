@@ -6,8 +6,9 @@
  * 2. 队列任务：定时执行 / 报告生成 / 同步执行 三类队列执行实例（进度、结果、卡死标记、停止）；
  * 3. 同步任务：数据同步任务定义 + 本体知识库同步水位线。
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useKeywordFilter } from '@/hooks/useKeywordFilter';
 import { toast } from '@/lib/toast';
 import PaginationBar, { DEFAULT_PAGE_SIZE } from '@/components/PaginationBar';
 import { t , t as tr } from '@/i18n/runtime';
@@ -96,22 +97,8 @@ function runProgress(run: QueuedRun): string {
 }
 
 /**
- * 关键词搜索框：停手 delay 后才提交到服务端（防抖），提交时回到第 1 页。
- * 首次挂载/回写（input === committed）不启动定时器，避免翻页被“弹回”第 1 页。
+ * 关键词防抖搜索已抽到 `@/hooks/useKeywordFilter`（评测中心同口径复用，避免两份漂移）。
  */
-function useKeywordFilter(resetPage: () => void, delay = 300) {
-  const [input, setInput] = useState('');
-  const [committed, setCommitted] = useState('');
-  const resetRef = useRef(resetPage);
-  resetRef.current = resetPage;
-  useEffect(() => {
-    if (input === committed) return;
-    const timer = setTimeout(() => { setCommitted(input); resetRef.current(); }, delay);
-    return () => clearTimeout(timer);
-  }, [input, committed, delay]);
-  const clear = useCallback(() => { setInput(''); setCommitted(''); resetRef.current(); }, []);
-  return { input, setInput, committed, clear };
-}
 
 function StatCard({ icon: Icon, label, value, accent, warn }: {
   icon: any; label: string; value: number; accent?: string; warn?: boolean;

@@ -20,6 +20,17 @@ export interface SuiteMeta {
 
 export interface CapabilityMeta { key: string; label: string; }
 
+/** 服务端分页信封（/eval/cases、/eval/runs、/eval/runs/{id}/results 共用） */
+export interface Paged<T> {
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+/** 标签候选（来自 /eval/case-tags）：下拉选标签，不让人手抄标签串 */
+export interface CaseTagOption { value: string; count: number; }
+
 export interface EvalCase {
   id: number;
   case_key: string;
@@ -65,7 +76,11 @@ export interface RunResult {
   score: number | null;
   sources: Record<string, string>;
   duration_ms: number;
-  /** 由面板从用例表补齐，供"失败就地处置"使用（后端结果表不冗余存这些） */
+  /**
+   * 服务端 LEFT JOIN 用例表带回（结果表有意不冗余存这些）。
+   * 用例被删时为 null，此时就地处置（转候选/标缺陷）不可用。
+   */
+  case_id?: number | null;
   capability?: string;
   question?: string;
   case_status?: CaseStatus;
@@ -155,6 +170,14 @@ export const CASE_STATUS_LABEL: Record<CaseStatus, string> = {
 
 export const TRIGGER_LABEL: Record<string, string> = {
   manual: tr('k_2a3e7f5c38'), celery: tr('k_fcbda54a71'), ci: 'CI',
+};
+
+/** 运行状态候选（与 adh_eval_runs.status 注释列同源） */
+export const RUN_STATUS_OPTIONS = ['queued', 'running', 'done', 'failed'];
+
+/** 门禁视角：passed=跑完且双口径都过；breached=跑完但相对回退或低于绝对下限 */
+export const GATE_VIEW_LABEL: Record<string, string> = {
+  passed: tr('k_a094280a2d'), breached: tr('k_f4c82c8180'),
 };
 
 /** 确定性层同步跑（零 LLM、不触达数据源）；真实检索/端到端走 Celery。 */

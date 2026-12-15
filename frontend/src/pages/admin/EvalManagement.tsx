@@ -1,11 +1,13 @@
 /**
- * 评测中心（壳层）：负责装载跨面板共享的事实并摆 TAB。
+ * 评测中心（壳层）：装载跨面板共享的元信息并摆 TAB。
  *
- * 面板拆分见 ./eval/*。这里刻意只做四件事：
- *  1. 拉一次 suites / capabilities / cases / runs / coverage / precheck，
+ * 面板拆分见 ./eval/*。这里只做四件事：
+ *  1. 拉 suites / capabilities / coverage / precheck / gate（跳面板共用的事实），
  *     避免各面板各自拉一份导致口径不一致；
  *  2. 门禁阈值的读写（阈值改了要立刻反映到结论上，所以放在壳层统一刷新）；
- *  3. 概览矩阵点击 → 带着 (层, 契约) 跳到用例面板新建。
+ *  3. 概览矩阵点击 → 带着 (层, 契约) 跳到用例面板新建；
+ *  4. 「刷新」以 refreshToken 下发：用例/运行的筛选与分页已下沉到各面板，
+ *     壳层不再替它们拉全量列表（旧版一次拉全部用例 + 50 条运行给三个面板共用）。
  *
  * 呈现纪律（旧版踩过的坑）：
  *  - 发布结论只认 release_ok，不认"未回退"；
@@ -30,8 +32,7 @@ import EvalRunsPanel from './eval/EvalRunsPanel';
 import EvalComparePanel from './eval/EvalComparePanel';
 import {
   expectList,
-  type CapabilityMeta, type CoverageCell, type EvalCase, type EvalRun,
-  type PrecheckPayload, type SuiteMeta,
+  type CapabilityMeta, type CoverageCell, type PrecheckPayload, type SuiteMeta,
 } from './eval/shared';
 import { useTranslation } from 'react-i18next';
 import { t as tr } from '@/i18n/runtime';
@@ -49,14 +50,11 @@ export default function EvalManagement() {
   const [tab, setTab] = useState('overview');
   const [suites, setSuites] = useState<SuiteMeta[]>([]);
   const [capabilities, setCapabilities] = useState<CapabilityMeta[]>([]);
-  const [cases, setCases] = useState<EvalCase[]>([]);
-  const [runs, setRuns] = useState<EvalRun[]>([]);
   const [cells, setCells] = useState<CoverageCell[]>([]);
   const [precheck, setPrecheck] = useState<PrecheckPayload | null>(null);
   const [gate, setGate] = useState<any[]>([]);
-  const [suiteFilter, setSuiteFilter] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  // 递增即通知各面板重拉当前页（保留面板自己的筛选条件）
+  const [refreshToken, setRefreshToken] = useState(0);
   const [preset, setPreset] = useState<{ suite: string; capability: string; nonce: number } | null>(null);
 
   const loadMeta = useCallback(async () => {
@@ -68,35 +66,8 @@ export default function EvalManagement() {
       setSuites(data.suites);
       setCapabilities(Array.isArray(data.capabilities) ? data.capabilities : []);
     } catch (e: any) {
-      const msg = e.message || e.response?.data?.detail || tr('k_55a5fb288c');
-      setError(msg);
-      toast.error(msg);
-    }
-  }, []);
-
-  const loadCases = useCallback(async () => {
-    setLoading(true);
-    try {
-      const { data } = await client.get('/eval/cases', {
-        params: { suite: suiteFilter, include_inactive: true },
-      });
-      setCases(expectList(data, tr('k_c4819b2d07')));
-      setError('');
-    } catch (e: any) {
-      const msg = e.message || e.response?.data?.detail || tr('k_4d14eab7ca');
-      setError(msg);
-      toast.error(msg);
-    } finally {
-      setLoading(false);
-    }
-  }, [suiteFilter]);
-
-  const loadRuns = useCallback(async () => {
-    try {
-      const { data } = await client.get('/eval/runs', { params: { limit: 50 } });
-      setRuns(expectList(data, tr('k_408cd702ca')));
-    } catch (e: any) {
-      toast.error(e.message || e.response?.data?.detail || t('k_21ad12cf48'));
+      // 元信息拉不到时表单会缺层/缺契约选项，必须显式告知（不静默当“没有层”）
+      toast.error(e.message || e.response?.data?.detail || tr('k_55a5fb288c'));
     }
   }, []);
 
@@ -129,12 +100,13 @@ export default function EvalManagement() {
   }, []);
 
   useEffect(() => {
-    loadMeta(); loadRuns(); loadPrecheck(); loadCoverage(); loadGate();
-  }, [loadMeta, loadRuns, loadPrecheck, loadCoverage, loadGate]);
-  useEffect(() => { loadCases(); }, [loadCases]);
+    loadMeta(); loadPrecheck(); loadCoverage(); loadGate();
+  }, [loadMeta, loadPrecheck, loadCoverage, loadGate]);
 
+  /** 刷新：壳层重拉门禁/覆盖度，面板重拉当页（各自的筛选条件不变） */
   const refreshAll = () => {
-    loadCases(); loadRuns(); loadPrecheck(); loadCoverage(); loadGate();
+    setRefreshToken(n => n + 1);
+    loadPrecheck(); loadCoverage(); loadGate();
   };
 
   const createAt = (suite: string, capability: string) => {
@@ -158,8 +130,9 @@ export default function EvalManagement() {
   };
 
   return (
-    <div className="p-6 space-y-4">
-      <div className="flex items-center gap-2">
+    // 有界滚动外壳（list-pagination-server-side §3.1）：分页条不得被整页滚动推出视口
+    <div className="flex h-full min-h-0 flex-col gap-4 p-6">
+      <div className="flex items-center gap-2 shrink-0">
         <FlaskConical className="h-5 w-5" />
         <h1 className="text-lg font-semibold">{t("k_7ef657c48e")}</h1>
         <Badge variant="outline" className="text-[10px]">{t('k_df39a57c25')}</Badge>
@@ -175,13 +148,13 @@ export default function EvalManagement() {
         </Button>
       </div>
 
-      <p className="text-xs text-muted-foreground leading-relaxed">
+      <p className="text-xs text-muted-foreground leading-relaxed shrink-0">
         {tr('k_42a88e92bb')}<b>{t("k_74dab54146")}</b>{tr('k_bb5141bbec')}{' '}<b>{t("k_c4aa974b5b")}</b>）、<b>{t("k_1cc9c0c911")}</b>{tr('k_02049f0530')}<b>{t("k_f80c1d9fec")}</b>）、<b>{t("k_84ab44bf9a")}</b>、
         <b>{t("k_7a043aa209")}</b>{tr('k_812930da07')}{' '}<b>release_ok</b>{t('k_20fe802002')}
       </p>
 
-      <Tabs value={tab} onValueChange={setTab}>
-        <TabsList className="grid grid-cols-5 w-full max-w-2xl">
+      <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col">
+        <TabsList className="grid grid-cols-5 w-full max-w-2xl shrink-0">
           <TabsTrigger value="overview"><LayoutDashboard className="h-3.5 w-3.5 mr-1" />{t("k_5060421d15")}</TabsTrigger>
           <TabsTrigger value="cases"><Plus className="h-3.5 w-3.5 mr-1" />{t("k_024dad9fb0")}</TabsTrigger>
           <TabsTrigger value="runs"><RefreshCw className="h-3.5 w-3.5 mr-1" />{t("k_0c3acd446f")}</TabsTrigger>
@@ -189,29 +162,28 @@ export default function EvalManagement() {
           <TabsTrigger value="gate"><Settings2 className="h-3.5 w-3.5 mr-1" />{t("k_a0d14adcf1")}</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="overview">
+        <TabsContent value="overview" className="relative min-h-0 flex-1 overflow-y-auto">
           <EvalOverview suites={suites} capabilities={capabilities} cells={cells}
             precheck={precheck} onCreateAt={createAt} onRefresh={refreshAll} />
         </TabsContent>
 
-        <TabsContent value="cases">
-          <EvalCasesPanel suites={suites} capabilities={capabilities} cases={cases}
-            loading={loading} error={error} suiteFilter={suiteFilter}
-            onSuiteFilter={setSuiteFilter} preset={preset}
-            onChanged={() => { loadCases(); loadCoverage(); loadPrecheck(); }} />
+        <TabsContent value="cases" className="flex min-h-0 flex-1 flex-col">
+          <EvalCasesPanel suites={suites} capabilities={capabilities}
+            refreshToken={refreshToken} preset={preset}
+            onChanged={() => { loadCoverage(); loadPrecheck(); }} />
         </TabsContent>
 
-        <TabsContent value="runs">
-          <EvalRunsPanel suites={suites} capabilities={capabilities} runs={runs} cases={cases}
-            onRefreshRuns={() => { loadRuns(); loadPrecheck(); }}
-            onRefreshCases={() => { loadCases(); loadCoverage(); }} />
+        <TabsContent value="runs" className="flex min-h-0 flex-1 flex-col">
+          <EvalRunsPanel suites={suites} capabilities={capabilities}
+            refreshToken={refreshToken}
+            onChanged={() => { loadPrecheck(); loadCoverage(); }} />
         </TabsContent>
 
-        <TabsContent value="compare">
-          <EvalComparePanel runs={runs} />
+        <TabsContent value="compare" className="flex min-h-0 flex-1 flex-col">
+          <EvalComparePanel suites={suites} />
         </TabsContent>
 
-        <TabsContent value="gate" className="space-y-3">
+        <TabsContent value="gate" className="relative min-h-0 flex-1 space-y-3 overflow-y-auto">
           <div className="border rounded-md p-3 space-y-2">
             <div className="flex items-center gap-2">
               <Settings2 className="h-4 w-4" />

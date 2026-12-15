@@ -172,16 +172,31 @@ def delete_gate(policy_id: int, user: dict = Depends(require_admin)):
 # ── 用例 CRUD ───────────────────────────────────────────────────────────────
 
 @router.get("/cases")
-def list_cases(suite: str = Query(""), tags: str = Query(""),
-               case_status: str = Query(""),
-               include_inactive: bool = Query(False), user: dict = Depends(get_current_user)):
-    if suite and suite not in SUITES:
-        raise HTTPException(status_code=400, detail=f"suite 无效，应为 {list(SUITES)}")
-    if case_status and case_status not in CASE_STATUSES:
-        raise HTTPException(status_code=400, detail=f"case_status 无效，应为 {list(CASE_STATUSES)}")
+def list_cases(suite: str = Query(""), tags: str = Query(""), case_status: str = Query(""),
+               capability: str = Query(""), keyword: str = Query(""),
+               active: str = Query("all", description="all | enabled | disabled"),
+               page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=200),
+               user: dict = Depends(get_current_user)):
+    """用例清单：筛选与分页全部下推 SQL，``total`` 来自 COUNT(*)。
+
+    旧实现一次全量拉回前端切片，两个后果：184 条全进 DOM；且“检索”只能
+    在已加载的那一屏里找，换层/翻页后用户看到的条数与真实命中数不同口径。
+    """
     try:
-        rows = store.list_cases(suite=suite, tags=tags, active_only=not include_inactive,
-                                case_status=case_status)
+        return store.page_cases(page=page, page_size=page_size, suite=suite, tags=tags,
+                               case_status=case_status, capability=capability,
+                               keyword=keyword, active=active)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except store.EvalStoreError as e:
+        raise _store_error(e) from e
+
+
+@router.get("/case-tags")
+def list_case_tags(user: dict = Depends(get_current_user)):
+    """标签候选（值 + 用例数）：页面用下拉选标签，不让人手抄标签串。"""
+    try:
+        rows = store.case_tag_options()
     except store.EvalStoreError as e:
         raise _store_error(e) from e
     return {"items": rows, "total": len(rows)}
@@ -280,13 +295,24 @@ def create_run(body: RunRequest, user: dict = Depends(require_admin)):
 
 
 @router.get("/runs")
-def list_runs(suite: str = Query(""), limit: int = Query(50, ge=1, le=200),
+def list_runs(suite: str = Query(""), status: str = Query("all"),
+              trigger: str = Query("all"), gate: str = Query("all"),
+              keyword: str = Query(""), date_from: str = Query(""), date_to: str = Query(""),
+              page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=200),
               user: dict = Depends(get_current_user)):
+    """运行记录：层/状态/触发方式/门禁结论/关键词/时间区间检索 + 服务端分页。
+
+    ``gate=passed|breached`` 查的是“跑完且双口径都过 / 跑完但有一项不过”，
+    未跑完的行不归入任一侧（queued/failed 用 status 筛）。
+    """
     try:
-        rows = store.list_runs(suite=suite, limit=limit)
+        return store.page_runs(page=page, page_size=page_size, suite=suite, status=status,
+                              trigger=trigger, gate=gate, keyword=keyword,
+                              date_from=date_from, date_to=date_to)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except store.EvalStoreError as e:
         raise _store_error(e) from e
-    return {"items": rows, "total": len(rows)}
 
 
 @router.get("/runs/{run_id}")
@@ -301,13 +327,23 @@ def get_run(run_id: int, user: dict = Depends(get_current_user)):
 
 
 @router.get("/runs/{run_id}/results")
-def get_run_results(run_id: int, only_failed: bool = Query(False),
+def get_run_results(run_id: int, state: str = Query("all", description="all | failed | passed"),
+                    keyword: str = Query(""),
+                    page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=500),
                     user: dict = Depends(get_current_user)):
+    """逐用例结果：服务端 join 用例表带回契约/问句/状态，并支持筛选分页。
+
+    为什么必须 join：结果表有意不冗余存问句与契约（单一事实源在用例表），
+    旧实现靠前端拿“已加载的用例全量”做 join；用例改成服务端分页后，
+    不在当页的行就查不到问句，“转进化候选 / 标已知缺陷”会直接失灵。
+    """
     try:
-        rows = store.get_results(run_id, only_failed=only_failed)
+        return store.page_results(run_id, state=state, keyword=keyword,
+                                 page=page, page_size=page_size)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except store.EvalStoreError as e:
         raise _store_error(e) from e
-    return {"items": rows, "total": len(rows)}
 
 
 # ── 版本对比与发布前检查 ────────────────────────────────────────────────────

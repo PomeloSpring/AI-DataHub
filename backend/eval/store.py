@@ -86,25 +86,148 @@ def _exec(sql: str, params: tuple = (), *, fetchone=False, fetchall=False):
 _CASE_COLS = ("id, case_key, suite, question, capability, case_status, status_note, tags, "
               "payload, expected, note, is_active, sort, created_by, created_at, updated_at")
 
+#: 运行记录筛选取值域（与 ``adh_eval_runs`` 注释列同源）
+RUN_STATUSES = ("queued", "running", "done", "failed")
+RUN_TRIGGERS = ("manual", "celery", "ci")
+#: 门禁视角：passed=跑完且双口径都过；breached=跑完但相对回退或低于绝对下限
+GATE_VIEWS = ("all", "passed", "breached")
+#: 启停用视角
+ACTIVE_VIEWS = ("all", "enabled", "disabled")
+#: 逐用例结果视角
+RESULT_VIEWS = ("all", "failed", "passed")
 
-def list_cases(suite: str = "", tags: str = "", active_only: bool = True,
-               case_status: str = "") -> list[dict]:
+
+def _one(value: str) -> str:
+    return str(value or "").strip()
+
+
+def _choice(name: str, value: str, allowed: tuple) -> str:
+    """下拉筛选取值归一：空值=不设条件，未知取值 fail-loud。
+
+    把未知值静默当“全部”是最坑的一种掩盖：用户选了个不存在的状态，
+    看到全量结果会以为筛选已生效。
+    """
+    v = _one(value)
+    if not v:
+        return ""
+    if v not in allowed:
+        raise ValueError(f"{name} 无效：{value!r}，应为 {list(allowed)} 之一")
+    return v
+
+
+def _dates(date_from: str = "", date_to: str = "") -> tuple[str, str]:
+    """日期边界归一（``YYYY-MM-DD``）：格式错就报错，不静默丢掉条件。"""
+    from datetime import datetime
+    out = []
+    for label, raw in (("date_from", date_from), ("date_to", date_to)):
+        v = _one(raw)
+        if not v:
+            out.append("")
+            continue
+        try:
+            datetime.strptime(v, "%Y-%m-%d")
+        except ValueError:
+            raise ValueError(f"{label} 格式无效：{raw!r}，应为 YYYY-MM-DD") from None
+        out.append(v)
+    if out[0] and out[1] and out[0] > out[1]:
+        raise ValueError(f"date_from {out[0]} 晚于 date_to {out[1]}")
+    return out[0], out[1]
+
+
+def _cases_where(suite: str = "", tags: str = "", active_only: bool = True,
+                 case_status: str = "", capability: str = "", keyword: str = "",
+                 active: str = "") -> tuple[str, list]:
+    """用例清单/计数**共用**的谓词构造器（一处口径，避免清单与 total 不同源）。
+
+    ``active_only`` 是历史内部调用方（runner / evolution）用的布尔开关；页面用
+    三态 ``active``（all/enabled/disabled）。两者都给出时 ``active`` 优先。
+    """
+    from backend.eval.contract import SUITES
+    from backend.eval.gate import CAPABILITIES, CASE_STATUSES
+
     cond, params = [], []
+    suite = _one(suite)
     if suite:
+        if suite not in SUITES:
+            raise ValueError(f"suite 无效：{suite!r}，应为 {list(SUITES)}")
         cond.append("suite = %s")
         params.append(suite)
-    if active_only:
+    view = _choice("active", active or ("enabled" if active_only else "all"), ACTIVE_VIEWS)
+    if view == "enabled":
         cond.append("is_active = 1")
+    elif view == "disabled":
+        cond.append("is_active = 0")
+    case_status = _one(case_status)
     if case_status:
+        if case_status not in CASE_STATUSES:
+            raise ValueError(f"case_status 无效：{case_status!r}，应为 {list(CASE_STATUSES)}")
         cond.append("case_status = %s")
         params.append(case_status)
-    if tags:
+    capability = _one(capability)
+    if capability:
+        if capability not in CAPABILITIES:
+            raise ValueError(f"capability 无效：{capability!r}，应为 {list(CAPABILITIES)}")
+        cond.append("capability = %s")
+        params.append(capability)
+    if _one(tags):
         for t in [x.strip() for x in tags.split(",") if x.strip()]:
             cond.append("FIND_IN_SET(%s, tags)")
             params.append(t)
+    kw = _one(keyword)
+    if kw:
+        like = f"%{kw}%"
+        cond.append("(question LIKE %s OR case_key LIKE %s OR note LIKE %s OR tags LIKE %s)")
+        params += [like, like, like, like]
     where = ("WHERE " + " AND ".join(cond)) if cond else ""
+    return where, params
+
+
+def list_cases(suite: str = "", tags: str = "", active_only: bool = True,
+               case_status: str = "", capability: str = "", keyword: str = "",
+               active: str = "") -> list[dict]:
+    where, params = _cases_where(suite=suite, tags=tags, active_only=active_only,
+                                 case_status=case_status, capability=capability,
+                                 keyword=keyword, active=active)
     return _exec(f"SELECT {_CASE_COLS} FROM adh_eval_cases {where} ORDER BY suite, sort, id",
                  tuple(params), fetchall=True) or []
+
+
+def count_cases(**filters) -> int:
+    where, params = _cases_where(**filters)
+    row = _exec(f"SELECT COUNT(*) AS total FROM adh_eval_cases {where}", tuple(params), fetchone=True)
+    return int((row or {}).get("total") or 0)
+
+
+def page_cases(page: int = 1, page_size: int = 25, **filters) -> dict:
+    """服务端分页取用例：total 来自 COUNT(*)，不是当页条数。
+
+    历史实现把全表拉回前端切片，184 条用例一次进 DOM，检索条件也只能在
+    「已加载的那一屏」里找 —— 换页/换层后结果口径不明，这里改为谓词下推。
+    """
+    page = max(1, int(page or 1))
+    page_size = max(1, min(int(page_size or 25), 200))
+    total = count_cases(**filters)
+    where, params = _cases_where(**filters)
+    rows = _exec(
+        f"SELECT {_CASE_COLS} FROM adh_eval_cases {where} ORDER BY suite, sort, id "
+        "LIMIT %s OFFSET %s",
+        tuple(params) + (page_size, (page - 1) * page_size), fetchall=True) or []
+    return {"items": rows, "total": total, "page": page, "page_size": page_size}
+
+
+def case_tag_options() -> list[dict]:
+    """标签候选（值 + 用例数）：页面据此渲染下拉，不让人手抄标签串。
+
+    标签在库里是逗号分隔的自由串（评测 tag 分桶口径），这里摊平成清单；
+    计数按**全量**算而不随当前筛选变 —— 下拉选项跳来跳去会让用户以为标签被删了。
+    """
+    rows = _exec("SELECT tags FROM adh_eval_cases", (), fetchall=True) or []
+    counter: dict[str, int] = {}
+    for r in rows:
+        for t in [x.strip() for x in str(r.get("tags") or "").split(",") if x.strip()]:
+            counter[t] = counter.get(t, 0) + 1
+    return [{"value": k, "count": v}
+            for k, v in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))]
 
 
 def get_case(case_id: int) -> dict | None:
@@ -268,23 +391,127 @@ def get_run(run_id: int) -> dict | None:
     return _exec("SELECT * FROM adh_eval_runs WHERE id=%s", (int(run_id),), fetchone=True)
 
 
-def list_runs(suite: str = "", limit: int = 50) -> list[dict]:
+def _runs_where(suite: str = "", status: str = "", trigger: str = "", gate: str = "",
+                keyword: str = "", date_from: str = "", date_to: str = "") -> tuple[str, list]:
+    """运行记录清单/计数共用谓词（同 ``_cases_where``，不让 total 与 items 两套口径）。"""
+    from backend.eval.contract import SUITES
+
     cond, params = [], []
+    suite = _one(suite)
     if suite:
+        if suite not in SUITES + ("all",):
+            raise ValueError(f"suite 无效：{suite!r}，应为 all 或 {list(SUITES)}")
         cond.append("suite = %s")
         params.append(suite)
+    status = _choice("status", status, ("all",) + RUN_STATUSES)
+    if status and status != "all":
+        cond.append("status = %s")
+        params.append(status)
+    trigger = _choice("trigger", trigger, ("all",) + RUN_TRIGGERS)
+    if trigger and trigger != "all":
+        cond.append("trigger_type = %s")
+        params.append(trigger)
+    gate = _choice("gate", gate, GATE_VIEWS)
+    if gate == "passed":
+        cond.append("status = 'done' AND baseline_ok = 1 AND floor_ok = 1")
+    elif gate == "breached":
+        cond.append("status = 'done' AND (baseline_ok = 0 OR floor_ok = 0)")
+    kw = _one(keyword)
+    if kw:
+        like = f"%{kw}%"
+        if kw.isdigit():
+            # 纯数字兼顾运行 id（从轨迹/告警里拿到 id 直接粘进搜索框就能定位）
+            cond.append("(run_key LIKE %s OR created_by LIKE %s OR id = %s)")
+            params += [like, like, int(kw)]
+        else:
+            cond.append("(run_key LIKE %s OR created_by LIKE %s)")
+            params += [like, like]
+    start, end = _dates(date_from, date_to)
+    # 排队/未写结束时间的行也要能被时间范围命中，故用 COALESCE 回退创建时间
+    stamp = "COALESCE(finished_at, started_at, created_at)"
+    if start:
+        cond.append(f"{stamp} >= %s")
+        params.append(f"{start} 00:00:00")
+    if end:
+        cond.append(f"{stamp} < DATE_ADD(%s, INTERVAL 1 DAY)")
+        params.append(end)
     where = ("WHERE " + " AND ".join(cond)) if cond else ""
-    return _exec(
-        f"SELECT * FROM adh_eval_runs {where} ORDER BY id DESC LIMIT %s",
-        tuple(params) + (int(limit),), fetchall=True) or []
+    return where, params
+
+
+def page_runs(page: int = 1, page_size: int = 20, **filters) -> dict:
+    """服务端分页取运行记录（id DESC 全序，相邻页不重行不漏行）。"""
+    page = max(1, int(page or 1))
+    page_size = max(1, min(int(page_size or 20), 200))
+    where, params = _runs_where(**filters)
+    row = _exec(f"SELECT COUNT(*) AS total FROM adh_eval_runs {where}", tuple(params), fetchone=True)
+    rows = _exec(
+        f"SELECT * FROM adh_eval_runs {where} ORDER BY id DESC LIMIT %s OFFSET %s",
+        tuple(params) + (page_size, (page - 1) * page_size), fetchall=True) or []
+    return {"items": rows, "total": int((row or {}).get("total") or 0),
+            "page": page, "page_size": page_size}
+
+
+#: 逐用例结果列：结果表只存判定事实（不冗余契约/问句），这里用 LEFT JOIN
+#: 从用例表现取 —— 否则前端只能靠“已加载的那一页用例” join，分页后大量行拿不到
+#: 问句/契约，就地处置（转候选/标缺陷）因找不到用例而失灵。
+_RESULTS_COLS = (
+    "r.run_id, r.case_key, r.suite, r.passed, r.reason, r.score, r.sources, r.duration_ms, "
+    "c.id AS case_id, c.capability, c.question, c.case_status, "
+    "IFNULL(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(c.payload, '$.datasource_name')), 'null'), '') "
+    "AS datasource_name"
+)
+_RESULTS_FROM = ("FROM adh_eval_results r LEFT JOIN adh_eval_cases c "
+                 "ON c.suite = r.suite AND c.case_key = r.case_key")
+
+
+def _results_where(run_id: int, state: str = "", keyword: str = "") -> tuple[str, list]:
+    cond, params = ["r.run_id = %s"], [int(run_id)]
+    view = _choice("state", state, RESULT_VIEWS)
+    if view == "failed":
+        cond.append("r.passed = 0")
+    elif view == "passed":
+        cond.append("r.passed = 1")
+    kw = _one(keyword)
+    if kw:
+        like = f"%{kw}%"
+        cond.append("(r.case_key LIKE %s OR r.reason LIKE %s OR c.question LIKE %s)")
+        params += [like, like, like]
+    return "WHERE " + " AND ".join(cond), params
 
 
 def get_results(run_id: int, only_failed: bool = False) -> list[dict]:
-    cond = "run_id=%s" + (" AND passed=0" if only_failed else "")
+    where, params = _results_where(run_id, state="failed" if only_failed else "all")
     return _exec(
-        f"SELECT run_id, case_key, suite, passed, reason, score, sources, duration_ms "
-        f"FROM adh_eval_results WHERE {cond} ORDER BY passed, case_key",
-        (int(run_id),), fetchall=True) or []
+        f"SELECT {_RESULTS_COLS} {_RESULTS_FROM} {where} ORDER BY r.passed, r.case_key",
+        tuple(params), fetchall=True) or []
+
+
+def page_results(run_id: int, state: str = "all", keyword: str = "",
+                 page: int = 1, page_size: int = 50) -> dict:
+    """分页取逐用例结果，并附**运行级**通过/失败计数（不受当页筛选影响）。
+
+    运行一次可返 88+ 条结果，旧实现全量塞进抽屉并把失败平铺；这里把
+    「只看失败 / 按词检索 / 翻页」下推 SQL，同时保留运行级分母，避免
+    筛完后的条数被当成“本次共几条”。
+    """
+    page = max(1, int(page or 1))
+    page_size = max(1, min(int(page_size or 50), 500))
+    where, params = _results_where(run_id, state=state, keyword=keyword)
+    total = _exec(f"SELECT COUNT(*) AS total {_RESULTS_FROM} {where}", tuple(params), fetchone=True)
+    rows = _exec(
+        f"SELECT {_RESULTS_COLS} {_RESULTS_FROM} {where} ORDER BY r.passed, r.case_key "
+        "LIMIT %s OFFSET %s",
+        tuple(params) + (page_size, (page - 1) * page_size), fetchall=True) or []
+    # 运行级分母：抽屉头部要回答“跑多少、挂多少”，不能用筛选后的数字冒充
+    stat = _exec(
+        "SELECT COUNT(*) AS total, SUM(passed = 1) AS passed, SUM(passed = 0) AS failed "
+        "FROM adh_eval_results WHERE run_id=%s", (int(run_id),), fetchone=True) or {}
+    return {"items": rows, "total": int((total or {}).get("total") or 0),
+            "page": page, "page_size": page_size,
+            "run_total": int(stat.get("total") or 0),
+            "run_passed": int(stat.get("passed") or 0),
+            "run_failed": int(stat.get("failed") or 0)}
 
 
 def latest_done_run(suite: str, exclude_run_id=None) -> dict | None:
