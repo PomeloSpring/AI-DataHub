@@ -190,7 +190,10 @@ def create_app() -> FastAPI:
                 logger.error("执行层 CLI 核验未通过: %s；保持每轮版本探测（每轮多付 ~1.5s 冷启动），"
                              "请按提示修复 runtime 后重启", result["reason"])
         asyncio.create_task(_verify_execution_cli())
-        yield
+        # mind: 对外 MCP 网关的会话管理器（自己的 task group；每次起停换新实例）
+        from backend.modules.mind.execution import external_mcp as _external_mcp
+        async with _external_mcp.lifespan():
+            yield
         logger.info("AI-DataHub web shut down")
 
     app = FastAPI(
@@ -358,6 +361,7 @@ def create_app() -> FastAPI:
     from backend.modules.mind.api.model_config import router as model_config_router
     from backend.modules.mind.api.execution import router as execution_router
     from backend.modules.mind.api.as_bot import router as as_bot_router
+    from backend.modules.mind.api.mcp_tokens import router as mcp_tokens_router
     from backend.modules.mind.api.user_assets import router as user_assets_router
     from backend.modules.mind.api.user_assets import workspace_router as workspace_artifacts_router
 
@@ -373,6 +377,9 @@ def create_app() -> FastAPI:
     mount("mind", model_config_router, "/api/model-config", ["Model Config"])
     mount("mind", execution_router, "/api/execution", ["Execution Layers"])
     mount("mind", as_bot_router, "/api/as-bot", ["AS-BOT System Assistant"])
+    # 对外 MCP 网关的访问令牌（PAT）：签发/吊销/预览；归 mind（网关本体在 mind.execution，
+    # 跨模块顶层横向 import 是硬禁）；权限码 mcp:token，ai_access=none
+    mount("mind", mcp_tokens_router, "/api/admin/mcp-tokens", ["MCP Tokens"])
     mount("mind", user_assets_router, "/api/assets", ["User Assets"])
     mount("mind", workspace_artifacts_router, "/api/workspace-assets", ["Workspace Session Artifacts"])
 
@@ -446,6 +453,18 @@ def create_app() -> FastAPI:
     mount("viz", component_data_router, "/api", ["component-data"])
     mount("viz", vis_library_router, "/api/vis-library", ["vis-library"])
     mount("viz", datasets_router, "/api/datasets", ["datasets"])
+
+    # ── 对外 MCP 网关（外部 Agent 客户端接入点）──────────────────────────
+    # `/mcp` 不在 api_permission 中间件的 /api/ 覆盖内（它对非 /api/ 路径直接放行），
+    # 所以网关自己就是唯一鉴权点（Bearer PAT → 实时授权面），不允许靠"内网可达"当边界。
+    # 挂精确路径而不是 app.mount("/mcp")：mount 会剥前缀并把裸 /mcp 变成 307 跳转，
+    # 而多数 MCP 客户端不跟随 POST 跳转。
+    from starlette.routing import Route as _AsgiRoute
+    from backend.modules.mind.execution import external_mcp as _external_mcp
+
+    for _mcp_path in ("/mcp", "/mcp/"):
+        app.router.routes.append(
+            _AsgiRoute(_mcp_path, endpoint=_external_mcp.endpoint, include_in_schema=False))
 
     # ── 共享根路由 ────────────────────────────────────────────────────
     # node-metrics（原 9 个进程壳各挂一份，合并后只挂一次）

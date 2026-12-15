@@ -176,11 +176,16 @@ def to_json_schema(spec: dict) -> dict:
     return schema
 
 
-def make_tool(backend: str, name: str, description: str, input_schema: dict,
-              handler, annotations: dict = None, qualified_name: str = ""):
-    """用指定 SDK 的 @tool 包装 handler.
+def build_guarded_handler(name: str, handler, qualified_name: str = ""):
+    """工具调用的**唯一**守卫链：check_tool → 资源范围 → handler → 复检 → 出站收口。
 
-    annotations(如 readOnlyHint)在个别 SDK 不支持时自动降级忽略。
+    两条入口共用这一份实现，不得各写一套：
+    - 进程内 SDK 工具（`make_tool`，Chat / 定时分析经 qodercli 调）；
+    - 对外 MCP 网关（`external_mcp`，外部 Agent 客户端经 Streamable HTTP 调）。
+
+    授权（`check_tool`）、资源范围（`validate_tool_resources`）、出站脱敏
+    （`assert_no_sensitive`）都只有这一条链 —— 网关若自己再判一次「谁能调什么」，
+    就会与交互链路漂移成两套口径（security-guardrails §1/§2）。
     """
     import asyncio
     from backend.modules.viz.services.dashboard_design_service import DesignError
@@ -292,6 +297,16 @@ def make_tool(backend: str, name: str, description: str, input_schema: dict,
             if runtime is not None and current is not None:
                 runtime.tool_tasks.discard(current)
 
+    return guarded
+
+
+def make_tool(backend: str, name: str, description: str, input_schema: dict,
+              handler, annotations: dict = None, qualified_name: str = ""):
+    """用指定 SDK 的 @tool 包装 handler.
+
+    annotations(如 readOnlyHint)在个别 SDK 不支持时自动降级忽略。
+    """
+    guarded = build_guarded_handler(name, handler, qualified_name)
     sdk = load_sdk(backend)
     # 必须先转成带正确 required 的 JSON Schema：SDK 对 dict 形态会把所有键当必填
     return sdk.tool(name, description, to_json_schema(input_schema))(guarded)
