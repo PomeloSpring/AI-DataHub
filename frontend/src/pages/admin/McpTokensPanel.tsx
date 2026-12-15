@@ -1,0 +1,505 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { Ban, Copy, KeyRound, Plus, RefreshCw } from 'lucide-react';
+import client from '@/api/client';
+import { toast } from '@/lib/toast';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { SearchSelect } from '@/components/ui/search-select';
+import {
+  Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle,
+} from '@/components/ui/dialog';
+import {
+  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
+} from '@/components/ui/table';
+import { useHasPerm } from '@/stores/permissionStore';
+
+/**
+ * 对外 MCP 网关的访问令牌（PAT）管理面板，挂在「MCP 服务」页（菜单 system:mcp）。
+ *
+ * 显隐口径：按权限码 `mcp:token`（**不是**菜单 key）—— 同一菜单下持不同码的人
+ * 看到的动作不同；无码者整块不渲染，也**不发请求**（不白跑 403）。
+ *
+ * 展示口径：用户 / 工作空间 / AS-BOT 一律显示后端随行给的 name，id 只放 title 供排查；
+ * 录入一律从资源清单里选（SearchSelect），不手输 id（ui-resource-display §1/§2）。
+ *
+ * 能力口径：网关只给查询/检索（语义检索、语义查询、元数据/本体/血缘），不提供工作空间与
+ * AI 层能力，也没有写入口 —— 因此签发表单**不提供范围选项**，一律固定只读；历史签发的
+ * 读写令牌在网关侧拿到的工具面与只读完全相同，清单里如实标注，不显示成「读写」的空承诺。
+ */
+
+interface TokenRow {
+  id: number;
+  name: string;
+  token_prefix: string;
+  user_id: number;
+  user_name: string;
+  workspace_id: number;
+  workspace_name: string;
+  as_bot_key: string;
+  as_bot_name: string;
+  tool_scope: string;
+  effective_status: string;
+  expires_at: string;
+  last_used_at: string;
+  created_at: string;
+  created_by: number;
+  created_by_name: string;
+}
+
+interface OptionUser { id: number; name: string; role: string; status: string }
+interface OptionWorkspace { id: number; name: string; owner_id: number; owner_name: string }
+interface OptionBot { as_bot_key: string; name: string }
+
+interface PreviewResult {
+  as_bot_key: string;
+  user_role: string;
+  tool_scope: string;
+  site_labels: string[];
+  tools: Array<{ name: string; description?: string }>;
+  not_exposed: Array<{ name: string; reason: string }>;
+  unavailable_tools: Array<{ name: string; reason: string }>;
+}
+
+/** AS-BOT 留空 = 按角色默认绑定；SearchSelect 用哨兵值承载「空选项」。 */
+const AS_BOT_DEFAULT = '__role_default__';
+const EXPIRY_CHOICES: Array<{ value: string; key: string }> = [
+  { value: '30', key: 'k_9401eee769' },
+  { value: '90', key: 'k_3bf6f8e1f1' },
+  { value: '365', key: 'k_496a7c3050' },
+  { value: 'never', key: 'k_0070ca2601' },
+];
+const EMPTY_FORM = {
+  name: '', userId: '', workspaceId: '', asBotKey: AS_BOT_DEFAULT, expires: '90',
+};
+
+const detailOf = (err: unknown): string => {
+  const anyErr = err as { response?: { data?: { detail?: unknown } }; message?: string };
+  const detail = anyErr?.response?.data?.detail;
+  if (typeof detail === 'string' && detail) return detail;
+  return anyErr?.message || '';
+};
+
+export default function McpTokensPanel() {
+  const { t } = useTranslation('ui');
+  const canManage = useHasPerm('mcp:token');
+
+  const [tokens, setTokens] = useState<TokenRow[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [users, setUsers] = useState<OptionUser[]>([]);
+  const [workspaces, setWorkspaces] = useState<OptionWorkspace[]>([]);
+  const [bots, setBots] = useState<OptionBot[]>([]);
+  const [optionsError, setOptionsError] = useState('');
+  const [formOpen, setFormOpen] = useState(false);
+  const [form, setForm] = useState({ ...EMPTY_FORM });
+  const [preview, setPreview] = useState<PreviewResult | null>(null);
+  const [previewError, setPreviewError] = useState('');
+  const [previewing, setPreviewing] = useState(false);
+  const [issuing, setIssuing] = useState(false);
+  const [issued, setIssued] = useState<{ name: string; token: string } | null>(null);
+
+  const loadTokens = useCallback(async () => {
+    setLoading(true);
+    setLoadError('');
+    try {
+      const { data } = await client.get('/admin/mcp-tokens');
+      setTokens(Array.isArray(data?.items) ? data.items : []);
+    } catch (err) {
+      // 加载失败必须显式可见 + 可重试，不得伪装成「暂无令牌」
+      setLoadError(`${t('k_720c5add78')}${detailOf(err) ? `：${detailOf(err)}` : ''}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [t]);
+
+  const loadOptions = useCallback(async () => {
+    setOptionsError('');
+    try {
+      const { data } = await client.get('/admin/mcp-tokens/options');
+      setUsers(Array.isArray(data?.users) ? data.users : []);
+      setWorkspaces(Array.isArray(data?.workspaces) ? data.workspaces : []);
+      setBots(Array.isArray(data?.as_bots) ? data.as_bots : []);
+    } catch (err) {
+      setUsers([]);
+      setWorkspaces([]);
+      setBots([]);
+      setOptionsError(`${t('k_c9e47579d4')}${detailOf(err) ? `：${detailOf(err)}` : ''}`);
+    }
+  }, [t]);
+
+  useEffect(() => {
+    if (!canManage) return;
+    void loadTokens();
+    void loadOptions();
+  }, [canManage, loadTokens, loadOptions]);
+
+  const userOptions = useMemo(() => users.map((u) => ({
+    value: String(u.id),
+    label: u.name || t('k_1622dc9b6b'),
+    description: u.status === 'active' ? u.role : `${u.role} · ${t('k_6c7dcbb73a')}`,
+  })), [users, t]);
+
+  // 工作空间只列所选用户名下的：网关侧 authorize_workspace 对非 admin 只放行属主，
+  // 把选不中的空间放进来只会让人签出一枚调不通的令牌。
+  // 已知收窄（不扩权、但功能不可达）：后端对 admin 身份是放行任意空间的，这里对 admin
+  // 也只列名下空间，也不提供「全局（workspace_id=0）」候选。要放开需后端按
+  // authorize_workspace 口径给出该用户可用空间清单，前端不自行判定角色（不造第二套裁决）。
+  const workspaceOptions = useMemo(() => workspaces
+    .filter((w) => String(w.owner_id) === form.userId)
+    .map((w) => ({ value: String(w.id), label: w.name, description: w.owner_name })),
+  [workspaces, form.userId]);
+
+  const botOptions = useMemo(() => [
+    { value: AS_BOT_DEFAULT, label: t('k_42d81abbeb') },
+    ...bots.map((b) => ({ value: b.as_bot_key, label: b.name || b.as_bot_key })),
+  ], [bots, t]);
+
+  const resetPreview = () => { setPreview(null); setPreviewError(''); };
+
+  const openForm = () => {
+    setForm({ ...EMPTY_FORM });
+    resetPreview();
+    setFormOpen(true);
+  };
+
+  const closeForm = () => {
+    setFormOpen(false);
+    resetPreview();
+  };
+
+  const identityPayload = () => ({
+    user_id: Number(form.userId),
+    workspace_id: Number(form.workspaceId),
+    as_bot_key: form.asBotKey === AS_BOT_DEFAULT ? '' : form.asBotKey,
+    // 网关只给查询/检索，没有写动作可选：固定只读，不给「读写」这种签了也拿不到能力的选项。
+    tool_scope: 'readonly',
+  });
+
+  const runPreview = async () => {
+    if (!form.userId || !form.workspaceId) { toast.error(t('k_dd22ce12b6')); return; }
+    setPreviewing(true);
+    resetPreview();
+    try {
+      const { data } = await client.post('/admin/mcp-tokens/preview', identityPayload());
+      setPreview({
+        as_bot_key: data?.as_bot_key || '',
+        user_role: data?.user_role || '',
+        tool_scope: data?.tool_scope || 'readonly',
+        site_labels: Array.isArray(data?.site_labels) ? data.site_labels : [],
+        tools: Array.isArray(data?.tools) ? data.tools : [],
+        not_exposed: Array.isArray(data?.not_exposed) ? data.not_exposed : [],
+        unavailable_tools: Array.isArray(data?.unavailable_tools) ? data.unavailable_tools : [],
+      });
+    } catch (err) {
+      setPreviewError(`${t('k_6a3a5ef00d')}${detailOf(err) ? `：${detailOf(err)}` : ''}`);
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  const issue = async () => {
+    if (!form.name.trim()) { toast.error(t('k_16861ac2cd')); return; }
+    if (!form.userId || !form.workspaceId) { toast.error(t('k_dd22ce12b6')); return; }
+    setIssuing(true);
+    try {
+      const { data } = await client.post('/admin/mcp-tokens', {
+        name: form.name.trim(),
+        ...identityPayload(),
+        expires_in_days: form.expires === 'never' ? null : Number(form.expires),
+      });
+      setIssued({ name: data?.name || form.name.trim(), token: String(data?.token || '') });
+      closeForm();
+      await loadTokens();
+    } catch (err) {
+      toast.error(`${t('k_47df3ce4f2')}${detailOf(err) ? `：${detailOf(err)}` : ''}`);
+    } finally {
+      setIssuing(false);
+    }
+  };
+
+  const revoke = async (row: TokenRow) => {
+    if (!window.confirm(t('k_eb0d5d6ea3', { p0: row.name }))) return;
+    try {
+      await client.delete(`/admin/mcp-tokens/${row.id}`);
+      toast.success(t('k_f75e75ed57'));
+      await loadTokens();
+    } catch (err) {
+      toast.error(`${t('k_7669f4021c')}${detailOf(err) ? `：${detailOf(err)}` : ''}`);
+    }
+  };
+
+  const copyToken = async () => {
+    if (!issued) return;
+    try {
+      await navigator.clipboard.writeText(issued.token);
+      toast.success(t('k_4fb42e6eb1'));
+    } catch (err) {
+      toast.error(detailOf(err) || t('k_1622dc9b6b'));
+    }
+  };
+
+  if (!canManage) return null;
+
+  const statusBadge = (row: TokenRow) => {
+    if (row.effective_status === 'revoked') return <Badge variant="destructive">{t('k_7fdb5ab387')}</Badge>;
+    if (row.effective_status === 'expired') return <Badge variant="outline">{t('k_5d1e9a7c4d')}</Badge>;
+    return <Badge>{t('k_ad385d382a')}</Badge>;
+  };
+
+  return (
+    <section className="border border-border rounded-xl p-4 space-y-3" aria-label={t('k_fe5d2bcf3e')}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="space-y-1">
+          <h2 className="text-lg font-semibold flex items-center gap-2">
+            <KeyRound className="h-4 w-4" />
+            {t('k_fe5d2bcf3e')}
+          </h2>
+          <p className="text-xs text-muted-foreground max-w-3xl">{t('k_ad1f72b3ce')}</p>
+          <p className="text-xs font-mono text-muted-foreground break-all">
+            {t('k_5c602717ea', { p0: typeof window === 'undefined' ? '' : window.location.origin })}
+          </p>
+        </div>
+        <div className="flex gap-2 shrink-0">
+          <Button size="sm" variant="outline" onClick={() => void loadTokens()} disabled={loading}>
+            <RefreshCw className="h-4 w-4 mr-1" />
+            {t('k_38108eaa1d')}
+          </Button>
+          <Button size="sm" onClick={openForm}>
+            <Plus className="h-4 w-4 mr-1" />
+            {t('k_484e835db7')}
+          </Button>
+        </div>
+      </div>
+
+      {loadError && (
+        <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+          <span>{loadError}</span>
+          <Button size="sm" variant="outline" onClick={() => void loadTokens()}>{t('k_e2d53a6d3a')}</Button>
+        </div>
+      )}
+
+      <div className="overflow-x-auto">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{t('k_9c5d49bda7')}</TableHead>
+              <TableHead>{t('k_a4beee9b20')}</TableHead>
+              <TableHead>{t('k_222d3d9693')}</TableHead>
+              <TableHead>{t('k_1bf3defde7')}</TableHead>
+              <TableHead>{t('k_1513dcccf1')}</TableHead>
+              <TableHead>{t('k_785b52eb97')}</TableHead>
+              <TableHead>{t('k_62e951a692')}</TableHead>
+              <TableHead>{t('k_222460c095')}</TableHead>
+              <TableHead>{t('k_71265fc4cb')}</TableHead>
+              <TableHead>{t('k_f5a823126d')}</TableHead>
+              <TableHead>{t('k_4fb665e973')}</TableHead>
+              <TableHead>{t('k_f3ea6d345e')}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {tokens.map((row) => (
+              <TableRow key={row.id}>
+                <TableCell className="font-medium">{row.name}</TableCell>
+                <TableCell className="font-mono text-xs" title={String(row.id)}>{row.token_prefix}…</TableCell>
+                <TableCell title={String(row.user_id)}>{row.user_name || t('k_fb87dda93c')}</TableCell>
+                <TableCell title={String(row.workspace_id)}>
+                  {row.workspace_id ? (row.workspace_name || t('k_fb87dda93c')) : '—'}
+                </TableCell>
+                <TableCell title={row.as_bot_key}>
+                  {row.as_bot_key ? (row.as_bot_name || t('k_fb87dda93c')) : t('k_42d81abbeb')}
+                </TableCell>
+                {/* 实际能力面与只读完全相同：显示「读写」等于空承诺，历史行如实标注原因 */}
+                <TableCell title={row.tool_scope}>
+                  {t('k_85541bd9f7')}
+                  {row.tool_scope === 'full' && (
+                    <span className="ml-1 text-xs text-muted-foreground">（{t('k_45e595c0c4')}）</span>
+                  )}
+                </TableCell>
+                <TableCell>{statusBadge(row)}</TableCell>
+                <TableCell className="text-xs">{row.expires_at || t('k_9554d6fb4a')}</TableCell>
+                <TableCell className="text-xs">{row.last_used_at || t('k_0dcba4b674')}</TableCell>
+                <TableCell title={String(row.created_by)}>
+                  {row.created_by_name || t('k_fb87dda93c')}
+                </TableCell>
+                <TableCell className="text-xs">{row.created_at}</TableCell>
+                <TableCell>
+                  {row.effective_status === 'active' && (
+                    <Button size="sm" variant="ghost" onClick={() => void revoke(row)}>
+                      <Ban className="h-4 w-4 mr-1" />
+                      {t('k_8e3a7bd9af')}
+                    </Button>
+                  )}
+                </TableCell>
+              </TableRow>
+            ))}
+            {/* 加载失败时不得再渲染「暂无令牌」：那会把故障伪装成“没有数据” */}
+            {!loading && !loadError && tokens.length === 0 && (
+              <TableRow>
+                <TableCell colSpan={12} className="text-center text-sm text-muted-foreground py-8">
+                  {t('k_e4a1da5705')}
+                </TableCell>
+              </TableRow>
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      {/* 签发表单：资源一律从清单里选，不手输 id */}
+      <Dialog open={formOpen} onOpenChange={(open) => { if (!open) closeForm(); }}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>{t('k_484e835db7')}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="mcp-token-name">{t('k_3a1176d75c')}</Label>
+              <Input
+                id="mcp-token-name"
+                value={form.name}
+                onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))}
+                placeholder={t('k_5f8b463d9d')}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label>{t('k_222d3d9693')}</Label>
+              <SearchSelect
+                value={form.userId}
+                onValueChange={(v) => { setForm((prev) => ({ ...prev, userId: v, workspaceId: '' })); resetPreview(); }}
+                options={userOptions}
+                placeholder={t('k_412af8474e')}
+                emptyText={t('k_1622dc9b6b')}
+                error={optionsError}
+                onRetry={() => void loadOptions()}
+                ariaLabel={t('k_222d3d9693')}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label>{t('k_1bf3defde7')}</Label>
+              <SearchSelect
+                value={form.workspaceId}
+                onValueChange={(v) => { setForm((prev) => ({ ...prev, workspaceId: v })); resetPreview(); }}
+                options={workspaceOptions}
+                placeholder={t('k_8ed04ed015')}
+                emptyText={t('k_b52d861636')}
+                disabled={!form.userId}
+                error={optionsError}
+                onRetry={() => void loadOptions()}
+                ariaLabel={t('k_1bf3defde7')}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label>{t('k_1513dcccf1')}</Label>
+              <SearchSelect
+                value={form.asBotKey}
+                onValueChange={(v) => { setForm((prev) => ({ ...prev, asBotKey: v })); resetPreview(); }}
+                options={botOptions}
+                placeholder={t('k_d1f498565c')}
+                error={optionsError}
+                onRetry={() => void loadOptions()}
+                ariaLabel={t('k_1513dcccf1')}
+              />
+            </div>
+            <p className="text-xs text-muted-foreground">{t('k_c1e27258e1')}</p>
+            <fieldset className="space-y-1.5">
+              <legend className="text-sm font-medium">{t('k_222460c095')}</legend>
+              <div className="flex flex-wrap gap-4">
+                {EXPIRY_CHOICES.map((choice) => (
+                  <label key={choice.value} className="flex items-center gap-2 text-sm cursor-pointer">
+                    <input
+                      type="radio"
+                      name="mcp-token-expiry"
+                      value={choice.value}
+                      checked={form.expires === choice.value}
+                      onChange={() => setForm((prev) => ({ ...prev, expires: choice.value }))}
+                    />
+                    {t(choice.key)}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+
+            {previewError && <p role="alert" className="text-sm text-destructive">{previewError}</p>}
+            {preview && (
+              <div className="border rounded-md p-3 space-y-2 bg-muted/30">
+                <p className="text-sm font-medium">{t('k_0c33eaabc4', { p0: preview.tools.length })}</p>
+                <p className="text-xs text-muted-foreground">
+                  {t('k_1513dcccf1')}：{preview.as_bot_key || t('k_42d81abbeb')} ·{' '}
+                  {t('k_6b26695e4d')}：{preview.user_role || t('k_1622dc9b6b')}
+                </p>
+                {preview.site_labels.length > 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    {t('k_e59494c68a')}：{preview.site_labels.join('、')}
+                  </p>
+                )}
+                <div className="max-h-40 overflow-y-auto text-xs space-y-1">
+                  {preview.tools.map((tool) => (
+                    <div key={tool.name}>
+                      <span className="font-mono text-primary">{tool.name}</span>
+                      {tool.description && <span className="ml-2 text-muted-foreground">{tool.description}</span>}
+                    </div>
+                  ))}
+                </div>
+                {preview.not_exposed.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="text-xs font-medium">{t('k_c75ccc664f')}（{preview.not_exposed.length}）</p>
+                    <div className="max-h-32 overflow-y-auto text-xs space-y-1">
+                      {preview.not_exposed.map((item) => (
+                        <div key={item.name}>
+                          <span className="font-mono">{item.name}</span>
+                          <span className="ml-2 text-muted-foreground">{item.reason}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {preview.unavailable_tools.length > 0 && (
+                  <div className="space-y-1">
+                    <p className="text-xs font-medium">{t('k_3d7caf758b')}（{preview.unavailable_tools.length}）</p>
+                    <div className="max-h-32 overflow-y-auto text-xs space-y-1">
+                      {preview.unavailable_tools.map((item) => (
+                        <div key={item.name}>
+                          <span className="font-mono">{item.name}</span>
+                          <span className="ml-2 text-muted-foreground">{item.reason}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+          <DialogFooter>
+            <Button size="sm" variant="ghost" onClick={closeForm}>{t('k_4d0b4688c7')}</Button>
+            <Button size="sm" variant="outline" onClick={() => void runPreview()} disabled={previewing}>
+              {t('k_14d2922eaf')}
+            </Button>
+            <Button size="sm" onClick={() => void issue()} disabled={issuing}>{t('k_e480114579')}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 明文只此一次：关掉就再也看不到，库里只有哈希 */}
+      <Dialog open={!!issued} onOpenChange={(open) => { if (!open) setIssued(null); }}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>{t('k_b76f2ed834')}</DialogTitle>
+          </DialogHeader>
+          <p className="text-sm text-destructive">{t('k_7d8f78c07b')}</p>
+          <div className="flex items-center gap-2">
+            <code className="flex-1 break-all rounded bg-muted px-2 py-1 text-xs">{issued?.token}</code>
+            <Button size="sm" variant="outline" onClick={() => void copyToken()}>
+              <Copy className="h-4 w-4 mr-1" />
+              {t('k_79d3abe929')}
+            </Button>
+          </div>
+          <DialogFooter>
+            <Button size="sm" onClick={() => setIssued(null)}>{t('k_781bd09238')}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </section>
+  );
+}

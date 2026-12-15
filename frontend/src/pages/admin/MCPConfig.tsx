@@ -13,6 +13,7 @@ import { Plus, Pencil, Trash2 } from 'lucide-react';
 import client from '@/api/client';
 import { useTranslation } from 'react-i18next';
 import { t as tr } from '@/i18n/runtime';
+import McpTokensPanel from './McpTokensPanel';
 
 interface MCPServer {
   id: number;
@@ -379,6 +380,9 @@ export default function MCPConfig() {
           <div className="text-sm text-muted-foreground text-center py-12">{t("k_5a72647e0e")}</div>
         )}
       </div>
+
+      {/* 对外 MCP 网关的访问令牌：按权限码 mcp:token 显隐（无码者不渲染、也不发请求） */}
+      <McpTokensPanel />
     </div>
   );
 }
