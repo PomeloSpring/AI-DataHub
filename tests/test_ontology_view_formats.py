@@ -228,3 +228,55 @@ class TestKbGeneration:
         out = o.build_generation_batches(1, kb_ids=[4, 5])
         assert captured["kb_ids"] == [4, 5]
         assert "Business knowledge" in out[0]
+
+
+# ── 素材脱敏：指标 formula / 术语 calculation 不得下发 LLM ────────────────
+
+class TestSchemaTextRedaction:
+    """归纳素材不得带口径原文（含物理列与 SQL 片段）。
+
+    线上实测（2026-12-15 会话 1783069459380）：素材里指标 `formula` 带
+    `(SELECT MAX(version_code) FROM t_software_upgrade_version ...)`，命中出站守卫
+    generated_sql → **整条素材被拒发**，`generate_ontology_draft` 拿不到任何东西，
+    『生成本体模型』任务跑空。口径属服务端-only（ontology-modeling §3），而归纳只需
+    指标名（spec 第 8 条：口径统一登记在指标字典，对象不内嵌口径）。
+    """
+
+    FORMULA = "is_latest = (SELECT MAX(version_code) FROM t_software_upgrade_version WHERE app_type = x)"
+    CALC = "SELECT MAX(version_code) FROM t_software_upgrade_version"
+
+    def _meta(self):
+        return {
+            "relations": [],
+            "terms": [{"term_cn": "最新版", "term_aliases": "", "description": "当前生效版本",
+                       "calculation": self.CALC}],
+            "metrics": [{"name": "企业成员数量", "name_en": "member_cnt",
+                         "formula": self.FORMULA, "description": "成员数"}],
+            "dimensions": [],
+        }
+
+    def _text(self):
+        return o._schema_text([{"table_name": "t_software_upgrade_version", "columns": []}], self._meta())
+
+    def test_formula_and_calculation_not_in_material(self):
+        txt = self._text()
+        assert "SELECT MAX(version_code)" not in txt
+        assert self.FORMULA not in txt and self.CALC not in txt
+        # 名字与文字口径仍在（归纳靠它们）
+        assert "企业成员数量" in txt and "member_cnt" in txt and "成员数" in txt
+        assert "最新版" in txt and "当前生效版本" in txt
+
+    def test_omission_is_declared_not_silent(self):
+        txt = self._text()
+        assert "口径公式未随素材下发" in txt
+        assert "计算口径未随素材下发" in txt
+
+    def test_material_passes_outbound_guard(self):
+        from backend.modules.mind.execution.outbound_guard import find_sensitive_hits
+        assert find_sensitive_hits(self._text()) == []
+
+    def test_no_note_when_nothing_hidden(self):
+        meta = {"relations": [], "terms": [{"term_cn": "订单"}], "metrics": [{"name": "营收"}],
+                "dimensions": []}
+        txt = o._schema_text([{"table_name": "orders", "columns": []}], meta)
+        assert "未随素材下发" not in txt

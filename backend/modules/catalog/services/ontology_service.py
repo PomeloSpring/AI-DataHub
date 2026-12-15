@@ -189,6 +189,7 @@ def _schema_text(batch_tables: list, meta: dict, kb_text: str = "") -> str:
     if terms:
         shown_terms, terms_note = _capped(terms, 60, "业务术语")
         lines.append("Business terms:")
+        hidden_calc = 0
         for tm in shown_terms:
             line = f"  - {tm['term_cn']}"
             if tm.get("term_aliases"):
@@ -196,8 +197,12 @@ def _schema_text(batch_tables: list, meta: dict, kb_text: str = "") -> str:
             if tm.get("description"):
                 line += f": {tm['description']}"
             if tm.get("calculation"):
-                line += f" [口径: {tm['calculation']}]"
+                # 口径原文不下发：含物理列/SQL 片段（见模块上方口径纪律），只给文字说明
+                hidden_calc += 1
             lines.append(line)
+        if hidden_calc:
+            lines.append(f"（本批 {hidden_calc} 条术语的计算口径未随素材下发：口径含物理列/SQL 片段，"
+                         "仅服务端使用；业务含义以上面的 description 为准）")
         if terms_note:
             lines.append(terms_note)
         lines.append("")
@@ -207,15 +212,22 @@ def _schema_text(batch_tables: list, meta: dict, kb_text: str = "") -> str:
     if metrics:
         shown_metrics, metrics_note = _capped(metrics, 40, "指标")
         lines.append("Metrics:")
+        hidden_formula = 0
         for m in shown_metrics:
             line = f"  - {m['name']}"
             if m.get("name_en"):
                 line += f" ({m['name_en']})"
             if m.get("formula"):
-                line += f" = {m['formula']}"
+                # 口径公式不下发：实测线上素材里 `formula` 带 `(SELECT MAX(...) FROM t_xxx ...)`
+                # 子查询，命中出站守卫 generated_sql → 整条素材被拒发，任务跑空（2026-12-15）。
+                # 归纳只需要指标名（spec 第 8 条：口径统一登记在指标字典，对象不内嵌口径）。
+                hidden_formula += 1
             if m.get("description"):
                 line += f" ({m['description']})"
             lines.append(line)
+        if hidden_formula:
+            lines.append(f"（本批 {hidden_formula} 条指标的口径公式未随素材下发：公式含物理列与 SQL 片段，"
+                         "仅服务端使用；归纳只需引用指标名，口径以指标字典为准）")
         if metrics_note:
             lines.append(metrics_note)
         lines.append("")
