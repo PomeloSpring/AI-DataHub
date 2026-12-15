@@ -5378,5 +5378,9 @@
   "k_e5f5ad8917": "Accepts {{p0}}–{{p1}} calls; on reaching the limit the model wraps up with a visible warning instead of being silently truncated.",
   "k_c6d347bbb7": "The turn duration limit must be an integer between {{p0}} and {{p1}}; leave empty to follow the Harness config",
   "k_a26764d389": "The per-turn tool-call limit must be an integer between {{p0}} and {{p1}}; leave empty to follow the Harness config",
-  "k_4c7935caac": "Turn duration limit: {{p0}}s"
+  "k_4c7935caac": "Turn duration limit: {{p0}}s",
+  "k_9a7960b26d": "Token deleted",
+  "k_8ee03a36bc": "Deleting removes this token record permanently and cannot be undone. Delete \"{{p0}}\"?",
+  "k_dc74b51461": "This user has no usable AS-BOT (no role binding and no extra grant)",
+  "k_5d8edd775d": "The following AS-BOTs are granted to this user but their configuration is unavailable, so they are not listed:"
 }

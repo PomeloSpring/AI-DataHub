@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, Copy, KeyRound, Plus, RefreshCw } from 'lucide-react';
+import { Ban, Copy, KeyRound, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import client from '@/api/client';
 import { toast } from '@/lib/toast';
 import { Badge } from '@/components/ui/badge';
@@ -50,9 +50,20 @@ interface TokenRow {
   created_by_name: string;
 }
 
-interface OptionUser { id: number; name: string; role: string; status: string }
+interface OptionUser {
+  id: number;
+  name: string;
+  /** 登录名：只参与搜索匹配，不展示（展示一律 name 优先） */
+  username: string;
+  role: string;
+  /** 可读角色名（adh_roles.display_name）；角色行缺失时后端回退内部名 */
+  role_name: string;
+  status: string;
+}
 interface OptionWorkspace { id: number; name: string; owner_id: number; owner_name: string }
-interface OptionBot { as_bot_key: string; name: string }
+/** `grant_source`：role = 角色绑定（可作「按角色默认」），extra = 额外授权（仅显式可选）。 */
+interface OptionBot { as_bot_key: string; name: string; grant_source: string }
+interface UnavailableBot { as_bot_key: string; name: string; reason: string }
 
 interface PreviewResult {
   as_bot_key: string;
@@ -92,6 +103,10 @@ export default function McpTokensPanel() {
   const [users, setUsers] = useState<OptionUser[]>([]);
   const [workspaces, setWorkspaces] = useState<OptionWorkspace[]>([]);
   const [bots, setBots] = useState<OptionBot[]>([]);
+  const [unavailableBots, setUnavailableBots] = useState<UnavailableBot[]>([]);
+  const [roleDefaultAvailable, setRoleDefaultAvailable] = useState(false);
+  const [botsLoading, setBotsLoading] = useState(false);
+  const [botsError, setBotsError] = useState('');
   const [optionsError, setOptionsError] = useState('');
   const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState({ ...EMPTY_FORM });
@@ -121,12 +136,36 @@ export default function McpTokensPanel() {
       const { data } = await client.get('/admin/mcp-tokens/options');
       setUsers(Array.isArray(data?.users) ? data.users : []);
       setWorkspaces(Array.isArray(data?.workspaces) ? data.workspaces : []);
-      setBots(Array.isArray(data?.as_bots) ? data.as_bots : []);
     } catch (err) {
       setUsers([]);
       setWorkspaces([]);
-      setBots([]);
       setOptionsError(`${t('k_c9e47579d4')}${detailOf(err) ? `：${detailOf(err)}` : ''}`);
+    }
+  }, [t]);
+
+  // AS-BOT 候选按**所选用户**收窄（角色绑定 + 额外授权），不列全库 active 清单：令牌身份是
+  // 「用户 + 工作空间 + AS-BOT」，选了用户不可达的 bot 只会签出一枚签发时就被拒的令牌 ——
+  // 把配置缺口推迟到外部客户端首次连接才暴露（no-silent-degradation）。候选随用户变化重拉，
+  // 角色与工作空间无关（后端口径），所以换空间不必重拉。
+  const loadBots = useCallback(async (userId: string) => {
+    // 先清空：不能让上一个用户的候选在请求在途时接着可选（那会签出别人能力的令牌）。
+    setBotsError('');
+    setBots([]);
+    setUnavailableBots([]);
+    setRoleDefaultAvailable(false);
+    setBotsLoading(true);
+    try {
+      const { data } = await client.get('/admin/mcp-tokens/options/as-bots', {
+        params: { user_id: Number(userId) },
+      });
+      setBots(Array.isArray(data?.as_bots) ? data.as_bots : []);
+      setUnavailableBots(Array.isArray(data?.unavailable) ? data.unavailable : []);
+      setRoleDefaultAvailable(data?.role_default_available === true);
+    } catch (err) {
+      // 失败不得伪装成「该用户没有可用的 AS-BOT」（那是把故障说成配置事实）
+      setBotsError(`${t('k_c9e47579d4')}${detailOf(err) ? `：${detailOf(err)}` : ''}`);
+    } finally {
+      setBotsLoading(false);
     }
   }, [t]);
 
@@ -139,7 +178,11 @@ export default function McpTokensPanel() {
   const userOptions = useMemo(() => users.map((u) => ({
     value: String(u.id),
     label: u.name || t('k_1622dc9b6b'),
-    description: u.status === 'active' ? u.role : `${u.role} · ${t('k_6c7dcbb73a')}`,
+    description: `${u.role_name || u.role}${u.status === 'active' ? '' : ` · ${t('k_6c7dcbb73a')}`}`,
+    // 登录名 / 角色内部名只参与搜索、不展示：展示一律 name 优先（ui-resource-display §1），
+    // 但只拿 name 的话 display_name 会顶掉 username，管理员按登录名就搜不到人
+    // （实测：搜 wuzhiwei 找不到伍志伟）；角色同理，搜「数据工程师」/「dataEngine」都要命中。
+    keywords: [u.username, u.role, u.role_name].filter(Boolean).join(' '),
   })), [users, t]);
 
   // 工作空间只列所选用户名下的：网关侧 authorize_workspace 对非 admin 只放行属主，
@@ -152,16 +195,22 @@ export default function McpTokensPanel() {
     .map((w) => ({ value: String(w.id), label: w.name, description: w.owner_name })),
   [workspaces, form.userId]);
 
+  // 「按角色默认」只在存在角色绑定项时给：无绑定项时留空会在签发时被 resolve_profile 拒。
   const botOptions = useMemo(() => [
-    { value: AS_BOT_DEFAULT, label: t('k_42d81abbeb') },
+    ...(roleDefaultAvailable ? [{ value: AS_BOT_DEFAULT, label: t('k_42d81abbeb') }] : []),
     ...bots.map((b) => ({ value: b.as_bot_key, label: b.name || b.as_bot_key })),
-  ], [bots, t]);
+  ], [bots, roleDefaultAvailable, t]);
 
   const resetPreview = () => { setPreview(null); setPreviewError(''); };
 
   const openForm = () => {
     setForm({ ...EMPTY_FORM });
     resetPreview();
+    // 候选与不可用项随用户而来：重开表单时一并清掉，不能把上一个用户的清单接着摆
+    setBots([]);
+    setUnavailableBots([]);
+    setRoleDefaultAvailable(false);
+    setBotsError('');
     setFormOpen(true);
   };
 
@@ -226,6 +275,18 @@ export default function McpTokensPanel() {
       await loadTokens();
     } catch (err) {
       toast.error(`${t('k_7669f4021c')}${detailOf(err) ? `：${detailOf(err)}` : ''}`);
+    }
+  };
+
+  // 删除只对已失效（已吊销 / 已过期）的令牌开放：仍可用的必须先吊销，后端 400 显式拒。
+  const remove = async (row: TokenRow) => {
+    if (!window.confirm(t('k_8ee03a36bc', { p0: row.name }))) return;
+    try {
+      await client.delete(`/admin/mcp-tokens/${row.id}/permanent`);
+      toast.success(t('k_9a7960b26d'));
+      await loadTokens();
+    } catch (err) {
+      toast.error(`${t('k_acf0664a54')}${detailOf(err) ? `：${detailOf(err)}` : ''}`);
     }
   };
 
@@ -316,10 +377,15 @@ export default function McpTokensPanel() {
                 </TableCell>
                 <TableCell className="text-xs">{row.created_at}</TableCell>
                 <TableCell>
-                  {row.effective_status === 'active' && (
+                  {row.effective_status === 'active' ? (
                     <Button size="sm" variant="ghost" onClick={() => void revoke(row)}>
                       <Ban className="h-4 w-4 mr-1" />
                       {t('k_8e3a7bd9af')}
+                    </Button>
+                  ) : (
+                    <Button size="sm" variant="ghost" onClick={() => void remove(row)}>
+                      <Trash2 className="h-4 w-4 mr-1" />
+                      {t('k_3755f56f2f')}
                     </Button>
                   )}
                 </TableCell>
@@ -357,7 +423,12 @@ export default function McpTokensPanel() {
               <Label>{t('k_222d3d9693')}</Label>
               <SearchSelect
                 value={form.userId}
-                onValueChange={(v) => { setForm((prev) => ({ ...prev, userId: v, workspaceId: '' })); resetPreview(); }}
+                onValueChange={(v) => {
+                  // 换用户 = 换身份：AS-BOT 候选与已选值一并重置，不能留着上一个用户的选项
+                  setForm((prev) => ({ ...prev, userId: v, workspaceId: '', asBotKey: AS_BOT_DEFAULT }));
+                  resetPreview();
+                  void loadBots(v);
+                }}
                 options={userOptions}
                 placeholder={t('k_412af8474e')}
                 emptyText={t('k_1622dc9b6b')}
@@ -383,14 +454,31 @@ export default function McpTokensPanel() {
             <div className="space-y-1.5">
               <Label>{t('k_1513dcccf1')}</Label>
               <SearchSelect
-                value={form.asBotKey}
+                // 哨兵值（按角色默认）只在候选里真有对应项时回显：候选未加载 / 加载失败 /
+                // 该用户没有角色绑定项时一律显示占位文案，不把内部哨兵当名称渲染
+                // （`ui-resource-display` §1：裸标识不得充当展示名）。
+                value={botOptions.some((o) => o.value === form.asBotKey) ? form.asBotKey : ''}
                 onValueChange={(v) => { setForm((prev) => ({ ...prev, asBotKey: v })); resetPreview(); }}
                 options={botOptions}
                 placeholder={t('k_d1f498565c')}
-                error={optionsError}
-                onRetry={() => void loadOptions()}
+                emptyText={t('k_dc74b51461')}
+                loading={botsLoading}
+                disabled={!form.userId}
+                error={botsError}
+                onRetry={() => void loadBots(form.userId)}
                 ariaLabel={t('k_1513dcccf1')}
               />
+              {/* 已授权但配置不可用的 bot 单独列出：不进候选（选了必被拒签），也不静默消失 */}
+              {unavailableBots.length > 0 && (
+                <div className="space-y-1 pt-1">
+                  <p className="text-xs text-destructive">{t('k_5d8edd775d')}</p>
+                  {unavailableBots.map((b) => (
+                    <p key={b.as_bot_key} className="text-xs text-muted-foreground">
+                      {b.name || b.as_bot_key}：{b.reason}
+                    </p>
+                  ))}
+                </div>
+              )}
             </div>
             <p className="text-xs text-muted-foreground">{t('k_1adac5e268')}</p>
             <fieldset className="space-y-1.5">

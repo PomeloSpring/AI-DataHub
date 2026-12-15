@@ -16,7 +16,11 @@
 8. **网关不设令牌范围档位**：签发/预览对 `tool_scope` 入参**显式拒收**（模型层
    `extra="forbid"` + `create_token` 抛 TokenError），不做“传了没反应”的静默丢弃；
 9. **写入口不因开放而裸奔**：screen 组的写动作执行期必须各自过权限码把关
-   （缺把关的写工具一旦经外部令牌可达，等于把全端样式/看板开放出去）。
+   （缺把关的写工具一旦经外部令牌可达，等于把全端样式/看板开放出去）；
+10. **删除只对已失效令牌开放**：仍可用的必须先吊销（400 显式拒），不得替管理员
+   把撤权动作与审计线索一起抹掉；不存在的令牌回 404，不假装成功；
+11. **AS-BOT 候选按所选用户收窄**：只列角色绑定 + 额外授权（与 Chat 模式切换器
+   同源），不给全库 active 清单 —— 否则签出来的令牌签发时就被 `resolve_profile` 拒。
 """
 import asyncio
 import importlib
@@ -275,6 +279,8 @@ class _FakeTokenDb:
                 row["status"] = status
                 return 1
             return 0
+        if upper.startswith("DELETE"):
+            return 1 if self.rows.pop(int(params[0]), None) is not None else 0
         return 0
 
 
@@ -318,6 +324,56 @@ def test_revoke_takes_effect_on_the_next_call(monkeypatch):
     assert token_store.is_active(1) is False
     assert token_store.authenticate(raw) is None
     assert token_store.revoke_token(1) is False, "重复吊销必须报未生效，不假装成功"
+
+
+def test_delete_token_only_removes_dead_tokens(monkeypatch):
+    """删除只对已失效令牌开放；仍可用的必须先吊销（显式拒绝，行不能被静默删掉）。"""
+    from datetime import datetime, timedelta
+
+    rows = {
+        1: _row(token_store.hash_token("adh_mcp_live"), token_id=1),
+        2: _row(token_store.hash_token("adh_mcp_revoked"), status="revoked", token_id=2),
+        3: _row(token_store.hash_token("adh_mcp_expired"), token_id=3,
+               expires_at=datetime.now() - timedelta(days=1)),
+    }
+    db = _FakeTokenDb(rows)
+    monkeypatch.setattr(token_store, "execute_query", db.query)
+    monkeypatch.setattr(token_store, "execute_write", db.write)
+
+    with pytest.raises(token_store.TokenError) as exc:
+        token_store.delete_token(1)
+    assert "先吊销" in str(exc.value)
+    assert 1 in rows, "仍可用的令牌不得被删"
+
+    assert token_store.delete_token(2) is True
+    assert token_store.delete_token(3) is True
+    assert 2 not in rows and 3 not in rows
+
+    assert token_store.delete_token(99) is False, "不存在的令牌不得假装删除成功"
+
+
+def test_delete_endpoint_rejects_live_token_and_404s_unknown(monkeypatch):
+    """端点口径：仍可用 400（带可操作原因）/ 不存在 404 / 成功回 ok。"""
+    from fastapi import HTTPException
+
+    from backend.modules.mind.api import mcp_tokens as api
+
+    def _boom(token_id):
+        raise api.TokenError("令牌仍可用，请先吊销再删除")
+
+    monkeypatch.setattr(api, "delete_token", _boom)
+    with pytest.raises(HTTPException) as exc:
+        api.delete_mcp_token(1, user={"user_id": 7})
+    assert exc.value.status_code == 400
+    assert "先吊销" in exc.value.detail
+
+    monkeypatch.setattr(api, "delete_token", lambda token_id: False)
+    with pytest.raises(HTTPException) as exc:
+        api.delete_mcp_token(1, user={"user_id": 7})
+    assert exc.value.status_code == 404
+
+    monkeypatch.setattr(api, "delete_token", lambda token_id: True)
+    assert api.delete_mcp_token(1, user={"user_id": 7}) == {"ok": True}
 
 
 def test_runtime_verify_stops_on_revoked_token(monkeypatch):
@@ -464,15 +520,25 @@ def test_token_list_carries_readable_names_and_never_the_hash(monkeypatch):
 
 
 def test_token_options_give_names_not_bare_ids(monkeypatch):
-    """签发表单的选项一律带可读名（前端只做选择，不手输 id）。"""
+    """签发表单的选项一律带可读名（前端只做选择，不手输 id）。
+
+    搜索所需的 `username` / `role` 必须随行给出：只给 `name`（display_name 优先）的话，
+    display_name 一顶掉 username，管理员按登录名就搜不到人（实测缺陷）。
+    """
     from backend.modules.mind.api import mcp_tokens as api
 
     def _fake_query(sql, params=None, fetchone=False):
         if "FROM adh_users" in sql and "IN (" in sql:
             return [{"id": 5, "username": "zhangsan", "display_name": ""}]
         if "FROM adh_users" in sql:
-            return [{"id": 5, "username": "zhangsan", "display_name": "",
-                     "user_role": "analyst", "status": "active"}]
+            return [
+                {"id": 5, "username": "zhangsan", "display_name": "张三",
+                 "user_role": "analyst", "status": "active",
+                 "role_display_name": "数据分析师"},
+                # 角色行缺失（脏数据）：可读名回退内部名，不得变成空串
+                {"id": 6, "username": "lisi", "display_name": "",
+                 "user_role": "ghost", "status": "active", "role_display_name": None},
+            ]
         if "FROM adh_workspaces" in sql:
             return [{"id": 100, "name": "华东数据", "owner_id": 5, "is_default": 0}]
         if "FROM adh_as_bots" in sql:
@@ -481,10 +547,65 @@ def test_token_options_give_names_not_bare_ids(monkeypatch):
 
     monkeypatch.setattr(api, "execute_query", _fake_query)
     options = api.mcp_token_options(user={"user_id": 7})
-    assert options["users"] == [{"id": 5, "name": "zhangsan", "role": "analyst", "status": "active"}]
+    assert options["users"] == [
+        {"id": 5, "name": "张三", "username": "zhangsan", "role": "analyst",
+         "role_name": "数据分析师", "status": "active"},
+        {"id": 6, "name": "lisi", "username": "lisi", "role": "ghost",
+         "role_name": "ghost", "status": "active"},
+    ]
     assert options["workspaces"][0]["name"] == "华东数据"
     assert options["workspaces"][0]["owner_name"] == "zhangsan"
-    assert options["as_bots"] == [{"as_bot_key": "analyst", "name": "数据分析师"}]
+    # AS-BOT 候选不在这里：它取决于所选用户，给全库清单只会签出必被拒的令牌
+    assert "as_bots" not in options
+
+
+def test_as_bot_options_are_scoped_to_the_selected_user(monkeypatch):
+    """签发表单的 AS-BOT 候选只列**该用户可达**的（角色绑定 + 额外授权），不给全库清单。
+
+    全库 active 清单（管理员助手 / 销售 / 查看者……）会让管理员签出一枚签发时就被
+    `resolve_profile` 拒的令牌 —— 缺口推迟到外部客户端首次连接才暴露。
+    """
+    from backend.modules.mind.api import mcp_tokens as api
+
+    seen = {}
+
+    def _fake_selectable(workspace_id, user_role="", user_id=0, include_unavailable=False):
+        seen["args"] = (workspace_id, user_id, include_unavailable)
+        return [
+            {"as_bot_key": "analyst", "name": "analyst", "display_name": "数据分析师",
+             "grant_source": "role"},
+            {"as_bot_key": "studio", "name": "studio", "display_name": "Studio",
+             "grant_source": "extra"},
+            # 已授权但配置不可用：不能进候选（选了必被拒签），也不能静默消失
+            {"as_bot_key": "broken", "name": "broken", "display_name": "坏配置",
+             "grant_source": "extra", "available": False,
+             "unavailable_reason": "模型未配置"},
+        ]
+
+    monkeypatch.setattr(api, "resolve_selectable_as_bots", _fake_selectable)
+    out = api.mcp_token_as_bot_options(user_id=5, user={"user_id": 7})
+    # 角色与工作空间无关：不收 workspace_id，不造第二套口径；不可用项必须一并问出来
+    assert seen["args"] == (0, 5, True)
+    assert out["as_bots"] == [
+        {"as_bot_key": "analyst", "name": "数据分析师", "grant_source": "role"},
+        {"as_bot_key": "studio", "name": "Studio", "grant_source": "extra"},
+    ]
+    assert out["role_default_available"] is True
+    assert out["unavailable"] == [{"as_bot_key": "broken", "name": "坏配置",
+                                   "grant_source": "extra", "reason": "模型未配置"}]
+
+    # 只有额外授权、没有角色绑定项：「按角色默认」必须不给（留空会被 resolve_profile 拒）
+    monkeypatch.setattr(api, "resolve_selectable_as_bots", lambda *a, **k: [
+        {"as_bot_key": "studio", "name": "studio", "display_name": "Studio",
+         "grant_source": "extra"}])
+    out = api.mcp_token_as_bot_options(user_id=6, user={"user_id": 7})
+    assert out["role_default_available"] is False
+    assert [b["as_bot_key"] for b in out["as_bots"]] == ["studio"]
+
+    # 角色没配任何 AS-BOT：回空清单 + 不给默认项，由前端显式说明（不是故障）
+    monkeypatch.setattr(api, "resolve_selectable_as_bots", lambda *a, **k: [])
+    out = api.mcp_token_as_bot_options(user_id=8, user={"user_id": 7})
+    assert out == {"as_bots": [], "role_default_available": False, "unavailable": []}
 
 
 def test_list_tokens_derives_expired_status_without_selecting_the_hash(monkeypatch):

@@ -136,6 +136,31 @@ def revoke_token(token_id: int) -> bool:
     return bool(affected)
 
 
+def delete_token(token_id: int) -> bool:
+    """硬删除一枚**已失效**（已吊销 / 已过期）的令牌行；仍可用的显式拒绝。
+
+    为什么限定「已失效」：吊销是「立刻失效但留痕」，删除是「清理」。仍可用的令牌
+    直接删掉，等于跳过吊销把撤权动作与审计线索一起抹掉——那不是清理，是替管理员
+    做了他没做的决定（no-silent-degradation：拒绝必须带可操作原因，不静默删）。
+
+    失效判定复用 `_effective_status`（与 `authenticate` / `is_active` 同一口径），
+    DELETE 语句不再带时间条件，避免引入第二套时钟判断。令牌没有「重新激活」路径，
+    状态只会 active → revoked 单向走，预检后再删不存在竞态放大。
+    """
+    tid = int(token_id or 0)
+    if tid <= 0:
+        raise TokenError("令牌 id 无效")
+    row = execute_query(
+        "SELECT id, status, expires_at FROM adh_mcp_access_tokens WHERE id=%s",
+        (tid,), fetchone=True)
+    if not row:
+        return False
+    if _effective_status(row.get("status"), row.get("expires_at")) == STATUS_ACTIVE:
+        raise TokenError("令牌仍可用，请先吊销再删除")
+    affected = execute_write("DELETE FROM adh_mcp_access_tokens WHERE id=%s", (tid,))
+    return bool(affected)
+
+
 def is_active(token_id: int) -> bool:
     """令牌是否仍可用（工具边界实时复核：吊销/过期必须在下一次调用就生效）。"""
     row = execute_query(

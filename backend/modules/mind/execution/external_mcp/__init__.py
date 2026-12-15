@@ -33,6 +33,7 @@ from backend.modules.mind.execution.external_mcp.tokens import (
     TokenError,
     authenticate,
     create_token,
+    delete_token,
     is_active,
     list_tokens,
     revoke_token,
@@ -46,5 +47,5 @@ __all__ = [
     "GATEWAY_TOOLS", "SERVER_NAME",
     "build_server", "exposed_tools", "tool_index",
     "SCOPE_FULL", "SCOPE_READONLY", "TokenError",
-    "authenticate", "create_token", "is_active", "list_tokens", "revoke_token",
+    "authenticate", "create_token", "delete_token", "is_active", "list_tokens", "revoke_token",
 ]

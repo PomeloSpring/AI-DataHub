@@ -20,10 +20,12 @@ from pydantic import BaseModel, ConfigDict
 
 from backend.common.auth import get_current_user, get_user_by_id
 from backend.common.db import execute_query
+from backend.modules.mind.execution.as_bots import resolve_selectable_as_bots
 from backend.modules.mind.execution.external_mcp import (
     ExternalScopeError,
     TokenError,
     create_token,
+    delete_token,
     exposed_tools,
     list_tokens,
     resolve_profile,
@@ -132,34 +134,76 @@ def list_mcp_tokens(user: dict = Depends(get_current_user)):
 
 @router.get("/options")
 def mcp_token_options(user: dict = Depends(get_current_user)):
-    """签发表单的选项清单：用户 / 工作空间 / AS-BOT，一一律带可读名。
+    """签发表单的选项清单：用户 / 工作空间，一律带可读名。
 
     前端只做选择、不手输 id（`ui-resource-display` §2）；选项直接读资源表，
     不另造第二份真值。工作空间带 `owner_id`/`owner_name`，前端按所选用户收窄
     （网关侧 `authorize_workspace` 只放行属主或 admin）。
+
+    **不含 AS-BOT**：bot 候选取决于所选用户（角色绑定 + 额外授权），不能给全库
+    清单 —— 见 `/options/as-bots`。留在这里只会让后人把全库清单接回去。
     """
     users = execute_query(
-        "SELECT id, username, display_name, user_role, status FROM adh_users "
-        "ORDER BY username LIMIT 500") or []
+        "SELECT u.id, u.username, u.display_name, u.user_role, u.status, "
+        "r.display_name AS role_display_name "
+        "FROM adh_users u LEFT JOIN adh_roles r ON r.name = u.user_role "
+        "ORDER BY u.username LIMIT 500") or []
     workspaces = execute_query(
         "SELECT id, name, owner_id, is_default FROM adh_workspaces "
         "ORDER BY is_default DESC, name LIMIT 500") or []
-    bots = execute_query(
-        "SELECT as_bot_key, name, display_name FROM adh_as_bots "
-        "WHERE is_active=1 ORDER BY id LIMIT 200") or []
     owners = _lookup("adh_users", "id, username, display_name", "id",
                     {int(w.get("owner_id") or 0) for w in workspaces})
     return {
+        # `username` 与 `role` 单独给出：展示用 name（display_name 优先），但搜索必须能命中
+        # 登录名与角色内部名 —— 只给 `name` 的话，display_name 一顶掉 username，管理员按
+        # 登录名就搜不到人（实测：搜 wuzhiwei 找不到伍志伟）。`role_name` 给可读角色名，
+        # 搜「数据工程师」也能命中；角色行缺失时回退内部名（可读名只是展示，裁决不看它）。
         "users": [{"id": int(u["id"]), "name": _user_label(u),
+                   "username": str(u.get("username") or ""),
                    "role": str(u.get("user_role") or ""),
+                   "role_name": str(u.get("role_display_name") or u.get("user_role") or ""),
                    "status": str(u.get("status") or "")} for u in users],
         "workspaces": [{"id": int(w["id"]), "name": str(w.get("name") or ""),
                         "owner_id": int(w.get("owner_id") or 0),
                         "owner_name": _user_label(owners.get(int(w.get("owner_id") or 0)))}
                        for w in workspaces],
-        "as_bots": [{"as_bot_key": str(b.get("as_bot_key") or ""),
-                     "name": str(b.get("display_name") or b.get("name") or "")} for b in bots],
     }
+
+
+@router.get("/options/as-bots")
+def mcp_token_as_bot_options(user_id: int, user: dict = Depends(get_current_user)):
+    """签发表单的 AS-BOT 候选：**只列该用户实际可达的**（角色绑定 + 额外授权）。
+
+    为什么不能给全库 active 清单：令牌身份是「用户 + 工作空间 + AS-BOT」，能不能用
+    某个 bot 由 `resolve_as_bots(..., as_bot_key=...)` fail-closed 裁决。把全库 bot
+    摆进候选（管理员助手 / 销售 / 查看者……），等于让管理员签出一枚签发时就被拒的
+    令牌 —— 把配置缺口推迟到外部客户端首次连接才暴露（no-silent-degradation）。
+
+    口径与 Chat 模式切换器同源：`resolve_selectable_as_bots`（角色绑定 + 额外授权，
+    每项带 `grant_source`）。它只做列举、**不参与裁决** —— 签发时仍由
+    `resolve_profile` 实跑复核，候选收窄只是把「签了调不通」提前到表单里。
+
+    角色与工作空间无关（`role_service.get_user_roles` 的 workspace_id 参数已废弃），
+    所以这里不收 workspace_id，**不造第二套口径**。
+
+    `unavailable` 单独回：已授权但配置不可用的 bot 不能静默从候选里消失（那会让人
+    以为授权没生效），也不能进候选（选了必被拒签）。
+    """
+    rows = resolve_selectable_as_bots(0, user_id=int(user_id or 0), include_unavailable=True)
+    usable, unavailable = [], []
+    for row in rows:
+        item = {"as_bot_key": str(row.get("as_bot_key") or ""),
+                "name": str(row.get("display_name") or row.get("name") or ""),
+                "grant_source": str(row.get("grant_source") or "role")}
+        if row.get("available") is False:
+            unavailable.append({**item, "reason": str(row.get("unavailable_reason") or "配置不可用")})
+        else:
+            usable.append(item)
+    # 「按角色默认」（as_bot_key 留空）只在存在角色绑定项时可选：无绑定项时留空会在
+    # 签发时被 resolve_profile 拒（ASBOT_REQUIRED），摆进候选就是一枚必失败的选项。
+    return {"as_bots": usable,
+            "role_default_available": any(i["grant_source"] == "role" for i in usable),
+            "unavailable": unavailable}
 
 
 @router.post("")
@@ -198,6 +242,25 @@ def revoke_mcp_token(token_id: int, user: dict = Depends(get_current_user)):
     if not revoke_token(int(token_id)):
         raise HTTPException(status_code=404, detail="令牌不存在或已吊销")
     logger.info("[external_mcp] 吊销令牌 id=%s by=%s", token_id, user.get("user_id"))
+    return {"ok": True}
+
+
+@router.delete("/{token_id}/permanent")
+def delete_mcp_token(token_id: int, user: dict = Depends(get_current_user)):
+    """硬删除已失效（已吊销 / 已过期）的令牌行；仍可用的必须先吊销（400 显式拒）。
+
+    与吊销分两个端点：吊销是「立刻失效但留痕」，删除是「清理」。同一个 DELETE 动词
+    承载两种不同范围的动作会让人分不清自己删掉了什么（删除类动作的作用范围必须与
+    用户点的那个东西一致）。权限沿用 `mcp:token`（`/api/admin/mcp-tokens*` 的 `*`
+    跨 `/`，DELETE 已在方法集里）。
+    """
+    try:
+        deleted = delete_token(int(token_id))
+    except TokenError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail="令牌不存在")
+    logger.info("[external_mcp] 删除令牌 id=%s by=%s", token_id, user.get("user_id"))
     return {"ok": True}
 
 
