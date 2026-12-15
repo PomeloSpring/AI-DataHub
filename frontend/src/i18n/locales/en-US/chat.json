@@ -732,6 +732,8 @@
     "statsDuration": "Took {{value}}s",
     "interruptedNote": "The above is what was output before the interruption and may be incomplete",
     "askPlaceholder": "Type a custom reply...",
+    "askConfirm": "Confirm & send",
+    "askSelectHint": "Pick an option first (re-click to unselect); nothing is sent until you press “Confirm & send”.",
     "retryTurn": "Retry this turn",
     "switchModel": "Switch model",
     "correctedBadge": "Corrected",
@@ -817,6 +819,9 @@
     "deleteTurnNotOwn": "You can only delete your own questions (the answer is deleted along with it)",
     "clearFailed": "The conversation record could not be cleared (stop the conversation first if it is running). Please retry"
   },
+  "diagram": {
+    "actualSize": "Actual size (100%)"
+  },
   "copy": {
     "image": "[Image]",
     "imageAlt": "[Image: {{alt}}]",
@@ -824,6 +829,8 @@
     "chartTitle": "[Chart: {{title}}]",
     "mermaid": "[Flowchart]",
     "mermaidTitle": "[Flowchart: {{title}}]",
+    "diagram": "[Canvas diagram]",
+    "diagramTitle": "[Canvas diagram: {{title}}]",
     "graph": "[Knowledge graph]",
     "graphTitle": "[Knowledge graph: {{title}}]",
     "file": "[File: {{name}}]",
@@ -888,7 +895,10 @@
     "pngUnsupportedImage": "The diagram contains embedded images that cannot be rasterized. Please use \"Download SVG\" instead",
     "pngUnmeasurable": "Cannot measure the diagram label geometry, PNG export is unavailable. Please use \"Download SVG\" instead",
     "pngForeignObjectLeft": "The diagram still has HTML labels that cannot be converted, PNG export is unavailable. Please use \"Download SVG\" instead",
-    "fullscreenTitle": "Flowchart"
+    "fullscreenTitle": "Flowchart",
+    "themeDegraded": "The style library did not load, so this diagram is not rendered with the system theme",
+    "themeRetry": "Retry",
+    "themeSkipped": "This diagram carries its own colour config, so the system theme was not applied (in-diagram settings kept)"
   },
     "sqlApproval": {
       "title": "SQL pending approval #{{id}}",

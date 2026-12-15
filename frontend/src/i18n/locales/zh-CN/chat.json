@@ -720,6 +720,8 @@
     "statsDuration": "耗时 {{value}}s",
     "interruptedNote": "以上为中断前已输出的内容，可能不完整",
     "askPlaceholder": "输入自定义回复...",
+    "askConfirm": "确认发送",
+    "askSelectHint": "先选一个（可改选/再点取消），点「确认发送」才会发出。",
     "retryTurn": "重试本轮",
     "switchModel": "切换模型",
     "correctedBadge": "已修正",
@@ -805,6 +807,9 @@
     "deleteTurnNotOwn": "只能删除你自己的提问（会连同该问题的回答一起删）",
     "clearFailed": "会话记录未能清空（会话仍在运行中请先停止），请重试"
   },
+  "diagram": {
+    "actualSize": "实际大小（100%）"
+  },
   "copy": {
     "image": "【图片】",
     "imageAlt": "【图片：{{alt}}】",
@@ -812,6 +817,8 @@
     "chartTitle": "【图表：{{title}}】",
     "mermaid": "【流程图】",
     "mermaidTitle": "【流程图：{{title}}】",
+    "diagram": "【画布图】",
+    "diagramTitle": "【画布图：{{title}}】",
     "graph": "【关系图谱】",
     "graphTitle": "【关系图谱：{{title}}】",
     "file": "【文件：{{name}}】",
@@ -876,7 +883,10 @@
     "pngUnsupportedImage": "图表含嵌入图片，无法转成位图，请改用「下载 SVG」",
     "pngUnmeasurable": "无法测量图表标签尺寸，无法导出 PNG，请改用「下载 SVG」",
     "pngForeignObjectLeft": "图表仍有无法转换的 HTML 标签，无法导出 PNG，请改用「下载 SVG」",
-    "fullscreenTitle": "流程图"
+    "fullscreenTitle": "流程图",
+    "themeDegraded": "字模库未加载，当前图未按系统主题渲染",
+    "themeRetry": "重试",
+    "themeSkipped": "该图自带配色配置，未套用系统主题（不覆盖图内设置）"
   },
     "sqlApproval": {
       "title": "SQL 待审批 #{{id}}",
