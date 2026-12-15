@@ -643,27 +643,16 @@ def _round_limit_warning(rounds: dict) -> str:
             "（服务端并发，占 1 次调用）。")
 
 
-def _abort_reason(limit_s: int, elapsed_ms: int, tool_calls: int, queries: int, timed_out: bool,
-                  limit_source: str = "") -> str:
-    """中止原因必须自带诊断（no-silent-degradation §1/§2）。
+def _abort_reason(limit_s: int, timed_out: bool) -> str:
+    """中止原因：给人看只留一句「为什么停了」（含上限值）。
 
-    历史缺陷：三条只写"执行超时或中断"，用户在会话里只能反问"是单次查询慢还是轮次多"
-    （会话 1783069459151 turn[8]），而答案本来就在服务端手里。这里把**上限值、已跑时长、
-    工具调用次数、取数次数**一并回给前端，并给出下一步（合并多站查询/继续追问），
-    同时保留原句作为可识别前缀（前端错误卡与历史用例都按它匹配）。
-
-    `limit_source` 说明这个上限是谁定的（AS-BOT 覆盖 / Harness / 系统默认）：AS-BOT 配了
-    覆盖值时，去改 Harness 是没用的，不说清来源用户只会改错地方。调用方没传就不编造。
+    上限值必须留（否则用户无从判断是单次查询慢还是轮次多）；计数/来源/下一步建议
+    不再拼进文案（历史上拼成过红字七行），一律随 done.meta 与 done.stats 带回，
+    在执行统计、审计、trace 里可查。下一步的出口由前端错误卡的「继续 / 取消」承担。
     """
-    base = "执行超时或中断，请检查会话状态；不会自动重放请求"
     if not timed_out:
-        return base
-    where = f"（上限来源：{limit_source_label(limit_source)}）" if limit_source else ""
-    return (base
-            + f"（本轮已跑满时长上限 {limit_s}s{where} 被中止：已发出 {tool_calls} 次工具调用，"
-              f"其中取数 {queries} 次，实际耗时 {round(elapsed_ms / 1000)}s。"
-              "已输出的正文仍保留；多站同口径查询请用 execute_sql 的 sites/datasources 一次扇出"
-              "（服务端并发，不必逐站发），或直接追问让我继续完成剩余部分）")
+        return "执行超时或中断，请检查会话状态；不会自动重放请求"
+    return f"已达单次任务时长上限（{limit_s}s），本轮已停止"
 
 
 async def execute_stream(adapter, task, backend):
@@ -704,8 +693,7 @@ async def execute_stream(adapter, task, backend):
                 elapsed_ms = int((_time.monotonic() - t0) * 1000)
                 await queue.put({"type": "done", "result": ExecutionResult(
                     success=False,
-                    error=_abort_reason(limit_s, elapsed_ms, tool_calls, queries, timed_out,
-                                        limit_source),
+                    error=_abort_reason(limit_s, timed_out),
                     # 服务端口径的回合耗时与进度计数：前端 elapsed 只是浏览器时钟，
                     # 两者不同源会让"跑满 300s"看起来像 277s（本会话的归因混乱源）。
                     # 键名与成功路径的 meta 对齐：`tool_call_count` 是**次数**，

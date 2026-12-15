@@ -36,6 +36,7 @@ export default function AsBotPanel({ fullscreen = false }: { fullscreen?: boolea
   const {
     panelOpen, messages, loading, loadingStep, stopping, capacity,
     sendMessage, cancelMessage, retryLastTurn,
+    continueLastTurn, dismissTurnError,
     respondToAsk, cancelAsk, setViewMode,
     closePanel, newConversation,
     conversations, conversationId, switchConversation, deleteConversation, loadConversations,
@@ -322,6 +323,8 @@ export default function AsBotPanel({ fullscreen = false }: { fullscreen?: boolea
               onAskRespond={(requestId, response) => { void respondToAsk(requestId, response); }}
               onAskCancel={requestId => { void cancelAsk(requestId); }}
               onRetryTurn={() => { void retryLastTurn(); }}
+              onContinueTurn={() => { void continueLastTurn(); }}
+              onDismissError={dismissTurnError}
               onResend={q => { void sendMessage(q); }}
               onViewModeChange={setViewMode}
               renderActions={renderActions}

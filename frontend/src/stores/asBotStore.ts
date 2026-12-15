@@ -106,6 +106,10 @@ interface AsBotState {
   setViewMode: (idx: number, mode: NonNullable<ChatMessage['viewMode']>) => void;
   /** 重试最后一轮：先摘掉待重试的那一轮再原样重发（否则记录里会出现两条一样的提问）。 */
   retryLastTurn: () => Promise<void>;
+  /** 继续被时长上限中止的那一轮：不摘原轮次，把「继续」作为新一轮消息发出（与 Chat 同口径）。 */
+  continueLastTurn: () => Promise<void>;
+  /** 关掉错误卡（选择不继续）：只隐卡片，正文与中断事实保留。 */
+  dismissTurnError: (idx: number) => void;
   loadStudioAccess: () => Promise<void>;
   loadConversations: () => Promise<void>;
   newConversation: () => void;
@@ -572,5 +576,28 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
     // 不摘就直接重发，记录里会出现两条一模一样的提问。
     set({ messages: state.messages.slice(0, idx) });
     await get().sendMessage(question);
+  },
+
+  continueLastTurn: async () => {
+    const state = get();
+    if (state.loading || state.stopping) return;
+    // 本轮仍在收尾时发新消息会撞 409（执行权未释放）：超时必须显式告知，不静默吞掉。
+    const idle = await waitUntilIdle(() => get().loading || get().stopping);
+    if (!idle) {
+      toast.error(i18n.t('chat:store.continueSendTimeout'));
+      return;
+    }
+    // 不摘原轮次：续跑要拿得到已输出的那半段正文（它已在 history 里）。
+    await get().sendMessage(i18n.t('chat:store.continuePrompt'));
+  },
+
+  dismissTurnError: (idx) => {
+    const state = get();
+    const msgs = state.messages.map((m, i) => (i === idx ? { ...m, errorDismissed: true } : m));
+    set({ messages: msgs });
+    const convId = state.conversationId;
+    if (!convId) return;
+    void client.put(`/chat/conversations/${convId}`, { messages: projectMessagesForPersist(msgs) })
+      .catch(() => toast.error(i18n.t('chat:store.saveFailed')));
   },
 }));

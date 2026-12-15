@@ -289,6 +289,7 @@ export default function Chat() {
     // 上下文占用（进度条）与并发/繁忙提示（排队、重试）——数据只来自服务端
     contextUsage, contextCompacting, compacting, capacity, draftRestore,
     loadContextUsage, compactContext, consumeDraftRestore, retryLastTurn,
+    continueLastTurn, dismissTurnError,
   } = useChatStore();
   const modelPickerRef = useRef<HTMLDivElement>(null);
   const convListRef = useRef<HTMLDivElement>(null);
@@ -352,6 +353,12 @@ export default function Chat() {
     setInput('');
     setPendingAtts([]);
     void retryLastTurn();
+  };
+  // 「继续」：不从头重跑（那等于把已完成的几十次取数再来一遍），而是把“继续”作为新一轮发出去。
+  const continueTurn = () => {
+    setInput('');
+    setPendingAtts([]);
+    void continueLastTurn();
   };
   // 切工作空间时退出批量态：勾选属于上一个清单，带过来会变成“看不见却待删”的隐患。
   useEffect(() => {
@@ -2749,6 +2756,8 @@ export default function Chat() {
               onAskCancel={cancelAsk}
               onSqlApprovalDecide={decideSqlApproval}
               onRetryTurn={retryTurn}
+              onContinueTurn={continueTurn}
+              onDismissError={dismissTurnError}
               onResend={q => { void sendMessage(q); }}
               onSwitchModel={openModelPicker}
               onViewModeChange={setViewMode}

@@ -400,6 +400,11 @@ export interface ChatMessage {
   retryable?: boolean;
   retry_after_s?: number;
   retry_attempts?: number;
+  /**
+   * 用户已在错误卡上点「取消」：卡片不再渲染。不清 `error` —— 已输出的中断正文靠它走保留
+   * 分支，且落库要留下“本轮被中断”的事实。该键随消息落库，刷新后不复活。
+   */
+  errorDismissed?: boolean;
 }
 
 interface Conversation {
@@ -599,6 +604,15 @@ interface ChatState {
    * 那条失败轮次。附件取失败时递回的草稿（与输入框回填同源），无草稿则只重试正文。
    */
   retryLastTurn: () => Promise<void>;
+  /**
+   * 继续被时长上限中止的那一轮：把「继续」作为新一轮普通消息发出。
+   *
+   * 不复用 `retryLastTurn`：重试是摘掉原轮次从头再跑（已发的几十次取数重来一遍）；
+   * 续跑要保留原轮次的半段正文（它已在 history 里）。技能/场景/指令/Studio 目标随原轮次带上。
+   */
+  continueLastTurn: () => Promise<void>;
+  /** 关掉错误卡（选择不继续）：只隐卡片，正文与中断事实保留。 */
+  dismissTurnError: (idx: number) => void;
   waitForExecutionRelease: (conversationId: number) => Promise<void>;
   /** ask_user 选项卡作答：等本轮流收尾后，把选项文本作为**新一轮普通消息**发出。 */
   respondToAsk: (requestId: string, response: string) => Promise<void>;
@@ -1857,6 +1871,31 @@ export const useChatStore = create<ChatState>((set, get) => ({
     await get().sendMessage(question, undefined, draft?.attachments,
       { skills: last.skills, scenes: last.scenes, command: last.command,
         studioTargets: last.studioTargets });
+  },
+
+  continueLastTurn: async () => {
+    const state = get();
+    if (state.loading || state.stopping) return;
+    const idx = [...state.messages].map(m => m.role).lastIndexOf('user');
+    const origin = idx >= 0 ? state.messages[idx] : undefined;
+    // 本轮仍在收尾时发新消息会撞 409（执行权未释放）：超时必须显式告知，不静默吞掉。
+    const idle = await waitUntilIdle(() => get().loading || get().stopping);
+    if (!idle) {
+      toast.error(i18n.t('chat:store.continueSendTimeout'));
+      return;
+    }
+    await get().sendMessage(i18n.t('chat:store.continuePrompt'), undefined, undefined, {
+      skills: origin?.skills, scenes: origin?.scenes, command: origin?.command,
+      studioTargets: origin?.studioTargets,
+    });
+  },
+
+  dismissTurnError: (idx) => {
+    // 纯本地隐卡片：不改正文、不发新消息。落库是为了刷新后不再把已取消的提示弹回来。
+    const state = get();
+    const msgs = state.messages.map((m, i) => (i === idx ? { ...m, errorDismissed: true } : m));
+    set({ messages: msgs });
+    if (state.currentConvId) void saveMessages(state.currentConvId, msgs);
   },
 
   cancelMessage: () => {

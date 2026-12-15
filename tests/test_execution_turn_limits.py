@@ -10,7 +10,7 @@
 
 锁定：
 ① 撞线的 done 带 elapsed_ms / tool_call_count / query_count / timed_out / turn_limit_seconds；
-② 中止文案自带诊断（上限、已跑时长、已发出次数、下一步），非超时中止不编造数字；
+② 中止文案只给人一句可读的原因（含上限值），明细留在 meta；非超时中止不编造数字；
 ③ 工具轮次上限在本仓侧是真约束：达上限拒第 N+1 次并回收尾指令，blocked 计数进 meta；
 ④ 墙钟上限取 task.timeout（由执行层配置注入），服务端天花板 900s；
 ⑤ elapsed_ms 对外口径 = 服务端单调钟（观测开启取与 trace 同源的值）；
@@ -75,22 +75,32 @@ def test_timeout_done_event_carries_executed_counts(monkeypatch):
 
 def test_non_timeout_abort_reason_does_not_fabricate_numbers():
     """不是撞线（消费者断开/异常）就不要在文案里编"跑满 N 秒"。"""
-    text = secure_sdk._abort_reason(300, 5000, 3, 2, False)
+    text = secure_sdk._abort_reason(300, False)
     assert text.startswith("执行超时或中断")
     assert "300s" not in text and "工具调用" not in text
 
 
-# ── ② 中止文案自带诊断 ────────────────────────────────────────────
+# ── ② 中止文案：一句人话 + 明细留在 meta ───────────────────────────
 
-def test_abort_reason_states_limit_duration_and_next_step():
-    text = secure_sdk._abort_reason(300, 300_283, 29, 24, True)
-    assert "上限 300s" in text, text
-    assert "29 次工具调用" in text and "取数 24 次" in text, text
-    assert "300s" in text.replace("上限 300s", "") or "实际耗时 300s" in text, text
-    # 下一步必须是可操作的：合并多站查询走扇出，或追问继续
-    assert "sites" in text and "继续完成剩余部分" in text, text
-    # 已流式输出的正文仍在（前端保留契约），文案不得暗示答案被丢弃
-    assert "已输出的正文仍保留" in text, text
+def test_abort_reason_states_limit_and_keeps_details_in_meta(monkeypatch):
+    """可见文案只回答「为什么停了」（含上限值），计数与下一步不得堆进气泡。
+
+    上限值与明细都要保住：前者让人判断问题是不是问大了，后者（done.meta）是归因依据。
+    """
+    text = secure_sdk._abort_reason(300, True)
+    assert "时长上限" in text and "300s" in text, text
+    assert len(text) <= 30, f"中止文案必须是一句可读短话，实际 {len(text)} 字：{text}"
+    for noise in ("工具调用", "取数", "sites", "上限来源", "已输出的正文"):
+        assert noise not in text, (noise, text)
+
+    task = ExecutionTask(task_id="t-abort", question="q", context=ExecutionContext(), timeout=1)
+    task.context.extra["_turn_limits"] = {"timeout_s": 1, "max_tool_rounds": 20,
+                                         "timeout_source": "as_bot", "rounds_source": "as_bot"}
+    meta = [e for e in _drain_execute_stream(monkeypatch, task)
+            if e.get("type") == "done"][0]["result"].meta
+    for key in ("tool_call_count", "query_count", "elapsed_ms", "timed_out",
+                "turn_limit_seconds", "turn_limit_source"):
+        assert key in meta, (key, meta)
 
 
 # ── ③ 工具轮次上限：本仓侧是真约束 ────────────────────────────────
@@ -251,13 +261,16 @@ def test_resolve_turn_limits_rejects_invalid_instead_of_silent_fallback():
 
 
 def test_done_event_carries_limit_source(monkeypatch):
-    """上限是谁定的必须随 done 回来：AS-BOT 配了覆盖值时，去改 Harness 是没用的。"""
+    """上限是谁定的必须随 done 回来（AS-BOT 配了覆盖值时改 Harness 没用）。
+
+    来源只进 meta/stats，不写进中止文案 —— 那是管理侧诊断，不该占用户气泡。
+    """
     task = ExecutionTask(task_id="t1", question="q", context=ExecutionContext(), timeout=1)
     task.context.extra["_turn_limits"] = {"timeout_s": 1, "max_tool_rounds": 20,
                                           "timeout_source": "as_bot", "rounds_source": "as_bot"}
     result = [e for e in _drain_execute_stream(monkeypatch, task) if e.get("type") == "done"][0]["result"]
     assert result.meta["turn_limit_source"] == "as_bot"
-    assert "AS-BOT 配置" in result.error, result.error
+    assert "上限来源" not in result.error
 
     # 没解析过就不编造来源
     plain = ExecutionTask(task_id="t2", question="q", context=ExecutionContext(), timeout=1)
@@ -267,8 +280,8 @@ def test_done_event_carries_limit_source(monkeypatch):
 
 
 def test_abort_and_wrapup_state_limit_source():
-    text = secure_sdk._abort_reason(600, 600_000, 10, 2, True, "as_bot")
-    assert "上限 600s" in text and "AS-BOT 配置" in text, text
+    text = secure_sdk._abort_reason(600, True)
+    assert "600s" in text, text
     ok, reason = secure_sdk.enforce_tool_round_limit(
         {"limit": 1, "count": 1, "blocked": 0, "source": "as_bot"}, "execute_sql")
     assert ok is False and "AS-BOT 配置" in reason, reason

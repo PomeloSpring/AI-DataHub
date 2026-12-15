@@ -19,7 +19,7 @@ import { useTranslation } from 'react-i18next';
 import {
   User, FileText, Box, Boxes, Workflow, Sparkles, Terminal, Trash,
   X, RefreshCw, BarChart3, Table, ClipboardList, Code,
-  Download, Save, Lightbulb, TrendingUp, Clock, Zap, CheckCircle,
+  Download, Save, Lightbulb, TrendingUp, Clock, Zap, CheckCircle, Play,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -73,15 +73,15 @@ const LEGACY_CHART_LABEL_KEYS: Record<string, 'page.chartLegacy.timeseries_table
 };
 
 // 错误卡按服务端分类给下一步（分类码与 capacity.classify_failure 同源）：
-// 繁忙/限流是“平台过载”（稍后再试/换模型），超时是“本轮太大”，failed 才是查配置。
+// 繁忙/限流是“平台过载”（稍后再试/换模型），failed 才是查配置。
+// timeout 不列在这里：服务端文案已是一句“已达时长上限”，再补一行只是堆字，它的下一步是按钮。
 // 文案只存 key，渲染期经 t() 取。
 type ErrorKindKey = 'page.errorHint.provider_busy' | 'page.errorHint.rate_limited' | 'page.errorHint.capacity'
-  | 'page.errorHint.timeout' | 'page.errorHint.aborted' | 'page.errorHint.failed';
+  | 'page.errorHint.aborted' | 'page.errorHint.failed';
 const ERROR_KIND_HINT_KEYS: Record<string, ErrorKindKey> = {
   provider_busy: 'page.errorHint.provider_busy',
   rate_limited: 'page.errorHint.rate_limited',
   capacity: 'page.errorHint.capacity',
-  timeout: 'page.errorHint.timeout',
   aborted: 'page.errorHint.aborted',
   failed: 'page.errorHint.failed',
 };
@@ -213,6 +213,10 @@ export interface ChatMessageItemProps {
   onSqlApprovalDecide?: (approvalId: number, decision: 'approve' | 'reject', digest: string) => void;
   /** 重试最后一轮（服务端递回原文原样重发）；不传 = 错误卡只给「重发本轮提问」 */
   onRetryTurn?: () => void;
+  /** 继续被时长上限中止的那一轮（不摘原轮次，接着做）；不传 = 不给「继续」 */
+  onContinueTurn?: () => void;
+  /** 收起错误卡（选择不继续）；不传 = 不给「取消」 */
+  onDismissError?: (idx: number) => void;
   /** 重发指定问题（错误卡回溯 / 结果卡重跑 / 转深度分析共用） */
   onResend?: (question: string) => void;
   onSwitchModel?: () => void;
@@ -233,6 +237,7 @@ export default function ChatMessageItem({
   brokenAtts, onAttBroken, slashOptions, onPreview3d, onDeleteTurn,
   onDrill, saveReportOf, onDeepAnalysis, onAskRespond, onAskCancel, onSqlApprovalDecide,
   onRetryTurn, onResend, onSwitchModel, onViewModeChange,
+  onContinueTurn, onDismissError,
   savingResult = false, onSaveResult, onAnalyze, onPredict, onOpenDoc, renderActions,
 }: ChatMessageItemProps) {
   const { t } = useTranslation(['chat', 'common']);
@@ -545,7 +550,7 @@ export default function ChatMessageItem({
                 onDecide={onSqlApprovalDecide}
               />
             )}
-            {msg.error && (
+            {msg.error && !msg.errorDismissed && (
               <div className={`rounded-xl border border-destructive/40 bg-destructive/5 px-4 py-3 shadow-sm ${enterClass}`}>
                 <div className="flex items-center gap-2">
                   <span className="w-6 h-6 rounded-md flex items-center justify-center shrink-0 bg-destructive/10">
@@ -560,7 +565,23 @@ export default function ChatMessageItem({
                     {t(ERROR_KIND_HINT_KEYS[msg.errorKind])}
                   </p>
                 )}
-                {msg.errorKind && (onRetryTurn || onResend || onSwitchModel) && (
+                {/* 撞时长上限：「继续」接着刚才没做完的跑（不重跑已完成的查询）、「取消」就此停下。
+                    只最后一轮可继续（store 续的是最近那一轮），更早的中止回合只给收起。 */}
+                {msg.errorKind === 'timeout' && (isLast ? onContinueTurn : onDismissError) && (
+                  <div className="mt-2 flex flex-wrap gap-2 pl-8">
+                    {isLast && onContinueTurn && (
+                      <Button variant="outline" size="sm" disabled={loading} onClick={onContinueTurn}>
+                        <Play className="mr-1 h-3.5 w-3.5" />{t('page.continueTurn')}
+                      </Button>
+                    )}
+                    {onDismissError && (
+                      <Button variant="ghost" size="sm" onClick={() => onDismissError(idx)}>
+                        {t('common:action.cancel')}
+                      </Button>
+                    )}
+                  </div>
+                )}
+                {msg.errorKind && msg.errorKind !== 'timeout' && (onRetryTurn || onResend || onSwitchModel) && (
                   <div className="mt-2 flex flex-wrap gap-2 pl-8">
                     {(onRetryTurn || onResend) && (
                       <Button variant="outline" size="sm" disabled={loading}
