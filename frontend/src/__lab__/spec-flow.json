@@ -1,0 +1,291 @@
+{
+ "kind": "state_machine",
+ "title": "案例与订单业务流程图",
+ "orientation": "TB",
+ "lanes": [
+  {
+   "key": "case",
+   "label": "案例 Case · 案例业务状态"
+  },
+  {
+   "key": "order",
+   "label": "订单 Order · 订单状态"
+  }
+ ],
+ "groups": null,
+ "nodes": [
+  {
+   "key": "c1",
+   "label": "仅表单",
+   "sub": "创建未扫描",
+   "kind": "start",
+   "lane": "case",
+   "group": null
+  },
+  {
+   "key": "c2",
+   "label": "需处理",
+   "sub": "扫描完未优化",
+   "kind": "normal",
+   "lane": "case",
+   "group": null
+  },
+  {
+   "key": "c3",
+   "label": "扫描完成",
+   "sub": "ScanPro 优化并 Finish",
+   "kind": "normal",
+   "lane": "case",
+   "group": null
+  },
+  {
+   "key": "c4",
+   "label": "已上传",
+   "sub": "可发送订单",
+   "kind": "normal",
+   "lane": "case",
+   "group": null
+  },
+  {
+   "key": "c5",
+   "label": "已下单",
+   "sub": "等待订单履约",
+   "kind": "normal",
+   "lane": "case",
+   "group": null
+  },
+  {
+   "key": "c6",
+   "label": "已完成",
+   "sub": "关联订单被驱动完成",
+   "kind": "terminal",
+   "lane": "case",
+   "group": null
+  },
+  {
+   "key": "o1",
+   "label": "已发送",
+   "sub": "等待技工所接受",
+   "kind": "start",
+   "lane": "order",
+   "group": null
+  },
+  {
+   "key": "o2",
+   "label": "已接受",
+   "sub": "待开始加工",
+   "kind": "normal",
+   "lane": "order",
+   "group": null
+  },
+  {
+   "key": "o3",
+   "label": "处理中",
+   "sub": "技工所加工中",
+   "kind": "normal",
+   "lane": "order",
+   "group": null
+  },
+  {
+   "key": "o4",
+   "label": "已发货",
+   "sub": "需物流与运单号",
+   "kind": "normal",
+   "lane": "order",
+   "group": null
+  },
+  {
+   "key": "o5",
+   "label": "已完成",
+   "sub": "履约完毕",
+   "kind": "terminal",
+   "lane": "order",
+   "group": null
+  },
+  {
+   "key": "o6",
+   "label": "已拒绝",
+   "sub": "技工所拒单",
+   "kind": "error",
+   "lane": "order",
+   "group": null
+  },
+  {
+   "key": "o7",
+   "label": "已取消",
+   "sub": "订单被取消",
+   "kind": "error",
+   "lane": "order",
+   "group": null
+  }
+ ],
+ "edges": [
+  {
+   "from": "c1",
+   "to": "c2",
+   "label": "开始处理",
+   "num": 1,
+   "style": "solid"
+  },
+  {
+   "from": "c2",
+   "to": "c3",
+   "label": "完成扫描",
+   "num": 2,
+   "style": "solid"
+  },
+  {
+   "from": "c3",
+   "to": "c4",
+   "label": "上传文件",
+   "num": 3,
+   "style": "solid"
+  },
+  {
+   "from": "c4",
+   "to": "c5",
+   "label": "发送订单",
+   "num": 4,
+   "style": "solid"
+  },
+  {
+   "from": "c5",
+   "to": "c4",
+   "label": "释放案例",
+   "num": 5,
+   "style": "solid"
+  },
+  {
+   "from": "c5",
+   "to": "c6",
+   "label": "完成案例",
+   "num": 6,
+   "style": "solid"
+  },
+  {
+   "from": "o1",
+   "to": "o2",
+   "label": "接受订单",
+   "num": 7,
+   "style": "solid"
+  },
+  {
+   "from": "o1",
+   "to": "o6",
+   "label": "拒绝订单",
+   "num": 8,
+   "style": "solid"
+  },
+  {
+   "from": "o1",
+   "to": "o7",
+   "label": "取消订单",
+   "num": 9,
+   "style": "solid"
+  },
+  {
+   "from": "o2",
+   "to": "o7",
+   "label": "取消订单",
+   "num": 10,
+   "style": "solid"
+  },
+  {
+   "from": "o2",
+   "to": "o3",
+   "label": "开始处理",
+   "num": 11,
+   "style": "solid"
+  },
+  {
+   "from": "o3",
+   "to": "o4",
+   "label": "发货",
+   "num": 12,
+   "style": "solid"
+  },
+  {
+   "from": "o4",
+   "to": "o5",
+   "label": "完成订单",
+   "num": 13,
+   "style": "solid"
+  },
+  {
+   "from": "c4",
+   "to": "o1",
+   "label": "发送订单生成订单",
+   "num": null,
+   "style": "dashed"
+  },
+  {
+   "from": "c6",
+   "to": "o5",
+   "label": "案例完成驱动订单完成",
+   "num": null,
+   "style": "dashed"
+  }
+ ],
+ "legend": [
+  {
+   "num": 1,
+   "text": "开始处理：本地端开始处理案例"
+  },
+  {
+   "num": 2,
+   "text": "完成扫描：本地端完成扫描"
+  },
+  {
+   "num": 3,
+   "text": "上传文件：案例文件上传完成"
+  },
+  {
+   "num": 4,
+   "text": "发送订单：诊所向技工所发送订单，案例进入已下单并生成订单"
+  },
+  {
+   "num": 5,
+   "text": "释放案例：案例下订单全部被拒绝或取消，案例退回已上传"
+  },
+  {
+   "num": 6,
+   "text": "完成案例：人工完成或组织自动完成到期"
+  },
+  {
+   "num": 7,
+   "text": "接受订单：技工所接受订单"
+  },
+  {
+   "num": 8,
+   "text": "拒绝订单：技工所拒绝接单"
+  },
+  {
+   "num": 9,
+   "text": "取消订单：已发送状态下诊所主动取消"
+  },
+  {
+   "num": 10,
+   "text": "取消订单：已接受状态下诊所主动取消"
+  },
+  {
+   "num": 11,
+   "text": "开始处理：技工所开始加工"
+  },
+  {
+   "num": 12,
+   "text": "发货：加工完成并发出"
+  },
+  {
+   "num": 13,
+   "text": "完成订单：订单履约完毕，通常由案例完成驱动"
+  }
+ ],
+ "notes": [
+  "案例与订单为 1:N，一个案例可下发多张订单",
+  "案例在任一未完成状态下均可经「完成案例」直接置为已完成，图中只画了主链那一条",
+  "案例另有独立状态维度「拆牙状态」（不排牙→请求排牙→已发起三方请求→排牙成功），与主流程并行，本图不展开",
+  "两条跨道虚线只表达状态转移的驱动关系；当前本体尚未建模跨对象有序流程（cross_object_paths 为空）",
+  "前置条件：技工所企业须为资质认证「认证通过」才可接收订单；双方合作关系须为「已接受」才可开展案例与订单业务"
+ ],
+ "style_ref": null
+}

@@ -1,0 +1,253 @@
+{
+ "kind": "architecture",
+ "title": "口腔数字化 · 对象关系图",
+ "orientation": "TB",
+ "groups": [
+  {
+   "key": "org",
+   "label": "组织与权限"
+  },
+  {
+   "key": "clinic",
+   "label": "患者与牙医"
+  },
+  {
+   "key": "case",
+   "label": "案例与订单"
+  },
+  {
+   "key": "dev",
+   "label": "设备域"
+  }
+ ],
+ "nodes": [
+  {
+   "key": "isv",
+   "label": "ISV",
+   "sub": "开放平台服务商"
+  },
+  {
+   "key": "sw",
+   "label": "软件版本",
+   "sub": "ScanPro/固件"
+  },
+  {
+   "key": "bin",
+   "label": "案例回收站",
+   "sub": "删除回收"
+  },
+  {
+   "key": "bind",
+   "label": "商户绑定用户",
+   "sub": "openId 绑定"
+  },
+  {
+   "key": "u",
+   "label": "用户",
+   "sub": "User",
+   "group": "org"
+  },
+  {
+   "key": "ur",
+   "label": "用户企业关系",
+   "sub": "成员归属",
+   "group": "org"
+  },
+  {
+   "key": "urole",
+   "label": "用户角色关系",
+   "sub": "角色授予",
+   "group": "org"
+  },
+  {
+   "key": "ai",
+   "label": "AI 会话",
+   "sub": "AIConversation",
+   "group": "org"
+  },
+  {
+   "key": "role",
+   "label": "角色",
+   "sub": "Role",
+   "group": "org"
+  },
+  {
+   "key": "co",
+   "label": "企业",
+   "sub": "Company",
+   "group": "org"
+  },
+  {
+   "key": "dep",
+   "label": "部门",
+   "sub": "Department",
+   "group": "clinic"
+  },
+  {
+   "key": "den",
+   "label": "牙医",
+   "sub": "Dentist",
+   "group": "clinic"
+  },
+  {
+   "key": "pat",
+   "label": "患者",
+   "sub": "Patient",
+   "group": "clinic"
+  },
+  {
+   "key": "rel",
+   "label": "合作关系",
+   "sub": "诊所+技工所",
+   "group": "clinic"
+  },
+  {
+   "key": "cs",
+   "label": "案例",
+   "sub": "Case",
+   "group": "case"
+  },
+  {
+   "key": "od",
+   "label": "订单",
+   "sub": "Order",
+   "group": "case"
+  },
+  {
+   "key": "eq",
+   "label": "设备",
+   "sub": "Equipment",
+   "group": "dev"
+  },
+  {
+   "key": "hb",
+   "label": "设备心跳日志",
+   "sub": "健康日志",
+   "group": "dev"
+  },
+  {
+   "key": "op",
+   "label": "设备操作行为",
+   "sub": "行为日志",
+   "group": "dev"
+  },
+  {
+   "key": "wo",
+   "label": "工单",
+   "sub": "WorkOrder",
+   "group": "dev"
+  }
+ ],
+ "edges": [
+  {
+   "from": "isv",
+   "to": "bind",
+   "label": "商户绑定用户"
+  },
+  {
+   "from": "bind",
+   "to": "u",
+   "label": "绑定用户"
+  },
+  {
+   "from": "u",
+   "to": "ur",
+   "label": "用户企业身份"
+  },
+  {
+   "from": "u",
+   "to": "urole",
+   "label": "用户角色"
+  },
+  {
+   "from": "u",
+   "to": "ai",
+   "label": "AI 会话"
+  },
+  {
+   "from": "ur",
+   "to": "co",
+   "label": "企业成员"
+  },
+  {
+   "from": "urole",
+   "to": "role",
+   "label": "授予角色"
+  },
+  {
+   "from": "role",
+   "to": "co",
+   "label": "所属企业"
+  },
+  {
+   "from": "co",
+   "to": "dep",
+   "label": "部门"
+  },
+  {
+   "from": "co",
+   "to": "pat",
+   "label": "下属患者"
+  },
+  {
+   "from": "co",
+   "to": "den",
+   "label": "下属牙医"
+  },
+  {
+   "from": "co",
+   "to": "rel",
+   "label": "合作配对"
+  },
+  {
+   "from": "pat",
+   "to": "cs",
+   "label": "所属患者"
+  },
+  {
+   "from": "cs",
+   "to": "od",
+   "label": "案例订单"
+  },
+  {
+   "from": "bin",
+   "to": "cs",
+   "label": "回收站记录"
+  },
+  {
+   "from": "sw",
+   "to": "eq",
+   "label": "重传备工"
+  },
+  {
+   "from": "hb",
+   "to": "eq",
+   "label": "心跳日志"
+  },
+  {
+   "from": "op",
+   "to": "eq",
+   "label": "操作行为"
+  },
+  {
+   "from": "eq",
+   "to": "wo",
+   "label": "维修工单"
+  },
+  {
+   "from": "den",
+   "to": "eq",
+   "label": "归属企业"
+  },
+  {
+   "from": "pat",
+   "to": "eq",
+   "label": "扫描会话"
+  },
+  {
+   "from": "cs",
+   "to": "eq",
+   "label": "实时状态"
+  }
+ ]
+}

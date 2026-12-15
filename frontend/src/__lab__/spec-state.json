@@ -1,0 +1,161 @@
+{
+ "kind": "state_machine",
+ "title": "案例-订单状态流转",
+ "orientation": "TB",
+ "lanes": [
+  {
+   "key": "case",
+   "label": "案例 Case · 案例状态"
+  },
+  {
+   "key": "order",
+   "label": "订单 Order · 订单状态"
+  }
+ ],
+ "groups": null,
+ "nodes": [
+  {
+   "key": "form",
+   "label": "仅表单",
+   "sub": "创建未扫描",
+   "kind": "start",
+   "lane": "case",
+   "group": null
+  },
+  {
+   "key": "todo",
+   "label": "需处理",
+   "sub": "待本地端处理",
+   "kind": "normal",
+   "lane": "case",
+   "group": null
+  },
+  {
+   "key": "optimized",
+   "label": "已优化",
+   "sub": "处理完成待确认",
+   "kind": "normal",
+   "lane": "case",
+   "group": null
+  },
+  {
+   "key": "done",
+   "label": "已完成",
+   "sub": "案例闭环",
+   "kind": "terminal",
+   "lane": "case",
+   "group": null
+  },
+  {
+   "key": "sent",
+   "label": "已发送",
+   "sub": "订单已下发",
+   "kind": "start",
+   "lane": "order",
+   "group": null
+  },
+  {
+   "key": "returned",
+   "label": "已回传",
+   "sub": "处理结果回传",
+   "kind": "normal",
+   "lane": "order",
+   "group": null
+  },
+  {
+   "key": "closed",
+   "label": "已关闭",
+   "sub": "订单终结",
+   "kind": "terminal",
+   "lane": "order",
+   "group": null
+  }
+ ],
+ "edges": [
+  {
+   "from": "form",
+   "to": "todo",
+   "label": "开始处理",
+   "num": 1,
+   "style": "solid"
+  },
+  {
+   "from": "todo",
+   "to": "optimized",
+   "label": "优化完成",
+   "num": 2,
+   "style": "solid"
+  },
+  {
+   "from": "optimized",
+   "to": "done",
+   "label": "确认完成",
+   "num": 3,
+   "style": "solid"
+  },
+  {
+   "from": "optimized",
+   "to": "sent",
+   "label": "发送订单",
+   "num": 4,
+   "style": "dashed"
+  },
+  {
+   "from": "sent",
+   "to": "returned",
+   "label": "结果回传",
+   "num": 5,
+   "style": "solid"
+  },
+  {
+   "from": "returned",
+   "to": "closed",
+   "label": "关闭订单",
+   "num": 6,
+   "style": "solid"
+  },
+  {
+   "from": "returned",
+   "to": "optimized",
+   "label": "回传后优化",
+   "num": 7,
+   "style": "dashed"
+  }
+ ],
+ "legend": [
+  {
+   "num": 1,
+   "text": "开始处理：案例从仅表单进入需处理，由本地端接手处理"
+  },
+  {
+   "num": 2,
+   "text": "优化完成：本地端处理结束，案例进入已优化，等待结果确认"
+  },
+  {
+   "num": 3,
+   "text": "确认完成：结果经确认后案例进入已完成的终态"
+  },
+  {
+   "num": 4,
+   "text": "发送订单：已优化案例向本地端发送订单，跨道进入订单已发送"
+  },
+  {
+   "num": 5,
+   "text": "结果回传：本地端回传订单处理结果，订单进入已回传"
+  },
+  {
+   "num": 6,
+   "text": "关闭订单：订单处理结束且无后续动作，进入已关闭终态"
+  },
+  {
+   "num": 7,
+   "text": "回传后优化：回传结果需要再处理时，跨道返回案例已优化继续优化"
+  }
+ ],
+ "notes": [
+  "案例与订单为 1:N 关系：一个案例可多次发送订单，每条订单独立走已发送→已回传→已关闭。",
+  "订单内容是发送时刻的快照，订单发送后案例侧的变更不影响已发送订单。",
+  "虚线为跨对象动作，实线为对象内状态迁移；两条泳道各自独立成链，不参与彼此的状态合计。"
+ ],
+ "style_ref": null
+}
