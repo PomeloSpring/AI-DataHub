@@ -103,8 +103,14 @@ interface Props {
   chartName?: string;
   visual?: LocalVisual;
   draft?: boolean;
-  /** 图上下钻: 点击图形元素时回传该行原始数据(不传则不挂载点击事件) */
-  onDrill?: (datum: Record<string, any>) => void;
+  /**
+   * 图上下钻: 点击图形元素时回传被点到的原始数据(不传则不挂载点击事件)。
+   *
+   * G2 的 `element:click` 给的 `event.data.data` **可能是数组**（线/面积等整条 mark 对应多个 datum，
+   * G2 官方 elementSelect 也是 `data.data.slice(0, 1)` 这样用）。这里原样透传、类型放宽，
+   * 由消费方按「行数组」归一 —— 按单条对象取字段会把数组读成 `0=[object Object]`（历史缺陷）。
+   */
+  onDrill?: (datum: Record<string, any> | Record<string, any>[]) => void;
   /**
    * 图表入场动画（由 lib/motion 的 g2Animate 算出，调用方不得自己拼）：
    * - `undefined` = **不往 spec 写 animate 键**，与改造前逐字节相同（默认预设 mp_default 的口径，
@@ -2235,7 +2241,8 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
           // 拿不到 thenable（旧版本/测试替身返回 undefined）时不能假设有 .catch
           const rendered = chart.render() as any;
           if (rendered && typeof rendered.catch === 'function') rendered.catch((e: any) => setRenderError(reasonOf(e)));
-          // 图上下钻:点击图形元素回传该行数据(G2 v5 element:click,datum 在 event.data.data)
+          // 图上下钻:点击图形元素回传该行数据(G2 v5 element:click,datum 在 event.data.data)。
+          // datum 可能是数组(整条线/面积对应多个 datum)——原样透传,不在这里猜「点的是哪一条」。
           if (onDrill) {
             chart.on('element:click', (e: any) => {
               const datum = e?.data?.data;

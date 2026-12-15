@@ -69,6 +69,93 @@ export function resolveChartTypeSafe(llmType?: string): { type: string; requeste
   return { type, requested, degraded: !!requested && requested !== type };
 }
 
+// ── 图上下钻：把 G2 的点击 datum 还原成「可读的下钻条件」 ────────────────
+// G2 的 `element:click` 给的 `event.data.data` 可能是**数组**（线/面积等整条 mark 对应多个 datum，
+// 官方 elementSelect 也是 `data.data.slice(0, 1)` 这样用）。历史缺陷：按单条对象取字段，
+// 数组落到 `Object.entries` 兜底 → 问题文本渲染成「0=[object Object] 且 1=[object Object]」。
+
+const isRowObject = (v: unknown): v is Record<string, any> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** 下钻条件里的值文本：任何形态都不许渲染成 `[object Object]`；取不到可读文本返回 null。 */
+export function drillValueText(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : null;
+  if (typeof v === 'boolean' || typeof v === 'bigint') return String(v);
+  if (typeof v === 'string') return v.trim() ? v.trim() : null;
+  if (v instanceof Date) return v.toISOString().slice(0, 19).replace('T', ' ');
+  try {
+    const s = JSON.stringify(v);
+    if (!s || s === '{}' || s === '[]') return null;
+    return s.length > 60 ? `${s.slice(0, 60)}…` : s;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 按值在数据里定位被点击的原始行。
+ *
+ * 部分图型（饼/漏斗/玫瑰/树/词云…）把列名改写成中转字段（name/value/action/pv…），
+ * datum 的键名对不上 columns；此时按值匹配还原，**命中列最多且唯一**才认，歧义不猜（宁缺勿错）。
+ */
+export function restoreDrillRow(
+  item: Record<string, any>, columns: string[], rows: any[],
+): Record<string, any> | null {
+  const values = new Set<string>();
+  for (const v of Object.values(item)) {
+    const text = drillValueText(v);
+    if (text !== null) values.add(text);
+  }
+  if (!values.size) return null;
+  let best: Record<string, any> | null = null;
+  let bestHits = 0;
+  let ambiguous = false;
+  for (const r of rows) {
+    if (!isRowObject(r)) continue;
+    let hits = 0;
+    for (const c of columns) {
+      const text = drillValueText(r[c]);
+      if (text !== null && values.has(text)) hits += 1;
+    }
+    if (hits > bestHits) { best = r; bestHits = hits; ambiguous = false; }
+    else if (hits === bestHits && hits > 0) ambiguous = true;
+  }
+  if (!best || bestHits === 0 || ambiguous) return null;
+  return best;
+}
+
+/** 把点击 datum 归一为「原始行数组」：键名对得上 columns 的直接用，对不上的按值还原。 */
+export function drillRowsOf(
+  datum: unknown, columns: string[], rows: any[],
+): Record<string, any>[] {
+  const items = (Array.isArray(datum) ? datum : [datum]).filter(isRowObject);
+  return items.map(it => (
+    columns.some(c => c in it) ? it : (restoreDrillRow(it, columns, rows) || it)
+  ));
+}
+
+/**
+ * 选出可作为下钻条件的维度列：只保留「被点到的这些行取值相同且可读」的列。
+ * 点的是一组（多条 datum）时，取值不一致的列（如折线上的时间点）不当条件 —— 不猜用户点了哪个点。
+ */
+export function drillConditions(
+  rowsOf: Record<string, any>[], candidates: string[],
+): string[] {
+  const conds: string[] = [];
+  for (const c of candidates) {
+    if (!c || c.startsWith('_')) continue;
+    const texts = rowsOf.map(r => drillValueText(r[c]));
+    // 有行取不到值 / 取值不一致 → 不作为条件（不编造）
+    if (texts.some(t => t === null)) continue;
+    const first = texts[0] as string;
+    if (!texts.every(t => t === first)) continue;
+    conds.push(`${c}=${first}`);
+    if (conds.length >= 3) break;
+  }
+  return conds;
+}
+
 export default function ChartPicker({ data, defaultType, sql, fieldHints, onDrill }: Props) {
   const { t } = useTranslation(['data', 'common']);
   // 图型业务名：地图热力是 chat 专属（data 包），其余与看板同源（dashboard 包）
@@ -97,19 +184,6 @@ export default function ChartPicker({ data, defaultType, sql, fieldHints, onDril
     autoMapRef.current = true;
     setChartType('map_heat');
   }, [geoCols, defaultType]);
-
-  // 图上下钻:点击图形元素 → 生成下钻问题(调用方预填输入框,用户确认后发送)
-  const onChartDrill = (datum: Record<string, any>) => {
-    if (!onDrill) return;
-    const cond = xCol && datum[xCol] !== undefined
-      ? `${xCol}=${datum[xCol]}`
-      : Object.entries(datum).filter(([k]) => !k.startsWith('_')).slice(0, 2)
-          .map(([k, v]) => `${k}=${v}`).join(t('chartPicker.drillJoin'));
-    onDrill(t('chartPicker.drillQuestion', {
-      cond,
-      target: yCol ? t('chartPicker.drillTargetCol', { col: yCol }) : t('chartPicker.drillTargetMetric'),
-    }));
-  };
 
   useEffect(() => {
     if (defaultType) setChartType(resolveChartType(defaultType));
@@ -161,6 +235,34 @@ export default function ChartPicker({ data, defaultType, sql, fieldHints, onDril
   }, [rows, seriesCol, selectedSeries]);
 
   const hasSeries = seriesCol && seriesValues.length > 1;
+
+  // 图上下钻:点击图形元素 → 生成下钻问题(调用方预填输入框,用户确认后发送)
+  const onChartDrill = (datum: Record<string, any> | Record<string, any>[]) => {
+    if (!onDrill) return;
+    const rowsOf = drillRowsOf(datum, columns, filteredRows);
+    if (!rowsOf.length) {
+      // 没拿到任何可读的行：显式告知，不拿空条件的问题糊过去
+      toast.error(t('chartPicker.drillNoDatum'));
+      return;
+    }
+    const target = y ? t('chartPicker.drillTargetCol', { col: y }) : t('chartPicker.drillTargetMetric');
+    // 条件列：X → 分组 → 其余维度列（数值列不当条件：按数值过滤会把下钻锁死）。
+    // 只取被点到的这些行取值相同的列 —— 点的是一组时不猜用户点了哪个点
+    const candidates = [x, seriesCol, ...stringCols]
+      .filter((c, i, arr) => !!c && c !== y && arr.indexOf(c) === i);
+    const conds = drillConditions(rowsOf, candidates);
+    if (!conds.length) {
+      // 取不到可读维度值（如图型把列名改写成中转字段且无法还原）：
+      // 不编造条件，显式告知 + 给不带条件的下钻问题
+      toast.warning(t('chartPicker.drillNoCondNotice'));
+      onDrill(t('chartPicker.drillQuestionNoCond', { target }));
+      return;
+    }
+    onDrill(t('chartPicker.drillQuestion', {
+      cond: conds.join(t('chartPicker.drillJoin')),
+      target,
+    }));
+  };
 
   // 图表样式跟随 UI 字模库主题包 —— 统一走 useChartDesign 管线（色板/卡片/线型/轴线，
   // 见 ui-vis-library-style.md)；library 另用于字模加载失败的显式降级提示
