@@ -1182,6 +1182,402 @@ def _create_knowledge_proposal(args):
                           "不要向用户声称已经改好了。"})
 
 
+# ── 分析场景（quick_path）维护：Studio 与外部 MCP 共用同一条产品入口 ──────────
+#
+# 为什么不另写一套 service：`backend/modules/mind/api/scenes.py` 是分析场景的唯一写入口
+# （属主服务端注入、可见范围归档、主体门 `_assert_subjects`、模板门 `_assert_template`、
+# 缓存失效 `_invalidate` 全在那里）。AI 侧直接调端点函数 = 同一条校验链；另写一份必然
+# 与页面漂移（product-capability-first §1/§3）。
+#
+# 权限码沿用已在册的两条（`adh_perm_registry` 里 label 就是「查看分析场景」/「编辑分析场景」，
+# menu_key=`data:scenario`，manage 已标 ai_access=write）：读用 `knowledge:read`，
+# 写用 `knowledge:manage` 并在执行期 `require_write_perm` 再裁一道。不新增码、不动菜单。
+#
+# 定位一律按场景标题（业务名）：雪花 id 不跨给 LLM（ui-resource-display / 护栏 §7），
+# 同名不猜——回候选让人先重命名（宁缺勿错，与 `binding_resolver` 同口径）。
+
+_SCENARIO_REJECTED_KEYS = frozenset({"datasource_id", "workspace_id", "owner_id",
+                                     "scenario_id", "object_key", "subjects_key", "id"})
+
+
+def _scenario_view(row: dict, *, with_content: bool = False) -> dict:
+    """场景行 → AI 可读视图（只给业务名与形状，不给物理信息）。
+
+    `related_tables` 存的是物理表名（历史字段），护栏 §7 禁止外泄 → 不下发，但留
+    `has_legacy_related_tables` 告知“有但没下发”（不静默改口径）。
+    """
+    from backend.core import scenario_access
+
+    meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    triggers = list(meta.get("triggers") or [])
+    vis = str(row.get("visibility") or "private")
+    out = {
+        "title": str(row.get("title") or ""),
+        "scenario": str(meta.get("scenario") or row.get("scenario") or ""),
+        "triggers": triggers[:20],
+        "trigger_total": len(triggers),
+        "report_template": str(meta.get("report_template") or ""),
+        "subjects": [str(s) for s in (row.get("subject_names") or [])][:12],
+        "subject_all": bool(row.get("subject_all") or meta.get("subject_all")),
+        "visibility": vis,
+        "visibility_label": scenario_access.VISIBILITY_LABELS.get(vis, vis),
+        "is_active": bool(row.get("is_active")),
+        "priority": int(row.get("priority") or 0),
+        "usage_count": int(row.get("usage_count") or 0),
+        "owner": str(row.get("owner_name") or ""),
+        "updated_at": str(row.get("updated_at") or ""),
+        "content_chars": len(str(row.get("content") or "")),
+        "can_edit": bool(row.get("can_edit")),
+    }
+    if row.get("related_tables"):
+        out["has_legacy_related_tables"] = True
+    if row.get("visible_to_me") is False:
+        out["visible_to_me"] = False
+        out["visibility_note"] = str(row.get("visibility_note") or "")
+    if with_content:
+        out["content"] = str(row.get("content") or "")
+    return out
+
+
+def _resolve_scenario(user: dict, title: str) -> tuple[dict | None, str]:
+    """按标题在「本人可编辑」集合里定位场景：回 ``(行, 原因)``。
+
+    走 `list_scenarios` 的同一条可见性谓词（不在这里重写 SQL），再按 `can_edit`
+    收可编辑集（属主或持 knowledge:manage）。命中 0/多条都不猜。
+    """
+    from backend.modules.mind.api import scenes
+
+    want = str(title or "").strip()
+    if not want:
+        return None, "缺少 title（分析场景的业务名称）"
+    out = scenes.list_scenarios(q=want, scope="all", subject_key="", is_active=None,
+                                owner_id=None, sort="updated_at", page=1, size=100, user=user)
+    exact = [r for r in (out.get("items") or []) if str(r.get("title") or "").strip() == want]
+    if not exact:
+        near = [str(r.get("title") or "") for r in (out.get("items") or [])][:8]
+        return None, (f"没找到名为「{want}」的分析场景（当前身份可见范围内）"
+                      + (f"；相近的有：{'、'.join(near)}" if near else "")
+                      + "。先用 list_analysis_scenarios 看清单，不得自行新建同名场景代替。")
+    editable = [r for r in exact if r.get("can_edit")]
+    if not editable:
+        return None, f"「{want}」不是本人创建且当前角色无编辑分析场景的权限，不得代改"
+    if len(editable) > 1:
+        owners = "、".join(f"{want}（{r.get('owner_name') or '未署名'}）" for r in editable)
+        return None, f"同名场景有多个，无法定位改哪一条：{owners}。请先重命名再操作"
+    return editable[0], ""
+
+
+def _scenario_subject_keys(user: dict, names) -> tuple[list[str], str]:
+    """主体**业务名** → object_key（只在本人可绑集合内解析）。返回 ``(keys, 错误)``。
+
+    不猜：未命中回可绑定清单（前 15 个）；一名撞多对象也回候选。模型拿不到 object_key
+    当入参（护栏 §7），但能在返回里看到已绑主体的业务名。
+    """
+    from backend.modules.mind.api import scenes
+
+    wanted = [str(n or "").strip() for n in (names or []) if str(n or "").strip()]
+    if not wanted:
+        return [], ""
+    items = (scenes.list_scenario_subjects(user=user) or {}).get("items") or []
+    by_name: dict[str, list[str]] = {}
+    by_key: dict[str, str] = {}
+    for it in items:
+        nm = str(it.get("name") or "").strip()
+        key = str(it.get("key") or "").strip()
+        if not key:
+            continue
+        if nm:
+            by_name.setdefault(nm, []).append(key)
+        by_key.setdefault(key.lower(), key)
+    out: list[str] = []
+    unknown: list[str] = []
+    ambiguous: list[str] = []
+    for nm in wanted:
+        hit = by_name.get(nm)
+        if len(hit or []) == 1:
+            out.append(hit[0])
+            continue
+        if len(hit or []) > 1:
+            ambiguous.append(nm)
+            continue
+        direct = by_key.get(nm.lower())
+        if direct:
+            out.append(direct)
+            continue
+        unknown.append(nm)
+    if unknown or ambiguous:
+        bag = "、".join(sorted({str(i.get("name") or i.get("key")) for i in items})[:15])
+        parts = []
+        if unknown:
+            parts.append("不认识的主体业务名：" + "、".join(unknown))
+        if ambiguous:
+            parts.append("主体名撞多个对象（需先消歧）：" + "、".join(ambiguous))
+        return [], ("; ".join(parts) + f"。可绑定主体（前 15 个）：{bag or '当前身份无可绑定主体'}"
+                    + "——只绑自己看得见的主体，不得猜对象名。")
+    return sorted(set(out)), ""
+
+
+def _scenario_write_guard(args, label: str) -> tuple[dict | None, dict | None]:
+    """写动作共用的前置：可信身份 + 执行期权限码 + 拒绝内部 id 字段。
+
+    返回 ``(ident, 错误信封)``，两者只一个非空。权限读不到时 `require_write_perm`
+    自己抛 PermissionError → 转可读错因（fail-closed，不降级）。
+    """
+    from backend.core.perm_link import require_write_perm
+    from backend.modules.mind.execution.sdk_tools.context import get_execution_context
+
+    ident = _identity()
+    if not ident:
+        return None, _text({"error": "无法确认调用者身份（分析场景维护需可信身份，属主服务端注入）"},
+                           is_error=True)
+    rejected = sorted({str(k).lower() for k in (args or {})} & _SCENARIO_REJECTED_KEYS)
+    if rejected:
+        return None, _text({"error": "这些字段不接受传入：" + ", ".join(rejected)
+                            + "。分析场景按**标题**定位，主体用**业务名**；"
+                              "工作空间/数据源/属主一律服务端派生。"}, is_error=True)
+    ctx = get_execution_context()
+    try:
+        require_write_perm(int((ctx.user_id if ctx else 0) or 0),
+                           int((ctx.workspace_id if ctx else 0) or 0),
+                           "knowledge:manage", label)
+    except PermissionError as exc:
+        return None, _text({"error": _err(exc)}, is_error=True)
+    return ident, None
+
+
+def _scenario_content_check(text: str) -> dict | None:
+    """场景正文会进后续每一轮的提示词 → 基础设施信息/凭据必须拒写（不是静默截删）。"""
+    from backend.modules.mind.execution import outbound_guard
+
+    hits = outbound_guard.find_sensitive_hits(text or "")
+    if not hits:
+        return None
+    return _text({"error": "分析场景正文含不应进提示词的基础设施信息（命中: "
+                    + ", ".join(hits) + "）。请改成业务名称表述（对象/指标/维度用业务名，"
+                      "物理表与字段由平台自己解析），不得写 SQL、表名、账号或地址。"},
+                  is_error=True)
+
+
+def _list_analysis_scenarios(args):
+    """分析场景清单（只读）：按当前身份的可见范围与分页，不返正文全文。"""
+    from backend.modules.mind.api import scenes
+
+    ident = _identity()
+    if not ident:
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+    try:
+        size = _limit(args, default=20, cap=50)
+        page = max(1, int(args.get("page") or 1))
+        raw_active = args.get("is_active")
+        is_active = None if raw_active in (None, "") else (1 if int(raw_active) else 0)
+        out = scenes.list_scenarios(
+            q=str(args.get("keyword") or ""), scope=str(args.get("scope") or "all"),
+            subject_key="", is_active=is_active, owner_id=None,
+            sort=str(args.get("sort") or "updated_at"), page=page, size=size, user=ident)
+    except Exception as exc:  # noqa: BLE001 — 参数非法（400/422）也要可读回传
+        return _text({"error": _err(exc)}, is_error=True)
+    items = [_scenario_view(r) for r in (out.get("items") or [])]
+    total = int(out.get("total") or 0)
+    return _text({"scenarios": items, "total": total, "page": int(out.get("page") or 1),
+                  "size": size, "truncated": total > page * size,
+                  "next_page": (page + 1) if total > page * size else None,
+                  "note": "只列当前身份可见的场景（归属可见性已下推 SQL，total 是真总数）。"
+                          "要全文用 get_analysis_scenario；要维护需「编辑分析场景」权限。"})
+
+
+def _get_analysis_scenario(args):
+    """取单个分析场景全文（含触发词与绑定主体业务名）。"""
+    ident = _identity()
+    if not ident:
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+    try:
+        row, reason = _resolve_scenario(ident, str(args.get("title") or ""))
+    except Exception as exc:  # noqa: BLE001
+        return _text({"error": _err(exc)}, is_error=True)
+    if not row:
+        return _text({"error": reason or "缺少 title（分析场景的业务名称）",
+                      "hint": "用 list_analysis_scenarios 看清单"}, is_error=True)
+    return _text({"scenario": _scenario_view(row, with_content=True)})
+
+
+def _list_analysis_scenario_options(args):
+    """维护前的候选清单：可绑主体业务名 / 可绑报告模板业务名 / 分析域。
+
+    为什么要单独一个只读动作：写动作要求名称真实存在（主体名、模板名），没有候选清单
+    就只能让模型猜名字或去页面翻（ui-resource-display §2：选择框而非手输）。
+    """
+    from backend.core import scenario_access
+    from backend.modules.mind.api import scenes
+
+    ident = _identity()
+    if not ident:
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+    tpl_note = ""
+    try:
+        subjects = scenes.list_scenario_subjects(user=ident) or {}
+        try:
+            templates = (scenes.list_scenario_report_templates(user=ident) or {}).get("items") or []
+        except Exception as tpl_exc:  # noqa: BLE001 — 模板面不可用不影响主体候选，但要如实标注
+            templates = []
+            tpl_note = f"报告模板候选不可用: {_err(tpl_exc)}"
+    except Exception as exc:  # noqa: BLE001
+        return _text({"error": _err(exc)}, is_error=True)
+    items = subjects.get("items") or []
+    out = {"subjects": [{"name": str(i.get("name") or ""),
+                         "model_name": str(i.get("model_name") or "")} for i in items][:200],
+           "subject_total": len(items),
+           "can_bind_unscoped": bool(subjects.get("can_use_subject_all")),
+           "report_templates": [str(t.get("name")) for t in templates if t.get("usable")],
+           "domains": scenario_access.all_domains(),
+           "note": "写场景时 subjects 与 report_template 只能从上面的名字里选（原样复制）；"
+                   "分析域只是检索收窄维度，不是场景字段。"}
+    if tpl_note:
+        out["templates_note"] = tpl_note
+    return _text(out)
+
+
+def _create_analysis_scenario(args):
+    """新建分析场景（写）：走页面同一个写入口，属主与可见范围服务端派生。"""
+    from backend.modules.mind.api import scenes
+
+    ident, denied = _scenario_write_guard(args, "新建分析场景")
+    if denied:
+        return denied
+    title = str(args.get("title") or "").strip()
+    content = str(args.get("content") or "")
+    if not title:
+        return _text({"error": "缺少 title（场景的业务名称，要能让人认出它管哪块分析）"}, is_error=True)
+    if not content.strip():
+        return _text({"error": "缺少 content（查询方案说明）：没正文的场景永不命中与注入，等于白建"},
+                     is_error=True)
+    bad = _scenario_content_check(content)
+    if bad:
+        return bad
+    keys, subj_err = _scenario_subject_keys(ident, args.get("subjects") or [])
+    if subj_err:
+        return _text({"error": subj_err}, is_error=True)
+    meta: dict = {"triggers": [str(t).strip() for t in (args.get("triggers") or []) if str(t).strip()]}
+    if str(args.get("scenario") or "").strip():
+        meta["scenario"] = str(args.get("scenario")).strip()
+    if keys:
+        meta["subjects"] = keys
+    if bool(args.get("subject_all")):
+        meta["subject_all"] = True
+    if str(args.get("report_template") or "").strip():
+        meta["report_template"] = str(args.get("report_template")).strip()
+    raw_active = args.get("is_active")
+    try:
+        out = scenes.create_scenario(body=scenes.ScenarioCreate(
+            title=title, content=content, metadata=meta,
+            priority=int(args.get("priority") or 0),
+            is_active=1 if raw_active in (None, "") else int(bool(int(raw_active))),
+            visibility=(str(args.get("visibility")).strip().lower() if args.get("visibility") else None),
+            workspace_id=int(ident.get("workspace_id") or 0), datasource_id=0), user=ident)
+    except Exception as exc:  # noqa: BLE001 — 主体/模板/形状校验失败都回可读原因
+        return _text({"error": _err(exc)}, is_error=True)
+    return _text({"created": True, "title": title, "visibility": out.get("visibility"),
+                  "bound_subjects": [str(s) for s in keys],
+                  "note": "已落库并失效缓存（最多 60s 内全进程生效）。未绑主体且未勾「不限主体」的"
+                          "场景对所有人生效不可见（fail-closed），请同时传 subjects。"})
+
+
+def _update_analysis_scenario(args):
+    """改分析场景（写）：按标题定位，metadata 是**合并**不是覆盖。"""
+    from backend.modules.mind.api import scenes
+
+    ident, denied = _scenario_write_guard(args, "修改分析场景")
+    if denied:
+        return denied
+    title = str(args.get("title") or "").strip()
+    try:
+        row, reason = _resolve_scenario(ident, title)
+    except Exception as exc:  # noqa: BLE001
+        return _text({"error": _err(exc)}, is_error=True)
+    if not row:
+        return _text({"error": reason}, is_error=True)
+    new_title = str(args.get("new_title") or "").strip()
+    content = args.get("content")
+    if isinstance(content, str) and not content.strip():
+        return _text({"error": "content 传了空串：清空正文会让场景不再命中。"
+                              "要停用它请用 toggle_analysis_scenario。"}, is_error=True)
+    if isinstance(content, str):
+        bad = _scenario_content_check(content)
+        if bad:
+            return bad
+    meta = dict(row.get("metadata") or {}) if isinstance(row.get("metadata"), dict) else {}
+    touched = False
+    if args.get("triggers") is not None:
+        meta["triggers"] = [str(t).strip() for t in (args.get("triggers") or []) if str(t).strip()]
+        touched = True
+    if args.get("scenario") is not None:
+        meta["scenario"] = str(args.get("scenario") or "").strip()
+        touched = True
+    if args.get("subjects") is not None:
+        keys, subj_err = _scenario_subject_keys(ident, args.get("subjects") or [])
+        if subj_err:
+            return _text({"error": subj_err}, is_error=True)
+        if keys:
+            meta["subjects"] = keys
+        else:
+            meta.pop("subjects", None)
+        touched = True
+    if args.get("report_template") is not None:
+        tpl = str(args.get("report_template") or "").strip()
+        if tpl:
+            meta["report_template"] = tpl
+        else:
+            meta.pop("report_template", None)
+        touched = True
+    if args.get("subject_all") is not None:
+        meta["subject_all"] = bool(args.get("subject_all"))
+        touched = True
+    body = scenes.ScenarioUpdate(
+        title=new_title or None, content=content,
+        metadata=meta if touched else None,
+        priority=args.get("priority"), visibility=args.get("visibility"),
+        is_active=args.get("is_active"))
+    changed = [k for k, v in (("title", new_title), ("content", content),
+                              ("triggers", args.get("triggers")), ("scenario", args.get("scenario")),
+                              ("subjects", args.get("subjects")),
+                              ("report_template", args.get("report_template")),
+                              ("visibility", args.get("visibility")),
+                              ("is_active", args.get("is_active")),
+                              ("subject_all", args.get("subject_all"))) if v is not None]
+    if not changed and body.priority is None and body.is_active is None:
+        return _text({"error": "没有要改的字段（至少传 content/triggers/subjects/scenario/"
+                              "report_template/visibility/new_title 中的一个）"}, is_error=True)
+    try:
+        scenes.update_scenario(item_id=int(row["id"]), body=body, user=ident)
+    except Exception as exc:  # noqa: BLE001
+        return _text({"error": _err(exc)}, is_error=True)
+    return _text({"updated": True, "title": new_title or title, "changed": changed,
+                  "note": "没传的字段保持原值（metadata 是合并不是覆盖）。"})
+
+
+def _delete_analysis_scenario(args):
+    """删除分析场景（写）：不可逆，必须显式 confirm。"""
+    from backend.modules.mind.api import scenes
+
+    ident, denied = _scenario_write_guard(args, "删除分析场景")
+    if denied:
+        return denied
+    if not bool(args.get("confirm")):
+        return _text({"error": "删除不可逆：请传 confirm=true（先向用户复述要删哪个场景再执行）"},
+                     is_error=True)
+    try:
+        row, reason = _resolve_scenario(ident, str(args.get("title") or ""))
+    except Exception as exc:  # noqa: BLE001
+        return _text({"error": _err(exc)}, is_error=True)
+    if not row:
+        return _text({"error": reason}, is_error=True)
+    try:
+        scenes.delete_scenario(item_id=int(row["id"]), user=ident)
+    except Exception as exc:  # noqa: BLE001
+        return _text({"error": _err(exc)}, is_error=True)
+    return _text({"deleted": True, "title": str(row.get("title") or ""),
+                  "note": "已删除（不可恢复；想保留配置只是不再命中，应该用停用）。"})
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # 惰性接入的两个壳工具 —— 按当前角色下发功能清单 / 派发到具体动作
 # ═════════════════════════════════════════════════════════════════════════════
@@ -1337,11 +1733,14 @@ def _list_platform_functions(args):
     选择面（可选入参 ``domain``），再在域内挑功能。这只是选择引导，
     能不能做仍由 run 内的 check_tool/require_write_perm 按权限码裁决。
 
-    **预算形状（实测，36 个动作全放行）**：逐项 description + 参数说明 + 权限依据
-    紧凑序列化 15,484 字符，超过 15,000 下发预算 —— 超限会被 ``enforce_payload_budget``
-    整份拒发（模型连有哪些功能都拿不到，比超限更糟）。因此默认走**紧凑形状**
-    （``params`` 只给类型与枚举值，权限依据只随 ``unavailable`` 下发；实测 13,703），
-    ``detail=true`` 才展开全量；超预算时显式报错并指路，不静默截断（no-silent-degradation §1）。
+    **预算形状（实测 43 个动作全放行）**：逐项带 description 时紧凑序列化达 17,065 字
+    （`description` 单项占 5,136 = 45%；存量 37 个动作时已顶到 14,552、余量只剩 448），
+    而下发预算只有 `MAX_FUNCTION_RESULT_CHARS=15,000` —— 超限会被整份拒发（模型连有哪些
+    功能都拿不到，比超限更糟）。因此默认走**名表形状**：
+    只发 `function/domain/label/read_only/params/required/scenarios/rules_hint`（实测 11,338，余量 3,662），
+    **不带 description**；要用途与边界拿 `detail=true`（整份取详仍会超预算并显式报错，故应配 `domain` 一起用）。
+    `params` 保留在默认形状里是有意为之：枚举值不下发模型只能猜值，猜错会被显式拒收（白耗一轮）。
+    超预算时显式报错并指路，不静默截断（no-silent-degradation §1）。
     """
     from backend.modules.mind.execution.capability_contracts import (
         action_context_index, action_domain,
@@ -1393,7 +1792,6 @@ def _list_platform_functions(args):
             "function": spec["tool_name"],
             "domain": domain,
             "label": spec.get("label") or spec["tool_name"],
-            "description": spec.get("description") or "",
             "read_only": bool(spec.get("read_only", True)),
             "params": ({k: str(v.get("description") or "") for k, v in props.items()} if detail
                        else _param_brief(props)),
@@ -1402,6 +1800,9 @@ def _list_platform_functions(args):
             "rules_hint": list(item_ctx.get("rules") or []),
         }
         if detail:
+            # 描述只随明细下发：默认名表里它是最大单项（实测 43 个动作达 5,136 字），
+            # 拿掉后预算余量从 448 字回到 3,662 字，才能继续往各域加动作。
+            item["description"] = spec.get("description") or ""
             perm_code = str(spec.get("perm_code") or "")
             item["action_key"] = action_key
             item["perm_code"] = perm_code
@@ -1439,7 +1840,8 @@ def _list_platform_functions(args):
         "unavailable": unavailable,
         "how_to_call": (f'用 {INVOKE_TOOL} 调用：{{"function": "<上面某个 function>", '
                         f'"arguments": {{...}}}}；无参数的功能 arguments 传 {{}}；'
-                        f"arguments 只能填该功能 params 里声明过的参数（未知参数会被拒收）"),
+                        f"arguments 只能填该功能 params 里声明过的参数（未知参数会被拒收）；"
+                        f"默认清单不含用途描述，拿不准该用哪个时先调本工具传 detail=true 或 domain=<域> 取详"),
         # 字段名必须避开 outbound_guard.SENSITIVE_OUTPUT_KEYS：守卫按**完整键名**判定、
         # 不看值，`authorization` 正在黑名单里 → 整条清单被拒发（2026-12-11 事故，
         # 与 RAG 侧 `provenance` 撞名同型）。改字段名，不给守卫加白名单。
@@ -2678,6 +3080,117 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
                            "description": "所属数据源业务名（仅本体对象类需要，其它可空）"}},
             "required": ["target_type", "title", "content"]},
         "handler": _create_knowledge_proposal,
+    },
+    # ── 分析场景维护（Studio 与外部 MCP 同一入口）─────────────────────────────
+    # 权限码就用角色页里的现成两条：knowledge:read=「查看分析场景」、
+    # knowledge:manage=「编辑分析场景」（menu_key=data:scenario，ai_access 已分别为 read/write）。
+    # 不新增权限码、不动菜单：否则会出现“角色页两个入口管同一件事”的双口径。
+    # 每个动作都绑在系统能力本体对象 `analysis_scenario` 上（作为对象已连同权限码一起
+    # 登进 system_ontology_catalog.CAPABILITY_PERM_CODES）：`as_bots` 的功能面板直接取
+    # spec["object_key"]，不声明会 KeyError；而本体侧没这个对象则会被目录自检拦（悬空 key）。
+    "scenario.list": {
+        "tool_name": "list_analysis_scenarios",
+        "label": "分析场景清单",
+        "description": "列出**分析场景**（管理员维护的业务分析玩法）：标题/适用场景/触发词/"
+                       "绑定主体业务名/可见范围/是否启用/命中次数/正文长度。不返正文全文"
+                       "（取全文用 get_analysis_scenario）。只读，不会创建或修改任何场景。",
+        "perm_code": "knowledge:read", "object_key": "analysis_scenario", "read_only": True,
+        "schema": {"type": "object", "properties": {
+            "keyword": {"type": "string", "description": "命中标题/正文/触发词（可空）"},
+            "scope": {"type": "string", "enum": ["all", "mine", "private", "role", "public"],
+                      "description": "可见范围筛选，默认 all（只列当前身份可见的）"},
+            "is_active": {"type": "integer", "enum": [0, 1], "description": "1=启用 0=停用；不传=全部"},
+            "sort": {"type": "string", "enum": ["priority", "updated_at", "usage_count", "created_at"],
+                     "description": "默认 updated_at"},
+            "page": {"type": "integer", "description": "页码，从 1 起"},
+            "limit": {"type": "integer", "description": "每页条数，默认 20，上限 50"}}},
+        "handler": _list_analysis_scenarios,
+    },
+    "scenario.get": {
+        "tool_name": "get_analysis_scenario",
+        "label": "查看分析场景详情",
+        "description": "按**场景标题**（业务名，不是 id）取一份分析场景的完整正文与配置。"
+                       "改之前先看它，不得凭记忆改；同名会报错并列出属主候选，不会猜。",
+        "perm_code": "knowledge:read", "object_key": "analysis_scenario", "read_only": True,
+        "schema": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "分析场景标题（原样复制清单里的 title）"}},
+            "required": ["title"]},
+        "handler": _get_analysis_scenario,
+    },
+    "scenario.options": {
+        "tool_name": "list_analysis_scenario_options",
+        "label": "分析场景候选清单",
+        "description": "写场景前的候选面：**可绑定主体业务名**（只能绑自己有权的）、**可用报告模板名**、"
+                       "**分析域清单**、能不能勾「不限主体」。subjects 与 report_template 的名字必须"
+                       "从这里原样复制，不得自编。",
+        "perm_code": "knowledge:read", "object_key": "analysis_scenario", "read_only": True,
+        "schema": {"type": "object", "properties": {}},
+        "handler": _list_analysis_scenario_options,
+    },
+    "scenario.create": {
+        "tool_name": "create_analysis_scenario",
+        "label": "新建分析场景*",
+        "description": "新建一条分析场景（**直写生效**，需「编辑分析场景」权限）。正文只写**本系统"
+                       "特有**的落点与编排（用哪个对象/数据集、该抽哪些维度、下钻顺序、不能混算什么），"
+                       "不写 SQL/表名/字段名/具体数值（命中后整段进提示词，含基础设施信息会被拒写）。"
+                       "不绑主体又不勾「不限主体」= 对所有人生效不可见。只是建议改口径、内容拿不准"
+                       "→ 用 create_knowledge_proposal 走待审队列，不要直写。",
+        "perm_code": "knowledge:manage", "object_key": "analysis_scenario", "read_only": False,
+        "schema": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "场景业务名"},
+            "content": {"type": "string",
+                        "description": "查询方案说明（不写表名字段名与具体数值）"},
+            "triggers": {"type": "array", "items": {"type": "string"},
+                         "description": "命中触发词（用户真会这么问的词，8~30 个）"},
+            "scenario": {"type": "string", "description": "适用场景一句话"},
+            "subjects": {"type": "array", "items": {"type": "string"},
+                         "description": "绑定主体的**业务名**（取自 list_analysis_scenario_options）"},
+            "subject_all": {"type": "boolean", "description": "不限主体（扩权动作，仅管理员）"},
+            "report_template": {"type": "string", "description": "报告模板**业务名**（可选）"},
+            "visibility": {"type": "string", "enum": ["private", "role", "public"],
+                           "description": "可见范围，不传=private"},
+            "priority": {"type": "integer", "description": "同分优先级，默认 0"}},
+            "required": ["title", "content"]},
+        "handler": _create_analysis_scenario,
+    },
+    "scenario.update": {
+        "tool_name": "update_analysis_scenario",
+        "label": "修改分析场景*",
+        "description": "按**标题**定位并修改一条分析场景（属主或持「编辑分析场景」码）。只改显式"
+                       "传来的字段，**没传的保持原值**（metadata 是合并不是覆盖）。正文传空串会被拒"
+                       "（清空=不再命中）；**is_active=0 就是停用**（不再命中与注入但保留配置，"
+                       "不想让它生效时优先用它而不是删除）。new_title 用于改名。",
+        "perm_code": "knowledge:manage", "object_key": "analysis_scenario", "read_only": False,
+        "schema": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "现有场景标题（定位用）"},
+            "new_title": {"type": "string", "description": "改名时传新标题（可选）"},
+            "content": {"type": "string", "description": "新正文（不传则不改）"},
+            "triggers": {"type": "array", "items": {"type": "string"},
+                         "description": "新的完整触发词清单（传了即整体替换这一项）"},
+            "scenario": {"type": "string", "description": "适用场景一句话"},
+            "subjects": {"type": "array", "items": {"type": "string"},
+                         "description": "绑定主体**业务名**（传空数组=解除绑定）"},
+            "subject_all": {"type": "boolean", "description": "不限主体（仅管理员）"},
+            "report_template": {"type": "string", "description": "报告模板业务名；传空串=解绑"},
+            "visibility": {"type": "string", "enum": ["private", "role", "public"]},
+            "is_active": {"type": "integer", "enum": [0, 1],
+                          "description": "1=启用 0=停用（停用可逆，比删除安全）"}},
+            "required": ["title"]},
+        "handler": _update_analysis_scenario,
+    },
+    "scenario.delete": {
+        "tool_name": "delete_analysis_scenario",
+        "label": "删除分析场景*",
+        "description": "按标题**不可逆**删除一条分析场景。必须传 confirm=true，且执行前先向用户"
+                       "复述要删哪个场景并拿到同意。只是不想让它生效 → 用 update_analysis_scenario"
+                       " 传 is_active=0（可逆）。需「编辑分析场景」权限。",
+        "perm_code": "knowledge:manage", "object_key": "analysis_scenario", "read_only": False,
+        "schema": {"type": "object", "properties": {
+            "title": {"type": "string", "description": "要删除的场景标题"},
+            "confirm": {"type": "boolean",
+                        "description": "用户已确认删除才传 true（不传会被拒）"}},
+            "required": ["title"]},
+        "handler": _delete_analysis_scenario,
     },
     # ── 进化中心审批（双闸：evolution:manage + 各出口原本所属域码）──────────
     # 候选/提议是「对既有事实的确认」，处置落点仍是各域既有写入（本体草案 / 字典草稿 /

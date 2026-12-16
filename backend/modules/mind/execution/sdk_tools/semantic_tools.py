@@ -1460,6 +1460,100 @@ async def query_dataset(args):
         return _text({"error": str(e)}, is_error=True)
 
 
+#: 单份场景正文下发上限（字）：现网场景正文 0.5~2KB，超出多数是正文里贴了探数结果/示例数据；
+#: 截断必须显式标 content_truncated（不得把"截了一半"当成"完整方案"交给模型）。
+_SCENARIO_CONTENT_MAX_CHARS = 4000
+
+
+async def search_analysis_scenarios(args):
+    """分析场景检索（只读、不返数据行）：拿回某分析域的业务分析方式作**参考**。
+
+    它不是取数入口，也不是 `match_quick_paths` 的第二套注入：后者靠触发词每轮自动注入，
+    本工具是模型自判"不知道该抽哪些维度"时主动发的一次按域 BM25 检索（技能正文里给了判据）。
+    可见性门控与自动注入同源（主体授权 + 归属可见性），绕开就是越权信息面。
+    """
+    from backend.modules.mind.execution.sdk_tools.context import get_execution_context
+
+    ctx = get_execution_context()
+    question = str(args.get("question") or "").strip()
+    if not question:
+        return _text({"error": "question 必填：把你本轮要分析的业务问题原样传进来（它同时是检索词）",
+                      "code": "QUESTION_REQUIRED"}, is_error=True)
+    domain = str(args.get("domain") or "").strip()
+    try:
+        top_k = max(1, min(5, int(args.get("top_k") or 3)))
+    except (TypeError, ValueError):
+        top_k = 3
+
+    try:
+        from backend.core import scenario_access
+        from backend.modules.mind.execution import quick_paths
+        from backend.modules.mind.execution.sdk_tools.scoped_metadata import system_scope
+
+        uid = int((ctx.user_id if ctx else 0) or 0)
+        ws = int((ctx.workspace_id if ctx else 0) or 0)
+        ds = int((ctx.datasource_id if ctx else 0) or 0)
+        # 两道门都靠服务端从可信身份派生，不接受 LLM 传入任何 id：
+        # 主体门（角色数据源授权 → 可见对象）+ 归属门（private/role/public）。
+        allowed = scenario_access.visible_subject_keys(
+            uid, ws, role=(ctx.user_role if ctx else "") or "", system_scope=system_scope(ctx))
+        viewer = scenario_access.viewer_from_user(uid, (ctx.user_role if ctx else "") or "")
+        result = quick_paths.search_scenarios(
+            question, workspace_id=ws, datasource_id=ds,
+            allowed_subjects=allowed, viewer=viewer, domain=domain, limit=top_k)
+    except Exception as e:  # noqa: BLE001 — 检索不通必须显式报错，不能回空当"没配场景"
+        logger.error("search_analysis_scenarios error: %s", e)
+        return _text({"error": f"分析场景检索不可用: {e}",
+                      "code": "SCENARIO_SEARCH_UNAVAILABLE"}, is_error=True)
+
+    if result.get("empty_reason") == "domain_unresolved":
+        cands = result.get("domain_candidates") or []
+        return _text({
+            "error": (f"分析域「{domain}」没能唯一对上已登记的域"
+                      + (f"；可选：{'、'.join(cands[:12])}" if cands else "；当前身份下没有可用场景的域")),
+            "code": "DOMAIN_UNRESOLVED", "candidates": cands,
+            "hint": "要么不传 domain 做全域检索，要么用上面清单里的原名重试；不得自己编一个域名。",
+        }, is_error=True)
+
+    scenarios = []
+    for h in result.get("hits") or []:
+        content = str(h.get("content") or "")
+        row = {"title": h.get("title") or "", "domains": h.get("domains") or [],
+               "scenario": h.get("scenario") or "",
+               "objects": [str(s) for s in (h.get("subjects") or [])][:8],
+               "matched_triggers": h.get("matched_triggers") or [],
+               "matched_terms": h.get("matched_terms") or [],
+               "score": h.get("score"), "match": h.get("match") or "",
+               "content": content[:_SCENARIO_CONTENT_MAX_CHARS]}
+        if len(content) > _SCENARIO_CONTENT_MAX_CHARS:
+            row["content_truncated"] = True
+        # 场景绑了报告模板时只回"有"：模板版式由服务端命中时注入，工具侧不重复一份契约
+        if h.get("report_template"):
+            row["has_report_template"] = True
+        scenarios.append(row)
+
+    out = {"scenarios": scenarios, "total": len(scenarios),
+           "engine": result.get("engine") or "none",
+           "search": {"keywords": result.get("keywords") or [],
+                      "scanned": result.get("scanned") or 0,
+                      "hidden": result.get("hidden") or 0,
+                      "rejected": result.get("hidden_reasons") or []},
+           "available_domains": result.get("domains") or [],
+           "domain_matched": result.get("domain_matched") or []}
+    if not scenarios:
+        scanned = out["search"]["scanned"]
+        hidden = out["search"]["hidden"]
+        out["note"] = (
+            "没检索到相关分析场景。" if not scanned and not hidden else
+            f"已扫描 {scanned} 个可见场景，无相关项" + (f"；另有 {hidden} 个因当前身份无权而隐去" if hidden else "")
+        ) + "——**这不等于平台没有该域的口径**，也不等于不能取数：按通用方法继续，或换措辞/换域重试。"
+    else:
+        out["note"] = ("以下是**业务分析参考**（该域通常怎么拆维度、防哪些错），不是强制流程也不是口径权威："
+                       "与 get_metrics 实时目录、本体口径冲突时以那两者为准；对象/指标/维度名仍须现查现用，"
+                       "不得从场景正文里的旧名字直接复制。")
+    return _text(enforce_payload_budget(out, MAX_TOOL_PAYLOAD_CHARS, "search_analysis_scenarios"))
+
+
 # 工具元信息(name / description / schema / annotations)
 TOOL_SPECS = [
     {
@@ -1629,6 +1723,30 @@ TOOL_SPECS = [
             "args": Annotated[Optional[dict], "Declared dataset variables {name: value} (from dataset variables)"],
         },
         "handler": query_dataset,
+    },
+    {
+        "name": "search_analysis_scenarios",
+        "description": (
+            "检索**分析场景**（管理员维护的业务分析玩法）：拿回某个分析域“一般按哪些维度拆、"
+            "哪两个量不能混算、哪些码值不能自编、下钻顺序”的**参考性指导**。不取数、不返数据行。\n"
+            "**什么时候调**（命中任一条）：① 需要多维拆解而 get_metrics 目录里没有现成指标组合；"
+            "② 有指标但不知道该按哪些维度切（用户行为/路径/分层/漏斗类典型）；③ 语义层回抛歧义或"
+            "未命中，且 knowledge_search 也没给可执行维度的答案；④ 跳对象/跳数据源的行为链路分析。\n"
+            "**什么时候不调**：指标、时间窗、维度都已明确（简单“多少/趋势/排名”）→ 直接取数，"
+            "调它只会白烧一次往返；也不要在取数失败后拿它当“重试借口”（失败原因在返回体里）。\n"
+            "question 传本轮业务问题原句（它同时是检索词）；domain 可选，传分析域的**业务名**"
+            "（如「设备与扫描」「平台请求日志」），可用值在返回体的 available_domains，不要猜、不传 id。\n"
+            "结果是**参考不是强制**，也不是名称权威：与 get_metrics / 本体口径冲突时以那两者为准；"
+            "没命中不等于平台没有该口径（返回体会告实际扫了多少个、多少个因无权而隐去）。\n"
+            "用户在本轮用 `/` 显式选了场景时服务端已自动注入，**不必**再调本工具重复取。"
+        ),
+        "schema": {
+            "question": Annotated[str, "本轮要分析的业务问题原句（必填，同时作为检索词）"],
+            "domain": Annotated[Optional[str],
+                        "可选：分析域业务名，先收窄到一个域再检（取自 available_domains）"],
+            "top_k": Annotated[Optional[int], "返回条数 1~5，默认 3；领域相近想多比对时上调"],
+        },
+        "handler": search_analysis_scenarios,
     },
 ]
 

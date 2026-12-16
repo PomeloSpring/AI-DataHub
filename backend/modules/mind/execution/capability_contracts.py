@@ -412,6 +412,9 @@ _ACTION_DOMAINS: tuple[tuple[str, str], ...] = (
     ("dashboard_design.", "data"),
     ("content_", "content"), ("content.", "content"),
     ("knowledge_", "content"), ("article.", "content"),
+    # 分析场景（adh_knowledge_items quick_path，码 knowledge:*）与知识/内容同域；
+    # 漏登记会静默落进 general，按域选工具时这批能力第一跳就扫不到。
+    ("scenario.", "content"),
     ("kb.", "content"), ("review.", "content"),
     ("evolution_", "governance"), ("quality.", "governance"), ("eval.", "governance"),
     ("quality_rule.", "governance"), ("quality_result.", "governance"),

@@ -74,19 +74,21 @@ def test_text_default_shape_unchanged_for_existing_callers():
 # ── function_tools：两个壳 + P2 内部入口 ─────────────────────────────
 
 def test_function_list_stays_within_its_own_budget():
-    """功能清单是固定 30 个动作的全量投影：必须落在自己的预算内。
+    """功能清单默认名表（43 个动作全放行）必须落在自己的预算内。
 
-    实测 indent=2 是 16451 字符（已超 15000），紧凑是 12362。若不压掉 indent，
-    加了闸门就等于把功能清单永久拒发 —— 模型连有哪些功能都拿不到，比超限更糟。
+    默认形状已剔掉逐项 description（实测占 5,136 字 = 45%，带上就是 17,065 > 15,000，
+    加了闸门等于把清单永久拒发 —— 模型连有哪些功能都拿不到）；描述归 detail=true。
+    这里用 `ft._param_brief` 取参数形状，不在测试里把同一份形状抄第二遍，否则两边口径会漂移。
+    不压掉 indent 同样会超：实测 indent=2 比紧凑多出几千字。
     """
     items = []
     for spec in ft.FUNCTION_ACTION_SPECS.values():
         props = (spec.get("schema") or {}).get("properties") or {}
         items.append({
             "function": spec["tool_name"], "domain": "data",
-            "label": spec.get("label") or "", "description": spec.get("description") or "",
+            "label": spec.get("label") or "",
             "read_only": bool(spec.get("read_only", True)),
-            "params": {k: str(v.get("description") or "") for k, v in props.items()},
+            "params": ft._param_brief(props),
             "required": list((spec.get("schema") or {}).get("required") or []),
             "scenarios": [], "rules_hint": [],
         })
@@ -212,7 +214,7 @@ def test_shell_tools_are_budgeted_in_compat():
 
     from backend.modules.mind.execution.sdk_tools import compat
 
-    src = inspect.getsource(compat.make_tool)
+    src = inspect.getsource(compat.build_guarded_handler)
     head, _, tail = src.partition("budgeted = name in {")
     assert tail, "budgeted 集合定义丢失"
     block = tail.split("}", 1)[0]

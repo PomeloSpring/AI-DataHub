@@ -108,6 +108,12 @@ TOOL_SERVER_TOOLS = {
         # 未收窄的跨对象 JOIN（现网两轮各烧满 30s 读超时），本工具给模型判断所需的数字。
         # 只经统一治理执行口发聚合计数、不返数据行（护栏 §1/§2）。
         "probe_object_scale",
+        # 分析场景按需检索（只读、不返数据行）：`data-analysis` 指导书里“不知道该抽哪些维度时
+        # 先去分析域检一下”的那一跳。与每轮自动注入（match_quick_paths）互补而非替代：
+        # 触发词只能命中“字面撞上”的场景，场景一多就要靠 BM25 按域检。可见性门控与自动注入
+        # 同源（主体授权 + 归属可见性），结果是参考不是强制、也不是名称权威。
+        # 未登记时 tool_policy.normalize_tools 抛「存在未知业务工具」，任何 AS-BOT 都授权不到。
+        "search_analysis_scenarios",
     ]),
     "ontology": ("datahub_ontology", [
         "search_ontology", "get_ontology_model", "list_ontology_models",

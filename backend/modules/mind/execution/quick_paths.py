@@ -235,6 +235,136 @@ def _hit_payload(path: dict, hits: list[str], pinned: bool = False) -> dict:
     }
 
 
+def _scenario_search_surface(path: dict) -> dict:
+    """场景行 → `dict_index.rank` 可排序的行形状（检索面 = 标题 + 触发词 + 适用场景 + 正文用词）。
+
+    为什么不自己写 BM25：`dict_index` 已是本项目分词/IDF/子串强度的唯一口径
+    （`get_metrics` 在用），另写一份会与字典检索漂移。映射关系：
+      name=title、name_en=scenario、aliases=触发词 + 正文抽取词、object=分析域。
+    正文不进 `name_en`（那会被子串判成 2.0 强命中、盖过标题），而是用
+    `extract_terms` 取**用词**进 aliases：别名档给 1.5，既能让“没登记触发词但正文里有这个词”
+    的场景被检索到，又不会把“正文提到过”当成“名字就叫这个”。
+    """
+    from backend.modules.mind.rag import dict_index
+
+    terms = dict_index.extract_terms(path["content"], limit=48)
+    terms += dict_index.extract_terms(path["scenario"], limit=12)
+    return {
+        "name": path["title"],
+        "name_en": path["scenario"],
+        "aliases": list(path["triggers"]) + terms,
+        "kind": "scenario",
+        "object": "|".join(path.get("domains") or []),
+    }
+
+
+def search_scenarios(
+    question: str,
+    *,
+    workspace_id: int = 0,
+    datasource_id: int = 0,
+    allowed_subjects: set[str] | None = None,
+    viewer=None,
+    domain: str = "",
+    limit: int = 3,
+) -> dict:
+    """按自然语言问题 **检索**分析场景（与 `match_quick_paths` 互补，不替代它）。
+
+    两者区别：
+      - `match_quick_paths` = 触发词子串硬命中，服务端每轮自动注入（零 LLM 参与）；
+      - 本函数 = BM25 + 子串排序的**按需检索**，模型判断“不知道该抽哪些维度”时主动调，
+        可传 `domain` 先收窄到一个分析域；结果**只作参考不强制**（调用方在提示词/工具描述里声明）。
+
+    门控与自动注入完全同源（`_in_scope` + `_visible_ok`），少一道就是越权信息面。
+    与命中计数不同：本函数**不** +1 `usage_count`——那个列的语义是“已注入提示词”，
+    检索到不等于采纳，刷进去会让管理页「命中」列失真（旁路面不得改主口径，fde-evolution §4）。
+
+    Returns:
+      ``{hits: [_hit_payload…], scanned, hidden, hidden_reasons, engine, keywords,
+        domains, domain_matched, domain_candidates, empty_reason}``
+      —— 空结果必须能回答“是场景没配、还是配了但你无权/正文为空”（no-silent-degradation）。
+    """
+    from backend.core.scenario_access import domains_for_keys, resolve_domain
+    from backend.modules.mind.rag import dict_index
+
+    q_norm = (question or "").strip().lower()
+    keywords = dict_index.extract_terms(question, limit=12)
+    scanned = 0
+    hidden = 0
+    reasons: list[str] = []
+    candidates: list[dict] = []
+    universe: set[str] = set()
+    for path in _load_rows():
+        if not path["content"]:
+            reasons.append("empty")
+            continue
+        if not _in_scope(path, workspace_id, datasource_id):
+            continue
+        if not _visible_ok(path, allowed_subjects, viewer)[0]:
+            hidden += 1
+            continue
+        scanned += 1
+        path["domains"] = domains_for_keys(path.get("subjects") or [])
+        universe.update(d for d in path["domains"] if d)
+        candidates.append(path)
+
+    domain_matched: list[str] = []
+    domain_candidates: list[str] = []
+    if domain and domain.strip():
+        sorted_universe = sorted(universe)
+        domain_matched, domain_candidates = resolve_domain(domain, sorted_universe)
+        if not domain_matched:
+            # 解析不出唯一域：不猜、不降级成全域检索（那会把“筛错了”伪装成“没这个域的场景”）
+            return {"hits": [], "scanned": scanned, "hidden": hidden,
+                    "hidden_reasons": _reason_summary(reasons), "engine": "none",
+                    "keywords": keywords, "domains": sorted_universe,
+                    "domain_matched": [], "domain_candidates": domain_candidates,
+                    "empty_reason": "domain_unresolved"}
+        want = set(domain_matched)
+        candidates = [p for p in candidates if want & set(p["domains"])]
+
+    rows = [_scenario_search_surface(p) for p in candidates]
+    ranked = dict_index.rank(rows, keywords or ([q_norm] if q_norm else []),
+                             top_k=max(int(limit) * 4, 8))
+    by_idx: dict[int, dict] = {}
+    for h in ranked["hits"]:
+        by_idx[int(h["idx"])] = h
+    scored: list[tuple[float, int, str, int, dict, list[str]]] = []
+    for idx, path in enumerate(candidates):
+        hit = by_idx.get(idx)
+        trig_score, trig_hits = _score(path, q_norm)
+        base = float(hit["score"]) if hit else 0.0
+        final = base + 10.0 * trig_score + (5.0 if hit and hit.get("match") == "substring" else 0.0)
+        if final <= 0:
+            continue
+        scored.append((final, int(path.get("priority") or 0), str(path["title"]), idx, path, trig_hits))
+    scored.sort(key=lambda x: (-x[0], -x[1], x[2]))
+
+    out = []
+    for _final, _prio, _title, idx, path, trig_hits in scored[:max(1, int(limit))]:
+        hit = by_idx.get(idx) or {}
+        payload = _hit_payload(path, trig_hits)
+        payload["domains"] = path.get("domains") or []
+        payload["score"] = round(_final, 3)
+        payload["match"] = hit.get("match") or "trigger"
+        payload["matched_terms"] = (hit.get("matched_by") or [])[:6]
+        payload["related_tables"] = ""      # 物理表名不下发（护栏 §7）
+        out.append(payload)
+    return {"hits": out, "scanned": scanned, "hidden": hidden,
+            "hidden_reasons": _reason_summary(reasons), "engine": ranked.get("engine") or "none",
+            "keywords": keywords, "domains": sorted(universe),
+            "domain_matched": domain_matched, "domain_candidates": domain_candidates,
+            "empty_reason": "" if out else ("no_match" if candidates else "no_visible_scenario")}
+
+
+def _reason_summary(reasons: list[str]) -> list[str]:
+    """拒因归并成可诊断摘要（只报事实与条数，不把别人的场景标题泄给无权者）。"""
+    from collections import Counter
+
+    c = Counter(reasons)
+    return [f"{k}={v}" for k, v in sorted(c.items())]
+
+
 def paths_by_ids(
     ids: list,
     allowed_subjects: set[str] | None = None,

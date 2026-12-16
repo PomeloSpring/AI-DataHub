@@ -904,6 +904,52 @@ OBJECTS: list[dict] = [
         ],
     ),
     _obj(
+        "analysis_scenario", "分析场景", ["查询方案", "快速路径", "QUICK_PATH"],
+        "管理员维护的业务分析玩法（真值源 adh_knowledge_items，knowledge_type='quick_path'）："
+        "命中触发词后整段注入提示词，告诉模型该类问题该抽哪些维度、走哪个对象/数据集。"
+        "与「知识更新提议」不同：提议只入待审队列，而本对象是**直写生效**的配置，"
+        "因此查看归 knowledge:read、编辑归 knowledge:manage（角色页 label 就是「查看/编辑分析场景」）；"
+        "可见范围 private/role/public 与绑定主体两道门 AND 裁决，不绑主体又不勾「不限主体」对所有人生效不可见。",
+        "adh_knowledge_items",
+        [
+            _p("id", "场景ID", "bigint", True, "内部雪花 id，不跨给模型（按标题定位）"),
+            _p("title", "场景名称", "varchar", False, "业务名，命中后作为提示词小节标题"),
+            # content 不进对象属性：`_FORBIDDEN_COLUMNS` 把 content 列为不得外露列
+            # （系统本体的属性会进图谱与上云文档，而场景正文属提示词内容不是结构事实）；
+            # 模型要读正文走 scenario.get 的工具返回，那里已过出站守卫。
+            _p("metadata", "场景配置", "json", False,
+               "triggers（触发词）/scenario（适用场景）/subjects（绑定主体 object_key）/"
+               "subject_all（不限主体）/report_template（报告模板业务名）"),
+            _p("visibility", "可见范围", "enum", False, "private/role/public（未知值按 private）"),
+            _p("owner_id", "创建者", "bigint", False, "服务端注入，不信请求体"),
+            _p("is_active", "是否启用", "tinyint", False, "停用即不再命中与注入，配置保留"),
+            _p("priority", "优先级", "int", False, "同分时的排序依据"),
+            _p("usage_count", "命中次数", "int", False, "已注入提示词的次数（场景检索命中不计）"),
+        ],
+        [
+            _l("ontology_model", "targets", "N:1", "场景绑定的主体属于哪个本体"),
+            _l("report_template", "uses", "N:1", "命中时可按绑定的报告模板出稿"),
+        ],
+        [
+            _a("scenario.list", "分析场景清单", "按当前身份的可见范围列场景配置（不返正文）",
+               risk="low", read_only=True),
+            _a("scenario.get", "查看分析场景详情", "按标题取完整正文与配置（改前先读）",
+               risk="low", read_only=True, params={"required": ["title"]}),
+            _a("scenario.options", "分析场景候选清单",
+               "列可绑定主体业务名、可用报告模板名与分析域（写前取候选，不得猜名）",
+               risk="low", read_only=True),
+            _a("scenario.create", "新建分析场景", "直写生效（需 knowledge:manage）；"
+               "不绑主体又不勾「不限主体」对所有人生效不可见",
+               risk="medium", params={"required": ["title", "content"]}),
+            _a("scenario.update", "修改分析场景", "按标题定位，只改显式传来的字段"
+               "（metadata 合并不是覆盖；is_active=0 即停用）",
+               risk="medium", params={"required": ["title"]}),
+            _a("scenario.delete", "删除分析场景", "不可逆删除，需显式 confirm；"
+               "只想让它不生效应该停用",
+               risk="high", params={"required": ["title", "confirm"]}),
+        ],
+    ),
+    _obj(
         "capability_flow", "能力流程", ["流程运行", "任务流运行", "能力任务"],
         "受控能力流程的运行实例（auto 场景的执行记录）：按场景 flow 逐步执行自动步骤"
         "（每步过动作自身权限码），人工步骤停 waiting_human 由人完成，全程留事件账。"
@@ -1391,6 +1437,9 @@ CAPABILITY_PERM_CODES: dict[str, tuple[str, ...]] = {
     # 知识更新提议：提交（knowledge:manage）与处置（evolution:manage）是两个不同的人职责，
     # 不能合并成一个码——否则「能提」就等于「能批」
     "knowledge_proposal": ("knowledge:manage", "evolution:manage"),
+    # 分析场景（quick_path）：沿用角色页现成两条码，不新增 scenario:* 码（否则会出现
+    # 「两个入口管同一件事」的双口径）；读写分级与 REST 面一致。
+    "analysis_scenario": ("knowledge:read", "knowledge:manage"),
     # 能力流程：capability:run 是编排入口（发起/观察/取消），不是执行权限——
     # 每步执行仍由动作自身权限码再裁（capability_runtime 内 require_write_perm）
     "capability_flow": ("capability:run",),

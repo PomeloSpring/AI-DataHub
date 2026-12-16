@@ -733,7 +733,9 @@ def test_list_platform_functions_filters_by_role(monkeypatch):
     data = _payload(function_tools._list_platform_functions({}))
     assert [f["function"] for f in data["functions"]] == ["list_reports"]
     item = data["functions"][0]
-    assert item["read_only"] is True and item["label"] and item["description"]
+    assert item["read_only"] is True and item["label"]
+    # 默认名表不带用途描述（它是预算里最大单项），要描述只能显式取详
+    assert "description" not in item
     assert "limit" in item["params"]
     assert data["unavailable"][0]["function"] == "list_datasets"
     assert "未授予" in data["unavailable"][0]["reason"]
@@ -1076,11 +1078,34 @@ def test_list_detail_over_budget_fails_loud_with_way_out(monkeypatch):
 
 
 def test_list_default_shape_stays_within_budget(monkeypatch):
-    """默认形状（detail=false）必须落在预算内 —— 否则加了闸门等于把清单永久拒发。"""
+    """默认形状（detail=false）必须落在预算内 —— 否则加了闸门等于把清单永久拒发 。"""
     monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, _full_policy()))
     res = function_tools._list_platform_functions({})
     assert not res.get("isError"), _payload(res)
     assert function_tools._compact_len(_payload(res)) <= function_tools.MAX_FUNCTION_RESULT_CHARS
+
+
+def test_list_default_shape_drops_descriptions_and_detail_restores_them(monkeypatch):
+    """默认只给名表（无 description），detail=true 才补上描述与权限依据 —— 两侧都要有锁。
+
+    预算只 15,000 字，而 43 个动作的描述就占 5,136 字；不拿掉它，任何域再加动作都会
+    把整份清单顶成拒发（模型连“有哪些功能”都拿不到）。同时默认必须仍带 params 值域，
+    否则模型只能猜值、被显式拒收后白耗一轮。
+    """
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, _full_policy()))
+    slim = _payload(function_tools._list_platform_functions({}))
+    assert slim["functions"], "默认名表不得为空"
+    assert all("description" not in it for it in slim["functions"]), \
+        "默认形状不应下发逐项描述（超预算的根因）"
+    assert all(it["params"] is not None and "required" in it for it in slim["functions"])
+    assert "detail=true" in slim["how_to_call"], "去描述必须在调用指引里指路怎么取详"
+
+    full = _payload(function_tools._list_platform_functions(
+        {"detail": True, "domain": slim["functions"][0]["domain"]}))
+    by_name = {it["function"]: it for it in full["functions"]}
+    sample = by_name[slim["functions"][0]["function"]]
+    assert sample["description"], "detail=true 必须回补描述"
+    assert sample["action_key"] and sample["perm_code"] and "menu" in sample
 
 
 def test_list_marks_basis_error_when_facts_missing(monkeypatch):
@@ -1112,6 +1137,27 @@ def test_new_read_actions_registered_with_domain_and_perm():
         assert spec["read_only"] is True, key
         assert action_domain(key) != "general", f"{key} 未归能力域（会落进兜底域）"
         assert spec["tool_name"] and spec["label"] and spec["description"], key
+
+
+def test_every_function_action_is_mapped_to_a_real_domain(monkeypatch):
+    """全量断言：任何动作都不得落进兜底域 general，清单 note 也必须逐域解释。
+
+    域是模型“先按域缩小选择面”的唯一入口（见 _ACTION_DOMAINS 注释）：前缀漏登记不会报错，
+    只会静默把一批能力送到兜底域，而 note 里又没列那个域名——实际后果就是新加的整批动作
+    第一跳就不会被选中（2026-12-16 新增 scenario.* 六个动作就是这么落进 general 的，
+    固定样本抽查当时仍然绿）。所以这里扫全部，不抽查。
+    """
+    from backend.modules.mind.execution.capability_contracts import action_domain
+
+    monkeypatch.setattr(function_tools, "_live_function_policy", lambda: (None, _full_policy()))
+    unmapped = {k: action_domain(k) for k in function_tools.FUNCTION_ACTION_SPECS
+                if action_domain(k) == "general"}
+    assert not unmapped, f"未归能力域（会落进兜底域、按域选工具时选不到）: {sorted(unmapped)}"
+    # note 必须逐域解释，否则模型拿到一个陌生域名只能猜
+    note = str(_payload(function_tools._list_platform_functions({"domain": "__none__"}))
+               .get("note") or "")
+    for domain in sorted({action_domain(k) for k in function_tools.FUNCTION_ACTION_SPECS}):
+        assert f"{domain}=" in note, f"清单 note 未解释域 {domain}，模型无从按域筛"
 
 
 def test_prompt_rules_tell_lazy_flow():

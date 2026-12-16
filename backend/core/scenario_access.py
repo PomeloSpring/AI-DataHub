@@ -34,6 +34,7 @@ from backend.common.role_names import is_admin_role
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -42,6 +43,8 @@ from backend.common.db import execute_query
 logger = logging.getLogger(__name__)
 
 _TTL_SECONDS = 60.0          # 配置类事实短 TTL：改本体/改角色授权后最多 1 分钟生效
+# 主体解析不到模型时的占位域（不是可选域，不进 `all_domains`）
+UNRATED_DOMAIN = "未归域"
 _catalog_cache: tuple[float, list[dict]] | None = None
 _models_cache: tuple[float, dict] | None = None
 _ds_name_cache: tuple[float, dict] | None = None
@@ -65,9 +68,11 @@ def _cached(cache: tuple | None, builder):
 # ── 主体清单（管理页选择框的唯一数据源）────────────────────────────────────
 
 def subject_catalog() -> list[dict]:
-    """全部启用本体对象：``[{key, display_name, kind, model_id, model_name, datasource_id}]``。
+    """全部启用本体对象：``[{key, display_name, kind, model_id, model_name, model_domain, datasource_id}]``。
 
     显示一律用业务名（ui-resource-display：选择框给 name，value 才用内部 key）。
+    `model_domain` 一并下发：它是「分析域」的唯一口径来源（见 `subject_domains`），
+    场景检索按域收窄要用它，另开一条 SELECT 会变成第二份模型清单与真值源漂移。
     """
     def build():
         rows: list[dict] = []
@@ -76,7 +81,7 @@ def subject_catalog() -> list[dict]:
             # 吞成空清单，表现为“所有场景对所有角色都不可见”——难查且危险）
             rows = [dict(r) for r in (execute_query(
                 """SELECT o.object_key AS `key`, o.display_name, m.kind, m.id AS model_id,
-                          m.name AS model_name, m.datasource_id
+                          m.name AS model_name, m.domain AS model_domain, m.datasource_id
                    FROM adh_ontology_objects o
                    JOIN adh_ontology_models m ON m.id = o.model_id
                    WHERE o.is_active = 1 AND m.status = 'active'
@@ -193,6 +198,71 @@ def visible_subject_keys(user_id: int, workspace_id: int = 0, *, role: str = "",
            (m["datasource_names"] & names):
             out.add(key)
     return out
+
+
+# ── 分析域（场景检索的收窄维度，零新表零新配置）──────────────────────────────
+
+def subject_domains() -> dict[str, str]:
+    """``{object_key: 分析域业务名}`` —— 域 = 主体所属模型的 `domain`（非空），空则回退模型业务名。
+
+    为什么不直接用模型名当域：跨站同域是两个模型行（实测「平台请求日志本体（中国站）」与
+    「（国际站）」的 `domain` 字符串相同），按模型名会把**一个分析域拆成两个**，用户按域收窄
+    时只能选一边。为什么不用新表：`adh_ontology_models.domain` 已是建模层既有字段，只是此前
+    没有消费方；另建 `adh_semantic_domains` 等于给同一件事配第二个真值源（与 §「为什么不新建场景
+    授权表」同口径）。域受控清单是另案，本函数只保证「有值就用、没值回退业务名」。
+    """
+    out: dict[str, str] = {}
+    for c in subject_catalog():
+        key = str(c.get("key") or "").strip()
+        if not key:
+            continue
+        domain = str(c.get("model_domain") or "").strip()
+        out[key] = domain or str(c.get("model_name") or "").strip()
+    return out
+
+
+def domains_for_keys(object_keys) -> list[str]:
+    """场景主体 → 该场景覆盖的分析域清单（去重、按名字排序，一个场景可跨多域）。
+
+    主体解析不到模型（对象已删/模型已归档）时回退「未归域」而不是丢掉：静默少一个域
+    会让「按域筛完什么都没有」被误读成「这个域没配场景」。
+    """
+    mapping = subject_domains()
+    out = {mapping.get(str(k).strip()) or UNRATED_DOMAIN for k in (object_keys or []) if str(k).strip()}
+    return sorted(out)
+
+
+def all_domains() -> list[str]:
+    """当前本体里的全部分析域（未归域不进清单，它不是一个可选域）。"""
+    return sorted({v for v in subject_domains().values() if v and v != UNRATED_DOMAIN})
+
+
+def resolve_domain(want: str, universe: list[str]) -> tuple[list[str], list[str]]:
+    """把用户/模型给的域说法解析成清单内的域值，返回 ``(命中, 候选)``。
+
+    口径与 `binding_resolver._normalize_object_ref` 一致：**唯一命中才改写，多命中回抛候选**，
+    一个都不中时把可选域交回去（waker-datasource-domain §2：不猜、不传 id、错误可操作）。
+    匹配优先级：精确（去空白/小写）> 括注前主名相等 > 双向包含。
+    """
+    raw = str(want or "").strip()
+    if not raw:
+        return [], []
+    norm = raw.lower().replace(" ", "")
+
+    def head(text: str) -> str:
+        return re.split(r"[（(·/、,，]", str(text or ""))[0].strip().lower().replace(" ", "")
+
+    exact = [d for d in universe if d.lower().replace(" ", "") == norm]
+    if exact:
+        return exact, []
+    by_head = [d for d in universe if head(d) == head(raw) and head(raw)]
+    if len(by_head) == 1:
+        return by_head, []
+    loose = [d for d in universe if norm in d.lower().replace(" ", "")
+             or d.lower().replace(" ", "") in norm]
+    if len(loose) == 1:
+        return loose, []
+    return [], (loose or by_head or universe)
 
 
 # ── 场景与主体的绑定判定 ────────────────────────────────────────────────────

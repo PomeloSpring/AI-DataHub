@@ -198,6 +198,8 @@ _TOOL_LABELS = {
     "list_datasets": "数据集清单", "query_dataset": "查询数据集",
     # 实时探量（总量+分桶）：与 needs_probe 回抛成对，取数策略靠真实量级而非元数据快照
     "probe_object_scale": "数据量级探量",
+    # 分析场景按需检索（只读）：与触发词自动注入同门控，只是把“按域检一下”交给模型按需发起
+    "search_analysis_scenarios": "分析场景检索",
     "check_sql": "SQL 校验", "execute_sql": "执行 SQL",
     "search_ontology": "搜索本体", "get_ontology_model": "模型详情", "list_ontology_models": "模型列表",
     "get_metadata_summary": "元数据摘要", "generate_ontology_draft": "取归纳素材", "save_ontology_draft": "提交草案*",

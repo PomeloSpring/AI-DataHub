@@ -118,8 +118,9 @@ def test_canonical_document_covers_every_contract_and_classifies_objects():
     assert doc["contract_digest"] == contracts.contract_digest(expected)
     assert contracts.validate_document_contracts(doc) == []
     modes = {"actionable", "queryable", "human_only", "informational"}
-    # 51 + capability_flow（P3 能力流程）：计数锁防对象清单意外缩永，新增对象同步 +1
-    assert len(doc["objects"]) == 52
+    # 51 + capability_flow（P3 能力流程）+ analysis_scenario（分析场景维护，2026-12-16）：
+    # 计数锁防对象清单意外缩永，新增对象同步 +1
+    assert len(doc["objects"]) == 53
     for obj in doc["objects"]:
         assert obj["capability_mode"] in modes
         actions = obj.get("actions", [])
