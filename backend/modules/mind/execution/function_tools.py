@@ -2227,12 +2227,84 @@ def _run_capability_flow(args):
     })
 
 
+def _update_ontology_section(args):
+    """M2/M3/M4 段级变更点（行为/规则/场景/状态流转/长尾边界）→ 按条目身份局部合并，只落草案。
+
+    为什么走功能动作而不是新增一个 sdk 工具：功能动作清单由 `list_platform_functions`
+    按当前角色**实时下发**，可达性 = 角色持 `ontology:save` ∩ 菜单 ∩ 涉密上界，
+    不需要进对外 MCP 网关的静态工具名单（用户口径：继承角色权限，不是白名单）。
+    授权也不在本 handler 重做：`run_action_by_key` 已先过 `check_tool` + `validate_tool_resources`，
+    与逐工具注册同一条裁决线。
+
+    只写草案、不级联（两段式第一段）；服务层拒写时转成可操作错文案（带该段必填字段
+    与现有条目清单），不回退成“部分成功”（no-silent-degradation）。
+    """
+    from backend.modules.catalog.services import ontology_service
+
+    ident = _identity()
+    if not ident:
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+
+    try:
+        model_id = int(args.get("model_id") or 0)
+    except (TypeError, ValueError):
+        return _text({"error": "model_id 必须是整数"}, is_error=True)
+    if model_id <= 0:
+        return _text({"error": "缺少 model_id（先用 list_ontology_models 取模型 ID）"}, is_error=True)
+
+    sections = list(ontology_service.SECTION_SPECS)
+    section = str(args.get("section") or "").strip().lower()
+    if section not in ontology_service.SECTION_SPECS:
+        return _text({"error": f"section 必须是 {', '.join(sections)} 之一",
+                      "section_hints": {s: ontology_service.SECTION_SPECS[s]["hint"] for s in sections}},
+                     is_error=True)
+
+    def _as_list(val, kind):
+        """LLM 常把数组传成 JSON 字符串 → 只解包不猜内容；解不出即拒。"""
+        if val is None or isinstance(val, list):
+            return val
+        if isinstance(val, str):
+            raw = val.strip()
+            if not raw:
+                return []
+            try:
+                got = json.loads(raw)
+            except ValueError:
+                if kind == "remove":   # 逗号分隔的身份清单是确定形态，可拆
+                    return [x.strip() for x in raw.split(",") if x.strip()]
+                return None
+            return got if isinstance(got, list) else None
+        return None
+
+    items = _as_list(args.get("items"), "items")
+    if items is None:
+        return _text({"error": "items 必须是对象数组（可直接传数组或 JSON 字符串）"}, is_error=True)
+    remove = _as_list(args.get("remove"), "remove")
+    if remove is None:
+        return _text({"error": "remove 必须是字符串数组（要删条目的身份值）"}, is_error=True)
+    if not items and not remove:
+        return _text({"error": "items 与 remove 至少传一个（都不传等于空提交）"}, is_error=True)
+
+    try:
+        out = ontology_service.patch_model_section(
+            model_id, section, items=items,
+            object_key=str(args.get("object_key") or ""), remove=remove,
+            # 身份只信服务端解析（安全护栏 §2），绝不从入参取 user_id/role
+            created_by=f"ai:{ident.get('username') or ident.get('user_id')}")
+    except ValueError as e:
+        return _text({"error": str(e),
+                      "section_hint": ontology_service.SECTION_SPECS[section]["hint"]},
+                     is_error=True)
+    return _text(out)
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # 动作注册表 — 只有登记在此的 action 才会生成 LLM 工具
 # ═════════════════════════════════════════════════════════════════════════════
 #
 # perm_code  : 授权来源（角色权限码，自动继承）
-# object_key : 系统本体对象（语义 grounding，见 scripts/seed_system_ontology_objects.py）
+# object_key : 系统本体对象（语义 grounding；声明目录真源 = system_ontology_catalog.py，
+#              落库走 ops/refresh_system_ontology.py；动作的 object_key 悬空会被目录自检拒）
 # read_only  : 是否只读；写动作必须 ai_access='write' 才会注册
 # handler    : 工具实现（已做安全投影）
 
@@ -2811,6 +2883,38 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
             "all": {"type": "boolean", "description": "true=评估全部已发布树（用户问「最近有什么要处理的」时用）"}},
             "required": []},
         "handler": _run_decision_evaluation,
+    },
+    "ontology.update_section": {
+        "tool_name": "update_ontology_section",
+        "label": "提交本体建模段变更点",
+        "description": "按条目身份**局部合并**本体的行为/规则/场景/状态流转/长尾边界，只落草案不级联。"
+                       "只传要改的条目：同身份条目做浅合并（未提交的字段保留，不会丢 uses_*/flow），"
+                       "新身份条目追加；未点名的条目与其他段一律不动，所以**不需要先读全文再回提**。"
+                       "删除必须显式传 remove=[身份值…]，不提交不等于删除。"
+                       "actions/state_machines/edge_cases 是对象级声明，必须带 object_key；"
+                       "rules/scenarios 是模型级，不传 object_key。"
+                       "场景的 uses_objects/uses_actions/uses_rules 与 flow 步骤 action 只能指本模型已有 key"
+                       "（跨模型引用会被校验拒）；引用悬空/格式非法会在写入前被拒并回具体错因，"
+                       "不会留下“存好了却发不出去”的半截草案。生效需 publish_ontology_model（由人执行）。"
+                       "系统能力本体不可用本动作（它由声明目录全量重算）。",
+        "perm_code": "ontology:save", "object_key": "ontology_model", "read_only": False,
+        "schema": {"type": "object", "properties": {
+            "model_id": {"type": "integer", "description": "目标本体模型 ID（先用 list_ontology_models 取）"},
+            "section": {"type": "string",
+                        "description": "rules(规则) | scenarios(场景/任务流) | actions(行为) | "
+                                       "state_machines(状态流转) | edge_cases(长尾边界)"},
+            "object_key": {"type": "string",
+                           "description": "对象级段必填（actions/state_machines/edge_cases）；"
+                                          "rules/scenarios 不传"},
+            "items": {"type": "array", "items": {"type": "object"},
+                      "description": "要新增或修改的条目数组。身份字段：rules/scenarios/actions 用 key，"
+                                     "state_machines 用 dimension，edge_cases 用 name。"
+                                     "规则带 type/statement/trigger；场景带 title/goal/uses_*/flow[]；"
+                                     "行为带 label/nature；长尾边界带 situation/handling"},
+            "remove": {"type": "array", "items": {"type": "string"},
+                       "description": "要显式删除的条目身份值（不传=不删）"}},
+            "required": ["model_id", "section"]},
+        "handler": _update_ontology_section,
     },
 }
 

@@ -122,7 +122,12 @@ OBJECTS: list[dict] = [
             _a("ontology.create_object", "新增本体对象",
                "向业务本体草案新增对象；已有对象不覆盖", risk="medium"),
             _a("ontology.update_object", "修改本体对象",
-               "按业务名局部合并已有对象并保留未提交定义", risk="medium"),
+               "按业务名局部合并已有对象并保留未提交定义", risk="medium",
+               params={"required": ["model_id", "object"]}),
+            _a("ontology.update_section", "提交本体建模段变更点",
+               "按条目身份局部合并行为/规则/场景/状态流转/长尾边界（只落草案）："
+               "未点名的条目与其他段保留，删除必须显式传 remove；引用悬空写入即拒",
+               risk="medium", params={"required": ["model_id", "section"]}),
             _a("ontology.publish", "发布本体草案",
                "确认后发布草案并级联对象表、图谱与知识库；发布前自动留快照，"
                "留底失败即阻断本次发布（不降级成无留底发布）", risk="high"),
@@ -1567,7 +1572,7 @@ PERMISSION_PRINCIPLES: list[dict] = [
     {"key": "perm_viewer_write_deny", "type": "permission", "statement": "只读角色不发起任何系统治理动作", "source": "最小权限原则", "applies_to": "role:viewer", "level": "deny"},
     {"key": "perm_capability_own_code", "type": "permission", "statement": "平台每项能力只由它自己的权限码把关：UI 显隐（hasPerm）、HTTP 中间件（api_pattern）、AI 侧（require_write_perm）三处必须同码；子路径用字面量后缀锚定，禁用 /models* 这类宽模式（一行方法集跨 pattern 求笛卡尔积，会连带放行同前缀其它动作）。", "source": "ontology-modeling §9.3", "applies_to": "role:*", "level": "allow", "perm_code": "*"},
     {"key": "perm_ontology_write_codes", "type": "permission", "statement": "本体写动作分码把关：保存草案 ontology:save、发布 ontology:publish、激活/归档/恢复 ontology:activate、生成 ontology:generate、导入 ontology:import；发布是独立动作与独立码，不得被激活码带过。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "ontology:save"},
-    {"key": "perm_ontology_snapshot_preview_codes", "type": "permission", "statement": "本体发布链路的四个附带面各有码：发布前快照清单读归 ontology:read；回滚到快照归 ontology:save（只落草案，需再 ontology:publish 才生效）；YAML 导入预览归 ontology:import（只读，不写库、不动草案）；顶层与对象级变更点（PATCH）归 ontology:save（只落草案）。预览与回滚均无 AI 工具，只能由人在界面完成，模型不得声称已代做；导入本体 YAML 本身（ontology:import）只落草案，不激活不级联。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "ontology:save"},
+    {"key": "perm_ontology_snapshot_preview_codes", "type": "permission", "statement": "本体发布链路的四个附带面各有码：发布前快照清单读归 ontology:read；回滚到快照归 ontology:save（只落草案，需再 ontology:publish 才生效）；YAML 导入预览归 ontology:import（只读，不写库、不动草案）；顶层与对象级变更点（PATCH）归 ontology:save（只落草案）；行为/规则/场景/状态流转/长尾边界的**段级变更点**（PATCH /api/catalog/ontology/models/{id}/sections/{section}，AI 侧为功能动作 ontology.update_section）同归 ontology:save，同样只落草案、按条目身份合并（未点名条目保留，删除需显式 remove）。预览与回滚均无 AI 工具，只能由人在界面完成，模型不得声称已代做；导入本体 YAML 本身（ontology:import）只落草案，不激活不级联。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "ontology:save"},
     {"key": "perm_graph_write_graph_manage", "type": "permission", "statement": "重建/同步命名图与原生 SPARQL（/api/graph/query 可按语句 form 执行 update）归 graph:manage；读图 GET 归 graph:read；裸三元组写入 POST /api/graph/{nodes,relations} 当前无本体域码（仅管理员）。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "graph:manage"},
     {"key": "perm_kb_sync_kb_manage", "type": "permission", "statement": "模型→知识库同步（kb-sync）与挂接知识库归 kb:manage；kb:read 只读，知识库动作不得挂在 ontology:activate 上。", "source": "ontology-modeling §9.2", "applies_to": "role:*", "level": "allow", "perm_code": "kb:manage"},
     {"key": "perm_union_no_isolation", "type": "permission", "statement": "角色持多码按并集放行，宽模式会让收码不等于收能力：历史缺陷是 catalog:manage 的 /api/catalog* 覆盖整个本体前缀；2026-11-28 已收窄（迁移 perm_wide_pattern_narrow_migration.sql），catalog:manage 只管 /api/catalog/data-products* 与 /api/admin/metadata*，本体端点全部归 ontology:*/kb:manage 专属码——收回本体码即收回能力。新增宽前缀 pattern 前必须先证明不会连带放行同前缀其它专属动作。", "source": "ontology-modeling §9.4", "applies_to": "role:*", "level": "allow", "perm_code": "catalog:read"},

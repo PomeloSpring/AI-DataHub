@@ -1584,6 +1584,51 @@ def patch_model_scalars(model_id: int, req: dict, user: dict = Depends(get_curre
         raise HTTPException(status_code=422, detail=str(e))
 
 
+@router.patch("/models/{model_id}/sections/{section}")
+def patch_model_section(model_id: int, section: str, req: dict,
+                        user: dict = Depends(get_current_user)):
+    """M2/M3/M4 **段级变更点**（行为/规则/场景/状态流转/长尾边界），按条目身份局部合并，只落草案。
+
+    为什么需要：这些建模位此前只有整份 ``PUT /models/{id}/draft`` 一条写通道，而读接口
+    按脱敏只回摘要 —— 重建整份必被破坏性覆盖护栏拦，AI/MCP 等于无法维护规则与场景。
+    本端点与对象级 PATCH 同哲学：**只提交要改的条目**，未点名的条目/其他段一律不动，
+    删除必须显式传 ``remove``。
+
+    body: ``{items: [{...}], remove: [身份值...], object_key?: "..."}``；
+    ``section`` ∈ rules | scenarios | actions | state_machines | edge_cases
+    （后三类是对象级声明，必须带 ``object_key``）。
+
+    写前校验在服务层跑（格式错一律拒；M2/M3/M4 只拒本次新引入的 error，存量缺口
+    作为 warnings 带出），拒写不落半截草案；生效仍需 publish。
+
+    权限：中间件按 ``ontology:save`` 放行 —— 既有的方法限定条目
+    ``PATCH /api/catalog/ontology/models/*`` 按设计就覆盖将来任何 ``PATCH /models/...``
+    写动作（见 ``docker/mysql/ontology_save_patch_pattern_migration.sql`` 注释），
+    不另补重复条目；路由归属由 ``tests/test_ontology_perm_binding.py`` 锁定，
+    服务层之前另过 ``require_write_perm`` 双重把关。
+    """
+    from backend.core.perm_link import require_write_perm
+
+    user_id = int(user.get("user_id") or 0)
+    try:
+        require_write_perm(user_id, 0, "ontology:save", f"提交本体{section}变更点")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    body = req if isinstance(req, dict) else {}
+    items = body.get("items")
+    remove = body.get("remove")
+    if not items and not remove:
+        raise HTTPException(status_code=400, detail="items 与 remove 至少传一个（都不传等于空提交）")
+    try:
+        return ontology_service.patch_model_section(
+            model_id, section, items=items,
+            object_key=str(body.get("object_key") or ""), remove=remove,
+            # 身份只信服务端解析（安全护栏 §2），不从请求体取
+            created_by=str(user.get("username") or user.get("name") or ""))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
 @router.put("/models/{model_id}/draft")
 def save_model_draft(model_id: int, req: dict, user: dict = Depends(get_current_user)):
     """只存草案（两段式第一段）：不碰生效内容、不级联，等 publish 才生效。

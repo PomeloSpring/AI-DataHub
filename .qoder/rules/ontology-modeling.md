@@ -80,6 +80,7 @@ description: 本体建模规范（Ontology Modeling Spec）。本体是唯一语
 | 查看本体/对象/草案/版本/同步状态/生成任务/KB 候选 | `ontology:read` | GET `/api/catalog/ontology/*`（全前缀） |
 | 保存 canonical doc（对象增删改、站点白名单、挂 KB） | `ontology:save` | PUT/DELETE `/api/catalog/ontology/models/*`（**方法限定条目**，收窄见 `ontology_save_pattern_narrow_migration.sql`） |
 | 提交**变更点**（顶层标量 / 对象级局部合并），只落草案 | `ontology:save` | PATCH `/models/*`、PATCH `/models/*/objects/*`（方法限定条目，见 `ontology_save_patch_pattern_migration.sql`） |
+| 提交**段级变更点**（M2/M3/M4：行为/规则/场景/状态流转/长尾边界），按条目身份浅合并、只落草案 | `ontology:save` | PATCH `/models/*/sections/*`；AI 侧为功能动作 `ontology.update_section`（`run_platform_function`，镜像见 `ontology_section_action_migration.sql`）；删除需显式 `remove`，新引入的引用错写入即拒 |
 | 发布前快照清单（不回正文，只给人判该回哪一份） | `ontology:read` | GET `/models/*/snapshots` |
 | 回滚到发布前快照（**以快照内容落新草案**，需再独立 publish 才生效） | `ontology:save` | POST `/models/*/snapshots/*/rollback`（方法限定条目，见 `ontology_model_snapshots_migration.sql`） |
 | 发布草案（级联生效：objects→bindings→图→KB；**发布前自动留快照，留底失败即阻断发布**） | `ontology:publish` | POST `/models/*/publish` |

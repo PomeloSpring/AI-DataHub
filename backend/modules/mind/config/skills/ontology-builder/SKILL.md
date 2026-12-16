@@ -5,8 +5,8 @@ display_name: 本体构建
 description: 协助用户构建和管理本体模型，包括对象定义、关系建模、属性设计、YAML导入等全流程本体建模能力。
 category: ontology
 starter: "帮我把「订单」相关的表建成本体：先看有哪些候选表和字段，给出对象、属性与关系的草案，我确认后再保存。"
-requires_any: [generate_ontology_draft, save_ontology_draft, save_ontology_model, import_ontology_yaml, activate_ontology_model, publish_ontology_model, add_ontology_objects, update_ontology_object]
-triggers: [本体, 建模, 语义模型, 对象定义, 关系建模, 属性设计, yaml 导入, 激活模型, 发布草案, 发布本体, 图谱构建, 指标字典, 维度字典, save_metric, save_dimension]
+requires_any: [generate_ontology_draft, save_ontology_draft, save_ontology_model, import_ontology_yaml, activate_ontology_model, publish_ontology_model, add_ontology_objects, update_ontology_object, list_platform_functions, run_platform_function]
+triggers: [本体, 建模, 语义模型, 对象定义, 关系建模, 属性设计, yaml 导入, 激活模型, 发布草案, 发布本体, 图谱构建, 指标字典, 维度字典, save_metric, save_dimension, 加规则, 加场景, 任务流, 状态流转, 长尾边界]
 display_name_en: "Ontology Builder"
 description_en: "Draft, edit and prepare publication of the business ontology (objects, properties, links, metrics, dimensions) as canonical JSON drafts."
 ---
@@ -130,7 +130,8 @@ description_en: "Draft, edit and prepare publication of the business ontology (o
   - `add_ontology_objects` / `update_ontology_object` / `save_ontology_model` 落的是**生效模型上的草案列**，
     转正靠 `publish_ontology_model`（先 `ask_user` 确认）
 - **激活有数据产品门禁（fail-closed）**：对象绑定的物理表未登记为数据产品时，`activate` 会硬阻断
-  （保存草案/发布只告警）。被拒时如实告知用户“需先在数据产品页登记该表”，
+  （保存草案/发布只告警）。被拒时如实告知用户“这些表还没登记为数据产品，需管理员调
+  `POST /api/catalog/data-products/` 逐条认领”（平台**暂无数据产品登记页**，不得让用户去翻不存在的页面），
   不得改口说成“域边界不允许”
 - 系统本体不由生成链路产出，也不可被 `activate_ontology_model` 激活（会被域约束拒），不要尝试
 
@@ -201,6 +202,37 @@ description_en: "Draft, edit and prepare publication of the business ontology (o
   不在服务端做跨源择路，也不提供 `carrier=` 之类的单次汇总查询。
 - **跨源去重/汇总口径写进知识库文档**：若某个全局数字（如去重全球用户数）需要可校验口径，
   请在对应知识库文档里定义清楚，而不是在本体上声明承载。
+
+### 7. 行为/规则/场景的段级维护（M2/M3/M4）
+
+这三类建模位**不在对象通道里**（`update_ontology_object` 只合并标量/属性/关系/别名/metrics），
+也不要拿整份 JSON 去重建（读接口按脱敏只回摘要，重建必被破坏性覆盖护栏拦）。
+正确入口是功能动作 `ontology.update_section`（先 `list_platform_functions` 确认本角色可用，
+再 `run_platform_function({function: "update_ontology_section", arguments: {...}})`），
+HTTP 侧同一条通道是 `PATCH /api/catalog/ontology/models/{id}/sections/{section}`。
+
+入参口径：
+
+| 段 | 层级 | 条目身份 | 必填字段 |
+|---|---|---|---|
+| `rules` | 模型级 | `key` | `type`（permission/business_constraint/metric_constraint/quality）、`statement`、`trigger={on_kind,on,phase}`（或旧形态 `enforcement`） |
+| `scenarios` | 模型级 | `key` | `title`、`goal`；`uses_objects/uses_actions/uses_rules` 只能指**本模型**已有 key；`flow[]` 每步 `order`（从 1 连续）/`action`/`purpose` |
+| `actions` | 对象级（必传 `object_key`） | `key` | `label`、`nature`（`static`=只读业务语义；`dynamic`=可执行，但**业务本体需先有真实执行通道**，否则校验拒）、`effect`（业务后果的人话说明） |
+| `state_machines` | 对象级 | `dimension` | `property`（必须是本对象**属性业务名**）、`states[]` 为对象数组 `{name,meaning,is_initial}` 且 name 落在属性 enum 内、`transitions[]` 至少 1 条 |
+| `edge_cases` | 对象级 | `name` | `situation`、`handling`；`related_rules`/`related_states` 不得悬空 |
+
+铁律：
+- **只传要改的条目**：同身份条目做浅合并（未提交的字段保留，改一句 `statement` 不会丢 `trigger`），
+  新身份追加；未点名的条目与其他段一律不动。**不需要也不得先读全文再回提**。
+- **删除必须显式**传 `remove=[身份值…]`；不提交不等于删除。删掉被引用的条目会新造悬空引用，
+  服务端会在写入前拒掉（并告知是哪条引用），先改引用方再删。
+- **被拒就是没写进去**：格式错与新引入的引用错一律拒写（不留“存好了却发不出去”的半截草案）；
+  回执 `warnings` 里的“存量建模缺口 N 项”是本次改动之前就存在的历史问题（激活会被硬阻断），
+  必须如实转述，不得当成本次成果。
+- 写口只落草案，级联靠 `publish_ontology_model`（由人把关）；**系统能力本体不可用本动作**
+  （它由 `system_ontology_catalog.py` 声明目录全量重算，直改会被下次刷新覆盖）。
+- 场景的 `flow` 是声明式计划（默认不自动连跑）；`channel=human` 的步骤只能交给人做，
+  不得声称已代做。
 
 ## 工作流程
 

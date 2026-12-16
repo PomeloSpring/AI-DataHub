@@ -327,7 +327,12 @@ ONTOLOGY_SCHEMA_SPEC = """你是数据架构师，负责从物理表结构中归
    为凑数堆砌同义词会污染字典与图谱投影
 10. 描述按 5W2H 槽位组织（与检索侧槽位规划同骨架）：what=业务含义/口径、when=时间口径、
    who/where=归属主体/维度范围、howMuch=单位量纲；指标的 what/how/howMuch（口径文字、聚合、单位）
-   写进指标字典 description，不在对象里重复"""
+   写进指标字典 description，不在对象里重复
+11. **本提示词只产结构层，不要产出行为/规则/场景（M2/M3/M4）**：对象级 `actions[]` /
+   `state_machines[]` / `edge_cases[]` 与模型级 `rules[]` / `scenarios[]` 表达的是业务行为与约束，
+   无法从表结构推导——凭表名编出来的规则/场景是假口径。它们一律在结构层落地后，经**段级变更点通道**
+   增量维护（字段契约真值 = `SECTION_SPECS`；入口 REST `PATCH /models/{model_id}/sections/{section}`
+   或 AS-BOT 功能动作 `ontology.update_section`，只落草案、发布独立把关）"""
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -3347,6 +3352,216 @@ def patch_model_scalars(model_id: int, patch: dict, *, created_by: str = "") -> 
         "warnings": list(saved.get("validation_warnings") or []),
         "destructive": bool(saved.get("destructive")),
         "note": ("顶层字段已写入草案（未生效）；需 publish_ontology_model 发布后才级联生效"),
+    }
+
+
+# ── 段级（M2/M3/M4）局部合并通道 ────────────────────────────────
+# 为什么需要它：行为/规则/场景/状态流转/长尾边界此前**只有整份 PUT /draft** 一条写通道。
+# 而读接口出于脱敏只回摘要（护栏 §7），写入方拿不到可直接回提的完整正文 →
+# 重建整份必被 `_reject_destructive_overwrite` 拦，不重建又写不进去，AI/MCP 通道等于没有
+# 这两类建模位（实测 ontology_tools 只有对象级合并，页面则靠整份 JSON 编辑）。
+# 本通道与 `patch_object` 同哲学：**只提交要改的条目，其余由服务端保留**。
+SECTION_SPECS: dict[str, dict] = {
+    # scope=model：条目直接并入 doc[section]；scope=object：并入 doc.objects[object_key][section]
+    # identity：条目的稳定身份字段（按序取第一个非空），同身份 = 修改（浅合并），否则追加
+    "rules": {"scope": "model", "identity": ("key",),
+              "hint": "规则必填 key/type/statement，且 trigger={on_kind,on,phase}（on_kind ∈ "
+                      "action/object/scenario，phase ∈ before/after/when/invariant）或给 enforcement；"
+                      "type ∈ permission/business_constraint/metric_constraint/quality"},
+    "scenarios": {"scope": "model", "identity": ("key",),
+                  "hint": "场景必填 key/title/goal；flow[] 需 order(从1连续)/action/purpose，"
+                          "uses_objects/uses_actions/uses_rules 只能指本模型已有 key"},
+    "actions": {"scope": "object", "identity": ("key",),
+                "hint": "行为必填 key/label/nature/effect（static=只读业务语义；"
+                        "dynamic=可执行，但业务本体需先有真实执行通道，否则会被校验拒）"},
+    "state_machines": {"scope": "object", "identity": ("dimension", "property", "name"),
+                       "hint": "状态机按 dimension 归并；property 必须是本对象属性业务名，"
+                               "states[] 为对象数组 {name,meaning,is_initial} 且 name 落在属性 enum 内，"
+                               "transitions[] 至少 1 条"},
+    "edge_cases": {"scope": "object", "identity": ("name",),
+                   "hint": "长尾边界必填 name/situation/handling；related_rules/related_states 不得悬空"},
+}
+
+
+def _section_identity(item: dict, fields: tuple) -> str:
+    """条目身份值：按 SECTION_SPECS.identity 顺序取第一个非空字段（去首尾空白）。"""
+    for f in fields:
+        val = str(item.get(f) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _m234_error_signature(doc: dict, kind: str) -> set:
+    """doc 的 M2/M3/M4 error 集合（用作“本次是否新引入错”的比对基准）。
+
+    只取 error：warning 不阻断（如“未生成单跳 join”这类可接受事实）。
+    """
+    return {
+        (str(i.get("category") or ""), str(i.get("object") or ""), str(i.get("message") or ""))
+        for i in find_m234_issues(doc, kind) if str(i.get("severity") or "") == "error"
+    }
+
+
+def patch_model_section(model_id: int, section: str, items=None, *,
+                        object_key: str = "", remove=None,
+                        created_by: str = "") -> dict:
+    """按段**局部合并** M2/M3/M4 声明（rules/scenarios/actions/state_machines/edge_cases），只落草案。
+
+    语义（与 `patch_object` 一致，不另造第二套）：
+    * 同身份条目 = **浅合并**（未提交的字段保留，避免“改一句 statement 丢掉 uses_*”）；
+    * 新身份条目 = 追加；
+    * 删除必须显式传 `remove=[身份值…]`，不提交 ≠ 删除；
+    * 未点名的其他条目/其他段一律不动（所以不需要先读全文再回提）。
+
+    写前校验（fail-loud，拒写不落半截草案）：
+    1. `validate_doc_formats` 有错 → 拒（格式是硬门槛，不分新旧）；
+    2. 跑 `find_m234_issues` 比对**改动前后**的 error 集合，只拒“本次新引入的错”。
+       为什么不整份拦：存量 doc 本身可能带历史 error（实测有模型 51 个场景无 path、
+       旧 flow 引用已退役动作），拿存量包袱锁死新增条目会把通道变成“只能改不能建”，
+       而激活仍会硬拦这些历史错 —— 因此把它们作为 warnings 原样带出，不静默。
+
+    不级联：只写 draft_json_content，生效需 publish（两段式第一段，同 as-bot-system-waker §2）。
+    系统本体（kind='system'）拒改：它的 M2/M3/M4 由 `system_ontology_catalog.py` 声明目录
+    全量重算，界面/工具直改会被下次刷新覆盖。
+    """
+    sec = str(section or "").strip().lower()
+    spec = SECTION_SPECS.get(sec)
+    if not spec:
+        raise ValueError(
+            f"不支持的建模段: {section or '(空)'}（可用段: {', '.join(SECTION_SPECS)}）")
+    if items is not None and not isinstance(items, list):
+        raise ValueError("items 必须是数组（每项为一个条目对象）")
+    if remove is not None and not isinstance(remove, list):
+        raise ValueError("remove 必须是数组（填要删的条目身份值）")
+
+    model = get_model(model_id)
+    if not model:
+        raise ValueError("模型不存在")
+    kind = str(model.get("kind") or "")
+    if kind == "system":
+        raise ValueError("系统能力本体的行为/规则/场景由声明目录维护（system_ontology_catalog.py + "
+                         "refresh_system_ontology.py），段级直改会被下次刷新覆盖；"
+                         "请改声明目录后重跑刷新脚本")
+    if str(model.get("status") or "") == "archived":
+        raise ValueError("已归档模型不可编辑；如需修改请先在「版本管理」中回滚激活")
+
+    base_raw = get_draft(model_id).get("draft") or model.get("json_content") or "{}"
+    try:
+        doc = json.loads(base_raw)
+    except ValueError as e:
+        raise ValueError(f"模型正文不是合法 JSON：{e}")
+    if not isinstance(doc, dict):
+        raise ValueError("模型正文必须是对象")
+
+    # ── 定位容器（段可能挂在顶层，也可能挂在对象上）──────────────────
+    obj = None
+    if spec["scope"] == "object":
+        okey = str(object_key or "").strip()
+        if not okey:
+            raise ValueError(
+                f"段 {sec} 是对象级声明，必须传 object_key（现有对象: "
+                f"{', '.join(str(o.get('key') or '') for o in (doc.get('objects') or [])[:20]) or '（无）'}）")
+        obj = next((o for o in (doc.get("objects") or [])
+                    if isinstance(o, dict) and str(o.get("key") or "").strip().lower() == okey.lower()),
+                   None)
+        if obj is None:
+            raise ValueError(
+                f"对象 {okey!r} 不在本模型（先建对象再建段；"
+                f"现有对象: {', '.join(str(o.get('key') or '') for o in (doc.get('objects') or [])[:20]) or '（无）'}")
+        container = obj
+    else:
+        container = doc
+
+    old_list = container.get(sec)
+    if old_list is not None and not isinstance(old_list, list):
+        raise ValueError(f"段 {sec} 当前不是数组（正文形状非法，请先在建模页修正）")
+    old_list = list(old_list or [])
+
+    ident_fields = tuple(spec["identity"])
+    # ── 显式删除（先删后合，同一身份既删又加按“覆盖”理解，不静默丢）───────
+    removed: list[str] = []
+    drop = {str(x or "").strip().lower() for x in (remove or []) if str(x or "").strip()}
+    if drop:
+        kept = [it for it in old_list if _section_identity(it, ident_fields).lower() not in drop]
+        # 回传**身份值**而不是整条条目（调用方拿 id 清单对账，不把定义当响应噪声）
+        removed = [_section_identity(it, ident_fields) for it in old_list
+                   if _section_identity(it, ident_fields).lower() in drop
+                   and _section_identity(it, ident_fields)]
+        # 点名要删却没删到的项必须告知，否则“以为删了”会造成本体与预期不一致
+        hit = {_section_identity(it, ident_fields).lower() for it in old_list}
+        missed = sorted(x for x in drop if x not in hit)
+        if kept == old_list and missed:
+            raise ValueError(f"remove 未命中任何条目: {', '.join(missed)}"
+                             f"（现有: {', '.join(_section_identity(i, ident_fields) for i in old_list[:20]) or '（本段为空）'}）")
+        old_list = kept
+
+    # ── 按身份浅合并 ──────────────────────────────────────────
+    upserted: list[str] = []
+    new_list = list(old_list)
+    for idx, item in enumerate(items or [], start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"items 第 {idx} 项不是对象结构")
+        ident = _section_identity(item, ident_fields)
+        if not ident:
+            raise ValueError(
+                f"items 第 {idx} 项缺少条目身份（{'/'.join(ident_fields)} 至少一个非空）：{spec['hint']}")
+        pos = next((i for i, ex in enumerate(new_list)
+                    if isinstance(ex, dict)
+                    and _section_identity(ex, ident_fields).lower() == ident.lower()), None)
+        if pos is None:
+            new_list.append(item)
+        else:
+            # 浅合并：未提交字段保留（防“改一句丢掉整条”），但显式 null 视为“该字段清空”
+            merged = dict(new_list[pos])
+            for k, v in item.items():
+                if v is None and k not in merged:
+                    continue
+                merged[k] = v
+            new_list[pos] = merged
+        upserted.append(ident)
+
+    if not upserted and not removed:
+        return {"mode": "unchanged", "model_id": int(model_id), "section": sec,
+                "object_key": str(object_key or ""), "upserted": [], "removed": [],
+                "draft_pending": bool(get_draft(model_id).get("has_draft")),
+                "note": "未提交任何条目（items 为空且未点名删除），未写草案"}
+
+    container[sec] = new_list
+
+    # ── 写前校验：格式一律拦，M2/M3/M4 只拦本次新引入的 error ────────
+    fmt = validate_doc_formats(doc)
+    if fmt:
+        raise ValueError("段内容不符合本体条目格式，拒绝写入草案: " + "; ".join(map(str, fmt[:10])))
+    try:
+        base_doc = json.loads(base_raw)
+    except ValueError:
+        base_doc = {}
+    before = _m234_error_signature(base_doc, kind) if isinstance(base_doc, dict) else set()
+    after = _m234_error_signature(doc, kind)
+    fresh = sorted(after - before)
+    if fresh:
+        raise ValueError(
+            "本次提交会引入新的建模引用错误，拒绝写入草案（修正后重试）: "
+            + "; ".join(f"[{c or '-'}] {m}" for c, _o, m in fresh[:8])
+            + (" 等" if len(fresh) > 8 else ""))
+    legacy = sorted(after & before)
+    warnings = [f"存量建模缺口 {len(legacy)} 项（本次未新增也未消除，激活会被硬阻断）："
+                + "; ".join(f"[{c or '-'}] {m}" for c, _o, m in legacy[:5])
+                + (" 等" if len(legacy) > 5 else "")] if legacy else []
+
+    saved = save_draft_only(model_id, json.dumps(doc, ensure_ascii=False),
+                            created_by=created_by, strict=True)
+    warnings.extend(str(w) for w in (saved.get("validation_warnings") or []))
+    logger.info("[ontology] patch_model_section model=%s section=%s obj=%s upsert=%s remove=%s by=%s",
+                model_id, sec, object_key or "-", upserted, removed, created_by)
+    return {
+        "mode": "updated", "model_id": int(model_id), "section": sec,
+        "object_key": str(object_key or ""), "upserted": upserted, "removed": removed,
+        "total_after": len(new_list), "draft_pending": True,
+        "warnings": warnings,
+        "destructive": bool(saved.get("destructive")),
+        "note": f"{sec} 已写入草案（未生效）；需 publish_ontology_model 发布后才级联到图谱/知识库",
     }
 
 
