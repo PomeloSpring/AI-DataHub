@@ -17,8 +17,9 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { AlertTriangle, Boxes, Layers, Link2, Pencil, Search, X } from 'lucide-react';
+import { AlertTriangle, Boxes, Info, Layers, Link2, Pencil, Search, X } from 'lucide-react';
 import { normalizeDocObjects, type DocObjectIssue } from '@/lib/ontologyObjects';
+import { useExternalObjects } from '@/hooks/useExternalObjects';
 import { ObjectEditPanel, ObjectNewRow } from './ModelAssetTabs';
 import ObjectRefsPanel from './ObjectRefsPanel';
 import { ontologyApi, type ContractObjectRow, type DraftObjectDiff, type PropertyDriftEntry } from '@/api/ontology';
@@ -196,8 +197,16 @@ export default function ObjectHubTab({ modelId, objects, issues = [], jsonConten
   const objKeys = useMemo(
     () => new Set(list.map((o) => String(o.key ?? '').toLowerCase()).filter(Boolean)),
     [list]);
+  // 目标不在本模型的关系分两类（与建模体检、变更点录入同一份清单，不各写一套判定）：
+  //   · 跨系统关系：目标在其他生效模型（两个系统各自建模、不合并）——图上可见、不参与 SQL；
+  //   · 孤儿关系：任何生效模型都没这个对象——真悬空引用，发布后图上是接不到端的边。
+  const cross = useExternalObjects(modelId);
+  const crossLinks = (obj?.links || []).filter(
+    (l) => l.target && !objKeys.has(String(l.target).toLowerCase())
+      && cross.externalKeys.has(String(l.target).toLowerCase()));
   const orphanLinks = (obj?.links || []).filter(
-    (l) => l.target && !objKeys.has(String(l.target).toLowerCase()));
+    (l) => l.target && !objKeys.has(String(l.target).toLowerCase())
+      && !cross.externalKeys.has(String(l.target).toLowerCase()));
 
   /** 表格行过滤：搜索（业务名 / key）+ 绑定状态（未绑表 / 列待修） */
   const filtered = useMemo(() => {
@@ -663,19 +672,32 @@ export default function ObjectHubTab({ modelId, objects, issues = [], jsonConten
                       </div>
                       <div className="rounded-md border">
                         {(obj.links || []).map((l, i) => {
-                          const orphan = l.target && !objKeys.has(String(l.target).toLowerCase());
+                          const tk = String(l.target || '').toLowerCase();
+                          const inModel = l.target && objKeys.has(tk);
+                          const ext = !inModel && cross.externalKeys.has(tk);
+                          const orphan = !inModel && !ext;
                           return (
                             <div key={i} className={`flex items-center gap-2 border-b px-2 py-1.5 text-[13px] last:border-0 ${orphan ? 'text-amber-500' : ''}`}>
                               <span>{l.type || 'references'}</span>
-                              <button className="underline decoration-dotted underline-offset-2"
-                                onClick={() => l.target && selectObject(String(l.target))}>{l.target}</button>
+                              {ext ? (
+                                /* 跨系统目标在本模型没有对象行，点了只会跳回第一个对象：
+                                   只读显示业务名（模型名），id 放 title 供排查（ui-resource-display §1） */
+                                <span className="text-sky-600" title={String(l.target)}>{cross.nameOf(String(l.target))}</span>
+                              ) : (
+                                <button className="underline decoration-dotted underline-offset-2"
+                                  onClick={() => l.target && selectObject(String(l.target))}>{l.target}</button>
+                              )}
                               {l.cardinality && <span className="text-xs text-muted-foreground">{l.cardinality}</span>}
+                              {ext && <span title={t('k_x01chhint2')}><Info className="h-3.5 w-3.5 inline" /></span>}
                               {orphan && <span title={t("k_02efe42ae7")}><AlertTriangle className="h-3.5 w-3.5 inline" /></span>}
                             </div>
                           );
                         })}
                         {!(obj.links || []).length && <div className="p-3 text-xs text-muted-foreground">{t("k_d1db64962d")}</div>}
                       </div>
+                      {crossLinks.length > 0 && (
+                        <div className="mt-1 text-[11px] text-sky-600">{t('k_x01chnote01', { p0: crossLinks.length })}</div>
+                      )}
                       {orphanLinks.length > 0 && (
                         <div className="mt-1 text-[11px] text-amber-500">{t('k_286d6ce2dd', { p0: orphanLinks.length })}</div>
                       )}

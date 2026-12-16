@@ -2,17 +2,30 @@ import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ontologyApi } from '@/api/ontology';
+import { invalidateExternalObjects } from '@/hooks/useExternalObjects';
 import ModelHealthTab from '../ModelHealthTab';
 
-vi.mock('@/api/ontology', () => ({ ontologyApi: { sites: vi.fn() } }));
+vi.mock('@/api/ontology', () => ({
+  ontologyApi: { sites: vi.fn(), externalObjects: vi.fn() },
+}));
 
 function mockSites(payload: any) {
   vi.mocked(ontologyApi.sites).mockResolvedValue({ data: { kind: 'business', sites: [], selected: [], ...payload } } as any);
 }
 
+/** 其他生效模型的对象清单（跨系统关系判定）：默认空清单 = 本模型以外没有目标 */
+function mockExternal(items: any[] = []) {
+  vi.mocked(ontologyApi.externalObjects).mockResolvedValue({ data: { items, note: '' } } as any);
+}
+
 beforeEach(() => {
+  // 模块级 TTL 缓存会跨用例复用，逐例作废（用例用了不同 modelId）
+  invalidateExternalObjects(1);
+  invalidateExternalObjects(9);
   vi.mocked(ontologyApi.sites).mockReset();
+  vi.mocked(ontologyApi.externalObjects).mockReset();
   mockSites({ contract_objects: [] });
+  mockExternal([]);
 });
 afterEach(() => cleanup());
 
@@ -103,7 +116,7 @@ describe('ModelHealthTab — 建模体检', () => {
     expect(onLocate).toHaveBeenCalledWith('ordered', 'props');
   });
 
-  it('孤儿关系显式列出并定位到关系页签（激活校验会拒绝）', async () => {
+  it('目标在任何生效模型都不存在才算孤儿关系（不拿它盖跨系统引用）', async () => {
     mockSites({
       contract_objects: [
         { object_key: 'case_file', object_name: '案例', datasource: 'ds', physical_table: 'pc_case' },
@@ -124,10 +137,58 @@ describe('ModelHealthTab — 建模体检', () => {
 
     expect(await screen.findByText('孤儿关系 1 条')).toBeTruthy();
     expect(screen.getByText('案例 → customer')).toBeTruthy();
-    expect(screen.getByText('关系指向的对象不在本模型，激活校验会拒绝')).toBeTruthy();
+    // 旧文案“激活校验会拒绝”与后端不符（activate 不拦 links 悬空），必须按真口径写
+    expect(screen.getByText(/在任何生效模型里都不存在/)).toBeTruthy();
 
     await userEvent.click(screen.getByRole('button', { name: '定位' }));
     expect(onLocate).toHaveBeenCalledWith('case_file', 'links');
+  });
+
+  /**
+   * 两个系统各自建模（不合并成一个业务模型）：target 指向其他生效模型的对象
+   * 是**有意的建模形态**（图上可见、不参与 SQL 编译），不得计入建模缺口。
+   */
+  it('目标属其他生效模型时归为跨系统关系，不计入问题数', async () => {
+    mockSites({
+      contract_objects: [{ object_key: 'case_file', object_name: '案例', datasource: 'ds', physical_table: 'pc_case' }],
+    });
+    mockExternal([{ key: 'case_order', display_name: '案例订单', model_id: 9, model_name: '订单系统本体', model_count: 1 }]);
+    const onSummary = vi.fn();
+    render(
+      <ModelHealthTab
+        modelId={1}
+        objects={[
+          { key: 'case_file', display_name: '案例', primary_table: 'pc_case',
+            links: [{ type: 'references', target: 'case_order' }] },
+        ] as any}
+        onSummary={onSummary}
+      />,
+    );
+
+    expect(await screen.findByText('跨系统关系 1 条')).toBeTruthy();
+    // 选项显示业务名与模型名，不退回裸 key（ui-resource-display §1）
+    expect(screen.getByText('案例 → 案例订单（订单系统本体）')).toBeTruthy();
+    expect(screen.getByText('有意建模，不是缺口')).toBeTruthy();
+    // 不计入问题数（否则“按规矩建模”永远挂一个硬阻断红条）
+    expect(onSummary).toHaveBeenLastCalledWith(0);
+    expect(screen.queryByText('孤儿关系 1 条')).toBeNull();
+  });
+
+  it('跨系统清单读不到时不假定为跨系统，按悬空列出并说明判定不完整', async () => {
+    vi.mocked(ontologyApi.externalObjects).mockRejectedValue(new Error('boom'));
+    render(
+      <ModelHealthTab
+        modelId={1}
+        objects={[
+          { key: 'case_file', display_name: '案例', links: [{ type: 'references', target: 'case_order' }] },
+        ] as any}
+      />,
+    );
+
+    expect(await screen.findByText(/跨系统对象清单读取失败/)).toBeTruthy();
+    expect(screen.getByText('孤儿关系 1 条')).toBeTruthy();
+    expect(screen.getByText(/无法判定是否属其他模型/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /重试/ })).toBeTruthy();
   });
 
   it('绑定层读失败时只报无法判定并可重试，绝不假报「未绑表」', async () => {

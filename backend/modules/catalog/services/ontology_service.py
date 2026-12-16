@@ -2150,6 +2150,69 @@ def list_models(datasource_id: int = None, include_archived: bool = False,
     return out
 
 
+def list_external_objects(model_id: int, allowed_datasource_ids: Optional[set] = None) -> list:
+    """其他**生效**模型的对象清单（跨模型关系的可选目标），只读。
+
+    为什么需要它（2026-12-16）：跨系统关系只能把 `links[].target` 写成对侧对象 key，
+    而界面与体检都没有「对侧对象」这份清单 —— 没有清单就只能手输 key（违反
+    ui-resource-display §2），体检也会把合法的跨模型引用一律误报成孤儿关系。
+
+    口径（不另造第二套裁决）：
+    - 可见域复用 `list_models`（按模型触达源 ∩ 授权集收口，空授权 fail-closed）；
+    - 只取 `status='active'` 的模型 —— 草案对象没进图谱与展开表，拿它当目标必悬空；
+    - 同域才可比：请求模型是 system 就只回系统模型对象，否则只回业务模型对象
+      （业务聚合图 ds:0 与系统图 ds:-1 分图，跨域 link 的端点在图上根本连不上）；
+    - 同一 key 在多个模型出现时合并为一行并记 `model_count`（选择框 value 必须唯一）。
+    """
+    mid = int(model_id or 0)
+    with get_metadata_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT kind FROM adh_ontology_models WHERE id = %s", (mid,))
+            own = cur.fetchone() or {}
+    own_kind = str(own.get("kind") or "")
+
+    visible = [
+        m for m in (list_models(allowed_datasource_ids=allowed_datasource_ids) or [])
+        if int(m.get("id") or 0) != mid and str(m.get("status") or "") == "active"
+        and ((str(m.get("kind") or "") == "system") if own_kind == "system"
+             else (str(m.get("kind") or "") != "system"))
+    ]
+    model_names = {int(m.get("id") or 0): str(m.get("name") or "") for m in visible}
+    if not model_names:
+        return []
+
+    ids = sorted(model_names)
+    placeholders = ", ".join(["%s"] * len(ids))
+    with get_metadata_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT object_key AS `key`, display_name, model_id "
+                f"FROM adh_ontology_objects "
+                f"WHERE is_active = 1 AND model_id IN ({placeholders}) "
+                f"ORDER BY object_key",
+                ids,
+            )
+            rows = cur.fetchall() or []
+
+    merged: dict = {}
+    for r in rows:
+        key = str(r.get("key") or "").strip()
+        if not key:
+            continue
+        hit = merged.get(key)
+        if hit is None:
+            merged[key] = {
+                "key": key,
+                "display_name": str(r.get("display_name") or "").strip() or key,
+                "model_id": int(r.get("model_id") or 0),
+                "model_name": model_names.get(int(r.get("model_id") or 0), ""),
+                "model_count": 1,
+            }
+        else:
+            hit["model_count"] += 1
+    return sorted(merged.values(), key=lambda x: (x["display_name"], x["key"]))
+
+
 def _model_scope_ids_from_row(row: dict, name_id_map: dict) -> set:
     """从已取出的行算模型触达数据源 id 集（主源 ∪ deploy_sites 路由源），避免 N+1 查询。"""
     ids: set = set()

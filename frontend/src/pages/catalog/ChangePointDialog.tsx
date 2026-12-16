@@ -16,7 +16,10 @@
  * - 删除必须显式标记 → `remove_properties` / `remove_links`，服务端据此写 `_declared_removals`，
  *   发布护栏才能区分「人点名要删」与「顺手抹掉」；
  * - 物理列优先用列元数据候选选择框（ui-resource-display §2）；拿不到候选时显式说明原因并退回
- *   自由输入（例外②：无清单可枚举），留空则交服务端按业务名解析，解析不到会报错而不是猜。
+ *   自由输入（例外②：无清单可枚举），留空则交服务端按业务名解析，解析不到会报错而不是猜；
+ * - 关系目标可选**其他生效模型的对象**（两个系统各自建模、不合并）：这类关系服务端推不出
+ *   单跳 join，属图关系而非 SQL 链 —— 界面不再给「目标对象属性名」输入框（填了也不会落 join，
+ *   等于假成功），改为要求把衔接键与分步取数口径写进关系描述（描述才会上云给模型看）。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -29,11 +32,12 @@ import {
   Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog';
 import {
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+  Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { toast } from '@/lib/toast';
-import { AlertTriangle, Loader2, Plus, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Info, Loader2, Plus, RefreshCw } from 'lucide-react';
+import { useExternalObjects } from '@/hooks/useExternalObjects';
 import {
   ontologyApi,
   type ModelScalarsPatchResult,
@@ -59,6 +63,10 @@ interface LinkRow {
   target: string;
   /** 仅新增关系可填：目标对象业务属性名，服务端据此推导 join（输入提示，不落库） */
   joinOn: string;
+  /** 关系的业务说明（跨系统关系靠它写衔接键与分步取数口径；上云只渲染这一段） */
+  description: string;
+  /** 载入时的说明原值：已有关系只在说明被改过时才进 patch（不给存量关系造假 delta） */
+  descOrig: string;
   isNew: boolean;
   dirty: boolean;
   marked: boolean;
@@ -129,6 +137,8 @@ export default function ChangePointDialog({
   const [submitting, setSubmitting] = useState(false);
 
   const systemReadOnly = modelKind === 'system';
+  /** 跨系统关系的目标候选（其他生效模型对象）：与建模体检、对象检查器共用同一份判定 */
+  const cross = useExternalObjects(modelId);
   const objectOptions = useMemo(
     () => objects.filter((o) => !!o.key)
       .map((o) => ({ key: o.key, name: o.display_name || o.key }))
@@ -137,9 +147,21 @@ export default function ChangePointDialog({
   const targetOptions = useMemo(
     () => objectOptions.filter((o) => o.key !== objectKey),
     [objectOptions, objectKey]);
-  const nameOf = useCallback(
-    (key: string) => objectOptions.find((o) => o.key === key)?.name || key,
+  const ownKeySet = useMemo(
+    () => new Set(objectOptions.map((o) => String(o.key).toLowerCase())),
     [objectOptions]);
+  const crossOptions = useMemo(
+    () => cross.items.filter((e) => String(e.key).toLowerCase() !== String(objectKey).toLowerCase()
+      && !ownKeySet.has(String(e.key).toLowerCase())),
+    [cross.items, objectKey, ownKeySet]);
+  const nameOf = useCallback(
+    (key: string) => {
+      const own = objectOptions.find((o) => o.key === key);
+      if (own) return own.name;
+      // 跨系统目标显示「业务名（模型名）」，不退回裸 key（ui-resource-display §1）
+      return cross.nameOf(key);
+    },
+    [objectOptions, cross]);
 
   const loadColumns = useCallback(async (key: string, table: string) => {
     if (!key) { setColumns([]); setColumnsNote(''); return; }
@@ -179,6 +201,8 @@ export default function ChangePointDialog({
         type: String(l.type || ''),
         target: String(l.target || ''),
         joinOn: '',
+        description: String(l.description || ''),
+        descOrig: String(l.description || ''),
         isNew: false, dirty: false, marked: false,
       })));
       void loadColumns(key, String(o.primary_table || ''));
@@ -240,7 +264,8 @@ export default function ChangePointDialog({
     name: '', column: '', type: '', isNew: true, dirty: true, marked: false,
   }]);
   const addLink = () => setLinks((prev) => [...prev, {
-    type: '', target: '', joinOn: '', isNew: true, dirty: true, marked: false,
+    type: '', target: '', joinOn: '', description: '', descOrig: '',
+    isNew: true, dirty: true, marked: false,
   }]);
 
   /** 某行的物理列候选：存量列若不在元数据候选里必须补一条，否则选择框会把当前值显示成空。 */
@@ -287,10 +312,15 @@ export default function ChangePointDialog({
     if (payloadProps.length) patch.properties = payloadProps;
 
     const payloadLinks = links
-      .filter((r) => !r.marked && r.isNew && r.target.trim())
+      .filter((r) => !r.marked && r.target.trim())
+      // 已有关系只有在说明被改过时才提交（身份字段 type/target 只读，提交也是同值）
+      .filter((r) => r.isNew || r.description.trim() !== r.descOrig.trim())
       .map((r) => {
+        const ext = cross.isExternal(r.target);
         const l: Record<string, unknown> = { type: r.type.trim(), target: r.target.trim() };
-        if (r.joinOn.trim()) l.join_on = r.joinOn.trim();
+        // 跨系统目标不推导 join：填了 join_on 也只会落一条“未生成 join”告警，不给假成功入口
+        if (r.isNew && !ext && r.joinOn.trim()) l.join_on = r.joinOn.trim();
+        if (r.description.trim()) l.description = r.description.trim();
         return l;
       });
     if (payloadLinks.length) patch.links = payloadLinks;
@@ -501,8 +531,24 @@ export default function ChangePointDialog({
                           <Plus className="h-3 w-3 mr-1" />{t('k_7fdcd75c40')}
                         </Button>
                       </div>
-                      {links.map((row, i) => (
-                        <div key={i} className={`flex items-center gap-2 ${row.marked ? 'opacity-60' : ''}`}>
+                      {/* 跨系统目标清单读不到时必须上屏：否则用户以为“没有跨系统选项”，
+                          只能去手输 key 或放弃建模（no-silent-degradation） */}
+                      {!!cross.error && (
+                        <div className="flex items-start gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/5 px-2 py-1.5 text-[11px] text-amber-600">
+                          <Info className="h-3 w-3 mt-0.5 shrink-0" />
+                          <span className="min-w-0 flex-1">
+                            {t('k_x01extfaile1')}
+                            <span className="break-all">{cross.error}</span>
+                          </span>
+                          <button className="underline underline-offset-2" onClick={cross.reload}>
+                            {t('k_e2d53a6d3a')}
+                          </button>
+                        </div>
+                      )}
+                      {links.map((row, i) => {
+                        const ext = cross.isExternal(row.target);
+                        return (
+                        <div key={i} className={`flex flex-wrap items-center gap-2 ${row.marked ? 'opacity-60' : ''}`}>
                           <Input className="h-8 text-xs w-32" value={row.type}
                             aria-label={t('k_9d0d00b8f5')}
                             readOnly={!row.isNew} disabled={row.marked}
@@ -515,26 +561,50 @@ export default function ChangePointDialog({
                                 <SelectValue placeholder={t('k_49e81f5ea5')} />
                               </SelectTrigger>
                               <SelectContent>
-                                {targetOptions.map((o) => (
-                                  <SelectItem key={o.key} value={o.key}>{o.name}</SelectItem>
-                                ))}
+                                {/* 两个系统各自建模、不合并：目标可以是其他生效模型的对象（图关系，不进 SQL） */}
+                                <SelectGroup>
+                                  <SelectLabel>{t('k_x01owngrp001')}</SelectLabel>
+                                  {targetOptions.map((o) => (
+                                    <SelectItem key={o.key} value={o.key}>{o.name}</SelectItem>
+                                  ))}
+                                </SelectGroup>
+                                {crossOptions.length > 0 && (
+                                  <SelectGroup>
+                                    <SelectLabel>{t('k_x01extgrp001')}</SelectLabel>
+                                    {crossOptions.map((o) => (
+                                      <SelectItem key={o.key} value={o.key}>
+                                        {cross.nameOf(o.key)}
+                                      </SelectItem>
+                                    ))}
+                                  </SelectGroup>
+                                )}
                               </SelectContent>
                             </Select>
                           ) : (
-                            <span className="flex-1 truncate text-xs">{nameOf(row.target)}</span>
+                            <span className="flex-1 truncate text-xs" title={row.target}>{nameOf(row.target)}</span>
                           )}
-                          {row.isNew && (
+                          {row.isNew && !ext && (
                             <Input className="h-8 w-56 text-xs" value={row.joinOn}
                               aria-label={t('k_8d414c4e79')}
                               placeholder={t('k_8d414c4e79')}
                               onChange={(e) => updateLink(i, { joinOn: e.target.value })} />
                           )}
+                          {row.isNew && ext && (
+                            <span className="w-56 text-[11px] leading-tight text-muted-foreground">
+                              {t('k_x01extnote001')}
+                            </span>
+                          )}
                           <Button size="sm" variant="ghost" className="h-8 text-xs"
                             onClick={() => updateLink(i, { marked: !row.marked })}>
                             {row.marked ? t('k_9fcefd8dc8') : t('k_3755f56f2f')}
                           </Button>
+                          <Input className="h-8 w-full text-xs" value={row.description} disabled={row.marked}
+                            aria-label={t('k_x01descarga1')}
+                            placeholder={ext ? t('k_x01desphint2') : t('k_x01desphint1')}
+                            onChange={(e) => updateLink(i, { description: e.target.value, dirty: true })} />
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
 
                     {fragLoading && (

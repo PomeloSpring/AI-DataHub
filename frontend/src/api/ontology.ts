@@ -127,6 +127,16 @@ export interface ContractObjectRow {
   binding_source?: 'platform' | '';
 }
 
+/** 其他生效模型的对象（跨系统关系的可选目标）：关系录入选择框与建模体检共用一份清单 */
+export interface ExternalObjectRow {
+  key: string;
+  display_name: string;
+  model_id: number;
+  model_name: string;
+  /** 同一 key 命中多个模型时的模型数（>1 时选项标注，不拿它当唯一目标） */
+  model_count: number;
+}
+
 /** 对象属性列候选（「编辑对象 → 属性列映射」选择框的选项；与漂移判定同源，仅列元数据已同步时有值） */
 export interface ObjectColumnOption {
   name: string;
@@ -324,6 +334,10 @@ export const ontologyApi = {
     client.get<ObjectColumnOptions>(
       `/catalog/ontology/models/${id}/objects/${encodeURIComponent(objectKey)}/columns`,
       { params: table ? { table } : {} }),
+  /** 其他生效模型的对象清单（跨系统关系的目标候选）：只读，空授权/无同域模型时回空清单 + note */
+  externalObjects: (id: number) =>
+    client.get<{ items: ExternalObjectRow[]; note?: string }>(
+      `/catalog/ontology/models/${id}/external-objects`),
   saveSites: (
     id: number,
     sites: { site_code: string; datasource: string }[],

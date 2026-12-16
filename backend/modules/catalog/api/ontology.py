@@ -1224,6 +1224,28 @@ def get_object_fragment(model_id: int, object_key: str,
             status_code=404 if "对象不存在" in str(e) else 400, detail=str(e))
 
 
+@router.get("/models/{model_id}/external-objects")
+def get_external_objects(model_id: int, user: dict = Depends(get_current_user)):
+    """其他生效模型的对象清单（跨系统关系的可选目标），只读。
+
+    为什么单独开口：`links[].target` 可以指向别的模型（两个系统不合并建模），
+    但目标清单不属于本模型正文 —— 没有这份清单，录入只能手输 key（违反
+    ui-resource-display §2），体检也无法区分「跨系统引用」与「真悬空」。关系录入
+    与建模体检**共用本口**，不得在前端各自拼第二套判定。
+
+    权限：`ontology:read`（`/api/catalog/ontology/*` + GET 已覆盖）；可见域与
+    GET /models 同口径（按用户授权数据源收口，空授权 fail-closed 返回空清单）。
+    """
+    model = ontology_service.get_model(model_id)
+    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+        raise HTTPException(status_code=404, detail="模型不存在")
+    items = ontology_service.list_external_objects(
+        model_id, allowed_datasource_ids=_allowed_source_ids(user))
+    note = "" if items else (
+        "没有其他已发布的同域本体模型：跨系统关系的目标必须在另一个已生效模型里（先发布对侧模型）")
+    return {"items": items, "note": note}
+
+
 @router.patch("/models/{model_id}/objects/{object_key}")
 def patch_model_object(model_id: int, object_key: str, req: dict,
                        user: dict = Depends(get_current_user)):

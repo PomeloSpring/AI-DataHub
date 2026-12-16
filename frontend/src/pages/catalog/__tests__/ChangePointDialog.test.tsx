@@ -1,8 +1,9 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import ChangePointDialog from '../ChangePointDialog';
 import { ontologyApi } from '@/api/ontology';
+import { invalidateExternalObjects } from '@/hooks/useExternalObjects';
 import { toast } from '@/lib/toast';
 
 /**
@@ -28,6 +29,8 @@ vi.mock('@/api/ontology', () => ({
     patchObject: vi.fn(),
     patchScalars: vi.fn(),
     getDraftContent: vi.fn(),
+    // 跨系统关系的目标候选（其他生效模型对象）：与建模体检同源
+    externalObjects: vi.fn(),
   },
 }));
 vi.mock('@/lib/toast', () => ({
@@ -41,6 +44,7 @@ const objectColumns = ontologyApi.objectColumns as unknown as Mock;
 const patchObject = ontologyApi.patchObject as unknown as Mock;
 const patchScalars = ontologyApi.patchScalars as unknown as Mock;
 const getDraftContent = ontologyApi.getDraftContent as unknown as Mock;
+const externalObjects = ontologyApi.externalObjects as unknown as Mock;
 const toastError = toast.error as unknown as Mock;
 const onSubmitted = vi.fn();
 
@@ -117,6 +121,9 @@ const propNameInputs = () => screen.getAllByLabelText('属性名');
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // 模块级 TTL 缓存会跨用例复用（同 modelId=7），逐例作废并默认给空清单
+  invalidateExternalObjects(7);
+  externalObjects.mockResolvedValue({ data: { items: [], note: '' } });
   fragment.mockResolvedValue({ data: FRAGMENT });
   objectColumns.mockResolvedValue({ data: COLUMNS });
   getDraftContent.mockResolvedValue({ data: DOC });
@@ -314,5 +321,63 @@ describe('变更点提交对话框', () => {
     await userEvent.click(submitBtn());
 
     await waitFor(() => expect(patchScalars).toHaveBeenCalledWith(7, { domain: '新领域' }));
+  });
+
+  /**
+   * 跨系统关系（两个系统各建一个业务模型、不合并）：target 属其他生效模型时
+   * 必须显示「业务名（模型名）」而不退回裸 key（ui-resource-display §1），
+   * 并且**不推导 join_on**（服务端推不出对侧表的列，提交了也只会落一条“未生成 join”告警 = 假成功）。
+   */
+  it('跨系统关系目标显示业务名与模型名，提交不带 join_on', async () => {
+    externalObjects.mockResolvedValue({ data: { items: [
+      { key: 'case_order', display_name: '案例订单', model_id: 9, model_name: '订单系统本体', model_count: 1 },
+    ], note: '' } });
+    fragment.mockResolvedValue({ data: {
+      ...FRAGMENT,
+      object: {
+        ...FRAGMENT.object,
+        links: [{ type: 'references', target: 'case_order', join_on: '订单编号', description: '旧说明' }],
+      },
+    } });
+    renderDialog();
+
+    const desc = await screen.findByLabelText('关系说明');
+    const linkRow = within(desc.closest('div') as HTMLElement);
+    expect(linkRow.getByText('案例订单（订单系统本体）')).toBeTruthy();
+    expect(linkRow.queryByText('case_order')).toBeNull();
+
+    await userEvent.clear(desc);
+    await userEvent.type(desc, '衔接键＝订单编号，先取清单再到对侧系统按编号过滤');
+    await userEvent.click(submitBtn());
+    await waitFor(() => expect(patchObject).toHaveBeenCalled());
+    expect(patchObject.mock.calls[0][2].patch.links).toEqual([{
+      type: 'references', target: 'case_order',
+      description: '衔接键＝订单编号，先取清单再到对侧系统按编号过滤',
+    }]);
+  });
+
+  it('未改动的已有关系不进 patch（不给存量关系造说明字段的假 delta）', async () => {
+    externalObjects.mockResolvedValue({ data: { items: [
+      { key: 'customer', display_name: '客户', model_id: 9, model_name: 'CRM 本体', model_count: 1 },
+    ], note: '' } });
+    renderDialog();
+    await screen.findByLabelText('关系说明');
+    const nameInput = screen.getByLabelText('显示名');
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, '订单V2');
+    await userEvent.click(submitBtn());
+
+    await waitFor(() => expect(patchObject).toHaveBeenCalled());
+    expect(patchObject.mock.calls[0][2].patch.links).toBeUndefined();
+  });
+
+  /** 清单读不到时必须上屏：否则用户会以为“系统没给跨系统选项”而去手输 key */
+  it('跨系统清单读不到时显式提示并可重试', async () => {
+    externalObjects.mockRejectedValue(new Error('boom'));
+    renderDialog();
+    expect(await screen.findByText(/跨系统对象清单读取失败/)).toBeTruthy();
+    const before = externalObjects.mock.calls.length;
+    await userEvent.click(screen.getByRole('button', { name: '重试' }));
+    await waitFor(() => expect(externalObjects.mock.calls.length).toBeGreaterThan(before));
   });
 });

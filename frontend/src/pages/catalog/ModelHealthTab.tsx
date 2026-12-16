@@ -7,19 +7,22 @@
  *
  * 判定不另造第二套：绑定与漂移都读部署绑定层 `ontologyApi.sites`
  * 的 `contract_objects` / `property_drift`（与对象画布同一份事实）；孤儿关系按 doc 里的
- * objects/links 比对。**读不到绑定层时只说“无法判定 + 重试”，绝不把读不到当成“全都未绑表”**
+ * objects/links 比对，**是否属跨系统引用由 `useExternalObjects`（其他生效模型对象）判定**，
+ * 与变更点录入框、对象检查器共用同一份清单。
+ * **读不到绑定层时只说“无法判定 + 重试”，绝不把读不到当成“全都未绑表”**
  * —— 假告警比不显示危害更大（会把人工引向错误的修复方向）。
  */
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Info, RotateCw } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { useExternalObjects } from '@/hooks/useExternalObjects';
 import { ontologyApi, type ContractObjectRow, type DraftObjectDiff, type PropertyDriftEntry } from '@/api/ontology';
 import type { DocObjectIssue } from '@/lib/ontologyObjects';
 import { useTranslation } from 'react-i18next';
 import type { HubObject, InspTab } from './ObjectHubTab';
 
-type Severity = 'block' | 'warn';
+type Severity = 'block' | 'warn' | 'info';
 
 interface HealthItem {
   id: string;
@@ -55,6 +58,8 @@ export default function ModelHealthTab({ modelId, objects, issues = [], draftSta
   const [rows, setRows] = useState<Record<string, ContractObjectRow>>({});
   const [drift, setDrift] = useState<Record<string, PropertyDriftEntry[]>>({});
   const [nonce, setNonce] = useState(0);
+  /** 其他生效模型的对象（区分「跨系统引用」与「真悬空」的唯一清单；与录入框同源） */
+  const cross = useExternalObjects(modelId);
 
   useEffect(() => {
     let cancelled = false;
@@ -181,28 +186,50 @@ export default function ModelHealthTab({ modelId, objects, issues = [], draftSta
       }
     }
 
-    // 4) 孤儿关系：目标对象不在本模型 —— 激活校验会拒绝（告警文案 k_286d6ce2dd 已这么写）
+    // 4) 关系目标不在本模型：先分「跨系统引用」与「真悬空」两类，不拿一套告警盖两件事。
+    //   跨系统引用（目标在其他生效模型）是**有意的建模形态**：图上可见、不参与 SQL 编译，
+    //   取数靠分步查（先取衔接键再按 in 过滤）。服务端 activate 并不拦 links 悬空，
+    //   旧文案「激活校验会拒绝」不实，已按实际口径改掉。
+    //   跨系统清单读不到时不得把 target 放行（也不能假装“没有跨系统关系”）：
+    //   按悬空列出但 hint 说明判定不完整（no-silent-degradation）。
+    const canJudgeCross = !cross.loading && !cross.error;
     const orphanItems: HealthItem[] = [];
+    const crossItems: HealthItem[] = [];
     for (const o of objects) {
       for (const l of (o.links || [])) {
-        if (!l.target || objKeys.has(String(l.target).toLowerCase())) continue;
+        const tk = String(l.target || '').toLowerCase();
+        if (!tk || objKeys.has(tk)) continue;
+        if (canJudgeCross && cross.externalKeys.has(tk)) {
+          crossItems.push({
+            id: `cross:${o.key}:${l.type || ''}:${l.target}`,
+            label: `${o.display_name || o.key} → ${cross.nameOf(String(l.target))}`,
+            hint: t('k_x01chealhint1'),
+            objectKey: o.key,
+            tab: 'links',
+          });
+          continue;
+        }
         orphanItems.push({
           id: `orphan:${o.key}:${l.type || ''}:${l.target}`,
           label: `${o.display_name || o.key} → ${l.target}`,
-          hint: t('k_9af4ad27a9'),
+          hint: canJudgeCross ? t('k_9af4ad27a9') : t('k_x01orphanunk1'),
           objectKey: o.key,
           tab: 'links',
         });
       }
+    }
+    if (crossItems.length) {
+      out.push({ key: 'cross', sev: 'info', title: t('k_x01crossgrp01', { p0: crossItems.length }), items: crossItems });
     }
     if (orphanItems.length) {
       out.push({ key: 'orphan', sev: 'block', title: t('k_944963433c', { p0: orphanItems.length }), items: orphanItems });
     }
 
     return out;
-  }, [issues, objects, canJudgeBind, draftStates, objKeys, modelKind, rows, drift]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [issues, objects, canJudgeBind, draftStates, objKeys, modelKind, rows, drift, cross]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const total = groups.reduce((n, g) => n + g.items.length, 0);
+  // 跨系统关系是有意建模、不是缺口：不计入问题数与硬阻断数（只列清单不报红）
+  const total = groups.reduce((n, g) => n + (g.sev === 'info' ? 0 : g.items.length), 0);
   const blockCount = groups.filter((g) => g.sev === 'block').reduce((n, g) => n + g.items.length, 0);
 
   useEffect(() => { onSummary?.(total); }, [total]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -221,7 +248,7 @@ export default function ModelHealthTab({ modelId, objects, issues = [], draftSta
         <span className="text-[11px] text-muted-foreground">{t('k_edc412f4d0')}</span>
         <span className="ml-auto" />
         <Button size="sm" variant="ghost" className="h-7 px-2 text-[11px]"
-          onClick={() => setNonce((n) => n + 1)}>
+          onClick={() => { setNonce((n) => n + 1); cross.reload(); }}>
           <RotateCw className="h-3 w-3 mr-1" />{t('k_38108eaa1d')}
         </Button>
       </div>
@@ -244,6 +271,17 @@ export default function ModelHealthTab({ modelId, objects, issues = [], draftSta
         </div>
       )}
 
+      {!!cross.error && (
+        <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-2 py-1.5 text-[11px] text-amber-600">
+          <Info className="h-3 w-3 mr-1 inline" />
+          {t('k_x01extfaile1')}
+          <span className="break-all">{cross.error}</span>
+          <button className="ml-2 underline underline-offset-2" onClick={cross.reload}>
+            {t('k_e2d53a6d3a')}
+          </button>
+        </div>
+      )}
+
       <div className="min-h-0 flex-1 space-y-2 overflow-auto">
         {groups.map((g) => (
           <div key={g.key} className="rounded-lg border">
@@ -253,9 +291,13 @@ export default function ModelHealthTab({ modelId, objects, issues = [], draftSta
                 <Badge variant="outline" className="h-4 px-1 text-[10px] text-red-600 border-red-500/40">
                   {t('k_8132462a71')}
                 </Badge>
-              ) : (
+              ) : g.sev === 'warn' ? (
                 <Badge variant="outline" className="h-4 px-1 text-[10px] text-amber-600 border-amber-500/40">
                   {t('k_7f81476a9d', { p0: g.items.length })}
+                </Badge>
+              ) : (
+                <Badge variant="outline" className="h-4 px-1 text-[10px] text-sky-600 border-sky-500/40">
+                  {t('k_x01infobadge1')}
                 </Badge>
               )}
             </div>

@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ontologyApi } from '@/api/ontology';
 import { metricsApi } from '@/api/metrics';
+import { invalidateExternalObjects } from '@/hooks/useExternalObjects';
 import ObjectHubTab from '../ObjectHubTab';
 
 vi.mock('@/api/ontology', () => ({
@@ -13,6 +14,8 @@ vi.mock('@/api/ontology', () => ({
     list: vi.fn(), get: vi.fn(),
     // 「编辑对象 → 属性列映射」的实存列候选
     objectColumns: vi.fn(),
+    // 跨系统关系判定：其他生效模型的对象清单（与体检/录入框同源）
+    externalObjects: vi.fn(),
   },
 }));
 
@@ -26,6 +29,10 @@ vi.mock('@/api/metrics', () => ({
 
 /** 默认回放：对象无任何部署绑定行（具体用例自行 mockImplementation） */
 beforeEach(() => {
+  // 模块级 TTL 缓存会跨用例复用（同 modelId），必须逐例作废否则用例互相串数据
+  invalidateExternalObjects(1);
+  vi.mocked(ontologyApi.externalObjects).mockReset();
+  vi.mocked(ontologyApi.externalObjects).mockResolvedValue({ data: { items: [], note: '' } } as any);
   vi.mocked(ontologyApi.sites).mockReset();
   vi.mocked(ontologyApi.sites).mockResolvedValue(
     { data: { kind: 'business', sites: [], selected: [], contract_objects: [] } } as any);
@@ -91,7 +98,28 @@ describe('ObjectHubTab — 对象清单渲染不因字段形状崩溃', () => {
         objects={[{ key: 'case_file', display_name: '案例', links: [{ type: 'belongs_to', target: 'region' }] } as any]}
       />,
     );
-    expect(screen.getByText(/1 条 Link 目标不在本模型/)).toBeTruthy();
+    expect(screen.getByText(/1 条关系的目标在任何生效模型里都不存在/)).toBeTruthy();
+  });
+
+  /**
+   * 两个系统各自建模、不合并：关系 target 指向其他生效模型的对象属**有意建模**，
+   * 必须与真悬空分开展示（目标显示业务名+模型名，不退回裸 key，也不报孤儿）。
+   */
+  it('目标属其他生效模型时按跨系统关系展示（不计孤儿、显示业务名与模型名）', async () => {
+    vi.mocked(ontologyApi.externalObjects).mockResolvedValue({
+      data: { items: [{ key: 'region', display_name: '地区字典', model_id: 9, model_name: '主数据本体', model_count: 1 }], note: '' },
+    } as any);
+    render(
+      <ObjectHubTab
+        modelId={1}
+        objects={[{ key: 'case_file', display_name: '案例', links: [{ type: 'belongs_to', target: 'region' }] } as any]}
+      />,
+    );
+    await userEvent.click(await screen.findByRole('button', { name: '关系' }));
+    expect(await screen.findByText('地区字典（主数据本体）')).toBeTruthy();
+    expect(screen.getByText(/1 条关系的目标属其他生效模型/)).toBeTruthy();
+    // 不能再当成孤儿告警（也不得静默隐掉这段关系）
+    expect(screen.queryByText(/在任何生效模型里都不存在/)).toBeNull();
   });
 });
 
