@@ -1,5 +1,5 @@
 /**
- * 会话右侧栏：会话技能 + 会话产物 + 关键知识。
+ * 会话右侧栏：会话技能 + 本次使用的场景 + 会话产物 + 关键知识。
  *
  * 为什么默认收起：正文那 25% 留白原本是留给这些信息的，但常驻占位会让长会话的阅读区
  * 变窄；用户拍板默认收起，入口在输入卡片底行（与「会话文件」同一个按钮），展开时正文列放开。
@@ -11,15 +11,15 @@
  */
 import { useMemo, useState } from 'react';
 import {
-  Archive, ArrowLeftRight, BarChart3, Blocks, BookOpen, ChevronDown, ChevronRight,
-  Crosshair, FileBarChart, FileType, FolderOpen, Loader2, PanelRightClose, Sparkles,
+  Archive, AlertTriangle, ArrowLeftRight, BarChart3, Blocks, BookOpen, ChevronDown, ChevronRight,
+  Crosshair, FileBarChart, FileType, FolderOpen, Loader2, PanelRightClose, Route, Sparkles,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { formatSize } from '@/lib/dataGrid';
 import {
-  collectArtifacts, collectKnowledge, collectSkills,
-  type CitationCard, type ScopeCard, type SkillUsageCard,
+  collectArtifacts, collectKnowledge, collectScenes, collectSkills,
+  type CitationCard, type SceneUsageCard, type ScopeCard, type SkillUsageCard,
 } from '@/lib/conversationInsights';
 import type { ChatMessage } from '@/stores/chatStore';
 import SessionFilesPanel from './SessionFilesPanel';
@@ -107,6 +107,56 @@ function SkillRow({ card, label, onJump }: { card: SkillUsageCard; label: string
         {t('sidePanel.skillChannels', {
           resident: card.resident, attached: card.attached, fetched: card.fetched,
         })}
+      </p>
+    </li>
+  );
+}
+
+function SceneRow({ card, onJump }: { card: SceneUsageCard; onJump: (i: number) => void }) {
+  const { t } = useTranslation('chat');
+  const turns = card.pinned + card.auto;
+  // 显示用 name：拿不到业务名（早期只记 id / 已被改名字段缺失）时给可标注，不露裸 id；
+  // id 只放 title 供排查（ui-resource-display §1）
+  const label = card.title || t('sidePanel.sceneUnnamed');
+  return (
+    <li className="rounded-md border border-border/60 bg-card px-2 py-1.5">
+      <div className="flex items-center gap-1.5">
+        <Route className="h-3.5 w-3.5 shrink-0 text-primary" />
+        <span className="min-w-0 flex-1 truncate text-xs font-medium" title={card.id ? `${label} · ${card.id}` : label}>{label}</span>
+        <span className="shrink-0 text-[10px] tabular-nums text-muted-foreground">
+          {t('sidePanel.sceneTurns', { count: turns })}
+        </span>
+        <JumpButton idx={card.idx} onJump={onJump} label={t('sidePanel.jumpToScene', { name: label })} />
+      </div>
+      {/* 两个数各自是「回合数」：用户 `/` 点名生效的、触发词命中自动注入的 */}
+      <p className="mt-0.5 text-[10px] text-muted-foreground">
+        {t('sidePanel.sceneChannels', { pinned: card.pinned, auto: card.auto })}
+      </p>
+    </li>
+  );
+}
+
+/** 选了但没生效的场景：它不是“过程提示”，而是“本轮到底按哪份方案”的一部分，
+ *  去掉它就是让用户以为自己的点名生效了（no-silent-degradation）。 */
+function SceneRejectedRow({ title, reason, sceneId, idx, onJump }: {
+  title: string; reason: string; sceneId: string; idx: number; onJump: (i: number) => void;
+}) {
+  const { t } = useTranslation('chat');
+  const label = title || t('sidePanel.sceneUnnamed');
+  return (
+    // 告警色只取带透明度的 amber-500 档 + 语义文字色（与 CapacityNotice 同口径）：
+    // 本站从不挂 dark 类，50~300 浅色档在深色主题下就是亮片（见 ThemeSafeGuard）。
+    <li className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5">
+      <div className="flex items-center gap-1.5">
+        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+        <span
+          className="min-w-0 flex-1 truncate text-xs font-medium"
+          title={sceneId ? `${label} · ${sceneId}` : label}
+        >{label}</span>
+        <JumpButton idx={idx} onJump={onJump} label={t('sidePanel.jumpToScene', { name: label })} />
+      </div>
+      <p className="mt-0.5 text-[10px] text-foreground">
+        {reason || t('sidePanel.sceneRejectedNoReason')}
       </p>
     </li>
   );
@@ -232,6 +282,7 @@ export default function ConversationSidePanel({
   const artifacts = useMemo(() => collectArtifacts(messages), [messages]);
   const knowledge = useMemo(() => collectKnowledge(messages), [messages]);
   const skills = useMemo(() => collectSkills(messages), [messages]);
+  const scenes = useMemo(() => collectScenes(messages), [messages]);
   if (!open) return null;
   const hasDocs = artifacts.docs.length > 0;
   const hasReports = artifacts.reports.length > 0;
@@ -278,6 +329,45 @@ export default function ConversationSidePanel({
                 />
               ))}
             </ul>
+          )}
+        </section>
+
+        {/* ── 本次使用的分析场景 ──
+            服务端注入决议（点名 + 触发词命中）的回合事实：用户排查“选了场景却答得像没选”时，
+            这里是“方案到底进没进提示词”的第一手依据；拒因单独列出，不假装生效。 */}
+        <section className="space-y-2">
+          <SectionTitle icon={Route} title={t('sidePanel.scenes')} />
+          {scenes.turns === 0 ? (
+            <p className="text-xs text-muted-foreground">{t('sidePanel.scenesIdle')}</p>
+          ) : !scenes.recorded ? (
+            /* 字段整份缺失 = 该功能上线前的历史会话，不得说成“没用场景”（两件事不能混说） */
+            <p className="text-xs text-muted-foreground">{t('sidePanel.scenesUnrecorded')}</p>
+          ) : (scenes.cards.length === 0 && scenes.rejected.length === 0) ? (
+            <p className="text-xs text-muted-foreground">{t('sidePanel.scenesEmpty')}</p>
+          ) : (
+            <>
+              {scenes.cards.length > 0 && (
+                <ul className="space-y-1">
+                  {scenes.cards.map(card => (
+                    <SceneRow key={card.id} card={card} onJump={onJumpToMessage} />
+                  ))}
+                </ul>
+              )}
+              {scenes.rejected.length > 0 && (
+                <>
+                  <p className="text-[11px] text-muted-foreground">{t('sidePanel.scenesRejectedTitle')}</p>
+                  <ul className="space-y-1">
+                    {scenes.rejected.map(r => (
+                      <SceneRejectedRow
+                        key={`rej-${r.id}`}
+                        title={r.title} reason={r.reason} sceneId={r.id} idx={r.idx}
+                        onJump={onJumpToMessage}
+                      />
+                    ))}
+                  </ul>
+                </>
+              )}
+            </>
           )}
         </section>
 

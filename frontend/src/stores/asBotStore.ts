@@ -96,7 +96,13 @@ interface AsBotState {
   togglePanel: () => void;
   openPanel: () => void;
   closePanel: () => void;
-  sendMessage: (text: string, opts?: { forceAgent?: boolean }) => Promise<void>;
+  /**
+   * `systemEvent`：系统产生的事件正文（不是用户输入），服务端注入回合提示词的
+   * 「系统事件」段；`resumeAssistant`：本轮输出续写回最后那张卡（撞时长上限后点「继续」）。
+   */
+  sendMessage: (text: string, opts?: {
+    forceAgent?: boolean; systemEvent?: string; resumeAssistant?: boolean;
+  }) => Promise<void>;
   cancelMessage: () => void;
   waitForExecutionRelease: (conversationId: number) => Promise<void>;
   /** ask_user 交互卡：作答经 `/chat/ask/{id}/respond` 交回**仍在挂起的那次工具调用**（与 Chat 同源）。 */
@@ -250,9 +256,21 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
     }
   },
 
-  sendMessage: async (text: string, opts?: { forceAgent?: boolean }) => {
+  sendMessage: async (text: string, opts?: {
+    forceAgent?: boolean; systemEvent?: string; resumeAssistant?: boolean;
+  }) => {
     const state = get();
-    if (state.loading || !text.trim()) return;
+    const systemEvent = String(opts?.systemEvent || '').trim();
+    // 续跑（点「继续」）：不建新行，输出续写回最后那条 assistant 卡；同时立刻收起错误卡
+    // （用户已决定继续，卡片还挂着可点的「取消」是状态没归位）。
+    const resumeAssistant = !!opts?.resumeAssistant;
+    const resumeIdx = resumeAssistant ? state.messages.length - 1 : -1;
+    const resumeTarget = resumeIdx >= 0 ? state.messages[resumeIdx] : undefined;
+    if (resumeAssistant && (resumeTarget?.role !== 'assistant' || !systemEvent)) {
+      toast.error(i18n.t('chat:store.continueTargetMissing'));
+      return;
+    }
+    if (state.loading || (!resumeAssistant && !text.trim())) return;
     if (state.stopping) {
       toast.error(i18n.t('chat:store.stoppingWait'));
       return;
@@ -260,13 +278,17 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
 
     const userMsg: ChatMessage = { role: 'user', content: text };
     const currentMessages = state.messages;
+    const resumeBase = resumeAssistant && resumeTarget ? { ...resumeTarget } : undefined;
 
     const abortController = new AbortController();
     const ownsRequest = () => get().abortController === abortController;
     set({
       loading: true,
       loadingStep: i18n.t('chat:store.analyzingIntent'),
-      messages: [...currentMessages, userMsg],
+      messages: resumeAssistant
+        ? currentMessages.map((m, i) => (i === resumeIdx
+          ? { ...m, error: '', errorKind: undefined, errorDismissed: false, retryable: undefined } : m))
+        : [...currentMessages, userMsg],
       abortController,
     });
 
@@ -283,7 +305,7 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
           as_bot_key: STUDIO_AS_BOT_KEY,
           site_code: siteCode,
           // 首条提问当初始标题：建会话到本轮结束之间列表不能一直显示“新对话”
-          title: clipConversationTitle(text),
+          title: clipConversationTitle(resumeBase?.question || text),
         });
         if (!ownsRequest() || abortController.signal.aborted) return;
         convId = data.id;
@@ -325,6 +347,8 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
 
     const requestBody = {
       question: text,
+      // 系统事件（**不是用户输入**）：续跑指令这类系统产生的内容走这里，与 /api/chat 同口径
+      ...(systemEvent ? { system_event: systemEvent } : {}),
       history,
       pipeline_mode: 'agent',
       workspace_id: 0,
@@ -371,10 +395,14 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
       const decoder = new TextDecoder();
       let buffer = '';
       // 跨事件累积量（正文/思考增量、done 快照、error 事件文案）由共享解析层持有
-      const acc = createStreamAccumulator();
+      const acc = createStreamAccumulator(resumeBase
+        ? { text: resumeBase.content || '', thinking: resumeBase.thinking || '' } : undefined);
 
       // Insert empty assistant message for streaming
-      set(state => ({ messages: [...state.messages, { role: 'assistant', content: '', thinking: '' }] }));
+      // 续跑不插新卡：最后那条 assistant 就是本轮输出目标（事件与定稿都按“最后一条”寻址）。
+      if (!resumeAssistant) {
+        set(state => ({ messages: [...state.messages, { role: 'assistant', content: '', thinking: '' }] }));
+      }
 
       let currentEvent = '';
       let dataBuffer = '';
@@ -455,7 +483,10 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
       // done 定稿口径在 lib/chatStream（与 Chat 同一份）：失败回合保留已输出正文、分类/可重试/时间线对齐
       const existing = get().messages[get().messages.length - 1];
       const { message: finalMsg, doneError, capacityExhausted } =
-        finalizeAssistantMessage({ doneData, existing, acc, question: text, elapsed });
+        finalizeAssistantMessage({
+          doneData, existing, acc, question: text || resumeBase?.question || '',
+          elapsed, resumeFrom: resumeBase,
+        });
 
       set(state => {
         const msgs = [...state.messages];
@@ -606,8 +637,11 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
       toast.error(i18n.t('chat:store.continueSendTimeout'));
       return;
     }
-    // 不摘原轮次：续跑要拿得到已输出的那半段正文（它已在 history 里）。
-    await get().sendMessage(i18n.t('chat:store.continuePrompt'));
+    // 续跑**不是用户又发了一句**：指令走系统事件，输出续写回原来那张执行过程卡
+    // （与 Chat 同源，也与 ask_user 同口径）。
+    await get().sendMessage('', {
+      systemEvent: i18n.t('chat:store.continuePrompt'), resumeAssistant: true,
+    });
   },
 
   dismissTurnError: (idx) => {

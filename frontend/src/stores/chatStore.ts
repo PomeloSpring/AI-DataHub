@@ -255,6 +255,21 @@ export interface ChatReportDraft {
   archived?: { report_id: number; title: string; archived_at: string } | null;
 }
 
+/**
+ * 回合 meta 里的分析场景引用（服务端 `secure_sdk` 写入，前端只读不算）。
+ *
+ * `title` 是当时的场景业务名：侧栏直接用它展示（显示用 name、选择用选择框），
+ * 即使事后场景被改名/停用，历史回合仍能看到当时用的是哪一份；
+ * `reason` 仅在 `scenes_rejected` 上有值（不存在/未启用/主体无权/超出一轮上限）。
+ */
+export interface SceneUsageRef {
+  id: string;
+  title: string;
+  /** true = 用户 `/` 显式点名（不看触发词也强制注入）；false = 触发词命中自动建议 */
+  pinned?: boolean;
+  reason?: string;
+}
+
 export interface ChatMessage {
   /**
    * 消息角色。
@@ -396,6 +411,12 @@ export interface ChatMessage {
   /** 本轮由模型自己调 `load_skill_guide` 取回正文的技能名（主动取回那一层） */
   skills_fetched?: string[];
   scenes?: string[];
+  /** 本轮**实际生效**的分析场景（服务端注入决议：用户点名 + 触发词命中），只带 id 与业务名。
+   *  与上面的 `scenes`（用户 `/` 点了哪几个）是两件事：点了可能因无权限/已停用/超上限而没生效，
+   *  那些进 `scenes_rejected` —— 不记这一层，用户只能盯着 chip 却不知道方案根本没进提示词。 */
+  scenes_used?: SceneUsageRef[];
+  /** 选了但未生效的场景与原因（会话侧栏必须可见，no-silent-degradation） */
+  scenes_rejected?: SceneUsageRef[];
   command?: string;
   /**
    * 本轮 Studio `@` 指定的目标资源（与 skills/scenes/command 同一口径：随消息记下来）。
@@ -415,6 +436,11 @@ export interface ChatMessage {
    * 分支，且落库要留下“本轮被中断”的事实。该键随消息落库，刷新后不复活。
    */
   errorDismissed?: boolean;
+  /**
+   * 本张卡被「继续」续跑过几次（撞时长上限后点继续）。随消息落库：
+   * 续跑不是重来，卡片合并了两个回合的产出，这个事实必须看得见（no-silent-degradation §2）。
+   */
+  resumedTurns?: number;
 }
 
 interface Conversation {
@@ -598,7 +624,13 @@ interface ChatState {
                           * 不建用户气泡、不占「用户问题」槽位，服务端把它注入回合提示词的
                           * 「系统事件」段。`systemNote` 是给人看的那条系统提示（落库 + 渲染）。
                           */
-                         systemEvent?: string; systemNote?: string }) => Promise<void>;
+                         systemEvent?: string; systemNote?: string;
+                         /**
+                          * 续跑上一张卡（撞时长上限后点「继续」）：**不建新行**，本轮输出
+                          * 直接续写进最后那条 assistant 消息（同一张执行过程卡）。
+                          * 必须与 `systemEvent` 同用：给模型的“别重跑”指令不是用户说的话。
+                          */
+                         resumeAssistant?: boolean }) => Promise<void>;
   cancelMessage: () => void;
   /** 拉本会话最近一次上下文占用（切换/新建会话与回合结束后重拉）。 */
   loadContextUsage: (conversationId: number | null) => Promise<void>;
@@ -1347,6 +1379,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 系统事件回合（审批结果回灌等）：**没有用户问题**，不建用户气泡、不占「用户问题」槽位。
     const systemEvent = String(opts?.systemEvent || '').trim();
     const systemNote = String(opts?.systemNote || '').trim();
+    // 续跑（点「继续」）：本轮输出不新建卡片，而是续写最后那条 assistant 卡。
+    // 目标不在（用户已发新提问/已切会话）就显式拒，不静默退化成“另起一轮”——
+    // 那正是本次要消除的行为。
+    const resumeAssistant = !!opts?.resumeAssistant;
+    const resumeIdx = resumeAssistant ? (state.messages.length - 1) : -1;
+    const resumeTarget = resumeIdx >= 0 ? state.messages[resumeIdx] : undefined;
+    if (resumeAssistant && (resumeTarget?.role !== 'assistant' || !systemEvent)) {
+      toast.error(i18n.t('chat:store.continueTargetMissing'));
+      return;
+    }
     if (systemEvent && !state.currentConvId) {
       // 系统事件必须挂在已有会话上：没有会话就没有"上一轮问题"可继续，凭空建一个
       // 空会话只会留下一条没有任何用户提问的记录。
@@ -1457,9 +1499,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
         ...(modeSwitch ? { modeSwitch } : {}),
       };
     const currentMessages = state.messages;
+    // 续跑基线快照：done 定稿要把上一回合的工具清单/耗时/内容型字段合进来，
+    // 而 `existing` 在流式过程中已被改过（已含本回合新追的工具），不能再当“上一回合”用。
+    const resumeBase = resumeAssistant && resumeTarget ? { ...resumeTarget } : undefined;
 
     // Create abort controller for cancellation
-    set({ loading: true, loadingStep: i18n.t('chat:store.analyzingIntent'), messages: [...currentMessages, userMsg], abortController });
+    // 续跑不追任何新行（不建用户气泡、也不建系统提示条）：卡片就是原来那张。
+    // 同时立刻收起错误卡：用户已经决定继续，卡片还挂着可点的「取消」是状态没归位。
+    const startedMessages = resumeAssistant
+      ? currentMessages.map((m, i) => (i === resumeIdx
+        ? { ...m, error: '', errorKind: undefined, errorDismissed: false, retryable: undefined } : m))
+      : [...currentMessages, userMsg];
+    set({ loading: true, loadingStep: i18n.t('chat:store.analyzingIntent'), messages: startedMessages, abortController });
 
     const history = currentMessages
       // 系统事件提示条不是对话内容：给模型的事件正文由服务端注入回合提示词，
@@ -1606,10 +1657,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       let buffer = '';
       // 跨事件累积量（正文/思考增量、done 快照、error 事件文案）由共享解析层持有；
       // 事件 → 消息补丁也由它算（与侧边 AS-BOT 面板同一份实现）。
-      const acc = createStreamAccumulator();
+      const acc = createStreamAccumulator(resumeBase
+        ? { text: resumeBase.content || '', thinking: resumeBase.thinking || '' } : undefined);
 
       // Insert empty assistant message for streaming (only if still same conversation)
-      if (isSameConv()) {
+      // 续跑不插新卡：最后那条 assistant 就是本轮的输出目标（applyStreamEvent
+      // 与定稿都按“最后一条 assistant”寻址，不插就是续写）。
+      if (isSameConv() && !resumeAssistant) {
         const streamingMsg: ChatMessage = { role: 'assistant', content: '', thinking: '' };
         set({ messages: [...get().messages, streamingMsg] });
       }
@@ -1704,7 +1758,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 分类/可重试/时间线对齐都在那里算。
       const existingMsg = get().messages[get().messages.length - 1];
       const { message: finalMsg, doneError, partialText, capacityExhausted } =
-        finalizeAssistantMessage({ doneData, existing: existingMsg, acc, question, elapsed });
+        finalizeAssistantMessage({
+          doneData, existing: existingMsg, acc, question: question || resumeBase?.question || '',
+          elapsed, resumeFrom: resumeBase,
+        });
 
       requestFinished = true;
       set(state => {
@@ -1896,7 +1953,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       toast.error(i18n.t('chat:store.continueSendTimeout'));
       return;
     }
-    await get().sendMessage(i18n.t('chat:store.continuePrompt'), undefined, undefined, {
+    // 续跑**不是用户又发了一句**：“继续、别重跑已完成的查询”是给模型的系统事件，
+    // 输出续写回原来那张执行过程卡（否则一次中止被拆成两轮对话，与 ask_user 同口径）。
+    await get().sendMessage('', undefined, undefined, {
+      systemEvent: i18n.t('chat:store.continuePrompt'),
+      resumeAssistant: true,
       skills: origin?.skills, scenes: origin?.scenes, command: origin?.command,
       studioTargets: origin?.studioTargets,
     });

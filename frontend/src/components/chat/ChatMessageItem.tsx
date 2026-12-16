@@ -464,6 +464,14 @@ export default function ChatMessageItem({
               thinkingActive={streaming && !msg.sql && !msg.content}
             />
 
+            {/* 本轮被「继续」续跑过：一张卡代两个服务端回合，这个事实必须看得见
+                （no-silent-degradation §2：行为可区分），否则用户以为一次就跑完了。 */}
+            {typeof msg.resumedTurns === 'number' && msg.resumedTurns > 0 && (
+              <p className="mb-2 text-[10px] text-muted-foreground">
+                {t('page.resumedTurnNote', { count: msg.resumedTurns })}
+              </p>
+            )}
+
             {/* 工具已全部结束但模型还在组织最终回答 → 同样给等待提示 */}
             {streaming && !msg.content && !msg.reply && (msg.tool_calls?.length ?? 0) > 0 && msg.tool_calls!.every(tc => tc.result || tc.error) && (
               <WaitingIndicator size="sm" stage="composing" className="mt-1" />

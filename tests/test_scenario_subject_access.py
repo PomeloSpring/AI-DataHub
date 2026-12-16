@@ -258,10 +258,17 @@ def test_chat_turn_records_selected_scene_for_replay():
     """
     fe = ROOT / "frontend" / "src"
     store = (fe / "stores" / "chatStore.ts").read_text(encoding="utf-8")
-    chat = (fe / "pages" / "Chat.tsx").read_text(encoding="utf-8")
+    item = (fe / "components" / "chat" / "ChatMessageItem.tsx").read_text(encoding="utf-8")
     assert "scenes?: string[];" in store
     assert "...(opts?.scenes?.length ? { scenes: opts.scenes } : {})," in store
-    assert "{ skills: last.skills, scenes: last.scenes, command: last.command }" in store
+    # 重试必带上本轮的作业细则选择（技能/场景/指令）与 @ 目标：只重发正文
+    # 等于“同一句话换了一套方案”的隐形改变。按行匹配（源码是多行对象字面量）。
+    retry_call = store[store.index("  retryLastTurn: async () => {"):]
+    retry_call = retry_call[:retry_call.index("  continueLastTurn: async () => {")]
+    for field in ("skills: last.skills", "scenes: last.scenes",
+                  "command: last.command", "studioTargets: last.studioTargets"):
+        assert field in retry_call, f"retryLastTurn 丢了 {field}"
     # 回放 chip 显示场景业务名（不裸显 id，也不回退成“本轮未选”）
-    assert "msg.scenes || []" in chat
-    assert "slashOptions?.scenes?.find(s => s.key === id)?.name" in chat
+    # 注：chip 渲染已从 Chat.tsx 下沉到 ChatMessageItem，断言跟着换文件
+    assert "msg.scenes || []" in item
+    assert "slashOptions?.scenes?.find(s => s.key === id)?.name" in item

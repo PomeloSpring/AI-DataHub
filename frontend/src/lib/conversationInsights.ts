@@ -1,5 +1,5 @@
 /**
- * 会话侧栏派生（会话产物 + 关键知识）——纯函数，唯一一份口径。
+ * 会话侧栏派生（会话产物 + 关键知识 + 技能/场景装载事实）——纯函数，唯一一份口径。
  *
  * 数据来源只有**已加载的会话消息**（`adh_conversations.messages` 里那一份 JSON）：
  * 提问、文档、报告草稿、工具调用参数与结果都已经在会话记录里，侧栏只是把它们换个位置
@@ -134,6 +134,106 @@ export function collectSkills(messages: ChatMessage[]): SkillInsights {
     (b.resident + b.attached + b.fetched) - (a.resident + a.attached + a.fetched)
     || a.name.localeCompare(b.name));
   return { cards, turns, recorded };
+}
+
+// ── 会话分析场景 ──────────────────────────────────────────
+
+export interface SceneUsageCard {
+  id: string;
+  /** 场景业务名（取最近一次记到的非空值）；名字缺失时由渲染层给可标注回退，不露裸 id */
+  title: string;
+  /** 首次用到它的那一轮（与产物/知识/技能同一锚点口径） */
+  idx: number;
+  /** 以下两个是**回合数**：用户 `/` 点名生效的轮数、触发词自动命中的轮数 */
+  pinned: number;
+  auto: number;
+}
+
+export interface SceneRejectionCard {
+  id: string;
+  title: string;
+  reason: string;
+  idx: number;
+}
+
+export interface SceneInsights {
+  cards: SceneUsageCard[];
+  /** 选了但没生效的场景（无权/停用/不存在/超上限）：与“没选”绝不是一回事，必须单独列出 */
+  rejected: SceneRejectionCard[];
+  turns: number;
+  /** 会话里出现过场景记账字段（哪怕空数组）：整份缺键 = 该字段上线前的历史会话 */
+  recorded: boolean;
+}
+
+/**
+ * meta 里的场景引用归一：不能想当然认为它一定是对象数组。
+ *
+ * 旧服务进程可能回裸 id 字符串数组，或整个字段被存成 JSON 字符串；不归一就在渲染层
+ * 直接抛 TypeError，整块侧栏白屏（Store 边界类型归一化口径）。
+ */
+export function toSceneRefs(value: unknown): Array<{ id: string; title: string; pinned: boolean; reason: string }> {
+  let list: unknown = value;
+  if (typeof list === 'string') {
+    try { list = JSON.parse(list); } catch { list = []; }
+  }
+  if (!Array.isArray(list)) return [];
+  const out: Array<{ id: string; title: string; pinned: boolean; reason: string }> = [];
+  for (const item of list) {
+    if (!item) continue;
+    // 兼容两种形状：对象数组（现行）与裸 id 数组（字段刚上线时只记 id）
+    const raw = (typeof item === 'string' || typeof item === 'number')
+      ? { id: String(item) }
+      : (item as Record<string, unknown>);
+    const id = String(raw.id ?? '').trim();
+    if (!id) continue;
+    out.push({
+      id,
+      title: String(raw.title ?? '').trim(),
+      pinned: Boolean(raw.pinned),
+      reason: String(raw.reason ?? '').trim(),
+    });
+  }
+  return out;
+}
+
+/** 从会话消息派生「本次使用的场景」：这句答案到底按哪份方案做的。
+ *
+ * 事实源是回合 meta（`scenes_used` / `scenes_rejected`，由服务端 `secure_sdk` 写入），
+ * 不是模型自述：场景方案只进提示词不进答案，不记在轮次上就无从核对“选了到底生效没”。
+ * 与技能/产物/知识同一口径：只读已加载的消息，不请求新接口、不另存一份事实源。
+ */
+export function collectScenes(messages: ChatMessage[]): SceneInsights {
+  const acc = new Map<string, SceneUsageCard>();
+  const rej = new Map<string, SceneRejectionCard>();
+  let turns = 0;
+  let recorded = false;
+
+  (messages || []).forEach((m, idx) => {
+    if (!m || m.role !== 'assistant') return;
+    turns += 1;
+    if (Array.isArray(m.scenes_used) || Array.isArray(m.scenes_rejected)) recorded = true;
+
+    toSceneRefs(m.scenes_used).forEach(ref => {
+      const card = acc.get(ref.id) || { id: ref.id, title: ref.title, idx, pinned: 0, auto: 0 };
+      if (ref.title) card.title = ref.title;   // 改名后取最新业务名，而跳转锚点停在首次命中那一轮
+      if (ref.pinned) card.pinned += 1;
+      else card.auto += 1;
+      acc.set(ref.id, card);
+    });
+    toSceneRefs(m.scenes_rejected).forEach(ref => {
+      const prev = rej.get(ref.id);
+      if (!prev) {
+        rej.set(ref.id, { id: ref.id, title: ref.title, reason: ref.reason, idx });
+        return;
+      }
+      if (!prev.title && ref.title) prev.title = ref.title;
+      if (!prev.reason && ref.reason) prev.reason = ref.reason;
+    });
+  });
+
+  const cards = [...acc.values()].sort((a, b) =>
+    (b.pinned + b.auto) - (a.pinned + a.auto) || a.idx - b.idx);
+  return { cards, rejected: [...rej.values()].sort((a, b) => a.idx - b.idx), turns, recorded };
 }
 
 // ── 关键知识 ─────────────────────────────────────────────────────

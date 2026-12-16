@@ -256,3 +256,86 @@ def test_prompt_splits_pinned_and_trigger_hit_sections():
     assert "命中的快速路径查询方案" in prompt and "方案乙" in prompt
     # 分档后“触发词命中”的头部不得盖在用户指定那节上
     assert prompt.index("用户本轮指定的分析场景") < prompt.index("命中的快速路径查询方案")
+
+
+# ── 回合记账：会话侧栏「本次使用的场景」的事实源 ──────────────────────────
+# 场景方案只进提示词不进答案：不把它记在轮次上，用户排查「选了场景却答得像没选」时
+# 无从核对方案到底进没进提示词。与技能三通道同一口径（回合 meta 落库 + done 透传）。
+
+
+def _fallback_args(meta):
+    """造 _fallback_turn_record 需要的入参（断连兜底落库路径，message_uuid 单独传）。"""
+    from types import SimpleNamespace
+
+    from backend.modules.mind.execution.models import ExecutionContext, ExecutionTask
+
+    ctx = ExecutionContext(user_id=7, workspace_id=2,
+                           extra={"conversation_id": 305})
+    task = ExecutionTask(task_id="t", question="客诉集中在哪类问题", context=ctx)
+    result = SimpleNamespace(meta=meta, output="答", success=True, error="")
+    tracker = SimpleNamespace(calls=[])
+    return task, ["答"], tracker, result
+
+
+def test_fallback_turn_record_persists_scene_facts():
+    """断连回合也要落场景事实：否则侧栏只在「前端还活着」时才有数据。"""
+    from backend.modules.mind.execution.secure_sdk import _fallback_turn_record
+
+    used = [{"id": "4248", "title": "客户投诉定位与闭环质量分析", "pinned": True}]
+    rejected = [{"id": "77", "title": "订单履约分析", "reason": "当前角色无该主体权限"}]
+    record = _fallback_turn_record(*_fallback_args(
+        {"skills_loaded": [], "skills_attached": [], "skills_fetched": [],
+         "scenes_used": used, "scenes_rejected": rejected}), "uuid-1")
+    assert record["message"]["scenes_used"] == used
+    assert record["message"]["scenes_rejected"] == rejected
+
+
+def test_fallback_turn_record_always_writes_both_scene_keys():
+    """meta 里没有这两个键时写空列表：前端据此区分「本轮没用场景」与「字段上线前的历史会话」。
+
+    整片缺键会让前端把「没记账」误报成「没选场景」（两件事），所以这两个键必须恒在。
+    """
+    from backend.modules.mind.execution.secure_sdk import _fallback_turn_record
+
+    message = _fallback_turn_record(*_fallback_args(
+        {"skills_loaded": [], "skills_attached": [], "skills_fetched": []}), "uuid-2")["message"]
+    assert message["scenes_used"] == [] and message["scenes_rejected"] == []
+
+
+def test_scene_usage_record_is_business_names_only():
+    """记账只带 id + 业务名 + 来源/拒因，不带场景正文与对象清单（护栏 §7）。
+
+    场景正文含指标与对象编排，落进会话 meta 等于在会话里多存一份可外泄副本；
+    `quick_paths` 的命中项本身是带 content 的，映射时必须剥掉。
+    """
+    import inspect
+
+    from backend.modules.mind.execution import secure_sdk
+
+    src = inspect.getsource(secure_sdk.build_options)
+    block = src[src.index('ctx.extra["_scene_usage"]'):src.index('# Studio `@` 指定的目标资源同口径')]
+    assert block.count('"content"') == 0 and "matched_triggers" not in block
+    assert {'"id"', '"title"', '"pinned"', '"reason"'} <= set(
+        key for key in ('"id"', '"title"', '"pinned"', '"reason"') if key in block)
+
+
+def test_scene_facts_wired_from_options_to_storage():
+    """接线锁：build_options 记 → _execute_stream 进 meta → done/兜底/落库三处同源透传。
+
+    任何一环漏接，侧栏都会「永远空着」而接口不报错——这类静默空数据必须靠接线用例拦住。
+    """
+    import inspect
+
+    from backend.modules.mind.execution import secure_sdk
+    from backend.modules.mind.services.chat_service import ChatService
+
+    opts = inspect.getsource(secure_sdk.build_options)
+    stream = inspect.getsource(secure_sdk._execute_stream)
+    done = inspect.getsource(ChatService._try_dispatch_via_execution_layer)
+    assert 'ctx.extra["_scene_usage"] = {' in opts
+    assert '_scene_usage = (task.context.extra or {}).get("_scene_usage")' in stream
+    assert 'meta["scenes_used"] = list(_scene_usage.get("used") or [])' in stream
+    for source, label in ((stream, "执行层 done 事件"), (done, "会话 SSE 回包"),
+                          (inspect.getsource(secure_sdk._fallback_turn_record), "断连兜底")):
+        assert '"scenes_used"' in source, f"{label} 没透传 scenes_used"
+        assert '"scenes_rejected"' in source, f"{label} 没透传 scenes_rejected"

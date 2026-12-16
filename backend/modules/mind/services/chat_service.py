@@ -706,6 +706,10 @@ class ChatService:
                 "skills_loaded": list(result.meta.get("skills_loaded") or []),
                 "skills_attached": list(result.meta.get("skills_attached") or []),
                 "skills_fetched": list(result.meta.get("skills_fetched") or []),
+                # 本回合生效的分析场景（id+业务名+是否点名）与拒因：会话侧栏“本次使用的场景”
+                # 的事实源。同样恒写两键、原样透传，不猜不补默认值。
+                "scenes_used": list(result.meta.get("scenes_used") or []),
+                "scenes_rejected": list(result.meta.get("scenes_rejected") or []),
             }
             # 回带落盘后的附件清单(工作区相对路径),前端据此持久化消息历史引用
             if result.meta.get("attachments"):

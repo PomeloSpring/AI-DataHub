@@ -220,6 +220,59 @@ describe('ConversationSidePanel', () => {
     expect(screen.getByText(/还没有加载过技能细则/)).toBeInTheDocument();
   });
 
+  it('场景卡：显示业务名与「点名/命中」两个回合数，跳转锚到首次生效那一轮', async () => {
+    const props = renderPanel({
+      messages: [
+        { role: 'user', content: '客户投诉集中在哪' } as ChatMessage,
+        {
+          role: 'assistant', content: '答',
+          scenes_used: [{ id: '4248', title: '客户投诉定位与闭环质量分析', pinned: true }],
+        } as ChatMessage,
+        {
+          role: 'assistant', content: '答二',
+          scenes_used: [{ id: '4248', title: '客户投诉定位与闭环质量分析', pinned: false }],
+        } as ChatMessage,
+      ],
+    });
+    expect(screen.getByText('客户投诉定位与闭环质量分析')).toBeInTheDocument();
+    expect(screen.getByText('点名 1 · 命中 1')).toBeInTheDocument();
+    expect(screen.getByText('2 轮')).toBeInTheDocument();
+    expect(screen.queryByText(/4248/)).toBeNull();  // 裸 id 不面用户，只放 title
+    await userEvent.click(screen.getByRole('button', { name: '定位到首次使用「客户投诉定位与闭环质量分析」的一轮' }));
+    await waitFor(() => expect(props.onJumpToMessage).toHaveBeenCalledWith(1));
+  });
+
+  it('点了但没生效的场景单独列出拒因，不混进已生效卡片（no-silent-degradation）', () => {
+    renderPanel({
+      messages: [{
+        role: 'assistant', content: '答',
+        scenes_used: [],
+        scenes_rejected: [{ id: '77', title: '订单履约分析', reason: '当前角色无该主体权限' }],
+      } as ChatMessage],
+    });
+    expect(screen.getByText('已点名但未生效')).toBeInTheDocument();
+    expect(screen.getByText('订单履约分析')).toBeInTheDocument();
+    expect(screen.getByText('当前角色无该主体权限')).toBeInTheDocument();
+    expect(screen.queryByText(/本会话没有分析场景参与/)).toBeNull();
+  });
+
+  it('场景：历史会话（整份缺字段）说「无法回看」，不说「没选场景」', () => {
+    renderPanel({ messages: [{ role: 'assistant', content: '旧回答' } as ChatMessage] });
+    expect(screen.getByText(/早于「场景使用记录」上线/)).toBeInTheDocument();
+    expect(screen.queryByText(/本会话没有分析场景参与/)).toBeNull();
+  });
+
+  it('场景：缺业务名时给「未命名场景」占位，不回退裸 id', () => {
+    renderPanel({
+      messages: [{
+        role: 'assistant', content: '答',
+        scenes_used: [{ id: '99', title: '', pinned: true }],
+      } as ChatMessage],
+    });
+    expect(screen.getByText('未命名场景')).toBeInTheDocument();
+    expect(screen.queryByText(/\b99\b/)).toBeNull();
+  });
+
   it('没有产物也没有知识时给引导文案，而不是空白块', () => {
     renderPanel({ messages: [{ role: 'user', content: '你好' } as ChatMessage] });
     expect(screen.getByText(/还没有报告草稿/)).toBeInTheDocument();

@@ -264,6 +264,19 @@ def build_options(adapter, task, backend):
     ctx.extra["_scene_turn_directive"] = scene_turn_directive(
         "、".join(str(p.get("title") or "").strip() for p in _pinned
                   if str(p.get("title") or "").strip()))
+    # 本轮分析场景的使用事实（会话侧栏「本次使用的场景」卡片的唯一依据，与技能三通道同一口径）：
+    # 记“实际注入了哪几份 / 哪份是用户点名 / 哪份是触发词命中 / 选了但未生效的是谁与为何”。
+    # **只记 id + 业务名 + 来源标记**，不带场景正文与对象清单：正文含指标/对象编排，
+    # 落进会话 meta 等于多存一份可外泄副本（护栏 §7）。
+    # 拒因一并记：用户点了场景却没生效必须看得见（no-silent-degradation）。
+    ctx.extra["_scene_usage"] = {
+        "used": [{"id": str(p.get("id") or ""),
+                  "title": str(p.get("title") or "").strip(),
+                  "pinned": bool(p.get("pinned"))} for p in quick_paths],
+        "rejected": [{"id": str(r.get("id") or ""),
+                     "title": str(r.get("title") or "").strip(),
+                     "reason": str(r.get("reason") or "").strip()} for r in _scene_rejected],
+    }
     # Studio `@` 指定的目标资源同口径另存一份：它必须拼进**回合提示词**而不只靠系统提示词。
     # 历史缺陷（2026-12-12 用户实测，所有 kind 共性）：只在系统提示词里给目标段时，模型仍自行
     # list_platform_functions / list_ontology_models 去找对象 —— 用户看着目标 chip，模型不知道
@@ -770,6 +783,9 @@ def _fallback_turn_record(task, texts, tracker, result, message_uuid: str) -> di
         "skills_loaded": list(meta.get("skills_loaded") or []),
         "skills_attached": list(meta.get("skills_attached") or []),
         "skills_fetched": list(meta.get("skills_fetched") or []),
+        # 与 done 事件同源：断连回合的场景事实也要落库，否则侧栏只在“前端活着”时才有数据
+        "scenes_used": list(meta.get("scenes_used") or []),
+        "scenes_rejected": list(meta.get("scenes_rejected") or []),
     }
     if error.strip():
         message["error"] = error.strip()
@@ -1375,6 +1391,13 @@ async def _execute_stream(adapter, task, backend):
                                    ((task.context.extra or {}).get(ATTACHED_KEY) or []) if str(x).strip()]
         meta["skills_fetched"] = [str(x).strip() for x in
                                   ((task.context.extra or {}).get(FETCHED_KEY) or []) if str(x).strip()]
+        # 本回合实际生效的分析场景（点名 + 触发词命中）与“选了但没生效”的拒因：
+        # 侧栏据此回答“这句答案到底按哪份方案做的”。两个键**恒写**（空列表 = 本轮确实
+        # 没有场景参与），与 skills_* 同判据：整片缺键 = 字段上线前的历史会话，
+        # 前端要能区分“没用场景”与“没记录”（决议不在此重算，只取 build_options 记的那一份）。
+        _scene_usage = (task.context.extra or {}).get("_scene_usage") or {}
+        meta["scenes_used"] = list(_scene_usage.get("used") or [])
+        meta["scenes_rejected"] = list(_scene_usage.get("rejected") or [])
         # 上下文占用采集（进度条唯一数据源）：本轮客户端还活着、尚未 disconnect ——
         # 这是唯一“零额外建连”的采集点（执行层客户端每轮新建，轮间没得可问）。
         # 拿到值后进 done payload，前端不必额外请求就能更新进度条；拿不到时不塞

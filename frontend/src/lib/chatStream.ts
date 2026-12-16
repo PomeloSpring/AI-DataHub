@@ -15,6 +15,7 @@
  */
 import client from '../api/client';
 import i18n from '@/i18n';
+import { toSceneRefs } from './conversationInsights';
 import type {
   CapacityState, ChatMessage, ProcessSegment, ToolCall,
 } from '../stores/chatStore';
@@ -218,8 +219,17 @@ export interface StreamAccumulator {
   streamError: string;
 }
 
-export function createStreamAccumulator(): StreamAccumulator {
-  return { streamingText: '', streamingThinking: '', doneData: null, streamError: '' };
+export function createStreamAccumulator(seed?: {
+  text?: string; thinking?: string;
+}): StreamAccumulator {
+  // seed 只有一处用途：**续跑同一张卡**（撞时长上限后点「继续」）。增量累加器从空串
+  // 起步会让新回合的第一个 token 把已输出的半截正文整体盖掉（历史缺陷口径），所以
+  // 续跑时要把上一条的正文/思考灌进起点，让“接着写”真的是接着写。
+  return {
+    streamingText: seed?.text || '',
+    streamingThinking: seed?.thinking || '',
+    doneData: null, streamError: '',
+  };
 }
 
 /** 单个事件的副作用：消息替换 + 顶层状态补丁 + 排队/重试可见状态。 */
@@ -401,6 +411,43 @@ export function applyStreamEvent(
 // ── 回合收场 ──────────────────────────────────────────────────────
 
 /**
+ * 续跑回合的统计合并（只用于 resumeFrom 分支）。
+ *
+ * 一张卡现在代两个服务端回合：时长/次数求和（否则“跑了 300s 又跑 180s”显示成 180s，
+ * 与 trace 对不上），`timed_out`/`turn_limit_seconds` 取新一回合的事实（旧的已被继续接掉）。
+ * 不猜：两边都没给的键保持 undefined。
+ */
+function mergeResumeStats(prev: any, next: any): any {
+  if (!prev) return next;
+  if (!next) return prev;
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+  const has = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
+  const merged: any = { ...next };
+  if (has(prev.num_turns) || has(next.num_turns)) merged.num_turns = num(prev.num_turns) + num(next.num_turns);
+  if (has(prev.duration_ms) || has(next.duration_ms)) merged.duration_ms = num(prev.duration_ms) + num(next.duration_ms);
+  if (has(prev.elapsed_ms) || has(next.elapsed_ms)) merged.elapsed_ms = num(prev.elapsed_ms) + num(next.elapsed_ms);
+  if (has(prev.queries) || has(next.queries)) merged.queries = num(prev.queries) + num(next.queries);
+  if (prev.timed_out || next.timed_out) merged.timed_out = true;
+  const pr = prev.tool_rounds; const nr = next.tool_rounds;
+  if (pr || nr) {
+    merged.tool_rounds = {
+      limit: nr?.limit ?? pr?.limit,
+      count: num(pr?.count) + num(nr?.count),
+      blocked: num(pr?.blocked) + num(nr?.blocked),
+    };
+  }
+  return merged;
+}
+
+/** 续跑时合并工具清单：上一回合已完成的在前，新回合的接在后并重排 step 序号。 */
+function mergeResumeToolCalls(prevCalls: any[], nextCalls: any[]): any[] {
+  const prev = prevCalls || [];
+  const seen = new Set(prev.map(tc => tc?.tool_call_id).filter(Boolean));
+  const fresh = (nextCalls || []).filter(tc => !tc?.tool_call_id || !seen.has(tc.tool_call_id));
+  return [...prev, ...fresh.map((tc, i) => ({ ...tc, step: prev.length + i + 1 }))];
+}
+
+/**
  * done 定稿：用服务端权威快照重写最后一条 assistant 消息。
  *
  * 失败回合（超时/中断/执行失败）**不得清空已流式输出的正文**：错误必须显式暴露，
@@ -412,13 +459,27 @@ export function finalizeAssistantMessage(args: {
   acc: StreamAccumulator;
   question: string;
   elapsed: number;
+  /**
+   * 撞时长上限后点「继续」：新回合的输出**续写进原来那张卡**（而不是另起一轮对话）。
+   * 传进来的是发起续跑那一刻的上一回合快照（`existing` 在流式过程中已被改过，
+   * 不能再拿来当“上一回合”）。
+   */
+  resumeFrom?: ChatMessage;
 }): { message: ChatMessage; doneError: string; partialText: string; capacityExhausted: boolean } {
-  const { doneData, existing, acc, question, elapsed } = args;
+  const { doneData, existing, acc, question, elapsed, resumeFrom } = args;
   const { streamingText, streamingThinking, streamError } = acc;
   // done 携带完整清单优先(后端权威);否则保留流式聚合结果
-  const finalToolCalls = (doneData.tool_calls && doneData.tool_calls.length > 0)
-    ? doneData.tool_calls
-    : existing?.tool_calls;
+  const rawDoneCalls = (doneData.tool_calls && doneData.tool_calls.length > 0)
+    ? doneData.tool_calls : undefined;
+  // 续跑：done 只带本回合的清单，直接拿它会抹掉上一回合已完成的 11 次调用（用户
+  // 看着像“工具全丢了”）；流式期间已累在 existing 上，所以没 done 清单时用 existing。
+  const finalToolCalls = resumeFrom
+    ? mergeResumeToolCalls(resumeFrom.tool_calls || [], rawDoneCalls || existing?.tool_calls || [])
+    : (rawDoneCalls || existing?.tool_calls);
+  // 内容型字段：新回合有则以新为准，没有则保留上一回合（续跑不是重来，
+  // 不能把已经取到的表/SQL/分析抹掉只剩一张空卡）。
+  const keep = <T,>(next: T, prev: T | undefined): T | undefined => (next === undefined || next === null || next === '' ? prev : next);
+  const finalChartType = resumeFrom ? keep(doneData.chart_type, resumeFrom.chart_type) : doneData.chart_type;
   // streamError 只在 done 本身没给出成功回复时才生效（避免先到的 error 事件覆盖正常结果）
   const doneError = doneData.error || doneData.result?.error
     || (streamError && !doneData.reply ? streamError : '');
@@ -431,37 +492,49 @@ export function finalizeAssistantMessage(args: {
   const message: ChatMessage = {
     role: 'assistant',
     content: doneError ? partialText : (doneData.reply || streamingText),
-    question: question,  // Save original user question for re-execute
-    intent: doneData.intent,
+    question: resumeFrom ? (resumeFrom.question || question) : question,  // Save original user question for re-execute
+    intent: resumeFrom ? keep(doneData.intent, existing?.intent ?? resumeFrom.intent) : doneData.intent,
     // 错误回合服务端会把错误文案同时塞进 reply；已有正文时不再重复承载，
     // 避免错误文案以「正常回答」的身份进渲染与持久化
     reply: doneError ? undefined : doneData.reply,
-    sql: doneData.error ? undefined : doneData.sql,
-    warnings: doneData.warnings,
+    sql: resumeFrom
+      ? (doneData.error ? undefined : keep(doneData.sql, resumeFrom.sql))
+      : (doneData.error ? undefined : doneData.sql),
+    warnings: resumeFrom
+      ? [...new Set([...(resumeFrom.warnings || []), ...(doneData.warnings || [])])]
+      : doneData.warnings,
     thinking: doneData.thinking || streamingThinking,
-    rag: doneData.rag,
-    result: doneData.result,  // Result from SSE stream (auto-executed on backend)
-    chart_type: doneData.chart_type,
-    brief: doneData.brief,
-    tokens: doneData.tokens,
+    rag: resumeFrom ? keep(doneData.rag, resumeFrom.rag) : doneData.rag,
+    result: resumeFrom ? keep(doneData.result, resumeFrom.result) : doneData.result,  // Result from SSE stream (auto-executed on backend)
+    chart_type: finalChartType,
+    brief: resumeFrom ? keep(doneData.brief, resumeFrom.brief) : doneData.brief,
+    tokens: resumeFrom ? keep(doneData.tokens, resumeFrom.tokens) : doneData.tokens,
     // 耗时口径以服务端为准（done.stats.elapsed_ms 与 trace.duration_ms 同源）：
     // 浏览器 Date.now() 差值在长回合里会与实际跑满时间差出十几秒，
     // 同一个回合两套数字就没法归因（服务端没给时退回本地计时，仅缺精度不改结论）。
-    elapsed_ms: (typeof doneData.stats?.elapsed_ms === 'number' && doneData.stats.elapsed_ms > 0)
-      ? doneData.stats.elapsed_ms : elapsed,
-    viewMode: doneData.chart_type && doneData.chart_type !== 'table' ? 'chart' : 'table',
+    // 续跑时两个回合都要算进来，否则“跑了 300s 又跑 180s”的卡只显示 180s。
+    elapsed_ms: ((typeof doneData.stats?.elapsed_ms === 'number' && doneData.stats.elapsed_ms > 0)
+      ? doneData.stats.elapsed_ms : elapsed) + (resumeFrom ? (resumeFrom.elapsed_ms || 0) : 0),
+    viewMode: finalChartType && finalChartType !== 'table' ? 'chart' : 'table',
     ai_raw_response: doneData.ai_raw_response || streamingText,
     timings: doneData.timings,
     error: doneError,
     progressStages: existing?.progressStages,
     activeStage: 'completed',
-    analysis: doneData.analysis,
-    workflow_info: doneData.workflow_info,
+    analysis: resumeFrom ? keep(doneData.analysis, resumeFrom.analysis) : doneData.analysis,
+    workflow_info: resumeFrom ? keep(doneData.workflow_info, resumeFrom.workflow_info) : doneData.workflow_info,
     tool_calls: finalToolCalls,
     // 本轮技能正文加载事实（服务端决议）：消息落库后聚合进会话侧栏徽标
     skills_loaded: doneData.skills_loaded,
     skills_attached: doneData.skills_attached,
     skills_fetched: doneData.skills_fetched,
+    // 本轮生效的分析场景与“点了但没生效”的拒因（服务端注入决议）：侧栏卡片的事实源。
+    // 键缺失时**保持缺失**（对旧服务端：那是“没记账”而不是“没选场景”，侧栏要分开说）；
+    // 键在则走 toSceneRefs 归一（裸 id 数组/JSON 字符串不归一会让渲染层直接抛错）。
+    scenes_used: doneData.scenes_used == null ? undefined
+      : toSceneRefs(doneData.scenes_used).map(r => ({ id: r.id, title: r.title, pinned: r.pinned })),
+    scenes_rejected: doneData.scenes_rejected == null ? undefined
+      : toSceneRefs(doneData.scenes_rejected).map(r => ({ id: r.id, title: r.title, reason: r.reason })),
     // 可观测关联键:赞踩反馈据此写入 adh_message_feedback 并能在 Trace 详情回显
     trace_id: doneData.trace_id,
     message_uuid: doneData.message_uuid,
@@ -483,7 +556,12 @@ export function finalizeAssistantMessage(args: {
     decision_advice: doneData.decision_advice,
     // 有序时间线:流式 process 与最终 tool_calls 对齐,对不上则丢弃回落旧展示
     process: reconcileProcess(existing?.process, finalToolCalls),
-    executionStats: doneData.stats,
+    executionStats: resumeFrom
+      ? { ...mergeResumeStats(resumeFrom.executionStats, doneData.stats),
+          tool_call_count: finalToolCalls?.length ?? doneData.stats?.tool_call_count }
+      : doneData.stats,
+    // 续跑事实：卡片上要看得见“这一轮曾撞上限并被告知继续”（no-silent-degradation §2）
+    resumedTurns: resumeFrom ? (resumeFrom.resumedTurns || 0) + 1 : undefined,
     errorKind: doneError ? (doneKind as ChatMessage['errorKind']) : undefined,
     retryable: doneError ? !!doneData.retryable : undefined,
     retry_after_s: doneError ? doneData.retry_after_s : undefined,

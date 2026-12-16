@@ -8,7 +8,7 @@
 // ⑤ 会话技能 = 回合 meta 的三条通道（常驻/附带/取回），计"回合数"不等同"条目数"，
 //    字段整份缺失是历史会话（未记录），绝不等于"没加载"。
 import { describe, expect, it } from 'vitest';
-import { collectArtifacts, collectKnowledge, collectSkills } from '../conversationInsights';
+import { collectArtifacts, collectKnowledge, collectScenes, collectSkills, toSceneRefs } from '../conversationInsights';
 
 const assistant = (over: Record<string, any> = {}) => ({
   role: 'assistant', content: '结论正文', reply: '结论正文', ...over,
@@ -319,5 +319,54 @@ describe('collectSkills', () => {
 
   it('新会话（还没有回答回合）turns=0', () => {
     expect(collectSkills([{ role: 'user', content: '你好' } as any])).toMatchObject({ turns: 0, cards: [] });
+  });
+
+  it('场景：点名与触发词命中各自计回合数，并保留当时拿到的业务名', () => {
+    const got = collectScenes([
+      { role: 'user', content: '客户投诉集中在哪' } as any,
+      assistant({ scenes_used: [{ id: '4248', title: '客户投诉定位与闭环质量分析', pinned: true }] }),
+      assistant({ scenes_used: [{ id: '4248', title: '客户投诉定位与闭环质量分析', pinned: false }] }),
+    ]);
+    expect(got.turns).toBe(2);
+    expect(got.recorded).toBe(true);
+    expect(got.cards).toHaveLength(1);
+    expect(got.cards[0]).toMatchObject({
+      id: '4248', title: '客户投诉定位与闭环质量分析', idx: 1, pinned: 1, auto: 1,
+    });
+  });
+
+  it('场景：选了但未生效的单独列（不混进已生效卡片，也不静默丢）', () => {
+    const got = collectScenes([
+      assistant({
+        scenes_used: [],
+        scenes_rejected: [{ id: '77', title: '订单履约分析', reason: '当前角色无该主体权限' }],
+      }),
+    ]);
+    expect(got.cards).toEqual([]);
+    expect(got.rejected).toEqual([
+      { id: '77', title: '订单履约分析', reason: '当前角色无该主体权限', idx: 0 },
+    ]);
+  });
+
+  it('场景：字段整份缺失 = 历史会话（recorded=false），与「没用场景」是两件事', () => {
+    const got = collectScenes([assistant({ content: '旧回合' })]);
+    expect(got.turns).toBe(1);
+    expect(got.recorded).toBe(false);
+    expect(got.cards).toEqual([]);
+    // 字段在但两个数组都空 = 本轮真的没场景参与
+    expect(collectScenes([assistant({ scenes_used: [], scenes_rejected: [] })])).toMatchObject({
+      recorded: true, cards: [], rejected: [],
+    });
+  });
+
+  it('toSceneRefs：裸 id 数组、JSON 字符串、脏项都要归一（不归一会撞渲染层 TypeError）', () => {
+    expect(toSceneRefs(['123', 456])).toEqual([
+      { id: '123', title: '', pinned: false, reason: '' },
+      { id: '456', title: '', pinned: false, reason: '' },
+    ]);
+    expect(toSceneRefs('[{"id":"9","title":"客诉","pinned":true}]'))
+      .toEqual([{ id: '9', title: '客诉', pinned: true, reason: '' }]);
+    expect(toSceneRefs('not-json')).toEqual([]);
+    expect(toSceneRefs([{ title: '无 id 的脏项' }, null, { id: '  ' }])).toEqual([]);
   });
 });
