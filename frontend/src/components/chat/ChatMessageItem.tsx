@@ -87,11 +87,15 @@ const ERROR_KIND_HINT_KEYS: Record<string, ErrorKindKey> = {
 };
 
 /**
- * ask_user 交互卡：**点选 → 确认发送**两段式。
+ * ask_user 交互卡（**同流挂起**）：点选 → 确认发送，作答送回本轮推理。
  *
- * 为什么必须两段式：过去点一下选项就立刻把答案当作新一轮消息发给模型，手滑点错没有任何
- * 反悔机会 —— 而这条答案会被当成「用户的新指令」进入上下文，直接决定下一轮的取数口径。
- * 现在点选只切换选中态（可改选、可再点一下取消、也可继续手输覆盖它），按下「确认发送」才上送。
+ * 为什么仍是两段式：过去点一下选项就立刻把答案发出去，手滑没有任何反悔机会。
+ * 现在点选只切换选中态（可改选、可再点一下取消、也可继续手输覆盖），按「确认发送」
+ * 才上送；上送走 `/chat/ask/{id}/respond`，**不新开一轮**（本轮 SSE 还开着，时间线接着跑）。
+ *
+ * 状态机（与服务端 pending_interactions 同源）：waiting 可编辑 / submitting 已点确认在送达 /
+ * answered 已交回本轮（回显作答）/ cancelled 用户取消 / expired 本轮不再等（再点一次会
+ * 退化为新消息，store 里显式告知）。
  *
  * 独立成组件的两个理由：① 选中态随 `request_id` 重新挂载而自动重置（同一消息换一轮提问不会
  * 带着上一轮的旧选择）；② 替掉原先用 `document.querySelector('input[data-ask-reply]')` 跨组件
@@ -108,8 +112,17 @@ function AskUserCard({
   const { t } = useTranslation(['chat', 'common']);
   const [draft, setDraft] = useState('');
   const value = draft.trim();
+  const status = ask.status || 'waiting';
+  // 已送达/已取消的卡不得再改（本轮正在按这个口径跑）；expired 保留可提交，
+  // 因为 store 会把它退化为新一轮消息 —— 不让用户的答案无处可去。
+  const locked = status === 'submitting' || status === 'answered' || status === 'cancelled';
+  const notice = status === 'submitting' ? t('page.askSubmitting')
+    : status === 'answered' ? t('page.askAnswered')
+      : status === 'cancelled' ? t('page.askCancelled')
+        : status === 'expired' ? t('page.askExpired')
+          : ask.waitSeconds ? t('page.askWaiting', { seconds: ask.waitSeconds }) : '';
   const submit = () => {
-    if (!value) return;
+    if (!value || locked) return;
     onSubmit(ask.request_id, value);
     setDraft('');
   };
@@ -123,12 +136,13 @@ function AskUserCard({
         <>
           <div className="flex flex-wrap gap-2 pl-6">
             {ask.options.map((opt, i) => {
-              const selected = value === opt;
+              const selected = (status === 'answered' ? ask.answer : value) === opt;
               return (
                 <Button
                   key={i}
                   variant={selected ? 'default' : 'outline'}
                   size="sm"
+                  disabled={locked}
                   aria-pressed={selected}
                   // 只切换选中，不发送：再点一次取消选中
                   onClick={() => setDraft(selected ? '' : opt)}
@@ -138,29 +152,39 @@ function AskUserCard({
               );
             })}
           </div>
-          <p className="pl-6 text-xs text-muted-foreground">{t('page.askSelectHint')}</p>
+          {!locked && status !== 'expired' && (
+            <p className="pl-6 text-xs text-muted-foreground">{t('page.askSelectHint')}</p>
+          )}
         </>
       )}
-      <div className="flex gap-2 pl-6">
-        <Input
-          placeholder={t('page.askPlaceholder')}
-          data-ask-reply
-          className="text-sm"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter') submit(); }}
-        />
-        <Button variant="default" size="sm" disabled={!value} onClick={submit}>
-          {t('page.askConfirm')}
-        </Button>
-        <Button
-          variant="destructive"
-          size="sm"
-          onClick={() => { setDraft(''); onCancel(ask.request_id); }}
-        >
-          {t('common:action.cancel')}
-        </Button>
-      </div>
+      {!locked && (
+        <div className="flex gap-2 pl-6">
+          <Input
+            placeholder={t('page.askPlaceholder')}
+            data-ask-reply
+            className="text-sm"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') submit(); }}
+          />
+          <Button variant="default" size="sm" disabled={!value} onClick={submit}>
+            {t('page.askConfirm')}
+          </Button>
+          <Button
+            variant="destructive"
+            size="sm"
+            onClick={() => { setDraft(''); onCancel(ask.request_id); }}
+          >
+            {t('common:action.cancel')}
+          </Button>
+        </div>
+      )}
+      {notice && (
+        <p role="status" className="pl-6 text-xs text-muted-foreground">{notice}</p>
+      )}
+      {status === 'answered' && ask.answer && (
+        <p className="pl-6 text-xs">{ask.answer}</p>
+      )}
     </div>
   );
 }
@@ -530,7 +554,7 @@ export default function ChatMessageItem({
               </div>
             )}
 
-            {/* Agent ask_user 交互卡：点选项只是选中，必须再点「确认发送」才上送（防误点） */}
+            {/* Agent ask_user 交互卡（同流挂起）：点选项只是选中，再点「确认发送」才把作答送回本轮 */}
             {msg.pendingAsk && onAskRespond && onAskCancel && (
               <AskUserCard
                 key={msg.pendingAsk.request_id}
@@ -547,6 +571,7 @@ export default function ChatMessageItem({
                 approvalId={msg.pendingApproval.approval_id}
                 conversationId={conversationId}
                 verdict={msg.pendingApproval.verdict}
+                status={msg.pendingApproval.status}
                 onDecide={onSqlApprovalDecide}
               />
             )}

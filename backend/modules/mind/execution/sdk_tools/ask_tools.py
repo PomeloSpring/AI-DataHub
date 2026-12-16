@@ -1,4 +1,4 @@
-"""ask 工具组 — 向用户提问并给候选选项（ask_user）。
+"""ask 工具组 — 向用户提问并给候选选项（ask_user，**同流挂起**）。
 
 为什么需要它
 ------------
@@ -10,13 +10,14 @@
 ② 行为上不可控：模型把选项写进正文后，往往顺手"先按最像的那个跑一遍"，于是
    错数比没答案危害大（no-silent-degradation §1 / 取数前语义确认纪律）。
 
-本工具把"问"变成一次结构化工具调用：
-- 问题与 2~4 个真实候选由执行层以 ``ask_user`` 事件下发，前端渲染成选项卡
-  （``pendingAsk``：选项按钮 + 自由输入 + 取消）；
-- 用户点选后**作为新的一轮普通消息**回到对话 —— 不做同流挂起、不建 resume 队列、
-  不占执行权，也不需要 ``/api/pipeline/ask/respond`` 端点；
-- 本轮提问之后**不再放行任何工具**（``secure_sdk.before_tool`` 直接 deny），
-  模型只能收尾，所以不会出现"边问边跑数"。
+本工具把"问"变成一次结构化工具调用，并且**作答直接接回本轮思考过程**：
+- 问题与 2~4 个真实候选由执行层以 ``ask_user`` 事件**立刻**下发（``pending_interactions.
+  emit_event``，经回合开头接好的 SSE 队列），前端渲染成选项卡；
+- 工具调用**不返回**，挂起等用户点选/输入（上限 ``ASK_USER_WAIT_TIMEOUT_S``，默认 120s）；
+- 作答到达后作为**本次 ask_user 调用的返回值**交回模型 —— 本轮不中断，模型接着往下推理，
+  用户看到的是一条连续的执行过程，而不是"又发了一个问题"；
+- 超时或用户取消同样把事实回给模型（``expired`` / ``cancelled``），并同步给前端一条
+  ``status`` 事件，让卡片退化为"作为新一轮消息发出"的可见出口 —— 不静默吞掉答案。
 
 职责边界
 --------
@@ -26,9 +27,12 @@
   按事实自动接入，判据是"该助手本来就配了工具"（有工具面才有澄清的意义）。
   空配置 AS-BOT 仍然零授权（不变量：``test_empty_as_bot_never_grants_tools``）。
   应急回退阀：AS-BOT JSON 里显式写 ``"mcp": {"ask": []}`` 即关闭。
-- **成功结果不回显**模型传入的 question / options，只回一条固定收尾指令：
+- **不回显模型传入的 question / options**：只回用户的作答原文与下一步指令。
   既避免模型把同一段话在正文里再抄一遍，也避免候选文案撞上 ``outbound_guard``
-  的键名/值形态规则（只认键名不看值，撞名即整条拒发）。
+  的键名规则（只认键名不看值，撞名即整条拒发）。
+- **等待期间占着并发名额**（``capacity`` 闸门全平台默认 6 个回合）：这正是等待必须有上限
+  的原因。上限同时从回合墙钟里摘出去（见 ``pending_interactions.await_interaction``），
+  所以"用户想了 2 分钟"不会把本轮算成超时，但也不会无限占槽。
 
 无人值守链路（定时分析/评测）**不注册**本工具：那里没有可回答的用户，口径不明
 用 ``needs_clarification`` 显式失败（见 ``scheduled_analysis``）。
@@ -49,28 +53,41 @@ ASK_TOOL = "ask_user"
 ASK_SERVER = "datahub_ask"
 ASK_QUALIFIED = f"mcp__{ASK_SERVER}__{ASK_TOOL}"
 
-# 事件与"本轮已问过"标记都放 ctx.extra：ExecutionContext 每回合新建，天然回合级，
-# 与 _context_events / _tool_rounds 用的是同一套共享方式（hook 回调与消息循环同任务）。
-ASK_EVENTS_KEY = "_ask_events"
-ASK_ISSUED_KEY = "_ask_issued"
+#: 本回合已提问次数（只作诊断与文案，不做"一次问完就不许再问"的硬门：
+#: 取数途中发现新的口径缺口时，模型应当能再问一次而不是被迫猜）。
+ASK_COUNT_KEY = "_ask_count"
 
 MAX_QUESTION_CHARS = 200
 MAX_OPTION_CHARS = 60
 MIN_OPTIONS = 2
 MAX_OPTIONS = 4
+#: 用户作答文本上限：选项本身 ≤60 字，自由输入给到 500 字足够说清口径，
+#: 再长就该另起一轮提问（超长显式拒，不截断——截断等于改了用户说的话）。
+MAX_ANSWER_CHARS = 500
 
-# 给模型的收尾指令（secure_sdk.before_tool 在本轮已问过之后 deny 任何工具时也用它）。
-ASK_DENY_REASON = (
-    "本轮已用 ask_user 向用户提问，用户作答前不要再调用任何工具；"
-    "请直接收尾，不要重复问题或候选，也不要先按某个默认值跑数。"
-)
+# 作答到达后回给模型的正文：把答案交回去，并明确下一步是"继续本轮"，
+# 不是"停下等回复"。
+ASK_ANSWERED_TEMPLATE = (
+    "用户已作答：{answer}\n"
+    "请按这个口径**继续本轮**分析，不要重复提问同一项；"
+    "作答里没覆盖到的次要选择，按对结论影响最小的方式处理并说明。")
 
-# 成功结果：固定文案，**不回显** question / options（理由见模块 docstring）。
-ASK_RESULT_TEXT = (
-    "已把问题与候选选项下发到用户界面，本轮到此为止：不要再调用任何工具，"
-    "不要在正文里重复这些问题或候选，也不要先按某个默认值跑数；"
-    "用户作答后会作为新的一轮消息进来，届时按回答继续。"
-)
+# 超时：等待到点仍无人作答。必须让模型停下猜测（宁缺勿错）。
+ASK_TIMEOUT_TEMPLATE = (
+    "用户未在 {wait_s} 秒内作答，提问已超时结束。"
+    "**不要臆测口径、不要按某个默认值跑数**：请基于已确认的信息收尾，"
+    "并在正文里用一句话说清还缺哪一项口径、以及用户可以直接怎么回答。")
+
+ASK_CANCELLED_TEXT = (
+    "用户取消了这次提问（点了「取消」，不是选择了某个候选）。"
+    "不要把它当成同意，也不要按某个默认值跑数；请基于已确认的信息收尾，"
+    "并告诉用户可以补充口径后再问。")
+
+# 本链路没有可挂起的流（如外部 MCP 网关调用）时的返回：**显式标注**没等到作答，
+# 不是"已下发并会继续"。
+ASK_DEFERRED_TEXT = (
+    "当前链路没有可挂起等待的用户界面，问题未能送达（deferred=true）。"
+    "请把需要确认的口径写进正文并停下等用户回复，不要自行假定。")
 
 
 def _ctx():
@@ -78,24 +95,10 @@ def _ctx():
     return get_execution_context()
 
 
-def ask_issued(ctx) -> bool:
-    """本回合是否已经向用户提过问（提问后本轮不再放行任何工具）。"""
+def ask_count(ctx) -> int:
+    """本回合已提问次数（诊断用：执行统计与排障要能分辨"问了一次还是三次"）。"""
     extra = getattr(ctx, "extra", None)
-    return bool(extra.get(ASK_ISSUED_KEY)) if isinstance(extra, dict) else False
-
-
-def drain_ask_events(extra: dict) -> list:
-    """取走本回合登记的待下发 ask_user 事件（按发生顺序），取完即清空。
-
-    与 ``secure_sdk._drain_context_events`` 同口径：同一个列表跨重试回合复用，
-    不清就会把旧事件再发一遍。
-    """
-    events = (extra or {}).get(ASK_EVENTS_KEY)
-    if not events:
-        return []
-    drained = list(events)
-    events.clear()
-    return drained
+    return int(extra.get(ASK_COUNT_KEY) or 0) if isinstance(extra, dict) else 0
 
 
 def _reject(message: str) -> dict:
@@ -104,14 +107,13 @@ def _reject(message: str) -> dict:
 
 
 async def ask_user(args):
-    """向用户提问并给候选选项；用户作答后会作为新的一轮消息回到对话。"""
+    """向用户提问并给候选选项；作答作为本次调用的返回值直接回到本轮推理。"""
+    from backend.modules.mind.execution import pending_interactions as interactions
+
     ctx = _ctx()
     extra = getattr(ctx, "extra", None)
     if not isinstance(extra, dict):
         return _reject("当前回合没有可用的执行上下文，提问未能下发；请把问题与候选写进正文并停下等回复。")
-    if ask_issued(ctx):
-        return _reject("本轮已经向用户提过一次问：一次问清即可，不要连环反问。"
-                       "请直接收尾，等用户作答后再继续。")
 
     question = str(args.get("question") or "").strip()
     if not question:
@@ -153,35 +155,69 @@ async def ask_user(args):
         return _reject(f"options 只能给 {MIN_OPTIONS}~{MAX_OPTIONS} 个候选（当前 {len(options)} 个）；"
                        "只给 1 个不叫选择，候选不足 2 个时请改用开放式提问（不传 options）。")
 
-    event = {
-        "type": "ask_user",
-        "request_id": uuid4().hex,
-        "question": question,
-        "options": options,
-    }
-    events = extra.get(ASK_EVENTS_KEY)
-    if isinstance(events, list):
-        events.append(event)
-    else:
-        extra[ASK_EVENTS_KEY] = [event]
-    extra[ASK_ISSUED_KEY] = True
-    logger.info("[ask_user] 本轮向用户提问: options=%s question_chars=%s",
-                len(options), len(question))
-    return _text(ASK_RESULT_TEXT)
+    request_id = uuid4().hex
+    wait_s = interactions.ask_wait_timeout_s()
+    conversation_id = int(extra.get("conversation_id") or 0)
+    try:
+        pending = interactions.register(
+            "ask_user", request_id, user_id=int(getattr(ctx, "user_id", 0) or 0),
+            conversation_id=conversation_id,
+            payload={"question": question, "options": options})
+    except ValueError as exc:
+        return _reject(f"提问未能登记，选项卡未下发：{exc}")
+
+    inline = await interactions.emit_event(ctx, {
+        "type": "ask_user", "request_id": request_id, "question": question,
+        "options": options, "wait_seconds": wait_s, "status": "waiting"})
+    if not inline:
+        interactions.discard("ask_user", request_id)
+        logger.warning("[ask_user] 本链路无可挂起的用户界面，提问未送达: conversation=%s", conversation_id)
+        return _text({"deferred": True, "message": ASK_DEFERRED_TEXT}, is_error=True)
+
+    extra[ASK_COUNT_KEY] = ask_count(ctx) + 1
+    logger.info("[ask_user] 同流等待用户作答: request_id=%s options=%s wait=%ss question_chars=%s",
+                request_id, len(options), wait_s, len(question))
+    outcome = await interactions.await_interaction(ctx, pending, wait_s)
+
+    if outcome is None:
+        await interactions.emit_event(ctx, {"type": "ask_user", "request_id": request_id,
+                                           "status": "expired", "question": question,
+                                           "options": options, "wait_seconds": wait_s})
+        logger.info("[ask_user] 等待作答超时(%ss): request_id=%s", wait_s, request_id)
+        return _text({"status": "expired", "wait_seconds": wait_s,
+                      "message": ASK_TIMEOUT_TEMPLATE.format(wait_s=wait_s)})
+
+    status = str((outcome or {}).get("status") or "")
+    if status in ("cancelled", "turn_ended"):
+        await interactions.emit_event(ctx, {"type": "ask_user", "request_id": request_id,
+                                           "status": "cancelled"})
+        return _text({"status": status, "message": ASK_CANCELLED_TEXT})
+
+    answer = str((outcome or {}).get("answer") or "").strip()
+    if not answer:
+        await interactions.emit_event(ctx, {"type": "ask_user", "request_id": request_id,
+                                           "status": "cancelled"})
+        return _text({"status": "empty", "message": ASK_CANCELLED_TEXT})
+    await interactions.emit_event(ctx, {"type": "ask_user", "request_id": request_id,
+                                       "status": "answered"})
+    logger.info("[ask_user] 用户作答已回到本轮: request_id=%s answer_chars=%s",
+                request_id, len(answer))
+    return _text({"status": "answered",
+                  "message": ASK_ANSWERED_TEMPLATE.format(answer=answer)})
 
 
 TOOL_SPECS = [
     {"name": ASK_TOOL,
      "description": (
          "向用户**提问并给候选选项**（口径缺失或多义时必须先用它，再取数）。"
-         "用户界面会渲染成选项卡：点选或自由输入后，作答会作为**新的一轮消息**回到对话，"
-         "所以本轮到此为止——提问后不要再调用任何工具、不要在正文里重复问题或候选、"
-         "更不要先按某个默认值跑出结果再解释。"
+         "用户界面会渲染成选项卡；本调用会**挂起等待作答**，用户的答案会作为本次调用的"
+         "返回值直接回到本轮推理 —— 拿到答案后请继续本轮分析，不要把它当成用户的新提问。"
+         "等待有上限（默认 120 秒），超时会把 expired 事实回给你：那时不要臆测口径，"
+         "基于已确认信息收尾并说明缺哪一项。"
          "question 只问最关键的那一项（对象/指标口径、时间窗/粒度、站点/范围、分组维度、模板参数），"
          "一次问清、不连环反问；options 传 2~4 个**真实候选**（来自目录/字典/知识库，写业务名，"
          "互不相同），候选不足 2 个时不要传 options，改为开放式提问。"
-         "边界：本工具不取数、不写任何数据；问题与候选不会作为结果回给你，"
-         "用户看到的只有你这次传下去的内容。"),
+         "边界：本工具不取数、不写任何数据；问题与候选不会回给你，你拿到的是用户的作答。"),
      "schema": {
          "question": Annotated[str, "要用户确认的那一项（业务语言，一句话说清，不超过 200 字）"],
          "options": Annotated[list[str] | None,

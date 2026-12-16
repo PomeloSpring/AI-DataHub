@@ -327,37 +327,46 @@ export function applyStreamEvent(
       return { message: { ...last!, tool_calls: updated } };
     }
 
-    case 'ask_user':
-      // 模型向用户提问（口径缺失/多义）：渲染选项卡，用户点选或自由输入作答。
-      // **不能在这里把 loading 置 false**：本轮流还在收尾（提问后不再放行任何工具，
-      // 但 done 还没到），提前解锁会让用户在同一条流未结束时发新消息并撞 409。
-      // 作答由 store 的 respondToAsk 在本轮结束后作为**新一轮普通消息**发出，
-      // 不走同流 resume，也不存在 /api/pipeline/ask/respond 端点。
+    case 'ask_user': {
+      // 模型向用户提问（口径缺失/多义）：渲染选项卡，**本轮不收尾** —— 工具调用同流挂起，
+      // 作答经 /chat/ask/{id}/respond 交回那次调用，模型接着本轮推理。
+      // 同一个 request_id 会再来一次（status=answered/expired/cancelled）：按位合并，不重建卡片。
+      // **不能在这里把 loading 置 false**：本轮还在等作答，提前解锁会让用户发新消息并撞 409。
+      if (!isAssistant) return {};
+      const prev = last!.pendingAsk;
       return {
-        message: isAssistant
-          ? {
-              ...last!,
-              pendingAsk: {
-                request_id: data.request_id,
-                question: data.question,
-                options: data.options || [],
-              },
-            }
-          : undefined,
+        message: {
+          ...last!,
+          pendingAsk: {
+            request_id: data.request_id || prev?.request_id || '',
+            // 状态更新事件（answered/cancelled）不带问题与候选，而 chat_service 会把缺失
+            // 字段填成 ""/[]：必须用 || 与长度判，不能 ?? —— 否则空串把原问题抹掉（卡片变空）。
+            question: data.question || prev?.question || '',
+            options: (Array.isArray(data.options) && data.options.length)
+              ? data.options : (prev?.options ?? []),
+            waitSeconds: data.wait_seconds ?? prev?.waitSeconds,
+            status: (data.status || 'waiting') as AskStatus,
+          },
+        },
       };
+    }
 
     case 'sql_approval':
-      // SOLO档 审批档下 execute_sql 挂起：只带审批单 id / digest / 治理结论档位，
+      // SOLO档 审批档下 execute_sql 同流挂起：只带审批单 id / digest / 治理结论档位，
       // **SQL 不进 SSE 也不进消息**（审批卡走专用 REST 取）。与 ask_user 同范式：
-      // 不在这里把 loading 置 false（本流还没收尾），用户决定后作为**系统事件**回灌。
+      // 不在这里把 loading 置 false（本流还在等决定），超时才把卡片标成 expired。
       return {
         message: isAssistant
           ? {
               ...last!,
               pendingApproval: {
-                approval_id: Number(data?.approval_id) || 0,
-                digest: String(data?.digest || ''),
-                verdict: String(data?.verdict || ''),
+                // 同口径：expired 状态事件不带 digest/verdict（服务端会填 ""），
+                // 拿 || + prev 兜住，否则 approval_id 被抹成 0、审批卡去取 /sql-approvals/0。
+                approval_id: Number(data?.approval_id) || last!.pendingApproval?.approval_id || 0,
+                digest: String(data?.digest || last!.pendingApproval?.digest || ''),
+                verdict: String(data?.verdict || last!.pendingApproval?.verdict || ''),
+                waitSeconds: data?.wait_seconds ?? last!.pendingApproval?.waitSeconds,
+                status: String(data?.status || 'waiting'),
               },
             }
           : undefined,
@@ -461,9 +470,12 @@ export function finalizeAssistantMessage(args: {
     gate: doneData.gate,
     // 选项卡必须在 done 定稿时**继承**：这里构造的是一条全新消息，漏了这一行，
     // 用户刚要点选项时卡片就在 done 事件里凭空消失（提问内容还在，但点不动了）。
-    pendingAsk: existing?.pendingAsk,
+    // 同流挂起下 done 意味着本轮已结束（墙钟到点/模型提前收尾）：仍标 expired，
+    // 否则卡片会停在“等待作答”而已经没有 handler 在接，用户点了只会报错。
+    pendingAsk: expireIfWaiting(existing?.pendingAsk),
     // 审批卡同口径继承（漏了就是 done 一到、用户还没来得及点执行，卡片就没了）
-    pendingApproval: existing?.pendingApproval,
+    pendingApproval: existing?.pendingApproval && (existing.pendingApproval.status || 'waiting') === 'waiting'
+      ? { ...existing.pendingApproval, status: 'expired' } : existing?.pendingApproval,
     // 报告入口标记(服务端判定, 只有真产出过数据/分析的回合才给按钮)
     reportable: doneData.reportable,
     reportable_reason: doneData.reportable_reason,
@@ -532,11 +544,83 @@ export function failedAssistantMessage(
   };
 }
 
-// ── ask_user 作答 / 执行权释放轮询（两侧同源） ─────────────────────
+// ── ask_user 作答 / 执行权释放轮询（两侧同源）─────────────────────
 
-// 「等本轮流结束再发下一条消息」的有界等待参数：ask_user 事件发生在回合中间，
-// 同一时刻发新消息会撞 409（执行权未释放）。只等一个有限时间，超时必须显式报错，
-// 不静默把用户的答案吞掉。
+/**
+ * 选项卡状态机（同流挂起）：
+ * waiting=本轮在等你作答、submitting=已点确认正在送达、answered=已交回本轮推理、
+ * expired=等待超时或本轮已结束（作答退化为新一轮消息）、cancelled=用户主动取消。
+ */
+export type AskStatus = 'waiting' | 'submitting' | 'answered' | 'expired' | 'cancelled';
+
+/** done 已到但卡片还停在“等作答”：标成 expired（不静默留一张点不动的卡）。 */
+export function expireIfWaiting<T extends { status?: string }>(ask: T | undefined): T | undefined {
+  if (!ask) return ask;
+  const status = ask.status || 'waiting';
+  return status === 'waiting' || status === 'submitting'
+    ? { ...ask, status: 'expired' } as T : ask;
+}
+
+/**
+ * 载入历史会话时的交互卡归位（选项卡 + 审批卡）。
+ *
+ * 随消息落库的 pendingAsk/pendingApproval 属于**上一回合**，而那条 SSE 已随刷新/切会话
+ * 断掉，没人在等。留着 waiting 会让卡片显示“本轮正在等你作答”，点下去只能报错 ——
+ * 一律标 expired，让用户看到真实的可用出口（再点会作为新消息发出）。
+ */
+export function demoteStaleInteractions(messages: ChatMessage[]): ChatMessage[] {
+  return messages.map(m => {
+    const ask = expireIfWaiting(m.pendingAsk);
+    const ap = expireIfWaiting(m.pendingApproval);
+    if (ask === m.pendingAsk && ap === m.pendingApproval) return m;
+    return { ...m, pendingAsk: ask, pendingApproval: ap };
+  });
+}
+
+/**
+ * 把作答交回**仍在挂起的那次 ask_user 调用**（POST /chat/ask/{id}/respond）。
+ *
+ * 返回三种事实，调用方必须分开处理：
+ * - delivered：本轮继续推理，不新开一轮（不渲染用户气泡）；
+ * - gone：已没人在等（超时/回合结束/服务重启）→ 退化为新一轮消息并**显式告知**；
+ * - failed：其它错误（网络/服务端异常）→ 保留卡片可重试，不丢用户输入。
+ */
+export async function submitAskResponse(args: {
+  requestId: string; answer: string; conversationId: number | null; action?: 'answer' | 'cancel';
+}): Promise<{ outcome: 'delivered' | 'gone' | 'failed'; detail: string }> {
+  try {
+    await client.post(`/chat/ask/${args.requestId}/respond`, {
+      answer: args.answer, action: args.action || 'answer',
+      conversation_id: args.conversationId || 0,
+    });
+    return { outcome: 'delivered', detail: '' };
+  } catch (e: any) {
+    const status = Number(e?.response?.status || 0);
+    const detail = String(e?.response?.data?.detail || '').trim();
+    if (status === 404 || status === 409 || status === 410) return { outcome: 'gone', detail };
+    return { outcome: 'failed', detail };
+  }
+}
+
+/**
+ * 按 request_id 更新选项卡（传 null = 整张卡抹掉）：Chat 与侧边 AS-BOT 共用一份实现。
+ *
+ * 两侧过去各写一份 `messages.map(...)`，其中一侧漏落库、另一侧多点一下就直接发送；
+ * 收进这里之后，状态机只有一处可变。
+ */
+export function withAskPatch(
+  messages: ChatMessage[], requestId: string,
+  patch: Partial<NonNullable<ChatMessage['pendingAsk']>> | null,
+): ChatMessage[] {
+  return messages.map(m => {
+    if (m.pendingAsk?.request_id !== requestId) return m;
+    if (!patch) return { ...m, pendingAsk: undefined };
+    return { ...m, pendingAsk: { ...m.pendingAsk, ...patch } };
+  });
+}
+
+// 「本轮已结束、只能作为新消息重发」时的有界等待参数：同流挂起下正常不会走到这里，
+// 只有 gone 分支需要等旧流真正收尾（执行权释放）才能发新消息；超时必须显式报错。
 export const ASK_WAIT_POLL_INTERVAL_MS = 200;
 export const ASK_WAIT_TIMEOUT_MS = 180000;
 

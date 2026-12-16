@@ -16,6 +16,7 @@ import {
   finalizeAssistantMessage, interruptedAssistantMessage,
   cancelledAssistantMessage, failedAssistantMessage,
   pollExecutionRelease, waitUntilIdle,
+  submitAskResponse, withAskPatch, demoteStaleInteractions, type AskStatus,
   STOP_POLL_INTERVAL_MS, STOP_CONFIRM_TIMEOUT_MS,
 } from '@/lib/chatStream';
 
@@ -344,23 +345,32 @@ export interface ChatMessage {
     // 提供商繁忙时服务端自动重试的次数（本轮是"试了几次才成"要看得见）
     retry_attempts?: number;
   };
-  pendingAsk?: {                     // Agent ask_user interactive state
+  pendingAsk?: {                     // Agent ask_user interactive state（同流挂起）
     request_id: string;
     question: string;
     options: string[];
+    /** 服务端给的等待上限（秒），卡片据此显示“还能等多久” */
+    waitSeconds?: number;
+    /** waiting/submitting/answered/expired/cancelled（不写 = waiting） */
+    status?: AskStatus;
+    /** 已提交的作答（answered 时回显，让用户看见模型拿到的是哪句话） */
+    answer?: string;
   };
   /**
-   * SOLO档 SQL 审批卡（`sql_approval=ask` 档下 execute_sql 挂起）。
+   * SOLO档 SQL 审批卡（`sql_approval=ask` 档下 execute_sql **同流挂起**）。
    *
    * **只带审批单 id / digest / 治理结论档位**：SQL 本身不进 SSE、不进聊天历史，
    * 由审批卡走专用 REST（`GET /chat/sql-approvals/{id}`）取（护栏 §7）。
-   * 决定由 store 的 `decideSqlApproval` 调专用 REST；结果作为**系统事件**回灌
-   * （不占「用户问题」槽位、不渲染成用户气泡）。
+   * 决定由 store 的 `decideSqlApproval` 调专用 REST；服务端唤得醒本轮的 execute_sql
+   * 就直接回到本轮推理（resumed=true），唤不醒（已超时/回合已结束）才作为**系统事件**新一轮回灌。
    */
   pendingApproval?: {
     approval_id: number;
     digest: string;
     verdict: string;
+    waitSeconds?: number;
+    /** waiting / expired（本轮不再等，决定将作为系统事件回灌） */
+    status?: string;
   };
   /**
    * 本轮思考模式档位 key（rigorous / explore / solo；不写 = 本轮不指定模式）。
@@ -614,14 +624,14 @@ interface ChatState {
   /** 关掉错误卡（选择不继续）：只隐卡片，正文与中断事实保留。 */
   dismissTurnError: (idx: number) => void;
   waitForExecutionRelease: (conversationId: number) => Promise<void>;
-  /** ask_user 选项卡作答：等本轮流收尾后，把选项文本作为**新一轮普通消息**发出。 */
+  /** ask_user 选项卡作答：经 `/chat/ask/{id}/respond` 把作答交回**仍在挂起的那次工具调用**（本轮不中断）。 */
   respondToAsk: (requestId: string, response: string) => Promise<void>;
-  /** 放弃本次提问：只清掉选项卡（不改正文、不发新消息）。 */
-  cancelAsk: (requestId: string) => void;
+  /** 放弃本次提问：告知服务端“用户取消了”（卡片不会停在“等人作答”），并清卡。 */
+  cancelAsk: (requestId: string) => Promise<void>;
   /**
-   * SQL 审批卡决定：调**专用 REST**（不走 SSE），成功后把服务端生成的回灌文案作为
-   * **系统事件**上送（不占「用户问题」槽位、不渲染成用户气泡；与 ask_user 的普通消息
-   * 范式不同，因为审批结果是系统产生的内容、不是用户说的话）。
+   * SQL 审批卡决定：调**专用 REST**（不走 SSE）。服务端能唤醒本轮挂起的 execute_sql
+   * （`resumed=true`）时，结果直接回到本轮推理，不再新开一轮；唤不醒（已超时/回合已结束）
+   * 才把服务端生成的回灌文案作为**系统事件**上送（不占「用户问题」槽位、不渲染成用户气泡）。
    *
    * `digest` 必须是审批卡上**实际预览到的那一条**的指纹：服务端据此防“看完预览后 SQL 被换掉”。
    * 失败（digest 不一致 / 复验不过 / 已处理）显式报错且**不清卡**，用户可改选或重试。
@@ -1187,6 +1197,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         { params: { msg_limit: MSG_PAGE_SIZE } });
       if (get().abortController !== switching) return;
       const msgs = await attachDecisionAdvice(convId, Array.isArray(data.messages) ? data.messages : []);
+      // 历史会话里的选项卡/审批卡属于已断掉的上一回合：归位成 expired，不留“正在等你作答”的假卡
+      const staleFree = demoteStaleInteractions(msgs);
       // 会话未绑定 AS-BOT(早期数据/创建时未带)时, 默认展示当前工作空间首个可用 AS-BOT, 而非空"选择 AS-BOT"。
       // 全局会话(ws=0, 面板等全局入口所建)跨工作空间互见: 允许用当前工作空间清单兜底; 跨工作空间交由工作空间切换重载处理。
       const sameWs = !data.workspace_id || data.workspace_id === get().selectedWorkspaceId;
@@ -1197,7 +1209,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const defaultAsBot = roleBound.find((w) => w.is_default)?.as_bot_key || roleBound[0]?.as_bot_key || null;
       set({
         currentConvId: convId,
-        messages: msgs,
+        messages: staleFree,
         // 分页窗口：首屏只拿最近 MSG_PAGE_SIZE 条，写回起点与“还有更早”跟着走
         messageBaseSeq: Number.isFinite(data.oldest_seq) ? data.oldest_seq : 0,
         messageTotal: Number.isFinite(data.message_total) ? data.message_total : msgs.length,
@@ -1241,8 +1253,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const { data } = await client.get(`/chat/conversations/${currentConvId}`, {
         params: { msg_limit: MSG_PAGE_SIZE, before_seq: oldestSeq },
       });
-      const older = await attachDecisionAdvice(currentConvId,
-        Array.isArray(data.messages) ? data.messages : []);
+      const older = demoteStaleInteractions(await attachDecisionAdvice(currentConvId,
+        Array.isArray(data.messages) ? data.messages : []));
       const state = get();
       if (state.currentConvId !== currentConvId) { set({ loadingEarlier: false }); return; }
       set({
@@ -1924,30 +1936,51 @@ export const useChatStore = create<ChatState>((set, get) => ({
   respondToAsk: async (requestId, response) => {
     const text = (response || '').trim();
     if (!text) return;
-    // 选项卡只属于这一轮：先清掉，**不改正文**（作答不是这条回答的内容）。
-    set(state => ({
-      messages: state.messages.map(m =>
-        m.pendingAsk?.request_id === requestId ? { ...m, pendingAsk: undefined } : m
-      ),
-    }));
-    // 本轮 SSE 尚未收尾时发新消息会撞 409（执行权未释放）：有界等待，
-    // 超时必须显式告知，不得静默把用户的答案吞掉。
-    const idle = await waitUntilIdle(() => get().loading || get().stopping);
-    if (!idle) {
-      toast.error(i18n.t('chat:store.askSendTimeout'));
+    // 同流挂起：作答不是这条回答的内容，也不是用户的新提问 —— 先置 submitting，
+    // 送达后只改卡片状态，正文与本轮流继续跑。
+    set(state => ({ messages: withAskPatch(state.messages, requestId, { status: 'submitting' }) }));
+    const res = await submitAskResponse({
+      requestId, answer: text, conversationId: get().currentConvId, action: 'answer' });
+    if (res.outcome === 'delivered') {
+      set(state => ({ messages: withAskPatch(state.messages, requestId, {
+        status: 'answered', answer: text }) }));
       return;
     }
-    await get().sendMessage(text);
+    if (res.outcome === 'gone') {
+      // 已经没有 handler 在等（等待超时 / 本轮已结束 / 服务重启）：显式告知后把作答
+      // 退化为新一轮普通消息（旧通道）—— 不静默吞掉用户刚刚点下的答案。
+      toast.info(i18n.t('chat:store.askTurnEndedFallback'));
+      set(state => ({ messages: withAskPatch(state.messages, requestId, null) }));
+      const idle = await waitUntilIdle(() => get().loading || get().stopping);
+      if (!idle) {
+        toast.error(i18n.t('chat:store.askSendTimeout'));
+        return;
+      }
+      await get().sendMessage(text);
+      return;
+    }
+    // 其它错误（网络/服务端异常）：卡片退回可重提，不丢用户输入
+    set(state => ({ messages: withAskPatch(state.messages, requestId, { status: 'waiting' }) }));
+    toast.error(res.detail || i18n.t('chat:store.askSendFailed'));
   },
 
-  cancelAsk: (requestId) => {
-    // 纯本地清卡：不写正文、不发新消息。落库是为了刷新后不再把已放弃的选项卡显示回来。
+  cancelAsk: async (requestId) => {
+    // 先告知服务端“用户取消了”：否则本轮会一直挂到超时，模型拿不到“没人在答”这个事实。
+    const convId = get().currentConvId;
+    const res = await submitAskResponse({
+      requestId, answer: '', conversationId: convId, action: 'cancel' });
     const state = get();
-    const msgs = state.messages.map(m =>
-      m.pendingAsk?.request_id === requestId ? { ...m, pendingAsk: undefined } : m
-    );
+    if (res.outcome === 'delivered') {
+      // 卡片留在原地标成已取消（本轮会自己收尾），并落库防刷新复活成“等待作答”。
+      const msgs = withAskPatch(state.messages, requestId, { status: 'cancelled' });
+      set({ messages: msgs });
+      if (convId) void saveMessages(convId, msgs);
+      return;
+    }
+    // 没人在等（或送达失败）：纯本地清卡，不发新消息、不改正文。
+    const msgs = withAskPatch(state.messages, requestId, null);
     set({ messages: msgs });
-    if (state.currentConvId) void saveMessages(state.currentConvId, msgs);
+    if (convId) void saveMessages(convId, msgs);
   },
 
   decideSqlApproval: async (approvalId, decision, digest) => {
@@ -1976,6 +2009,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
     );
     set({ messages: msgs });
     if (state.currentConvId) void saveMessages(state.currentConvId, msgs);
+    if (data?.resumed === true) {
+      // 本轮的 execute_sql 还挂在那里等：结果已作为该次工具调用的返回值回到本轮推理，
+      // 时间线接着跑在本条消息里——**不得**再发一轮系统事件消息（那会把同一件事说两遍）。
+      return;
+    }
     const followup = String(data?.followup || '').trim();
     if (!followup) {
       // 服务端没给回灌文案就不能假装成功：显式报错，让用户自己决定怎么继续

@@ -5,11 +5,13 @@
 SOLO 模式允许自由写只读 SQL，但执行前要不要人工确认由**用户自选**
 （``sql_approval=auto|ask``，随请求上送、落审计）。``ask`` 档下 ``execute_sql``
 **不执行**，而是把 SQL 与治理预检结论落成一条 pending，等用户在审批卡上看过后决定 ——
-与 ``ask_user`` 同一范式：不做同流挂起、不建 resume 队列、不占执行权，
-用户决定后作为**新的一轮普通消息**回到对话。
+与 ``ask_user`` 同一范式：**同流挂起**，决定到达后作为本次工具调用的返回值直接回到
+本轮推理（见 ``pending_interactions``）。拿不到可挂起流的链路（外部 MCP 网关）
+则退回“作为系统事件新一轮回来”并显式标注 ``deferred``。
 
 审批必须落库（``adh_sql_approvals``）而不是只放进程内 ``ctx.extra``：
-回合结束（``ExecutionContext`` 销毁）之后用户才点「执行」，进程内上下文活不到那一刻。
+同流等待有上限（默认 120s），超时后回合已结束，用户稍后仍可卡上点「执行」——
+那一刻进程内上下文早已销毁，靠的是库里这条 pending。
 
 职责边界
 --------
@@ -35,23 +37,18 @@ from datetime import datetime, timedelta
 
 logger = logging.getLogger(__name__)
 
-# 事件与“本轮已挂起”标记放 ctx.extra：ExecutionContext 每回合新建，天然回合级，
-# 与 ask_tools / _tool_rounds 用的是同一套共享方式。
-APPROVAL_EVENTS_KEY = "_sql_approval_events"
-APPROVAL_PENDING_KEY = "_sql_approval_pending"
-
-#: 给模型的收尾指令（secure_sdk.before_tool 在本轮已挂起之后 deny 任何工具时也用它）。
-APPROVAL_DENY_REASON = (
-    "本轮已有一条 SQL 挂起待用户审批：用户决定前不要再调用任何工具。"
-    "请直接收尾并告诉用户“有一条 SQL 待你确认”；不要重试同一条 SQL，也不要改用别的通道取数。"
+#: 给模型的**超时**指令：同流等待到点仍无人决定（审批单留在 pending，不静默作废）。
+EXPIRED_RESULT_TEXT = (
+    "这条 SQL 已提交给用户审批，但用户在 {wait_s} 秒内没有决定，本轮不再等：它**没有被执行**。"
+    "请如实告知用户“有一条 SQL 还在等你确认”，并基于已取到的信息收尾；"
+    "不得原样重试同一条 SQL，也不要改用别的通道冒充已取数。"
 )
 
-#: 成功挂起后回给模型的固定文案（**不回显** SQL：用户看的是审批卡，模型不必再抄一遍）。
-PENDING_RESULT_TEXT = (
-    "这条 SQL 已提交给用户审批，本轮到此为止：不要再调用任何工具、不要重试同一条 SQL，"
-    "也不要在正文里贴出 SQL（用户会在审批卡上看到它与治理预检结论）。"
-    "用户批准或拒绝后，结果会作为**系统事件**进来（系统产生的内容，不是用户说的话，"
-    "也不占「用户问题」槽位），届时按结果继续。"
+#: 无可挂起通道（外部 MCP 网关等）时回给模型的文案：**显式标注 deferred**，不是“已送达并会继续”。
+DEFERRED_RESULT_TEXT = (
+    "这条 SQL 已提交为待审批（deferred=true）：当前链路没有可挂起等待的用户界面，"
+    "本轮到此为止，用户批准后的结果会作为**系统事件**回来（系统产生的内容，"
+    "**不是用户说的话**，也不占「用户问题」槽位）。不要重试同一条 SQL，也不要在正文里贴出 SQL。"
 )
 
 MAX_SQL_CHARS = 20000
@@ -72,26 +69,6 @@ _PREVIEW_KEYS = ("verdict", "security", "limit", "target", "permission", "warnin
 def sql_digest(sql: str) -> str:
     """审批对象指纹：对**将要执行的那条 SQL**（已补 LIMIT、已过校验）取 sha256。"""
     return hashlib.sha256(str(sql or "").strip().encode("utf-8")).hexdigest()
-
-
-def sql_pending(ctx) -> bool:
-    """本回合是否已挂起一条待审批 SQL（挂起后本轮不再放行任何工具）。"""
-    extra = getattr(ctx, "extra", None)
-    return bool(extra.get(APPROVAL_PENDING_KEY)) if isinstance(extra, dict) else False
-
-
-def drain_approval_events(extra: dict) -> list:
-    """取走本回合登记的待下发审批事件（按发生顺序），取完即清空。
-
-    与 ``ask_tools.drain_ask_events`` 同口径：不清就会在重试回合把旧事件再发一遍。
-    事件**只带 approval_id / digest / verdict**，SQL 由前端走专用 REST 取。
-    """
-    events = (extra or {}).get(APPROVAL_EVENTS_KEY)
-    if not events:
-        return []
-    drained = list(events)
-    events.clear()
-    return drained
 
 
 def _preview_payload(check_payload: dict | None) -> dict:
@@ -124,18 +101,63 @@ def create_pending(ctx, sql: str, datasource_id, check_payload: dict) -> tuple[i
     return int(approval_id), digest
 
 
-def register_event(extra: dict, approval_id: int, digest: str, verdict: str) -> None:
-    """登记待下发事件 + 置“本轮已挂起”标记。"""
-    if not isinstance(extra, dict):
-        return
-    event = {"type": "sql_approval", "approval_id": int(approval_id),
-             "digest": str(digest or ""), "verdict": str(verdict or "")}
-    events = extra.get(APPROVAL_EVENTS_KEY)
-    if isinstance(events, list):
-        events.append(event)
-    else:
-        extra[APPROVAL_EVENTS_KEY] = [event]
-    extra[APPROVAL_PENDING_KEY] = True
+async def suspend_and_wait(ctx, approval_id: int, digest: str, verdict: str) -> dict:
+    """把审批卡**立刻**下发给用户并同流挂起等决定（与 ask_user 共用登记表）。
+
+    返回三种事实，调用方必须分开处理（不得当成“已执行”）：
+    - ``{"decision": "approved"|"rejected", ...}`` 用户在本轮内决定 → 直接回灌给模型；
+    - ``{"status": "expired"}`` 等待到点（审批单仍 pending，用户稍后可决定 → 系统事件回灌）；
+    - ``{"deferred": True}`` 本链路没有可挂起的流（外部 MCP 网关）。
+
+    事件**只带 approval_id / digest / verdict**，SQL 由前端走专用 REST 取（护栏 §7）。
+    """
+    from backend.modules.mind.execution import pending_interactions as interactions
+
+    extra = getattr(ctx, "extra", None) or {}
+    wait_s = interactions.approval_wait_timeout_s()
+    ref = str(int(approval_id))
+    try:
+        pending = interactions.register(
+            "sql_approval", ref, user_id=int(getattr(ctx, "user_id", 0) or 0),
+            conversation_id=int(extra.get("conversation_id") or 0),
+            payload={"digest": str(digest or ""), "verdict": str(verdict or "")})
+    except ValueError as exc:
+        return {"status": "register_failed", "error": f"审批挂起登记失败：{exc}"}
+    inline = await interactions.emit_event(ctx, {
+        "type": "sql_approval", "approval_id": int(approval_id),
+        "digest": str(digest or ""), "verdict": str(verdict or ""),
+        "wait_seconds": wait_s, "status": "waiting"})
+    if not inline:
+        interactions.discard("sql_approval", ref)
+        logger.warning("[sql_approval] 本链路无可挂起的用户界面，转系统事件回灌: id=%s", approval_id)
+        return {"deferred": True}
+    logger.info("[sql_approval] 同流等待用户决定: id=%s wait=%ss verdict=%s",
+                approval_id, wait_s, verdict or "")
+    outcome = await interactions.await_interaction(ctx, pending, wait_s)
+    if outcome is None:
+        await interactions.emit_event(ctx, {"type": "sql_approval",
+                                           "approval_id": int(approval_id),
+                                           "digest": str(digest or ""), "verdict": str(verdict or ""),
+                                           "status": "expired", "wait_seconds": wait_s})
+        logger.info("[sql_approval] 等待决定超时(%ss): id=%s（审批单仍 pending）", wait_s, approval_id)
+        return {"status": "expired", "wait_seconds": wait_s}
+    return dict(outcome)
+
+
+def _wake_waiter(approval_id: int, *, user_id: int, conversation_id: int, result: dict) -> bool:
+    """唤醒同流等待中的 ``execute_sql``；没人在等（回合已结束/超时）返回 False。
+
+    这不是降级：无人在等时，``decide`` 的响应仍带 ``followup``，前端把它作为**系统事件**
+    新一轮回灌（旧通道），并在返回体里以 ``resumed=false`` 可区分。
+    """
+    from backend.modules.mind.execution import pending_interactions as interactions
+
+    try:
+        interactions.resolve("sql_approval", str(int(approval_id)), user_id=int(user_id or 0),
+                             conversation_id=int(conversation_id or 0), result=result)
+    except (LookupError, ValueError):
+        return False
+    return True
 
 
 def _write_result_file(conversation_id: int, user_id: int, approval_id: int,
@@ -169,11 +191,13 @@ def _followup_text(*, approval_id: int, decision: str, verdict: str = "",
                    row_count: int = 0, columns: list | None = None,
                    preview: list | None = None, truncated: bool = False,
                    result_file: str = "", result_file_error: str = "") -> str:
-    """服务端生成回灌给模型的**系统事件**正文（前端原样上送，不自己编措辞）。
+    """服务端生成回灌给模型的审批结果正文（两条通道共用同一份措辞）。
 
-    审批结果是系统产生的内容、**不是用户说的话**：前端把它放进请求体的 ``system_event``，
-    由服务端注入回合提示词的「系统事件」段，不占「用户问题」槽位、不渲染成用户气泡。
-    不做同流 resume。
+    - **同流**（默认）：本轮的 `execute_sql` 还挂着，这段正文作为该次工具调用的返回值
+      直接回到模型（见 ``suspend_and_wait``）；
+    - **超时/无挂起通道**：前端把它放进请求体的 ``system_event``，由服务端注入回合提示词的
+      「系统事件」段（审批结果是系统产生的内容、**不是用户说的话**，不占「用户问题」槽位、
+      不渲染成用户气泡）。
     """
     head = f"〔SQL 审批结果〕审批单 #{int(approval_id)} "
     if decision == "rejected":
@@ -279,8 +303,13 @@ def decide(approval_id: int, *, user_id: int, username: str = "", user_role: str
     act = str(decision or "").strip().lower()
     if act == "reject":
         _mark(approval_id, "rejected", decided_by=user_id, summary="用户拒绝执行")
-        return {"status": "rejected", "id": int(approval_id),
-                "followup": _followup_text(approval_id=approval_id, decision="rejected")}
+        followup = _followup_text(approval_id=approval_id, decision="rejected")
+        resumed = _wake_waiter(approval_id, user_id=user_id,
+                              conversation_id=int(row.get("conversation_id") or 0),
+                              result={"decision": "rejected", "status": "rejected",
+                                      "followup": followup})
+        return {"status": "rejected", "id": int(approval_id), "followup": followup,
+                "resumed": resumed}
     if act != "approve":
         raise ValueError(f"未知的审批动作「{decision}」（可选：approve / reject）")
 
@@ -345,11 +374,21 @@ def decide(approval_id: int, *, user_id: int, username: str = "", user_role: str
     _mark(approval_id, "executed", decided_by=user_id,
           summary=f"行数 {row_count}，列 {len(names)}，截断={truncated}"
                   + (f"，结果文件 {result_file}" if result_file else f"，结果未落盘：{result_file_error}"))
+    followup = _followup_text(
+        approval_id=approval_id, decision="approved", verdict=verdict,
+        row_count=row_count, columns=names, preview=records[:MAX_FOLLOWUP_ROWS],
+        truncated=truncated, result_file=result_file, result_file_error=result_file_error)
+    # 同流唤醒：本轮的 execute_sql 还挂在那里等——拿到结果就接着本轮推理，
+    # 不再把答案拆成“用户又发了一次消息”。没人在等（已超时/回合已结束）则回 False，
+    # 前端拿 followup 走系统事件新一轮回灌（旧通道，行为不变）。
+    resumed = _wake_waiter(approval_id, user_id=user_id,
+                          conversation_id=int(row.get("conversation_id") or 0),
+                          result={"decision": "approved", "status": "executed",
+                                  "followup": followup, "verdict": verdict,
+                                  "row_count": row_count, "columns": names,
+                                  "truncated": truncated, "result_file": result_file,
+                                  "result_file_error": result_file_error})
     return {"status": "executed", "id": int(approval_id), "verdict": verdict,
             "row_count": row_count, "columns": names, "truncated": truncated,
             "result_file": result_file, "result_file_error": result_file_error,
-            "followup": _followup_text(
-                approval_id=approval_id, decision="approved", verdict=verdict,
-                row_count=row_count, columns=names, preview=records[:MAX_FOLLOWUP_ROWS],
-                truncated=truncated, result_file=result_file,
-                result_file_error=result_file_error)}
+            "followup": followup, "resumed": resumed}

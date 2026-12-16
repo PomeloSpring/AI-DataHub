@@ -14,6 +14,7 @@ import {
   finalizeAssistantMessage, interruptedAssistantMessage,
   cancelledAssistantMessage, failedAssistantMessage,
   pollExecutionRelease, waitUntilIdle,
+  submitAskResponse, withAskPatch, demoteStaleInteractions,
   STOP_CONFIRM_TIMEOUT_MS,
 } from '@/lib/chatStream';
 import { IDLE_CAPACITY, useChatStore } from './chatStore';
@@ -98,10 +99,10 @@ interface AsBotState {
   sendMessage: (text: string, opts?: { forceAgent?: boolean }) => Promise<void>;
   cancelMessage: () => void;
   waitForExecutionRelease: (conversationId: number) => Promise<void>;
-  /** ask_user 交互卡：等本轮流收尾后，作答作为**新一轮普通消息**发出（与 Chat 同一口径）。 */
+  /** ask_user 交互卡：作答经 `/chat/ask/{id}/respond` 交回**仍在挂起的那次工具调用**（与 Chat 同源）。 */
   respondToAsk: (requestId: string, response: string) => Promise<void>;
-  /** 放弃本次提问：只清掉选项卡（不改正文、不发新消息）。 */
-  cancelAsk: (requestId: string) => void;
+  /** 放弃本次提问：告知服务端“用户取消了”，再清卡（不改正文、不发新消息）。 */
+  cancelAsk: (requestId: string) => Promise<void>;
   /** 结果卡视图切换（图表/明细/画像/SQL）。 */
   setViewMode: (idx: number, mode: NonNullable<ChatMessage['viewMode']>) => void;
   /** 重试最后一轮：先摘掉待重试的那一轮再原样重发（否则记录里会出现两条一样的提问）。 */
@@ -208,7 +209,7 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
     try {
       const { data } = await client.get(`/chat/conversations/${convId}`);
       if (get().conversationId !== convId) return;
-      set({ messages: Array.isArray(data?.messages) ? data.messages : get().messages });
+      set({ messages: Array.isArray(data?.messages) ? demoteStaleInteractions(data.messages) : get().messages });
     } catch {
       // 保留上一次成功视图，下轮重试；失败事实由 tasksError 统一提示
     }
@@ -221,7 +222,7 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
     try {
       const { data } = await client.get(`/chat/conversations/${convId}`);
       if (get().abortController !== switching) return;
-      const msgs = Array.isArray(data.messages) ? data.messages : [];
+      const msgs = demoteStaleInteractions(Array.isArray(data.messages) ? data.messages : []);
       set({
         conversationId: convId, messages: msgs, executorSessionId: null,
         abortController: null, capacity: IDLE_CAPACITY,
@@ -528,30 +529,48 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
   respondToAsk: async (requestId, response) => {
     const text = (response || '').trim();
     if (!text) return;
-    // 选项卡只属于这一轮：先清掉，**不改正文**（作答不是这条回答的内容）。
-    set(state => ({
-      messages: state.messages.map(m =>
-        m.pendingAsk?.request_id === requestId ? { ...m, pendingAsk: undefined } : m
-      ),
-    }));
-    // 本轮 SSE 尚未收尾时发新消息会撞 409（执行权未释放）：有界等待，
-    // 超时必须显式告知，不得静默把用户的答案吞掉。
-    const idle = await waitUntilIdle(() => get().loading || get().stopping);
-    if (!idle) {
-      toast.error(i18n.t('chat:store.askSendTimeout'));
+    // 与 chatStore 同一套状态机（withAskPatch / submitAskResponse 都是共用的）：
+    // 作答先送回答挂起中的那一次工具调用，只有本轮已结束时才退化为新消息。
+    set(state => ({ messages: withAskPatch(state.messages, requestId, { status: 'submitting' }) }));
+    const res = await submitAskResponse({
+      requestId, answer: text, conversationId: get().conversationId, action: 'answer' });
+    if (res.outcome === 'delivered') {
+      set(state => ({ messages: withAskPatch(state.messages, requestId, {
+        status: 'answered', answer: text }) }));
       return;
     }
-    await get().sendMessage(text);
+    if (res.outcome === 'gone') {
+      // 没人在等了：显式告知后把作答作为新一轮普通消息发出，不静默吞掉。
+      toast.info(i18n.t('chat:store.askTurnEndedFallback'));
+      set(state => ({ messages: withAskPatch(state.messages, requestId, null) }));
+      const idle = await waitUntilIdle(() => get().loading || get().stopping);
+      if (!idle) {
+        toast.error(i18n.t('chat:store.askSendTimeout'));
+        return;
+      }
+      await get().sendMessage(text);
+      return;
+    }
+    set(state => ({ messages: withAskPatch(state.messages, requestId, { status: 'waiting' }) }));
+    toast.error(res.detail || i18n.t('chat:store.askSendFailed'));
   },
 
-  cancelAsk: (requestId) => {
-    // 纯本地清卡：不写正文、不发新消息。落库是为了刷新后不再把已放弃的选项卡显示回来。
+  cancelAsk: async (requestId) => {
+    // 先告知服务端取消（否则本轮挂到超时），再清卡并落库防刷新复活。
+    const convId = get().conversationId;
+    const res = await submitAskResponse({
+      requestId, answer: '', conversationId: convId, action: 'cancel' });
     const state = get();
-    const msgs = state.messages.map(m =>
-      m.pendingAsk?.request_id === requestId ? { ...m, pendingAsk: undefined } : m
-    );
+    if (res.outcome === 'delivered') {
+      const msgs = withAskPatch(state.messages, requestId, { status: 'cancelled' });
+      set({ messages: msgs });
+      if (!convId) return;
+      void client.put(`/chat/conversations/${convId}`, { messages: projectMessagesForPersist(msgs) })
+        .catch(() => toast.error(i18n.t('chat:store.saveFailed')));
+      return;
+    }
+    const msgs = withAskPatch(state.messages, requestId, null);
     set({ messages: msgs });
-    const convId = state.conversationId;
     if (!convId) return;
     void client.put(`/chat/conversations/${convId}`, { messages: projectMessagesForPersist(msgs) })
       .catch(() => toast.error(i18n.t('chat:store.saveFailed')));

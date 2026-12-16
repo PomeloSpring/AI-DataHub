@@ -624,21 +624,27 @@ class ChatService:
                         yield _sse_event(ev["type"], {k: v for k, v in ev.items() if k != "type"})
                     elif ev.get("type") == "ask_user":
                         # 模型向用户提问（口径缺失/多义）：问题与候选选项交前端渲染成选项卡。
-                        # 用户作答后作为**新的一轮普通消息**回来，本流不做挂起/resume。
+                        # **同流挂起**：工具调用不返回，用户作答后作为该次调用的结果直接回到本轮推理；
+                        # wait_seconds 给前端做倒计时，status(answered/expired/cancelled) 是后续同一
+                        # request_id 的状态更新（超时时卡片要显式退化，不得静默）。
                         yield _sse_event("ask_user", {
                             "request_id": ev.get("request_id", ""),
                             "question": ev.get("question", ""),
                             "options": ev.get("options") or [],
+                            "wait_seconds": int(ev.get("wait_seconds") or 0),
+                            "status": str(ev.get("status") or "waiting"),
                         })
                     elif ev.get("type") == "sql_approval":
                         # SOLO 审批档下 execute_sql 挂起：只透出**审批单 id + digest + 治理结论档位**，
                         # SQL 由前端走专用 REST（GET /chat/sql-approvals/{id}）取 ——
-                        # SQL 不进 SSE、不进聊天历史（护栏 §7）。用户决定后作为**系统事件**回灌
-                        # （不占「用户问题」槽位、不渲染成用户气泡）。
+                        # SQL 不进 SSE、不进聊天历史（护栏 §7）。决定后直接唤醒本轮的 execute_sql；
+                        # 等待超时/回合已结束时无人可唤醒，前端拿 followup 作为**系统事件**新一轮回灌。
                         yield _sse_event("sql_approval", {
                             "approval_id": int(ev.get("approval_id") or 0),
                             "digest": str(ev.get("digest") or ""),
                             "verdict": str(ev.get("verdict") or ""),
+                            "wait_seconds": int(ev.get("wait_seconds") or 0),
+                            "status": str(ev.get("status") or "waiting"),
                         })
                     elif ev.get("type") == "done":
                         result = ev.get("result")

@@ -240,14 +240,34 @@ async def _sql_approval_gate(args, ctx, sql: str):
     except Exception as exc:  # noqa: BLE001 — 挂起失败必须显式拒，不静默变成“直接执行”
         logger.error("SQL 审批挂起失败: %s", exc)
         return _text({"error": f"提交审批失败，本条 SQL 未执行：{exc}"}, is_error=True)
-    sql_approval.register_event(extra, approval_id, digest, verdict)
+    outcome = await sql_approval.suspend_and_wait(ctx, approval_id, digest, verdict)
+    warnings = payload.get("warnings") or []
     # 回给模型的内容**不含 SQL**（用户看的是审批卡），也不含 approval_id（模型用不上）。
-    return _text({
-        "pending": True,
-        "verdict": verdict,
-        "warnings": payload.get("warnings") or [],
-        "message": sql_approval.PENDING_RESULT_TEXT,
-    })
+    if outcome.get("deferred"):
+        # 本链路无可挂起的流（外部 MCP 网关）：事件已落兜底通道，显式标注 deferred。
+        return _text({"pending": True, "deferred": True, "verdict": verdict,
+                      "warnings": warnings, "message": sql_approval.DEFERRED_RESULT_TEXT})
+    if outcome.get("status") == "register_failed":
+        return _text({"error": outcome.get("error") or "审批挂起失败，本条 SQL 未执行",
+                      "warnings": warnings}, is_error=True)
+    if outcome.get("status") == "expired":
+        # 等待到点：审批单仍 pending（用户稍后可批，届时走系统事件回灌），本轮不得重试。
+        return _text({"pending": True, "expired": True, "verdict": verdict, "warnings": warnings,
+                      "message": sql_approval.EXPIRED_RESULT_TEXT.format(
+                          wait_s=int(outcome.get("wait_seconds") or 0))})
+    if str(outcome.get("decision") or "") == "rejected":
+        return _text({"rejected": True, "verdict": verdict, "warnings": warnings,
+                      "message": outcome.get("followup") or "用户拒绝执行该 SQL。"}, is_error=True)
+    if str(outcome.get("decision") or "") == "approved":
+        # 用户已批准并已由治理执行口跑完：结果直接回到本轮，与不挂起时的 execute_sql 同口径。
+        return _text({"approved": True, "verdict": outcome.get("verdict") or verdict,
+                      "row_count": outcome.get("row_count"), "columns": outcome.get("columns") or [],
+                      "truncated": bool(outcome.get("truncated")),
+                      "result_file": outcome.get("result_file") or "",
+                      "result_file_error": outcome.get("result_file_error") or "",
+                      "warnings": warnings, "message": outcome.get("followup") or ""})
+    return _text({"error": "审批未能完成（未知结果），本条 SQL 未执行。",
+                  "warnings": warnings}, is_error=True)
 
 
 async def _create_pending_async(sql_approval, ctx, sql: str, datasource_id, check_payload: dict):

@@ -593,6 +593,55 @@ def decide_sql_approval(
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
+# ── ask_user 作答（同流挂起的唤醒口）──────────────────────────────────────
+
+class AskUserRespondRequest(BaseModel):
+    # 用户点选或手输的原文（action=answer 时必填）
+    answer: Optional[str] = ""
+    # answer（默认）/ cancel（用户点了取消）
+    action: Optional[str] = "answer"
+    conversation_id: Optional[int] = 0
+
+
+@router.post("/ask/{request_id}/respond")
+async def respond_ask_user(
+    request_id: str,
+    req: AskUserRespondRequest,
+    user: UserInfo = Depends(get_current_user),
+):
+    """把用户的作答交回**仍在挂起的那次 ask_user 工具调用**（同流，不新开一轮）。
+
+    身份只取服务端 JWT（不信请求体 user_id）；会话归属不一致同样 404。
+    不存在/不属本人 → 404（前端据此把作答退化为“作为新一轮消息发出”并**显式告知**）；
+    已处理（超时/重复提交）→ 409；文案超长 → 400（不截断用户说的话）。
+    本端点不写任何业务数据，只唤醒等待中的 handler（与 SQL 审批同为个人自助面，不新增权限码）。
+    """
+    from backend.modules.mind.execution import pending_interactions as interactions
+    from backend.modules.mind.execution.sdk_tools.ask_tools import MAX_ANSWER_CHARS
+
+    action = str(req.action or "answer").strip().lower()
+    answer = str(req.answer or "").strip()
+    if action not in ("answer", "cancel"):
+        raise HTTPException(status_code=400, detail=f"未知的作答动作「{action}」（可选：answer / cancel）")
+    if action == "answer" and not answer:
+        raise HTTPException(status_code=400, detail="answer 不能为空：请选中一个候选或输入口径")
+    if len(answer) > MAX_ANSWER_CHARS:
+        raise HTTPException(status_code=400,
+                            detail=f"作答超过 {MAX_ANSWER_CHARS} 字（当前 {len(answer)} 字），请精简后重发")
+
+    try:
+        interactions.resolve(
+            "ask_user", request_id, user_id=int(user["user_id"]),
+            conversation_id=int(req.conversation_id or 0),
+            result=({"status": "cancelled"} if action == "cancel"
+                    else {"status": "answered", "answer": answer}))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return {"status": "delivered", "request_id": request_id, "action": action}
+
+
 # ── Studio 输入框「@」目标资源（先选类型 → 输入名称搜索，不展开全量）─────────────
 
 @router.get("/studio-targets")

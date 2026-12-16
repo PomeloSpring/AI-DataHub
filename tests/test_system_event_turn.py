@@ -157,10 +157,13 @@ def test_prompt_does_not_describe_result_as_a_new_user_message():
     assert "系统事件" in src
     assert "不是用户说的话" in src
 
-    text = sql_approval.PENDING_RESULT_TEXT
+    text = sql_approval.DEFERRED_RESULT_TEXT
     assert "新的一轮消息" not in text
     assert "系统事件" in text
     assert "不是用户说的话" in text
+    # 超时不是“已执行”：文案必须显式说那条 SQL 没被执行
+    assert "没有被执行" in sql_approval.EXPIRED_RESULT_TEXT
+    assert "直接回到本轮" in src, "边界段必须告诉模型结果会接回本轮，否则它问完就收尾"
 
 
 def test_ask_level_boundary_states_result_is_not_user_said():
@@ -172,6 +175,7 @@ def test_ask_level_boundary_states_result_is_not_user_said():
     assert "系统事件" in body
     assert "不是用户说的话" in body
     assert "不得原样重试同一条 SQL" in body
+    assert "直接回到本轮" in body
 
 
 def test_solo_skill_body_states_result_is_a_system_event():

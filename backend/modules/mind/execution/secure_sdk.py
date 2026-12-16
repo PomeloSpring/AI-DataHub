@@ -179,23 +179,17 @@ def build_options(adapter, task, backend):
               "source": limits["rounds_source"]}
     ctx.extra["_tool_rounds"] = rounds
 
-    from backend.modules.mind.execution.sdk_tools.ask_tools import ASK_DENY_REASON, ask_issued
-    from backend.modules.mind.execution.sql_approval import APPROVAL_DENY_REASON, sql_pending
+    from backend.modules.mind.execution import pending_interactions as interactions
 
     async def before_tool(data, tool_use_id, context):
         name = data.get("tool_name", "")
-        if ask_issued(ctx):
-            # 本轮已用 ask_user 提问：用户作答前任何工具都不放行（不计入轮次）。
-            # 否则模型会“边问边按默认值跑数”，把还没确认的口径当成已确认——错数比没答案危害大。
-            logger.info("本轮已向用户提问，提问后不再放行工具: %s", name)
+        if interactions.has_pending(ctx.extra):
+            # 本回合有一次提问 / SQL 审批正在同流等用户作答：作答到达前不放行其它工具
+            # （不计入轮次）。同流挂起后模型本就在等这条工具返回，这里只是防御性兜底：
+            # 否则“边问边跑数”会把还没确认的口径当成已确认 —— 错数比没答案危害大。
+            logger.info("本回合有交互正等待用户作答，等待期间不再放行工具: %s", name)
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                           "permissionDecisionReason": ASK_DENY_REASON}}
-        if sql_pending(ctx):
-            # 本轮已有一条 SQL 挂起待审批：用户决定前不再放行任何工具（不计入轮次）。
-            # 否则模型会“边等审批边换一条路把数跑了”，用户批的就不再是实际执行的那条。
-            logger.info("本轮已有 SQL 挂起待用户审批，审批前不再放行工具: %s", name)
-            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                           "permissionDecisionReason": APPROVAL_DENY_REASON}}
+                                           "permissionDecisionReason": interactions.INTERACTION_PENDING_REASON}}
         allowed, reason = enforce_tool_round_limit(rounds, name)
         if not allowed:
             logger.warning("本轮工具调用已达上限 %s 次，拒绝第 %s 次调用并要求模型收尾: %s",
@@ -662,6 +656,7 @@ async def execute_stream(adapter, task, backend):
 
     async def pump():
         import time as _time
+        from backend.modules.mind.execution import pending_interactions as interactions
         with anyio.CancelScope() as scope:
             ready.set_result(scope)
             completed = False
@@ -675,7 +670,23 @@ async def execute_stream(adapter, task, backend):
             t0 = _time.monotonic()
             timed_out = False
             try:
-                with anyio.move_on_after(limit_s) as timeout_scope:
+                # 用可变 deadline 的 CancelScope 而不是 move_on_after：ask_user / SQL 审批改成
+                # **同流挂起**后，等用户作答的那段时间不属于“模型工作”，必须从墙钟里摘出去
+                # （pending_interactions.await_interaction 等待前顺延、返回后按实际等待回扣）。
+                # move_on_after 的 deadline 同样可写，但语义上它就是“到点为止”，这里要的是
+                # “可暂停的预算”，显式建 scope 更诚实。
+                with anyio.CancelScope(deadline=anyio.current_time() + limit_s) as timeout_scope:
+                    async def _emit_event(event):
+                        # 工具 handler 在**另一个任务**里往队列塞事件（提问/审批必须先到达用户
+                        # 才可能有人作答；靠“下一条 SDK 消息再 drain”会自死锁）。
+                        await queue.put(event)
+
+                    def _extend_clock(seconds):
+                        timeout_scope.deadline = timeout_scope.deadline + float(seconds)
+
+                    task.context.extra[interactions.EMIT_KEY] = _emit_event
+                    task.context.extra[interactions.EXTEND_CLOCK_KEY] = _extend_clock
+                    task.context.extra.setdefault(interactions.DEFERRED_EVENTS_KEY, [])
                     async with aclosing(_execute_stream(adapter, task, backend)) as stream:
                         async for event in stream:
                             etype = event.get("type")
@@ -1021,25 +1032,21 @@ def _drain_context_events(extra: dict) -> list:
     return [{"type": "context", **ev} for ev in drained]
 
 
-def _drain_ask_events(extra: dict) -> list:
-    """取走 ask_tools 登记的待发送提问事件（用户界面要渲染选项卡）。
+def _drain_deferred_events(extra: dict) -> list:
+    """取走“本链路拿不到 SSE 队列”时落进兜底列表的交互事件（提问/审批）。
 
-    与 _drain_context_events 同口径：取完即清空，避免重试回合把旧问题再发一遍。
-    事件自带 type="ask_user"，透传到 chat_service 后转成同名 SSE。
+    正常交互链路不会走到这里：ask_user / sql_approval 现在由工具 handler 经
+    ``pending_interactions.emit_event`` **同流直发**（挂起前必须先把问题送到前端，
+    靠“下一条 SDK 消息再 drain”会自死锁）。取完即清空，避免重试回合重发。
     """
-    from backend.modules.mind.execution.sdk_tools.ask_tools import drain_ask_events
-    return drain_ask_events(extra)
+    from backend.modules.mind.execution import pending_interactions as interactions
 
-
-def _drain_approval_events(extra: dict) -> list:
-    """取走 sql_approval 登记的待发送审批事件（前端据此渲染审批卡）。
-
-    与 _drain_ask_events 同口径：取完即清空，避免重试回合把旧审批单再发一遍。
-    事件**只带 approval_id / digest / verdict** —— SQL 由前端走专用 REST 取，
-    不进 SSE、不进聊天历史（护栏 §7）。
-    """
-    from backend.modules.mind.execution.sql_approval import drain_approval_events
-    return drain_approval_events(extra)
+    events = (extra or {}).get(interactions.DEFERRED_EVENTS_KEY)
+    if not events:
+        return []
+    drained = list(events)
+    events.clear()
+    return drained
 
 
 def mode_denied_tool(ctx, tool_name: str) -> tuple[bool, str]:
@@ -1261,16 +1268,14 @@ async def _execute_stream(adapter, task, backend):
                 # CLI 的 autoCompact 发生在回合中间（不插这里就看不见）：按发生顺序透出
                 for _ce in _drain_context_events(task.context.extra):
                     yield _ce
-                for _ae in _drain_ask_events(task.context.extra):
-                    yield _ae
-                for _se in _drain_approval_events(task.context.extra):
-                    yield _se
+                # 提问/审批事件正常走同流直发（execute_stream.pump 接的 emitter）；
+                # 这里只兜“本链路拿不到 SSE 队列”的那一类（外部 MCP 网关），不另起第二套挂起。
+                for _de in _drain_deferred_events(task.context.extra):
+                    yield _de
             for _ce in _drain_context_events(task.context.extra):
                 yield _ce
-            for _ae in _drain_ask_events(task.context.extra):
-                yield _ae
-            for _se in _drain_approval_events(task.context.extra):
-                yield _se
+            for _de in _drain_deferred_events(task.context.extra):
+                yield _de
 
         # 提供商繁忙的有限自动重试。三个前提缺一不可：
         # 1) 只重试可恢复分类（rate_limited / provider_busy）：超时、被停止、权限拒绝
@@ -1426,6 +1431,16 @@ async def _execute_stream(adapter, task, backend):
         # 断连取消（GeneratorExit/CancelledError 属 BaseException，不走 except 分支）
         # 同样要后台收尾释放执行权，不能只挂在正常路径上。
         runtime = runtime or task.context.extra.get("secure_runtime")
+        # 同流挂起的兜底清理：回合已经结束，登记表里还在等用户的提问/审批必须撤掉，
+        # 否则用户稍后点「确认发送」会拿到 delivered，而已经没有 handler 在接（作答静默丢失）。
+        try:
+            from backend.modules.mind.execution import pending_interactions as _pi
+            _n = _pi.cancel_all(conversation_id=int((task.context.extra or {}).get("conversation_id") or 0),
+                               reason="turn_ended")
+            if _n:
+                logger.info("回合结束，已撤销 %d 条仍在等待用户作答的交互", _n)
+        except Exception as exc:  # noqa: BLE001 — 清理失败不得影响收尾
+            logger.debug("交互挂起清理失败（不影响收尾）: %s", exc)
         # done 先行、收尾后置：此时无未交付异常在传播（异常已被 except 接住或正在
         # 断连拆流），yield 合法；若消费者已断开，GeneratorExit 会在本 yield 处
         # 接管，下方移交已在 yield 前完成，执行权释放不会丢。

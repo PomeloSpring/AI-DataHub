@@ -31,6 +31,12 @@ interface Props {
   conversationId: number | null;
   /** SSE 事件里带的治理结论档位（预览没回来前先显示，不当权威） */
   verdict: string;
+  /**
+   * 同流等待状态：waiting=本轮还在等（决定直接回到本轮）；
+   * expired=本轮已不再等（超时/回合结束）—— 决定仍有效，但会作为系统事件新一轮回灌。
+   * 必须让用户看得见这个差别，否则他会以为批了就本轮接着跑。
+   */
+  status?: string;
   onDecide: (approvalId: number, decision: 'approve' | 'reject', digest: string) => void;
 }
 
@@ -41,7 +47,7 @@ function asList(value: unknown): string[] {
   return [typeof value === 'string' ? value : JSON.stringify(value)];
 }
 
-export default function SqlApprovalCard({ approvalId, conversationId, verdict, onDecide }: Props) {
+export default function SqlApprovalCard({ approvalId, conversationId, verdict, status, onDecide }: Props) {
   const { t } = useTranslation('chat');
   const [preview, setPreview] = useState<SqlApprovalPreview | null>(null);
   const [loading, setLoading] = useState(true);
@@ -218,7 +224,9 @@ export default function SqlApprovalCard({ approvalId, conversationId, verdict, o
           >
             {submitting === 'reject' ? t('sqlApproval.submitting') : t('sqlApproval.reject')}
           </Button>
-          <span className="text-[11px] text-muted-foreground">{t('sqlApproval.note')}</span>
+          <span className="text-[11px] text-muted-foreground">
+            {status === 'expired' ? t('sqlApproval.expiredNote') : t('sqlApproval.note')}
+          </span>
         </div>
       )}
     </div>

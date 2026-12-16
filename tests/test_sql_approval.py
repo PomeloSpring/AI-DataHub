@@ -35,6 +35,7 @@ import backend.semantics.execute as sem_exec
 from backend.core import query_executor as qexec
 from backend.core.role_service import role_service
 from backend.modules.mind.execution import secure_sdk, slash_commands, sql_approval
+from backend.modules.mind.execution import pending_interactions as pi
 from backend.modules.mind.execution.models import ExecutionContext
 from backend.modules.mind.execution.sdk_tools import context as ctxmod
 
@@ -146,10 +147,12 @@ def _raise_no_workspace():
 # ── 1. 挂起：ask 档不执行，auto 档看 verdict ────────────────────────────────
 
 def test_ask_level_suspends_and_never_executes(monkeypatch):
-    """ask 档：execute_sql **不执行**，落 pending + 登记事件，回给模型的是"已提交待审批"。
+    """ask 档（无可挂起流的链路）：execute_sql **不执行**，落 pending + 显式 deferred。
 
     走完整 `execute_sql` 工具路径（不是只测闸门函数），因为"不执行"这条不变量
     只有在整条链路上才成立 —— 闸门返回 None 就等于放行。
+    本用例的 ctx 没接 emitter（外部 MCP 网关形态）：必须回 deferred=true，
+    不得静默挂起等一个永远不会来的决定。
     """
     ctx = _ctx(chat_mode="solo", sql_approval="ask")
     ctxmod.set_execution_context(ctx)
@@ -164,16 +167,65 @@ def test_ask_level_suspends_and_never_executes(monkeypatch):
     out = _payload(asyncio.run(qt.execute_sql({"sql": SQL})))
 
     assert ran == [], "ask 档不得执行任何 SQL"
-    assert out["pending"] is True and out["verdict"] == "ok"
+    assert out["pending"] is True and out["verdict"] == "ok" and out["deferred"] is True
     assert len(calls) == 1 and calls[0]["sql"].strip().upper().startswith("SELECT")
-    # 本轮已挂起：后续工具一律 deny（见 test_pending_marks_turn_and_denies_further_tools）
-    assert sql_approval.sql_pending(ctx) is True
-    events = sql_approval.drain_approval_events(ctx.extra)
+    # deferred 路径不留挂起项（否则回合结束了登记表里还有一行）
+    assert pi.has_pending(ctx.extra) is False
+    events = secure_sdk._drain_deferred_events(ctx.extra)
     assert [e["type"] for e in events] == ["sql_approval"]
     assert events[0]["approval_id"] == 101
     assert events[0]["digest"] == sql_approval.sql_digest(calls[0]["sql"])
-    # 事件里只带 id/digest/verdict：SQL 由前端走专用 REST 取，不进 SSE
-    assert set(events[0]) == {"type", "approval_id", "digest", "verdict"}
+    # 事件里只带 id/digest/verdict/等待口径：SQL 由前端走专用 REST 取，不进 SSE
+    assert set(events[0]) == {"type", "approval_id", "digest", "verdict", "wait_seconds", "status"}
+
+
+def test_ask_level_waits_inline_and_returns_result_in_same_turn(monkeypatch):
+    """同流挂起（交互链路）：事件先下发 → handler 不返回 → 决定到达后结果回到本轮。
+
+    锁三件事：① 事件必须在挂起**之前**就出去（否则自死锁）；② 等待期间 `has_pending`
+    为真（before_tool 据此 deny 其它工具，杜绝"边等审批边换条路把数跑了"）；
+    ③ 工具链本身不执行 SQL —— 执行只发生在用户点「执行」后的 decide 里。
+    """
+    events: list = []
+
+    async def emit(event):
+        events.append(event)
+
+    ctx = _ctx(chat_mode="solo", sql_approval="ask", **{pi.EMIT_KEY: emit,
+                                                        pi.EXTEND_CLOCK_KEY: lambda s: None})
+    ctxmod.set_execution_context(ctx)
+    _patch_check(monkeypatch, {"verdict": "warn", "warnings": ["缺 LIMIT"]})
+    _patch_ds(monkeypatch)
+    calls = _pending_recorder(monkeypatch)
+    ran = []
+    monkeypatch.setattr(sem_exec, "execute_sql",
+                        lambda *a, **k: ran.append(a) or _fake_result())
+
+    async def drive():
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(qt.execute_sql({"sql": SQL}))
+        for _ in range(2000):
+            await asyncio.sleep(0)
+            if events:
+                break
+        else:
+            raise AssertionError("审批事件未下发（同流挂起的前置条件破了）")
+        assert not task.done(), "事件刚下发就返回 = 没有真的挂起"
+        assert pi.has_pending(ctx.extra) is True
+        pi.resolve("sql_approval", "101", user_id=42,
+                   result={"decision": "approved", "status": "executed",
+                           "followup": "〔SQL 审批结果〕已由用户批准并执行完成", "row_count": 3,
+                           "columns": ["a"], "verdict": "warn"})
+        return await task
+
+    out = _payload(asyncio.run(drive()))
+
+    assert ran == [], "批准后的执行发生在 decide，不在工具 handler 里"
+    assert out["approved"] is True and out["row_count"] == 3 and out["verdict"] == "warn"
+    assert "已由用户批准并执行完成" in out["message"]
+    assert len(calls) == 1
+    assert pi.has_pending(ctx.extra) is False, "唤醒后必须撤销挂起项"
+    assert [e.get("status") for e in events] == ["waiting"], events
 
 
 def test_suspended_payload_carries_no_sql_and_no_approval_id(monkeypatch):
@@ -226,7 +278,7 @@ def test_blocked_is_hard_rejected_and_never_suspended(monkeypatch):
     assert out.get("isError") is True or _payload(out).get("error")
     assert "blocked" in json.dumps(_payload(out), ensure_ascii=False)
     assert calls == []
-    assert sql_approval.sql_pending(ctx) is False
+    assert pi.has_pending(ctx.extra) is False
 
 
 def test_modes_without_approval_never_touch_the_gate(monkeypatch):
@@ -482,35 +534,65 @@ def test_unknown_decision_is_rejected(monkeypatch):
 # ── 4. pending 期间 deny 后续工具 ──────────────────────────────────────────
 
 def test_pending_marks_turn_and_denies_further_tools():
-    """本轮挂起后任何工具都不放行：否则模型会"边等审批边换条路把数跑了"。
+    """同流挂起期间任何工具都不放行：否则模型会"边等审批边换条路把数跑了"。
 
-    行为锁在 `sql_pending`（before_tool 的唯一判据）+ 接线锁在 `build_options` 源码
-    （与 tests/test_ask_user_tool.py 同一写法：`before_tool` 是闭包，无法单独取用）。
+    行为锁在 `pending_interactions.has_pending`（before_tool 的唯一判据，与 ask_user 共用一份）
+    + 接线锁在 `build_options` 源码（`before_tool` 是闭包，无法单独取用）。
     """
     ctx = _ctx(chat_mode="solo", sql_approval="ask")
-    assert sql_approval.sql_pending(ctx) is False
+    assert pi.has_pending(ctx.extra) is False
 
-    sql_approval.register_event(ctx.extra, 101, "digest-x", "warn")
+    async def drive():
+        # register 需要运行中的事件循环（future 要绑到回合所在的 loop）
+        pending = pi.register("sql_approval", "101", user_id=42, conversation_id=99,
+                              payload={"digest": "digest-x"})
+        pi.track(ctx, pending)
+        assert pi.has_pending(ctx.extra) is True
+        pi.discard("sql_approval", "101")
+        return True
 
-    assert sql_approval.sql_pending(ctx) is True
+    assert asyncio.run(drive())
     src = inspect.getsource(secure_sdk.build_options)
-    assert "sql_pending(ctx)" in src
-    assert "APPROVAL_DENY_REASON" in src
+    assert "interactions.has_pending(ctx.extra)" in src
+    assert "INTERACTION_PENDING_REASON" in src
     assert "permissionDecision" in src
-    # 拒绝理由必须点名"不得重试/换通道"，否则模型会当成普通失败再试一次
-    assert "不要重试同一条 SQL" in sql_approval.APPROVAL_DENY_REASON
+    # 拒因必须点名"作答前不要调用其它工具"，否则模型会当成普通失败再试一次
+    assert "作答前不要再调用任何工具" in pi.INTERACTION_PENDING_REASON
 
 
-def test_drain_approval_events_clears_after_read():
-    """事件取走即清空：不清就会在重试回合把旧审批卡再发一遍。"""
-    extra = {}
-    sql_approval.register_event(extra, 1, "d1", "ok")
-    sql_approval.register_event(extra, 2, "d2", "warn")
+def test_wait_timeout_keeps_approval_row_and_reports_expired(monkeypatch):
+    """等待到点：审批单仍是 pending（用户稍后可批 → 系统事件回灌），但本轮显式拿到 expired。"""
+    events: list = []
 
-    drained = sql_approval.drain_approval_events(extra)
+    async def emit(event):
+        events.append(event)
 
-    assert [e["approval_id"] for e in drained] == [1, 2]
-    assert sql_approval.drain_approval_events(extra) == []
+    ctx = _ctx(chat_mode="solo", sql_approval="ask", **{pi.EMIT_KEY: emit,
+                                                        pi.EXTEND_CLOCK_KEY: lambda s: None})
+    _patch_check(monkeypatch, {"verdict": "warn", "warnings": ["缺 LIMIT"]})
+    _patch_ds(monkeypatch)
+    _pending_recorder(monkeypatch)
+    monkeypatch.setattr(pi, "approval_wait_timeout_s", lambda: 0)
+
+    out = _payload(asyncio.run(qt._sql_approval_gate({"sql": SQL}, ctx, SQL)))
+
+    assert out["pending"] is True and out["expired"] is True, out
+    assert "没有决定" in out["message"] and "没有被执行" in out["message"], out
+    assert [e.get("status") for e in events] == ["waiting", "expired"], events
+    assert pi.has_pending(ctx.extra) is False
+
+
+def test_drain_deferred_events_clears_after_read():
+    """兜底通道取走即清空：不清就会在重试回合把旧提问/审批卡再发一遍。"""
+    extra = {pi.DEFERRED_EVENTS_KEY: [
+        {"type": "sql_approval", "approval_id": 1},
+        {"type": "ask_user", "request_id": "r2"},
+    ]}
+
+    drained = secure_sdk._drain_deferred_events(extra)
+
+    assert [e.get("approval_id") or e.get("request_id") for e in drained] == [1, "r2"]
+    assert secure_sdk._drain_deferred_events(extra) == []
 
 
 # ── 5. 模式表同源：只有带 approval 的档位才走闸门 ───────────────────────────
