@@ -13,11 +13,12 @@
 - POST   /admin/skills           新建自定义技能(写 SKILL.md 文件夹)
 - PUT    /admin/skills/{name}    更新自定义技能
 - DELETE /admin/skills/{name}    删除自定义技能(内置拒绝)
+- POST   /admin/skills/import-zip 上传 zip 包导入整个技能目录(SKILL.md + references/)
 """
 
 import logging
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
 from backend.modules.mind.config import skill_loader
@@ -86,6 +87,49 @@ def create_admin_skill(req: SkillUpsert):
     except Exception as e:  # noqa: BLE001
         logger.error("Create skill failed: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _read_zip_upload(file: UploadFile) -> tuple[bytes, str]:
+    """分块读 zip 上传体, 超上限立即拒（不把大文件整份吸进内存再判）。"""
+    limit = skill_loader.MAX_SKILL_ZIP_BYTES
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = file.file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise HTTPException(status_code=413,
+                                detail=f"技能包不能超过 {limit // 1048576}MB，请剔除无关文件后再传")
+        chunks.append(chunk)
+    return b"".join(chunks), (file.filename or "")
+
+
+@router.post("/admin/skills/import-zip")
+def import_admin_skill_zip(file: UploadFile = File(...), overwrite: bool = Query(False)):
+    """上传 zip 导入整个技能目录（`<技能名>/SKILL.md` + `references/`，支持一次多个）。
+
+    与表单新建走同一条落盘链（`skill_loader` 是唯一写入口），只是入口形态换成目录：
+    装载控制键（intent / requires_any / triggers / refs）与参考剧本只在文件层存在，
+    表单写不了 —— 没这个入口就只能提交进仓库或手工拷目录（运维旁路，不是产品能力）。
+    校验不通过 → 400 逐条原因（不部分成功、不静默丢文件）；导入的技能一律标 `source: custom`。
+    """
+    data, filename = _read_zip_upload(file)
+    default_name = filename[:-4] if filename.lower().endswith(".zip") else filename
+    try:
+        result = skill_loader.import_skill_zip(data, overwrite=overwrite, default_name=default_name)
+    except skill_loader.SkillImportError as e:
+        logger.warning("Import skill zip rejected (%s): %s", filename, e)
+        raise HTTPException(status_code=400, detail=str(e)) from None
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        logger.error("Import skill zip failed (%s): %s", filename, e)
+        raise HTTPException(status_code=500, detail=f"导入失败：{e}") from None
+    if not result.get("imported"):
+        raise HTTPException(status_code=400, detail="包里没有找到可导入的技能（需 <技能名>/SKILL.md 形态）")
+    return result
 
 
 @router.put("/admin/skills/{name}")

@@ -2,6 +2,8 @@
 
 Skills are prompt templates that agents can dynamically load.
 系统技能与自定义技能均落盘为 Qoder 规范 SKILL.md（YAML frontmatter + Markdown 正文）。
+目录里还可带 `references/*.md`（frontmatter `refs` 声明后由 `load_skill_guide(ref=…)` 取回）；
+整个目录可经 `import_skill_zip()` 从 zip 包导入（管理页「上传 ZIP」），与手写目录同形。
 
 历史上还存在一层“DB 覆盖”（adh_skills 表，DB > File）已**退役删除**：
   * 全仓无任何建表迁移、无任何生产写入（保存走 save_skill_folder 落盘），
@@ -40,11 +42,14 @@ A TTL cache (default 60s) enables dynamic hot-reload: SKILL.md 修改
     所有回合都为可能不发生的问题付费；拆成按 key 取回的 ref，用到才付。
 """
 
+import io
 import logging
 import os
 import re
 import shutil
+import stat
 import time
+import zipfile
 from pathlib import Path
 from typing import Optional
 
@@ -571,3 +576,262 @@ def read_skill_markdown(name: str) -> Optional[str]:
         front = yaml.safe_dump({"name": name, **meta}, allow_unicode=True, sort_keys=False).strip()
         return f"---\n{front}\n---\n\n{body}\n"
     return None
+
+
+# ── ZIP 包导入(把「文件夹 + SKILL.md + references/」整包搬进本环境) ──────────
+#
+# 为什么需要它: 管理页表单只能写 SKILL.md 一份, 而装载控制键(intent / requires_any /
+# triggers / refs)与参考剧本都在文件层。想在别的机器/别的实例复用一套技能, 过去只能
+# 提交进仓库或手工 scp 目录 —— 那是运维旁路, 不是产品能力。
+# 口径: 导入产物与手写技能目录**完全同形**(loader 只认 SKILL.md + frontmatter refs 声明的
+# references/ 文件), 所以这里不引入任何新格式, 只做"安全解包 + 结构识别 + 落盘前校验"。
+
+#: 上传体上限。技能目录实测最大者(screen-builder)含 references 也不过几百 KB, 10MB 足够宽松。
+MAX_SKILL_ZIP_BYTES = 10 * 1024 * 1024
+#: 包内文件数与解压后总字节上限(zip bomb: 压缩比极高的包能把磁盘与内存打满)。
+_MAX_ZIP_ENTRIES = 300
+_MAX_UNCOMPRESSED_BYTES = 40 * 1024 * 1024
+#: 单个参考剧本上限(与 SKILL_GUIDE_MAX_CHARS 同量级再放宽; 超了模型也拿不全, 不如拒收)。
+_MAX_REF_BYTES = 2 * 1024 * 1024
+
+#: 落盘白名单在 `_validate_package` 里判(SKILL.md + `references/**` + refs 声明的路径)。
+#: 其余条目一律进忽略清单并写明原因(静默丢文件会让用户以为"传上去就生效了", 与
+#: no-silent-degradation 冲突)。
+#: 打包工具/系统产生的噪音: 直接丢弃, 不计入 ignored(否则清单被垃圾项刷屏)。
+_NOISE_RE = re.compile(r"(^|/)(__MACOSX/|\._|\.DS_Store$|Thumbs\.db$|desktop\.ini$)", re.I)
+
+
+class SkillImportError(ValueError):
+    """整包导入被拒。`errors` 是逐条可操作原因, API 层原样回给用户(不做部分成功)。"""
+
+    def __init__(self, message: str, errors: Optional[list] = None):
+        super().__init__(message)
+        self.errors = [str(x) for x in (errors or [])]
+
+
+def _safe_zip_name(raw: str) -> Optional[str]:
+    """zip 条目名 → 归一相对路径; 绝对路径/盘符/`..`/符号链接路径一律回 None(拒收)。
+
+    Windows 打包工具会用反斜杠, 先统一成 `/`; 归一后仍必须落在包内(不越过根)。
+    """
+    text = str(raw or "").replace("\\", "/").strip()
+    if not text or text.startswith("/") or re.match(r"^[A-Za-z]:/", text):
+        return None
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def _sanitize_skill_name(raw: str) -> str:
+    """把 zip 文件名一类的外部名收敛成合法技能名(仅字母数字下划线连字符)。"""
+    stem = re.sub(r"\.zip$", "", str(raw or "").strip(), flags=re.I)
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "-", stem).strip("-")
+    return stem[:64]
+
+
+def _detect_symlink(info: "zipfile.ZipInfo") -> bool:
+    mode = (info.external_attr >> 16) & 0o170000
+    return mode == stat.S_IFLNK
+
+
+def _read_zip(data: bytes) -> dict:
+    """zip 字节 → `{归一相对路径: bytes}`, 顺带完成条目数/总量/符号链接/越根四道闸。
+
+    全部**硬拒**(不是跳过): 一个越根条目就意味着能写到 skills/ 之外, 拿"忽略这一条"继续
+    等于给用户一个能写任意路径的接口。
+    """
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, OSError) as e:  # noqa: BLE001
+        raise SkillImportError(f"不是合法的 zip 包（{e}）；请打包目录后重试") from None
+    with zf:
+        entries = [i for i in zf.infolist() if not i.is_dir()]
+        if len(entries) > _MAX_ZIP_ENTRIES:
+            raise SkillImportError(f"包内文件过多（{len(entries)} > {_MAX_ZIP_ENTRIES}）；"
+                                   "技能包只应包含 SKILL.md 与 references/，请清理后再传")
+        if sum(i.file_size for i in entries) > _MAX_UNCOMPRESSED_BYTES:
+            raise SkillImportError(f"解压后体积过大（>{_MAX_UNCOMPRESSED_BYTES // 1048576}MB），已拒收")
+        files: dict = {}
+        for info in entries:
+            rel = _safe_zip_name(info.filename)
+            if rel is None:
+                raise SkillImportError(f"包内存在非法路径条目（{info.filename!r}），已整包拒收")
+            if _detect_symlink(info):
+                raise SkillImportError(f"包内不允许符号链接（{rel}），已整包拒收")
+            if _NOISE_RE.search(rel):
+                continue
+            if info.file_size > _MAX_REF_BYTES:
+                raise SkillImportError(f"{rel} 超过单文件上限 {_MAX_REF_BYTES // 1048576}MB，已整包拒收")
+            files[rel] = zf.read(info)
+        if not files:
+            raise SkillImportError("包内没有可导入的文件（只剩系统垃圾文件？）")
+        return files
+
+
+def _group_packages(files: dict, default_name: str) -> tuple[list, list]:
+    """把扁平条目切成技能包 → `([(技能名, {包内相对路径: bytes}), ...], 忽略清单)`。
+
+    认三种形态(覆盖 Qoder 习惯与常见打包手滑):
+      A. 根下直接是 SKILL.md          → 单技能, 名取 zip 文件名;
+      B. 唯一顶层目录含 SKILL.md      → 单技能, 名取该目录名(与仓库目录同形, 最常见);
+      C. 多个顶层目录各自含 SKILL.md  → 批量导入(一次搬一套技能)。
+    形态 B 与 C 只差在顶层目录数量, 走同一段逻辑。未被任何包吸收的条目进忽略清单
+    并写明原因, **不静默丢**。
+    """
+    ignored: list = []
+
+    def _strip(prefix: str) -> dict:
+        return {k[len(prefix) + 1:]: v for k, v in files.items() if k.startswith(prefix + "/")}
+
+    def _collect(label: str, entries: dict) -> dict:
+        """摘掉 versions/(平台侧快照), 其余原样交给 `_validate_package` 判落不落盘。"""
+        out: dict = {}
+        for k, v in entries.items():
+            if k.startswith("versions/"):
+                ignored.append({"file": f"{label}{k}",
+                                "reason": "versions/ 是平台侧快照，导入后由系统重新生成，已忽略"})
+                continue
+            out[k] = v
+        return out
+
+    def _as_skill_name(raw: str) -> str:
+        name = _sanitize_skill_name(raw or "")
+        if not name or not is_valid_skill_name(name):
+            raise SkillImportError(f"目录/文件名 {raw!r} 不是合法技能名（仅允许字母/数字/下划线/连字符）")
+        return name
+
+    # A. 根即技能目录
+    if "SKILL.md" in files:
+        if not str(default_name or "").strip():
+            raise SkillImportError("根级 SKILL.md 无法确定技能名：请用 <技能名>.zip 命名，"
+                                   "或把技能放进一层同名目录后再打包")
+        return [(_as_skill_name(default_name), _collect("", files))], ignored
+
+    # B/C. 顶层目录各为一个技能
+    dirs = sorted({p.split("/", 1)[0] for p in files if "/" in p})
+    skill_dirs = [d for d in dirs if f"{d}/SKILL.md" in files]
+    if not skill_dirs:
+        raise SkillImportError("包内找不到 SKILL.md：技能包必须是 <技能名>/SKILL.md 的目录形态")
+    packages = [(_as_skill_name(d), _collect(f"{d}/", _strip(d))) for d in skill_dirs]
+    for d in dirs:
+        if d not in skill_dirs:
+            ignored.append({"file": f"{d}/", "reason": "该目录下没有 SKILL.md，不是技能包，已忽略"})
+    for top in [k for k in files if "/" not in k]:
+        ignored.append({"file": top, "reason": "顶层散文件不属于任何技能目录，已忽略"})
+    return packages, ignored
+
+
+def _validate_package(name: str, payload: dict, *, overwrite: bool) -> dict:
+    """校验单个技能包 → 落盘计划 `{name, markdown, files, display_name, refs, notes, overwrite}`。
+
+    四道硬门(全是"传上去也不生效"的成因, 宁可拒收也不要落一个半态技能):
+      ① SKILL.md 必须存在且能按 utf-8 文本读;
+      ② 正文非空 —— `as_bots.load_skills()` 对空正文直接跳过, 技能会静默消失;
+      ③ frontmatter `refs` 声明的文件必须真在包里 —— 否则提示词 advertise 了一个永远
+         取不回的剧本(历史缺陷: screen-builder 正文写"见 references/xxx.md"却无加载方);
+      ④ 同名冲突: 内置技能一律拒绝(与 PUT/DELETE 同口径), 自定义技能默认拒绝、
+         `overwrite=true` 才替换(替换前自动快照版本, 可回滚)。
+
+    落盘面与 loader 可读面严格一致: SKILL.md + `references/**` + refs 显式声明的路径;
+    其余条目回到 `ignored`(写明"无加载方")而不是默默丢。`references/` 里未被 refs 声明的文件
+    仍落盘(不丢用户资产), 但给一条 note 说明模型取不回、需补声明。
+    """
+    errors: list = []
+    notes: list = []
+    dropped: list = []
+    raw_md = payload.get("SKILL.md")
+    if raw_md is None:
+        raise SkillImportError(f"技能 {name} 缺少 SKILL.md")
+    try:
+        text = raw_md.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SkillImportError(f"{name}/SKILL.md 不是 utf-8 文本") from None
+
+    meta, body = _parse_skill_md(text)
+    if not body.strip():
+        errors.append(f"技能「{name}」正文为空：空正文的技能不会进入 AS-BOT 装载"
+                      "（load_skills 直接跳过），请把作业细则写进 SKILL.md 正文后再传")
+    fm_name = str(meta.get("name") or "").strip()
+    if fm_name and _sanitize_skill_name(fm_name) != name:
+        notes.append(f"frontmatter name={fm_name!r} 与目录名不一致，已按目录名 {name!r} 落盘")
+
+    refs = _skill_refs(meta, name)
+    declared = {str(r.get("file") or "") for r in refs}
+    for r in refs:
+        if str(r.get("file") or "") not in payload:
+            errors.append(f"技能「{name}」声明了参考剧本 {r['key']!r} → {r.get('file')!r}，"
+                          "但包里没这个文件（refs 一旦声明就必须能取回）")
+
+    existing = _load_skill_from_file(name)
+    if existing:
+        if existing.get("is_builtin"):
+            errors.append(f"技能「{name}」是系统内置技能，不可用 zip 覆盖；"
+                          "如需定制请改目录名另存为自定义技能")
+        elif not overwrite:
+            errors.append(f"技能「{name}」已存在：确认要替换请勾选覆盖（覆盖前会自动快照当前版）")
+
+    if errors:
+        raise SkillImportError("；".join(errors), errors)
+
+    # 导入的技能一律标 custom: 管理页要能改能删, 且不得混进内置清单被仓库口径覆盖
+    meta_out = {k: v for k, v in meta.items() if k not in ("name", "source")}
+    front = yaml.safe_dump({"name": name, **meta_out, "source": "custom"},
+                           allow_unicode=True, sort_keys=False).strip()
+    files: dict = {"SKILL.md": f"---\n{front}\n---\n\n{body.strip()}\n"}
+    for rel, blob in payload.items():
+        if rel == "SKILL.md":
+            continue
+        if rel.startswith("references/") or rel in declared:
+            files[rel] = blob.decode("utf-8", errors="replace") if not isinstance(blob, str) else blob
+            if rel.startswith("references/") and rel not in declared:
+                notes.append(f"{rel} 未写进 frontmatter refs，模型取不回；"
+                             "需要请按 refs: [{key, file, when}] 补声明")
+        else:
+            dropped.append({"file": f"{name}/{rel}",
+                            "reason": "不在 references/ 下、也未被 frontmatter refs 声明，"
+                                      "loader 无加载方，已忽略"})
+    return {"name": name, "markdown": files.pop("SKILL.md"), "files": files,
+            "display_name": str(meta.get("display_name") or name),
+            "refs": [r["key"] for r in refs], "notes": notes,
+            "ignored": dropped, "overwrite": bool(existing)}
+
+
+def import_skill_zip(data: bytes, *, overwrite: bool = False, default_name: str = "") -> dict:
+    """把 zip 包解析成技能目录并落盘 → `{imported, ignored}`; 不合格抛 SkillImportError。
+
+    原子口径: **先全量校验再写盘**。任一包不合格就整包拒绝, 不留"三个技能里前两个已落盘"
+    的半态(那会让 AS-BOT 绑定与提示词口径取决于写到第几个)。
+    落盘内容只有 SKILL.md 与 loader 读得到的参考剧本; 包里其他文件在 `ignored` 里逐条
+    说明原因, 不静默丢弃。写完清缓存(与 save_skill_folder 同一生效口径)。
+    """
+    if not data:
+        raise SkillImportError("上传内容为空")
+    packages, ignored = _group_packages(_read_zip(data), default_name)
+    validated = [_validate_package(name, payload, overwrite=overwrite) for name, payload in packages]
+
+    names = [v["name"] for v in validated]
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise SkillImportError(f"包内有重名技能 {dup}：一个技能名只能对应一个目录")
+
+    imported: list = []
+    root = SKILLS_DIR.resolve()
+    for v in validated:
+        skill_dir = SKILLS_DIR / v["name"]
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        _snapshot_skill_version(skill_dir)          # 覆盖前留底(新建时回 None, 无副作用)
+        (skill_dir / "SKILL.md").write_text(v["markdown"], encoding="utf-8")
+        for rel, content in v["files"].items():
+            target = (skill_dir / rel).resolve()
+            if root not in target.parents and target.parent != skill_dir.resolve():
+                # 纵深防御: 条目名与 refs 声明都拦过一次, 真越根就是 bug, 必须抛而不是跳过
+                raise SkillImportError(f"技能「{v['name']}」的参考剧本路径越根（{rel}），已中止导入")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        ignored.extend(v["ignored"])
+        imported.append({"name": v["name"], "display_name": v["display_name"],
+                         "refs": v["refs"], "files": 1 + len(v["files"]),
+                         "overwritten": v["overwrite"], "notes": v["notes"]})
+    clear_skill_cache()
+    return {"imported": imported, "ignored": ignored, "success": True}

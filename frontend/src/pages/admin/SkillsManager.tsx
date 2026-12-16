@@ -1,7 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { t , t as tr } from '@/i18n/runtime';
 import {
-  Plus, Edit2, Trash2, Eye, Search, Sparkles, BookOpen, Lock, FileCode, History, RotateCcw,
+  Plus, Edit2, Trash2, Eye, Search, Sparkles, BookOpen, Lock, FileCode, History, RotateCcw, Upload,
 } from 'lucide-react';
 import { toast } from '@/lib/toast';
 import { Button } from '@/components/ui/button';
@@ -17,7 +17,7 @@ import {
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
-import { skillApi, type Skill, type SkillUpsert, type SkillVersion } from '@/api/skill';
+import { skillApi, type Skill, type SkillUpsert, type SkillVersion, type SkillImportResult } from '@/api/skill';
 import { useTranslation } from 'react-i18next';
 
 // ── Category Options ───────────────────────────────────────────────
@@ -46,6 +46,14 @@ export default function SkillsManager() {
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<Skill | null>(null);
   const [deleting, setDeleting] = useState<Skill | null>(null);
+
+  // zip 导入（整个技能目录：SKILL.md + references/）。lastFile 留着是为了
+  // “同名拒收 → 一键覆盖重试”不必让用户重新选文件。
+  const [importing, setImporting] = useState(false);
+  const [importResult, setImportResult] = useState<SkillImportResult | null>(null);
+  const [importError, setImportError] = useState('');
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const lastFile = useRef<File | null>(null);
 
   // 版本历史(SKILL.md 快照; 保存时自动生成, 保留最近 20 份)
   const [versionsFor, setVersionsFor] = useState<Skill | null>(null);
@@ -99,6 +107,29 @@ export default function SkillsManager() {
     }
   };
 
+  // 上传 zip → 后端解析成技能目录。失败（同名/非法结构）把服务端逐条原因原样回显，
+  // 并保留本次文件供「覆盖导入」重试，不让用户重新选一遍。
+  const runImport = async (file: File | null | undefined, overwrite = false) => {
+    if (!file) return;
+    lastFile.current = file;
+    setImporting(true);
+    setImportError('');
+    try {
+      const { data } = await skillApi.importZip(file, overwrite);
+      setImportResult(data);
+      loadSkills();
+    } catch (error: any) {
+      const detail = error?.response?.data?.detail;
+      const text = typeof detail === 'string' ? detail : t('k_43f810f87a');
+      setImportResult(null);
+      setImportError(text);
+      toast.error(text);
+    } finally {
+      setImporting(false);
+      if (fileRef.current) fileRef.current.value = '';
+    }
+  };
+
   const openView = async (name: string) => {
     try {
       const { data } = await skillApi.get(name);
@@ -143,10 +174,28 @@ export default function SkillsManager() {
           <p className="text-muted-foreground mt-1">
             {t('k_df340e4aa9', { p0: builtinCount, p1: customCount })}</p>
         </div>
-        <Button onClick={() => setCreating(true)}>
-          <Plus className="h-4 w-4 mr-2" />
-          {t('k_8c339e83ee')}
-        </Button>
+        <div className="flex items-center gap-2">
+          <input
+            ref={fileRef}
+            type="file"
+            accept=".zip,application/zip"
+            className="hidden"
+            onChange={(e) => runImport(e.target.files?.[0])}
+          />
+          <Button
+            variant="outline"
+            title={t('k_f8ca0dc161')}
+            disabled={importing}
+            onClick={() => fileRef.current?.click()}
+          >
+            <Upload className="h-4 w-4 mr-2" />
+            {importing ? t('k_d2b53efdfd') : t('k_9f65add7aa')}
+          </Button>
+          <Button onClick={() => setCreating(true)}>
+            <Plus className="h-4 w-4 mr-2" />
+            {t('k_8c339e83ee')}
+          </Button>
+        </div>
       </div>
 
       {/* Toolbar */}
@@ -333,6 +382,81 @@ export default function SkillsManager() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setVersionsFor(null)}>{t("k_6c14bd7f6f")}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      {/* 导入结果 Dialog：逐条列出导入了什么、哪些文件被忽略及原因（不静默丢） */}
+      <Dialog open={!!(importResult || importError)} onOpenChange={(o) => { if (!o) { setImportResult(null); setImportError(''); } }}>
+        <DialogContent className="max-w-2xl max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{t('k_3b8bdd98ef')}</DialogTitle>
+            <DialogDescription>
+              {importResult
+                ? t('k_72b356bb9f', { p0: importResult.imported.length })
+                   + (importResult.ignored.length ? ` · ${t('k_1403449bb7', { p0: importResult.ignored.length })}` : '')
+                : importError}
+            </DialogDescription>
+          </DialogHeader>
+
+          {importResult && (
+            <div className="space-y-4">
+              <div>
+                <div className="text-sm font-medium mb-2">{t('k_9363004caa')}</div>
+                <div className="divide-y">
+                  {importResult.imported.map((it) => (
+                    <div key={it.name} className="py-2">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-medium">{it.display_name || it.name}</span>
+                        <span className="text-xs text-muted-foreground font-mono">{it.name}</span>
+                        <Badge variant="outline">{t('k_298d19d5c5', { p0: it.files })}</Badge>
+                        {it.refs.length > 0 && (
+                          <Badge variant="outline">{t('k_b16708acc5', { p0: it.refs.length })}</Badge>
+                        )}
+                        {it.overwritten && <Badge variant="secondary">{t('k_64e9efcb7d')}</Badge>}
+                      </div>
+                      {it.notes.length > 0 && (
+                        <ul className="mt-1 text-xs text-amber-700 list-disc pl-5">
+                          {it.notes.map((n, i) => <li key={i}>{n}</li>)}
+                        </ul>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {importResult.ignored.length > 0 && (
+                <div>
+                  <div className="text-sm font-medium mb-1">{t('k_0e41ff6934')}</div>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="text-left text-muted-foreground">
+                        <th className="py-1 pr-3 font-medium">{t('k_2a0c4740f1')}</th>
+                        <th className="py-1 font-medium">{t('k_41dfb0bf61')}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {importResult.ignored.map((g, i) => (
+                        <tr key={`${g.file}-${i}`} className="border-t align-top">
+                          <td className="py-1 pr-3 font-mono break-all">{g.file}</td>
+                          <td className="py-1 text-muted-foreground">{g.reason}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          <DialogFooter className="gap-2">
+            {importError && (
+              <Button variant="outline" onClick={() => runImport(lastFile.current, true)} disabled={importing}>
+                <Upload className="h-4 w-4 mr-2" />{t('k_0749646b96')}
+              </Button>
+            )}
+            <Button variant="outline" onClick={() => { setImportResult(null); setImportError(''); }}>
+              {t('k_6c14bd7f6f')}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

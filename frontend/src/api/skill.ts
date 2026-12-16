@@ -28,6 +28,27 @@ export interface SkillVersion {
   preview: string;
 }
 
+/** zip 导入结果（与后端 skill_loader.import_skill_zip 返回体同形） */
+export interface SkillImportItem {
+  name: string;
+  display_name: string;
+  refs: string[];
+  files: number;
+  overwritten: boolean;
+  notes: string[];
+}
+
+export interface SkillImportIgnored {
+  file: string;
+  reason: string;
+}
+
+export interface SkillImportResult {
+  success: boolean;
+  imported: SkillImportItem[];
+  ignored: SkillImportIgnored[];
+}
+
 export const skillApi = {
   /** List all skills (系统内置 + 自定义, 均来自本地文件夹) */
   list: (category?: string) =>
@@ -56,4 +77,17 @@ export const skillApi = {
   /** 回滚到指定快照(当前版先自动快照) */
   rollback: (name: string, version: string) =>
     client.post<{ name: string; success: boolean }>(`/admin/skills/${name}/rollback`, { version }),
+
+  /**
+   * 上传 zip 导入整个技能目录（`<技能名>/SKILL.md` + `references/`，一个包可含多个技能）。
+   * overwrite=false 时同名技能一律拒收（内置技能永远不可覆盖）；导入落盘与表单新建同一入口。
+   */
+  importZip: (file: File, overwrite = false) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return client.post<SkillImportResult>('/admin/skills/import-zip', fd, {
+      params: { overwrite },
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+  },
 };
