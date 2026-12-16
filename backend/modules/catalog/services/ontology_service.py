@@ -4648,11 +4648,15 @@ def find_unregistered_tables(doc: dict) -> list:
 
     为什么要强制：本体对象绑在「数据源连接 + 裸物理表名」上，回答不了
     谁产出/列变了谁负责/能否被引用。数据产品是这些表的治理身份，
-    绑了产品才有契约与责任归属。存量已由
-    `scripts/claim_ontology_tables_as_products.py` 批量认领，故开硬阻断不会误伤。
+    绑了产品才有契约与责任归属。存量已批量认领（本地运维脚本
+    `ops/claim_ontology_tables_as_products.py`，该目录不随仓库分发），故开硬阻断不会误伤。
+
+    登记入口只有 REST：`POST /api/catalog/data-products/`（管理员）——平台暂无数据产品页，
+    报错文案不得指向界面路径或不分发的脚本路径（那是走不通的死引导）。
 
     匹配口径：优先 `datasource_name + physical_table`；doc 无 datasource_name 时
-    退回只按 physical_table（宽松，仅用于告警而非阻断的场景）。
+    退回只按 physical_table（宽松匹配）。已知口径风险：该宽松档被 activate 当硬阻断用，
+    且跨源同名表会被别源产品行顶包而假通过（待收：用模型行 datasource_id 反查名）。
     """
     objects = doc.get("objects") or []
     ds_name = str(doc.get("datasource_name") or "").strip()
@@ -5883,7 +5887,8 @@ def activate(model_id: int) -> dict:
     if unregistered:
         raise ValueError(
             "存在对象绑在未登记为数据产品的裸表上, 拒绝激活"
-            "（先用 scripts/claim_ontology_tables_as_products.py 认领或手工登记数据产品）: "
+            "（登记入口：管理员调 POST /api/catalog/data-products/ 逐条认领——平台暂无数据产品登记页；"
+            "表清单见下方，需带 datasource_name + physical_table + product_name=<数据源名>.<表>）: "
             + ", ".join(unregistered[:10])
             + (" 等" if len(unregistered) > 10 else ""))
 

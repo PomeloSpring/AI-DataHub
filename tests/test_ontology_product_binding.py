@@ -194,7 +194,13 @@ class TestActivateGate:
         _patch_products(monkeypatch, [])          # 一张都没登记
         with pytest.raises(ValueError) as e:
             ontology_service.activate(1)
-        assert "未登记为数据产品" in str(e.value)
+        msg = str(e.value)
+        assert "未登记为数据产品" in msg
+        # 文案必须指真实可执行入口：平台无数据产品登记页，ops/ 脚本也不随仓库分发。
+        # 历史缺陷：提示指向 scripts/claim_ontology_tables_as_products.py（路径不存在），
+        # 用户照做只会 file not found —— 属 script-hygiene §4 禁止的悬空引用。
+        assert "/api/catalog/data-products" in msg
+        assert "scripts/claim_ontology_tables_as_products" not in msg
 
     def test_activate_passes_when_all_registered(self, monkeypatch):
         doc = {"datasource_name": "test-alb",
