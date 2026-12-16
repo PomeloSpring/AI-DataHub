@@ -8,11 +8,11 @@ exclusive_group: playbook
 requires_any: [run_semantic_query]
 triggers: [分析, 趋势, 环比, 同比, 增长, 下降, 上升, 波动, 异常, 留存, 漏斗, 转化, 流失, 画像, 分布, 占比, 排名, 对比, 归因, 为什么, 原因, 走势, 拐点, 指标, 统计, 汇总, 多少, 流量, 访问量, 访问, PV, UV, 页面, 渠道, 投放, 新增, 活跃, 复购, 会员, 门店, 工单, 销售, 血缘, 数据来源, 影响面, 多久更新]
 refs:
-  - {key: user-behavior-map, file: references/user-behavior-map.md, when: 拆解用户行为类问题、不确定该用哪类用户数据时}
-  - {key: churn-retention, file: references/churn-retention.md, when: 算流失/沉默/留存/回流口径时}
-  - {key: funnel-path, file: references/funnel-path.md, when: 算漏斗或路径（步骤定义、判序窗口、严格与宽松）时}
-  - {key: exploration-playbook, file: references/exploration-playbook.md, when: 自主探索（先看目录再取数、口径歧义给代理口径并标注）时}
-  - {key: device-scan-quality, file: references/device-scan-quality.md, when: 算作业/设备质量类指标（计数/耗时/比率/消耗）时}
+  - {key: user-behavior-map, file: _shared/references/user-behavior-map.md, when: 拆解用户行为类问题、不确定该用哪类用户数据时}
+  - {key: churn-retention, file: _shared/references/churn-retention.md, when: 算流失/沉默/留存/回流口径时}
+  - {key: funnel-path, file: _shared/references/funnel-path.md, when: 算漏斗或路径（步骤定义、判序窗口、严格与宽松）时}
+  - {key: exploration-playbook, file: _shared/references/exploration-playbook.md, when: 自主探索（先看目录再取数、口径歧义给代理口径并标注）时}
+  - {key: device-scan-quality, file: _shared/references/device-scan-quality.md, when: 算作业/设备质量类指标（计数/耗时/比率/消耗）时}
 display_name_en: "Data Analysis"
 description_en: "Semantic-layer business data analysis: metrics, dimensions, drill-down, cross-site comparison and charts via governed queries."
 ---
@@ -34,6 +34,9 @@ description_en: "Semantic-layer business data analysis: metrics, dimensions, dri
 > 探索预算管「无目的重复」，不管「该做的消歧」：为定口径查一次或问一句不算浪费，反而是最快的路径。
 
 - **参考剧本按需取回**：能力地图（哪类用户问题该用哪个对象/数据集/路径）、流失留存口径族、漏斗与路径口径、自主探索约定、设备扫描质量剧本都不在正文里；需要时用 `load_skill_guide(name='data-analysis', ref=<技能清单行里列出的 key>)` 取回，用到才付字数。剧本只讲**怎么判、怎么算、怎么防错**，不给表名/字段名/具体数值；**它不改变本技能的取数通道**（仍只用 `run_semantic_query`，不写也不执行 SQL），也不提供任何名称——名称一律现查现用。
+- **本系统特有的业务分析玩法去分析场景里检**：`search_analysis_scenarios(question, domain?)`。上面的剧本是**跨业务通用的算法**，而「本系统的这个域该抽哪些维度、哪个数据集、什么下钻顺序」由管理员维护在**分析场景**里，是动态配置。命中下面任一条才检，否则白烧一次往返：
+  ① 需要多维拆解而 `get_metrics` 目录里没有现成的指标组合；② 指标有但**不知道该按哪些维度切**（用户行为、路径、分层、留存这类场景化问题最常见）；③ 语义层回抛歧义/未命中，而 `knowledge_search` 也没给出可执行的维度；④ 跨对象、跨数据源的行为链路分析。
+  反过来：指标/时间窗/维度都已明确的简单取数（多少、趋势、排名）→ **直接查**，不检场景；检回来的内容是**参考不是强制**，与目录或本体口径冲突时以目录/本体为准，其中的对象名同样要现查现用。用户本轮已用 `/` 点名场景时服务端已注入，不要重复检。
 
 ## 一、工作方式：假设驱动的探索循环
 

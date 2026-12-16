@@ -296,25 +296,74 @@ def test_guide_tool_description_explains_ref():
     assert "ref" in desc and "参考剧本" in desc
 
 
-# ── 7. pro-analysis 同挂同一份能力地图（2026-12-15 拍板）────────────────────
+# ── 7. 两个剧本共用一份共享池（2026-12-16 从“副本逐字相同”升级为单一事实源）──
 # 两个剧本同属 `exclusive_group: playbook`（同一回合只展开一份）。只给 data-analysis 挂
 # refs，走 execute_sql 通道的 pro-analysis 就永远拿不到口径族 —— 同一个问题在两个助手里
-# 会给出两套口径。副本必须与正本逐字一致，否则两份独立演进必然漂移。
+# 会给出两套口径。
+#
+# 旧做法是两个目录各存一份逐字相同的副本，并用例只断言“两边内容相等”——那是养着双写再
+# 事后对账：改一处忘另一处时只有跑到这个用例才红，而线上已经漂了。现在直接住进
+# `skills/_shared/references/`：**物理上只有一份**，两个技能指向同一文件。
 
 
-def test_pro_analysis_declares_the_same_refs_as_data_analysis():
+def test_analysis_refs_come_from_the_shared_pool():
     base = skill_loader.load_skill("data-analysis")["refs"]
     copy = skill_loader.load_skill("pro-analysis")["refs"]
     assert len(base) == 5, "data-analysis 必须声明 5 份参考剧本"
     assert [(r["key"], r["file"]) for r in copy] == [(r["key"], r["file"]) for r in base]
+    for ref in base:
+        assert ref["file"].startswith(skill_loader.SHARED_REFS_DIR + "/"), \
+            f"{ref['key']} 仍指技能目录（两份副本迟早各自漂移）: {ref['file']}"
 
 
-def test_pro_analysis_ref_files_are_identical_copies():
+def test_no_per_skill_copies_of_shared_refs_are_left():
+    """防回潮：两个分析技能目录下不得再留着 references/ 副本。
+
+    留着就等于有人改副本时看起来“已改”，而模型取的是 `_shared` 里那份（静默不生效）。
+    """
+    root = skill_loader.SKILLS_DIR
+    for name in ("data-analysis", "pro-analysis"):
+        assert not (root / name / "references").exists(), f"{name} 又开了一份 ref 副本"
+    pool = root / skill_loader.SHARED_REFS_DIR / "references"
+    assert pool.is_dir() and len(list(pool.glob("*.md"))) == 5, "共享池必须是那 5 份的唯一落点"
+
+
+def test_shared_ref_resolves_outside_the_skill_dir(tmp_path, monkeypatch):
+    """共享池不是技能子目录：要能从 `skills/_shared/…` 读到，但不能借它越到池外。"""
+    root = tmp_path / "skills"
+    (root / "demo").mkdir(parents=True)
+    (root / "_shared" / "references").mkdir(parents=True)
+    (root / "_shared" / "references" / "m.md").write_text("共享剧本", encoding="utf-8")
+    (tmp_path / "secret.md").write_text("不该被读到", encoding="utf-8")
+    monkeypatch.setattr(skill_loader, "SKILLS_DIR", root)
+
+    assert skill_loader.read_skill_ref("demo", "_shared/references/m.md") == "共享剧本"
+    assert skill_loader.read_skill_ref("demo", "_shared/../secret.md") is None
+    assert skill_loader.read_skill_ref("demo", "../_shared/references/m.md") is None
+
+
+def test_missing_shared_file_is_dropped_at_declaration(caplog):
+    """指共享池不等于文件在：声明层就要丢 + 告警，不得 advertise 一个取不回的 key。"""
+    refs = skill_loader._skill_refs(
+        {"refs": [{"key": "k", "file": "_shared/references/nope.md", "when": "w"}]}, "demo")
+    assert refs == []
+    assert "共享池" in caplog.text
+
+
+def test_underscore_names_are_reserved_and_not_skills():
+    """`_shared` 不是技能：能被绑定/写入口认到就会把池子当技能目录读写。"""
+    assert skill_loader.is_valid_skill_name("_shared") is False
+    assert skill_loader.skill_exists("_shared") is False
+    assert skill_loader.read_skill_ref("_shared", "references/funnel-path.md") is None
+    assert "_shared" not in {s["name"] for s in skill_loader.list_skills()}
+
+
+def test_pro_analysis_reads_the_same_bytes_as_data_analysis():
     for ref in skill_loader.load_skill("pro-analysis")["refs"]:
         base = skill_loader.read_skill_ref("data-analysis", ref["file"])
         copy = skill_loader.read_skill_ref("pro-analysis", ref["file"])
         assert base and copy, f"{ref['key']} 两边都必须读得到（缺一份 = 那个助手永远取不到）"
-        assert base == copy, f"{ref['key']} 副本与正本不一致（两份会各自漂移）"
+        assert base == copy, f"{ref['key']} 同一份文件不该读出两种内容"
 
 
 def test_pro_analysis_advertises_the_same_ref_index():
@@ -324,3 +373,13 @@ def test_pro_analysis_advertises_the_same_ref_index():
     assert "参考剧本 5 份" in line
     for ref in skills[0]["refs"]:
         assert ref["key"] in line, "advertise 漏了 key，模型按 key 取回时无从下手"
+
+
+def test_screen_builder_refs_are_declared_and_fetchable():
+    """screen-builder 曾“有 references/ 目录但 frontmatter 不声明”：那 4 份文件对模型不存在。"""
+    refs = skill_loader.load_skill("screen-builder")["refs"]
+    assert [r["key"] for r in refs] == ["layout-guide", "widgets-and-params",
+                                        "vis-library", "design-templates"]
+    for ref in refs:
+        assert skill_loader.read_skill_ref("screen-builder", ref["file"]), \
+            f"{ref['key']} 声明了却读不到（死指针）"

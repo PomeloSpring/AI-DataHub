@@ -7,6 +7,11 @@ category: analysis
 starter: "帮我做一个「销售经营看板」：先确认要放哪些指标和维度，再逐图落成数据集并排好版面。"
 requires_any: [create_data_screen, update_data_screen]
 triggers: [大屏, 看板, 仪表盘, 驾驶舱, dashboard, 可视化, 多图表, 报表页, 布局, 字模, 图表样式, 数据大屏, 看板组合, 组合, 轮播, 分组, 修改看板, 删除看板, 间距, 间隔, 留白, 太挤, 排布, 版面, 重排, 网格, 图表大小, 放大, 缩小, 占半屏, 占一半, 第一行, 第二行, 放到右边, 图表标题, 排版]
+refs:
+  - {key: layout-guide, file: references/layout-guide.md, when: 排版面、调图表间距/大小/位置，或多图对齐与等距时}
+  - {key: widgets-and-params, file: references/widgets-and-params.md, when: 加参数控件/筛选器，或控件填了不出数要查消费链路时}
+  - {key: vis-library, file: references/vis-library.md, when: 要挂字模、选图表样式或主题风格时}
+  - {key: design-templates, file: references/design-templates.md, when: 用户只给了主题、需要现成版式与图表组合参考时}
 display_name_en: "Dashboard Design"
 description_en: "Build and edit dashboard/screen layouts: charts are materialized as datasets, layout speaks in semantic dimensions (gap / size / position) instead of hand-written pixels."
 ---

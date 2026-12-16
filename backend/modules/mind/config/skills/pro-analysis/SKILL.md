@@ -7,11 +7,11 @@ category: analysis
 exclusive_group: playbook
 requires_any: [execute_sql]
 refs:
-  - {key: user-behavior-map, file: references/user-behavior-map.md, when: 拆解用户行为类问题、不确定该用哪类用户数据时}
-  - {key: churn-retention, file: references/churn-retention.md, when: 算流失/沉默/留存/回流口径时}
-  - {key: funnel-path, file: references/funnel-path.md, when: 算漏斗或路径（步骤定义、判序窗口、严格与宽松）时}
-  - {key: exploration-playbook, file: references/exploration-playbook.md, when: 自主探索（先看目录再取数、口径歧义给代理口径并标注）时}
-  - {key: device-scan-quality, file: references/device-scan-quality.md, when: 算作业/设备质量类指标（计数/耗时/比率/消耗）时}
+  - {key: user-behavior-map, file: _shared/references/user-behavior-map.md, when: 拆解用户行为类问题、不确定该用哪类用户数据时}
+  - {key: churn-retention, file: _shared/references/churn-retention.md, when: 算流失/沉默/留存/回流口径时}
+  - {key: funnel-path, file: _shared/references/funnel-path.md, when: 算漏斗或路径（步骤定义、判序窗口、严格与宽松）时}
+  - {key: exploration-playbook, file: _shared/references/exploration-playbook.md, when: 自主探索（先看目录再取数、口径歧义给代理口径并标注）时}
+  - {key: device-scan-quality, file: _shared/references/device-scan-quality.md, when: 算作业/设备质量类指标（计数/耗时/比率/消耗）时}
 triggers: [复杂查询, 多表, 关联查, join, 窗口函数, 子查询, 明细数据, 未建模, 原始数据, 物理表, SQL, 统计检验, 中位数, 分位数, 相关系数, 回归, 行级, 导出全量, 血缘, 数据来源, 影响面, 数据多久更新]
 display_name_en: "Deep Analysis"
 description_en: "Multi-turn deep analysis: iterative querying, attribution drill-down, cross-site fan-out and chart output; full capability with permission-gated writes."

@@ -58,6 +58,10 @@ import yaml
 logger = logging.getLogger(__name__)
 
 SKILLS_DIR = Path(__file__).parent / "skills"
+# 共享 ref 池目录名（`_` 前缀 = 保留名，不是技能）：多个技能引用**同一份**方法学时住这里，
+# 否则一份内容要在 N 个技能目录下各存一份副本（现网实测 data-analysis 与 pro-analysis 的
+# 5 份 ref 逐字节相同，改一处忘另一处只是时间问题）。
+SHARED_REFS_DIR = "_shared"
 
 # ref 文件名的白名单形态：纯文件名或若干层相对路径（约定 references/<name>.md）。
 # 拒绝绝对路径、反斜杠、`..`、首字符为点 —— 技能目录是唯一可读根。
@@ -147,23 +151,42 @@ def _skill_refs(meta, skill_name: str) -> list[dict]:
             logger.warning("[skills] 技能 %s 的 ref %r 文件名越根或畸形（%r），已跳过",
                            skill_name, key, file)
             continue
+        if file.startswith(SHARED_REFS_DIR + "/"):
+            # 指向共享池：路径能过正则不等于文件在。这里不校存在性就会变成
+            # “advertise 了一个永远取不回的剧本”（本函数开头的理由同一口径）。
+            if not (SKILLS_DIR / file).is_file():
+                logger.warning("[skills] 技能 %s 的 ref %r 指向共享池不存在的文件（%r），已跳过",
+                               skill_name, key, file)
+                continue
         seen.add(key)
         out.append({"key": key, "file": file, "when": when})
     return out
 
 
 def read_skill_ref(skill_name: str, ref_file: str) -> Optional[str]:
-    """读技能目录下的 ref 正文；越根/不存在/读失败一律回 None（调用方显式报错，不静默当空）。
+    """读 ref 正文；越根/不存在/读失败一律回 None（调用方显式报错，不静默当空）。
 
-    纵深防御：即便 frontmatter 被写坏（loader 已拦一道），这里仍按 resolve 后的真实路径
-    校验必须落在技能目录内 —— 取回路径是**模型可控的字符串**，不能只靠声明层把关。
+    两个合法落点：
+      1. 技能自己目录内（原有口径）；
+      2. **共享池** `skills/_shared/…`：`file` 以 `_shared/` 开头时从 SKILLS_DIR 解析。
+         共享池不是技能目录的子路径，所以这里单独算一条允许域，仍按 resolve 后的真实
+         路径校根目录（不得拼完再判，软链能绕过字面量判断）。
+
+    纵深防御：即便 frontmatter 被写坏（loader 已拦一道），取回路径是**模型可控的字符串**，
+    不能只靠声明层把关。
     """
     if not is_valid_skill_name(str(skill_name or "")):
         return None
-    skill_dir = (SKILLS_DIR / str(skill_name)).resolve()
-    target = (skill_dir / str(ref_file or "")).resolve()
+    rel = str(ref_file or "")
+    shared_dir = (SKILLS_DIR / SHARED_REFS_DIR).resolve()
+    if rel.startswith(SHARED_REFS_DIR + "/"):
+        target = (SKILLS_DIR / rel).resolve()
+        allowed_root = shared_dir
+    else:
+        target = (SKILLS_DIR / str(skill_name) / rel).resolve()
+        allowed_root = (SKILLS_DIR / str(skill_name)).resolve()
     try:
-        target.relative_to(skill_dir)
+        target.relative_to(allowed_root)
     except ValueError:
         logger.warning("[skills] ref 路径越根被拒: %s/%s", skill_name, ref_file)
         return None
@@ -356,7 +379,9 @@ def _list_skills_uncached(category: str = None) -> list[dict]:
     # 1. Load from file system
     if SKILLS_DIR.exists():
         for d in SKILLS_DIR.iterdir():
-            if d.is_dir():
+            # `_` 前缀 = 保留目录（共享 ref 池 `_shared/`），不是可绑定技能；
+            # 不跳会把池子当成一个“没有 SKILL.md 的技能”去加载，或被写入口误当技能目录。
+            if d.is_dir() and not d.name.startswith("_"):
                 skill = _load_skill_from_file(d.name)
                 if not skill:
                     continue
@@ -423,7 +448,11 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def is_valid_skill_name(name: str) -> bool:
-    return bool(name) and bool(_NAME_RE.match(name))
+    """技能名合法性。`_` 前缀是**保留名**（共享 ref 池 `_shared/` 等）：不挡住的话
+    就会出现一个叫 `_shared` 的技能，或把 ref 写进共享池里（`skill_exists` /
+    `save_skill_folder` 都只按名字拼路径，那时它们会静默读写池子目录）。
+    """
+    return bool(name) and not str(name).startswith("_") and bool(_NAME_RE.match(name))
 
 
 def skill_exists(name: str) -> bool:
