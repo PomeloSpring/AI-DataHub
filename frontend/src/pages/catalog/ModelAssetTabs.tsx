@@ -532,9 +532,13 @@ export function ModelGraphTab({ datasourceId, kind, domain, singleView, modelId,
         systemScope,
         // 模型聚焦视图按本模型全图给预算：实测联耀业务本体开属性 1468 节点 / 关属性 1034，
         // 沿用 1200/400 会把任务流/流程步骤整类静默砍掉（用户反馈「TaskFlow/FlowStep 补上」）。
-        // 「看全业务合并图」不抬预算：多模型合并后体量不可控，抬了会拖垮渲染。
-        // 抬到 2000 仍有富余；模型再长大时由下方截断提示如实告知，不静默少画。
-        limit: propsCapable ? (scopedModelId ? 2000 : (showProps ? 1200 : 400)) : 200,
+        // 「看全业务合并图」同样按全图给预算（实测 2402 节点）：旧口径 1200/400 下
+        // 对象+指标+维度+属性 就先吃满 1686，排在后端 _TYPE_PRIORITY 默认档（99）的
+        // 行为/规则/场景/任务流/状态流转被整类砍光 —— 图例只剩 4 类可点（用户反馈
+        // 「业务全景图怎么就这几个属性可以选，应该全部都可以展示」）。
+        // 属性开关从此只控「画不画属性」，不再顺带砍掉别的类型预算。
+        // 再长大时由下方截断提示如实告知，不静默少画。
+        limit: propsCapable ? (scopedModelId ? 2000 : 2600) : 200,
         includeProperties: propsCapable ? showProps : undefined,
         modelId: scopedModelId,
       });
