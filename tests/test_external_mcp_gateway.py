@@ -3,9 +3,10 @@
 锁定的不变量（每条都对应一个会静默出错的失败模式）：
 
 1. **工具面 = policy.allowed ∩ 网关白名单**：令牌只做「token → 身份」，网关面给「查询 + 建设」
-   （语义检索/查询、元数据/本体/血缘，以及授权范围内的本体 / 指标 / 维度 / 知识 / 看板建设）；
-   会话工作区、资产、记忆、裸 SQL、渲染与 ask/skills 机制组一律不暴露；
-2. **白名单恰好是登记在册的 42 个**：多一个都要人审，不悄悄扩面；白名单里的名字必须在
+   （语义检索/查询、元数据/本体/血缘、受治理只读 SQL 旁路，以及授权范围内的本体 / 指标 /
+   维度 / 知识 / 看板建设）；
+   会话工作区、资产、记忆、渲染与 ask/skills 机制组一律不暴露；
+2. **白名单恰好是登记在册的 45 个**：多一个都要人审，不悄悄扩面；白名单里的名字必须在
    对应组的授权面里（否则登记不到 = 静默少给能力）；
 3. **授权唯一裁决点仍是 tool_policy + guarded 链**：网关不重判、不绕过（源码级锁定）；
 4. **`/mcp` 自带鉴权**：无 Bearer / 无效 / 吊销 / 过期一律 401，且不区分原因；
@@ -57,11 +58,12 @@ def _policy(*qualified_names):
 
 
 # ── 1/2. 网关面 = 查询 + 建设的白名单 ─────────────────────────────────────
-# 仍然不暴露的面：会话工作区、资产、记忆、裸 SQL、渲染与 ask/skills 机制组 ——
-# 这些名字一旦回到网关面，外部客户端就能碰到会话目录、个人产物与私密记忆，
-# 以及不经语义层的裸 SQL 入口。
+# 仍然不暴露的面：会话工作区、资产、记忆、渲染与 ask/skills 机制组 ——
+# 这些名字一旦回到网关面，外部客户端就能碰到会话目录、个人产物与私密记忆。
+# query 组（check_sql / execute_sql）已于 2026-12-16 开放：它经 execute_query_with_permission
+# 施加敏感基线/RBAC/列级/RLS 并落审计，与 Chat 同一条受治理只读链，不是裸连数据源。
 _FORBIDDEN_SERVERS = frozenset({
-    "datahub_workspace", "datahub_assets", "datahub_memory", "datahub_query",
+    "datahub_workspace", "datahub_assets", "datahub_memory",
     "datahub_render", "datahub_ask", "datahub_skills",
 })
 _FORBIDDEN_BARE = frozenset({
@@ -69,8 +71,6 @@ _FORBIDDEN_BARE = frozenset({
     "asset_list", "asset_get", "disk_status", "cleanup_candidates", "asset_archive",
     "cleanup_execute", "list_memory", "save_memory", "delete_memory",
     "render_chart", "render_html", "render_report",
-    # 裸 SQL
-    "check_sql", "execute_sql",
 })
 
 EXPECTED_GATEWAY_TOOLS = frozenset({
@@ -82,6 +82,8 @@ EXPECTED_GATEWAY_TOOLS = frozenset({
     # 2026-12-15：与 needs_probe 回抛成对的实时探量（不登记它，外部 agent 收到
     # 「先探量再定策略」的指引后无工具可用，只能猜或拿元数据快照当结论）
     "probe_object_scale",
+    # query：受治理只读 SQL（先 check_sql 预检再 execute_sql）
+    "check_sql", "execute_sql",
     # ontology：读面 + 建设面
     "search_ontology", "get_ontology_model", "list_ontology_models", "get_metadata_summary",
     "generate_ontology_draft", "save_ontology_draft", "save_ontology_model",
@@ -102,9 +104,9 @@ EXPECTED_GATEWAY_TOOLS = frozenset({
 
 
 def test_gateway_surface_is_exactly_the_registered_whitelist():
-    """网关面必须恰好是登记在册的 43 个：多一个都要人审，不悄悄扩面。"""
+    """网关面必须恰好是登记在册的 45 个：多一个都要人审，不悄悄扩面。"""
     assert set(GATEWAY_TOOLS) == EXPECTED_GATEWAY_TOOLS
-    assert len(GATEWAY_TOOLS) == 43
+    assert len(GATEWAY_TOOLS) == 45
     assert ALL_BARE == set(GATEWAY_TOOLS), (
         f"多登记={sorted(ALL_BARE - set(GATEWAY_TOOLS))} "
         f"白名单未登记={sorted(set(GATEWAY_TOOLS) - ALL_BARE)}")
@@ -128,13 +130,16 @@ def test_whitelisted_tools_are_declared_by_their_group():
 
 
 def test_query_and_build_groups_are_exposed_while_mechanism_groups_are_not():
-    """查询与建设面必须真开放（否则是假放开）；机制组 / 会话工作区 / 裸 SQL 整组不暴露。"""
-    for group in ("ask", "skills", "assets", "memory", "render", "query"):
+    """查询与建设面必须真开放（否则是假放开）；机制组 / 会话工作区 / 记忆 / 渲染整组不暴露。"""
+    for group in ("ask", "skills", "assets", "memory", "render"):
         _server, names = TOOL_SERVER_TOOLS.get(group, ("", []))
         assert not (set(names) & ALL_BARE), f"{group} 组不应出现在网关面"
-    for group in ("catalog", "semantic", "ontology", "lineage", "system", "screen"):
+    for group in ("catalog", "semantic", "query", "ontology", "lineage", "system", "screen"):
         _server, names = TOOL_SERVER_TOOLS.get(group, ("", []))
         assert set(names) & ALL_BARE, f"{group} 组应已开放却一个都没登记（假放开）"
+    # query 组两个工具必须成对开放：只给 execute_sql 不给预检，等于教外部跳过护栏 §6
+    assert {"check_sql", "execute_sql"} <= ALL_BARE
+    assert {"check_sql", "execute_sql"} <= set(GATEWAY_TOOLS)
     assert {"list_platform_functions", "run_platform_function"} <= ALL_BARE
 
 
@@ -465,10 +470,11 @@ def test_preview_hides_action_names_and_explains_each_group(monkeypatch):
     action = next(iter(function_tools.FUNCTION_ACTION_SPECS.values()))["tool_name"]
     action_qualified = f"mcp__{function_tools.SERVER_NAME}__{action}"
     index = tool_index()
-    query_tool = "mcp__datahub_query__check_sql"
+    # 取一个仍在「不暴露」清单里的组工具做原因断言（query 组已开放，不再属于此类）
+    memory_tool = "mcp__datahub_memory__save_memory"
 
     class _Policy:
-        allowed = set(index) | {action_qualified, query_tool}
+        allowed = set(index) | {action_qualified, memory_tool}
 
         def manifest(self):
             return {"as_bot_key": "analyst", "unavailable_tools": [],
@@ -484,7 +490,7 @@ def test_preview_hides_action_names_and_explains_each_group(monkeypatch):
     not_exposed = {t["name"]: t["reason"] for t in out["not_exposed"]}
     assert action_qualified not in not_exposed, (
         "动作精确名不可直接调用，不该被列成「网关不暴露」误导人去改授权")
-    assert "裸 SQL" in not_exposed[query_tool], "未暴露原因必须按组给真实理由"
+    assert "个人记忆" in not_exposed[memory_tool], "未暴露原因必须按组给真实理由"
     assert all(reason for reason in not_exposed.values()), "未暴露必须给原因，不得静默少给"
     assert {t["name"] for t in out["tools"]} == set(index)
 

@@ -295,8 +295,8 @@ describe('MCP 网关令牌面板 — 预览与签发', () => {
             site_labels: ['华东'],
             tools: [{ name: 'run_semantic_query', description: '语义查询' }],
             not_exposed: [{
-              name: 'check_sql',
-              reason: '裸 SQL 入口不开放：外部走语义层与预制数据集',
+              name: 'save_memory',
+              reason: '用户个人记忆属跨会话私密内容，不出网',
             }],
             unavailable_tools: [],
           },
@@ -315,7 +315,7 @@ describe('MCP 网关令牌面板 — 预览与签发', () => {
       { user_id: USER_ID, workspace_id: 100, as_bot_key: '' },
     ));
     expect(await screen.findByText('run_semantic_query')).toBeTruthy();
-    expect(screen.getByText(/裸 SQL 入口不开放/)).toBeTruthy();
+    expect(screen.getByText(/用户个人记忆属跨会话私密内容/)).toBeTruthy();
   });
 
   it('签发明文只显示一次：请求体把 AS-BOT 哨兵转空串，关掉后清单里不残留明文', async () => {

@@ -5323,7 +5323,7 @@
   "k_6dec7178fa": "New mode AS-BOT",
   "k_bd53a9ee19": "Role deleted or not visible (#{{p0}})",
   "k_fe5d2bcf3e": "External MCP gateway access tokens",
-  "k_ff7cdd381b": "External agent clients (Codex / Qoder, etc.) connect to this system's capability gateway with a Bearer token: they can query (semantic retrieval, semantic query, metadata / ontology / lineage) and, within their authorization, build (ontology / metrics / dimensions, knowledge base documents, dashboards and data screens), feeding the results back into this system's query surface; session workspaces, raw SQL and personal memory are not provided. Callable tools are resolved live from the token identity's role permission codes and AS-BOT grants, so revoking a permission or the token takes effect on the next call.",
+  "k_ff7cdd381b": "External agent clients (Codex / Qoder, etc.) connect to this system's capability gateway with a Bearer token: they can query (semantic retrieval, semantic query, metadata / ontology / lineage, plus the governed read-only SQL channel that must be pre-checked before it runs) and, within their authorization, build (ontology / metrics / dimensions, knowledge base documents, dashboards and data screens), feeding the results back into this system's query surface; session workspaces and personal memory are not provided. Callable tools are resolved live from the token identity's role permission codes and AS-BOT grants, so revoking a permission or the token takes effect on the next call.",
   "k_5c602717ea": "Endpoint: POST {{p0}} /mcp with header Authorization: Bearer <token>",
   "k_484e835db7": "Issue token",
   "k_3a1176d75c": "Purpose note",

@@ -14,11 +14,19 @@
 动作自己的 `require_write_perm` —— **网关不做第二套判断**，所以「能不能写」完全由令牌绑定
 的那个用户身份决定，与 Chat 里的 Studio AS-BOT 同一把尺。
 
+**query 组（`check_sql` / `execute_sql`）自 2026-12-16 同批开放**：外部客户端拿到的是与 Chat
+同一条**受治理只读 SQL 旁路**（`semantics.execute` → `execute_query_with_permission`：敏感基线 /
+RBAC / 列级 / RLS 改写 + 审计），不是裸连数据源。两点如实记账：
+- SOLO 的「人工审批闸门」依赖人在场（`ctx.extra.chat_mode`），外部链路没有会话模式 →
+  **不引入审批**；但 `validate_sql`（只读 SELECT/WITH、禁 DDL/DML/多语句、自动补 LIMIT、
+  huge 无谓词全扫硬拒）与逐表 `check_access` 仍在链上，故调用方必须**先 `check_sql` 预检
+  再 `execute_sql`**（护栏 §6），该要求写进 `INSTRUCTIONS` 与工具描述，不靠网关另造拦截。
+- 授权面不变：只有 AS-BOT 逐工具勾了 query 组、且角色数据源已授权的身份才列得出这两个工具。
+
 仍然不暴露的面（理由写在常量旁，不静默少给）：
 - 会话工作区文件/命令执行（`mcp__datahub_workspace__*`）：依赖会话目录归属与人在场；
 - 资产/磁盘（assets 组）：个人产物与磁盘清理，不是能力面；
 - 记忆（memory 组）：用户个人记忆，跨会话私密内容不出网；
-- 裸 SQL（query 组 check_sql/execute_sql）：外部走语义层与预制数据集，不给写 SQL 的入口；
 - 渲染产出（render 组）：交付形态由客户端自己渲染；
 - 外部 MCP 服务（`mcp__external_*`）：那是本系统当客户端的方向，与网关无关；
 - `ask` / `skills` 机制组：前者没有可回答的用户，后者是平台内部的技能装载机制。
@@ -51,6 +59,9 @@ INSTRUCTIONS = (
     "不在清单里的工具不要尝试，也不要承诺。\n"
     "调用结果与 Chat 走同一条治理与脱敏链路；选数据源只用业务名（site / datasource），"
     "不要猜内部标识，先用 list_datasources 看候选。\n"
+    "取数主路是语义层 run_semantic_query；语义层表达不了的形状（多表 JOIN、窗口函数、"
+    "未建模对象）可走受治理只读 SQL，但**必须先 check_sql 预检再 execute_sql**，"
+    "且只读 SELECT/WITH —— 预检 verdict=blocked 时不得再执行，也不得改走别的数据源。\n"
     "写动作前先说明要做什么；本体发布 / 激活这类生效动作会立即改变本系统查询面，"
     "确认无误再调。取数前先用语义层工具确认口径。")
 
@@ -95,6 +106,8 @@ def current_identity(server=None):
 _GROUP_MODULES = {
     "catalog": ("catalog_tools",),
     "semantic": ("semantic_tools", "semantic_query"),
+    # query：受治理只读 SQL 旁路（check_sql 预检 + execute_sql 执行），与 Chat 同一 handler
+    "query": ("query_tools",),
     "ontology": ("ontology_tools",),
     "lineage": ("lineage_tools",),
     "system": ("system_tools",),
@@ -113,6 +126,9 @@ GATEWAY_TOOLS = frozenset({
     "get_metrics", "get_glossary", "query_by_tags", "knowledge_search",
     "run_semantic_query", "traverse_business_network", "list_datasets", "query_dataset",
     "probe_object_scale",
+    # query：受治理只读 SQL（2026-12-16 开放）—— 经 execute_query_with_permission 施加
+    # 敏感基线/RBAC/列级/RLS 并落审计，不是绕过治理的裸执行通道；先预检后执行。
+    "check_sql", "execute_sql",
     # ontology：读面（语义层的权威入口）+ 建设面（对象 / 指标 / 维度 / 草案 / 发布）
     "search_ontology", "get_ontology_model", "list_ontology_models", "get_metadata_summary",
     "generate_ontology_draft", "save_ontology_draft", "save_ontology_model",

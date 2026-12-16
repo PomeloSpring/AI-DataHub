@@ -62,7 +62,8 @@ _GATEWAY_EXCLUDED_REASON = {
     "datahub_workspace": "会话工作区文件/命令执行依赖会话目录归属与人在场，不出网",
     "datahub_assets": "个人资产与磁盘清理不是能力面，不出网",
     "datahub_memory": "用户个人记忆属跨会话私密内容，不出网",
-    "datahub_query": "裸 SQL 入口不开放：外部走语义层与预制数据集",
+    # query 组（check_sql / execute_sql）已于 2026-12-16 开放到网关面：走的是与 Chat 同一条
+    # 受治理只读 SQL 链（敏感基线/RBAC/列级/RLS + 审计），不在“不暴露”清单里。
     "datahub_render": "交付形态由客户端自行渲染，不出网",
     "datahub_ask": "外部客户端没有可回答的用户",
     "datahub_skills": "平台内部的技能装载机制，不出网",
