@@ -19,7 +19,7 @@ import { useTranslation } from 'react-i18next';
 import {
   User, FileText, Box, Boxes, Workflow, Sparkles, Terminal, Trash,
   X, RefreshCw, BarChart3, Table, ClipboardList, Code,
-  Download, Save, Lightbulb, TrendingUp, Clock, Zap, CheckCircle, Play,
+  Download, Save, Lightbulb, TrendingUp, Clock, Zap, CheckCircle, Play, ChevronDown,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -36,6 +36,7 @@ import DataGrid from '../DataGrid';
 import DataProfileCard from '../DataProfileCard';
 import SqlCard from '../SqlCard';
 import { toCsv } from '@/lib/dataGrid';
+import { extractFollowupHints, mergeFollowupHints } from '@/lib/followupHints';
 import { formatDateTime } from '@/lib/format';
 import StageCard from './StageCard';
 import SqlApprovalCard from './SqlApprovalCard';
@@ -111,11 +112,16 @@ function AskUserCard({
 }) {
   const { t } = useTranslation(['chat', 'common']);
   const [draft, setDraft] = useState('');
+  // 答完后的展开态（默认收起）：用户口径「问题打完就不用再显示了」——
+  // 选项卡是过程物，不是结论；但必须留展开入口，否则事后无法核对
+  // “模型拿到的是哪句话、当初给了哪些候选”。
+  const [open, setOpen] = useState(false);
   const value = draft.trim();
   const status = ask.status || 'waiting';
   // 已送达/已取消的卡不得再改（本轮正在按这个口径跑）；expired 保留可提交，
   // 因为 store 会把它退化为新一轮消息 —— 不让用户的答案无处可去。
   const locked = status === 'submitting' || status === 'answered' || status === 'cancelled';
+  const settled = status === 'answered' || status === 'cancelled';
   const notice = status === 'submitting' ? t('page.askSubmitting')
     : status === 'answered' ? t('page.askAnswered')
       : status === 'cancelled' ? t('page.askCancelled')
@@ -126,6 +132,30 @@ function AskUserCard({
     onSubmit(ask.request_id, value);
     setDraft('');
   };
+  if (settled && !open) {
+    return (
+      <div className={`mt-3 rounded-xl border bg-card shadow-sm ${enterClass}`}>
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          aria-expanded={false}
+          className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-muted/40"
+        >
+          <span className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 ${
+            status === 'answered' ? 'bg-green-500/10 text-green-600' : 'bg-muted text-muted-foreground'
+          }`}>
+            {status === 'answered' ? <CheckCircle className="h-3.5 w-3.5" /> : <X className="h-3.5 w-3.5" />}
+          </span>
+          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+            {status === 'cancelled'
+              ? t('page.askCancelled')
+              : `${t('page.askAnsweredChip')}${ask.answer ? `：${ask.answer}` : ''}`}
+          </span>
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        </button>
+      </div>
+    );
+  }
   return (
     <div className={`mt-3 p-3 rounded-xl border bg-card shadow-sm space-y-2 ${enterClass}`}>
       <div className="flex items-start gap-2">
@@ -185,6 +215,15 @@ function AskUserCard({
       {status === 'answered' && ask.answer && (
         <p className="pl-6 text-xs">{ask.answer}</p>
       )}
+      {settled && (
+        <button
+          type="button"
+          onClick={() => setOpen(false)}
+          className="pl-6 text-xs text-muted-foreground hover:text-foreground"
+        >
+          {t('page.askCollapse')}
+        </button>
+      )}
     </div>
   );
 }
@@ -243,6 +282,12 @@ export interface ChatMessageItemProps {
   onDismissError?: (idx: number) => void;
   /** 重发指定问题（错误卡回溯 / 结果卡重跑 / 转深度分析共用） */
   onResend?: (question: string) => void;
+  /**
+   * 「建议追问」chip：把完整问题**填进输入框**（不直接发送）。
+   * 不传 = 只列成不可点的文本，不给一个点了没反应的按钮（空承诺比没有更糟）。
+   * 为什么不直接发：手滑一下就是一次完整取数，与 ask_user 同口径先给人改的机会。
+   */
+  onFillInput?: (question: string) => void;
   onSwitchModel?: () => void;
   /** 结果卡视图切换（图表/明细/画像/SQL）；不传 = 不渲染 Tabs */
   onViewModeChange?: (idx: number, mode: NonNullable<ChatMessage['viewMode']>) => void;
@@ -261,7 +306,7 @@ export default function ChatMessageItem({
   brokenAtts, onAttBroken, slashOptions, onPreview3d, onDeleteTurn,
   onDrill, saveReportOf, onDeepAnalysis, onAskRespond, onAskCancel, onSqlApprovalDecide,
   onRetryTurn, onResend, onSwitchModel, onViewModeChange,
-  onContinueTurn, onDismissError,
+  onContinueTurn, onDismissError, onFillInput,
   savingResult = false, onSaveResult, onAnalyze, onPredict, onOpenDoc, renderActions,
 }: ChatMessageItemProps) {
   const { t } = useTranslation(['chat', 'common']);
@@ -286,6 +331,12 @@ export default function ChatMessageItem({
   const turnTimeText = msg.time_basis === 'backfill'
     ? t('page.msgTimeUnknown')
     : formatDateTime(msg.created_at);
+  // 正文里的「建议追问」结构化块（模型即兴输出的 `[{label,question}]`）：平台没有
+  // 任何渲染器认这个形状，过去直接画成一横条裸 JSON（用户读到的是内部结构）。
+  // 能解析就摘成 chips，摘不动就逐字保留正文 —— 绝不“猜个近似形状”把文字吃掉。
+  const replyShown = extractFollowupHints(msg.reply || '');
+  const contentShown = extractFollowupHints(msg.content || '');
+  const followups = mergeFollowupHints(replyShown.hints, contentShown.hints);
 
   // 系统事件提示条（SQL 审批结果回灌等）：**不是用户说的话** —— 居中一行、不带头像与气泡。
   // 渲染成用户气泡会让用户以为是自己发的，也会让模型把它当成用户的新指令。
@@ -509,10 +560,10 @@ export default function ChatMessageItem({
                 回答内容按章节切成阶段卡片(卡头滑动展开/收起,逐段滑入)。
                 出错/超时中断的回合同样走这里：已输出的正文是用户读到的内容，
                 不能因为结尾报错就整段丢弃只剩错误卡（下方错误卡说明中断原因）。 */}
-            {(!msg.intent || msg.error) && msg.content && (
+            {(!msg.intent || msg.error) && contentShown.clean && (
               <>
                 <MarkdownWithCharts
-                  text={msg.content}
+                  text={contentShown.clean}
                   sections
                   streaming={streaming}
                   conversationId={conversationId}
@@ -524,25 +575,25 @@ export default function ChatMessageItem({
               </>
             )}
 
-            {msg.intent && ['chat', 'explain'].includes(msg.intent) && msg.reply && (
-              <MarkdownWithCharts text={msg.reply} sections conversationId={conversationId} />
+            {msg.intent && ['chat', 'explain'].includes(msg.intent) && replyShown.clean && (
+              <MarkdownWithCharts text={replyShown.clean} sections conversationId={conversationId} />
             )}
-            {msg.reply && !msg.sql && !msg.error && msg.intent === 'query' && (
-              <MarkdownWithCharts text={msg.reply} sections conversationId={conversationId} />
+            {replyShown.clean && !msg.sql && !msg.error && msg.intent === 'query' && (
+              <MarkdownWithCharts text={replyShown.clean} sections conversationId={conversationId} />
             )}
 
             {/* Agent/执行层最终回复(无 SQL 结果,如 qoder 执行层,含内嵌图表/设计卡片块)+ 赞踩打标 */}
             {msg.reply && !msg.sql && !msg.error && msg.intent === 'agent' && (
-              <MarkdownWithCharts text={msg.reply} sections streaming={streaming} conversationId={conversationId} onDrill={onDrill} onSaveReport={saveReport} />
+              <MarkdownWithCharts text={replyShown.clean} sections streaming={streaming} conversationId={conversationId} onDrill={onDrill} onSaveReport={saveReport} />
             )}
 
             {/* 前置意图漏斗本地直答：界面上只留「转深度分析」这个逃生门，
                 不打“未调用模型”类内部术语标记（归属看 handled_by，管理侧可审计）。
                 出错回合的正文由上面的中断分支渲染，此处排除避免双份。 */}
-            {msg.intent === 'intent_gate' && !msg.error && (msg.reply || msg.content) && (
+            {msg.intent === 'intent_gate' && !msg.error && (replyShown.clean || contentShown.clean) && (
               <>
                 <MarkdownWithCharts
-                  text={(msg.reply || msg.content) as string}
+                  text={replyShown.clean || contentShown.clean}
                   sections
                   streaming={streaming}
                   conversationId={conversationId}
@@ -556,9 +607,32 @@ export default function ChatMessageItem({
             )}
 
             {/* Agent mode: show analysis text above chart when both reply and sql exist */}
-            {msg.reply && msg.sql && !msg.error && (
+            {replyShown.clean && msg.sql && !msg.error && (
               <div className="mb-3">
-                <MarkdownWithCharts text={msg.reply} sections conversationId={conversationId} />
+                <MarkdownWithCharts text={replyShown.clean} sections conversationId={conversationId} />
+              </div>
+            )}
+
+            {/* 「建议追问」：模型给出的下一步候选（从正文里的结构化块摘出来）。
+                点一下只把完整问题填进输入框，给人改口径的机会，不直接发问。 */}
+            {followups.length > 0 && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <span className="text-xs text-muted-foreground">{t('page.followupHint')}</span>
+                {onFillInput
+                  ? followups.map(h => (
+                    <Button
+                      key={h.question}
+                      variant="outline"
+                      size="sm"
+                      title={h.question}
+                      onClick={() => onFillInput(h.question)}
+                    >
+                      {h.label}
+                    </Button>
+                  ))
+                  : followups.map(h => (
+                    <span key={h.question} className="text-xs text-muted-foreground" title={h.question}>{h.label}</span>
+                  ))}
               </div>
             )}
 

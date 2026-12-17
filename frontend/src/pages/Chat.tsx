@@ -2758,6 +2758,7 @@ export default function Chat() {
               onRetryTurn={retryTurn}
               onContinueTurn={continueTurn}
               onDismissError={dismissTurnError}
+              onFillInput={handleDrill}
               onResend={q => { void sendMessage(q); }}
               onSwitchModel={openModelPicker}
               onViewModeChange={setViewMode}

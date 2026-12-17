@@ -23,6 +23,18 @@ from backend.modules.mind.execution.prompt_composer import (
 )
 
 
+# 常驻 system_prompt 的体积闸门（**唯一数值真源**）。
+#
+# 为什么统一抬到 20,000（2026-12-16 用户拍板）：原先五档各自钉在 15,690 / 16,600 /
+# 17,300 / 17,520 / 18,570，历次常驻增强把余量吃到只剩个位数（实测 18,565 / 18,570），
+# 结果“加一句常驻纪律”必然顶破护栏，护栏从防回退退化成了每次都要重谈的拉锯。
+# 本批新增常驻「正文不得输出自造的结构化 JSON」97 字符（换来模型不再把
+# `[{"label":…,"question":…}]` 画成用户眼前的裸 JSON），按拍板统一抬到 20,000。
+# 护栏职责不变：越过 20,000 仍须再来一次显式拍板，不得静默改数字；
+# 各档历史实测值保留在下面注释里作为审计线索。
+PROMPT_CEILING = 20_000
+
+
 def _caps(*tool_names, descriptions=None):
     """capabilities 载荷（与 ToolPolicy.manifest() 同形：name 为 mcp__<server>__<tool>）。"""
     descriptions = descriptions or {}
@@ -232,7 +244,7 @@ def test_prompt_size_guardrail_multi_skill_role():
     # 此前它们散在常驻段 + 技能正文 + 模式让路段三处，探索档一句“本段优先于取数前语义确认”
     # 就把时间窗要求一起让掉了（实测缺陷），而正文在多数回合根本不常驻。
     # 17,270→18,570（实测 18,432 / 分析回合 18,406，余量与改前同档）。
-    assert len(empty) < 18_570, f"空输入 system_prompt 回涨到 {len(empty)} 字符"
+    assert len(empty) < PROMPT_CEILING, f"空输入 system_prompt 回涨到 {len(empty)} 字符"
 
     analysis = compose_system_prompt(None, [], username="u", user_role="admin",
                                      skills=skills, capabilities=caps, question="看下趋势")
@@ -243,7 +255,7 @@ def test_prompt_size_guardrail_multi_skill_role():
     # 2026-12-14 同上一条拍板（+340 后实测 16,884）：16,700→17,040。
     # 2026-12-15 同上一条拍板（+228 后实测 17,112）：17,040→17,270。
     # 2026-12-15 同平台硬约束层拍板（+1,294 后实测 18,406）：17,270→18,570。
-    assert len(analysis) < 18_570, f"分析回合 system_prompt 回涨到 {len(analysis)} 字符"
+    assert len(analysis) < PROMPT_CEILING, f"分析回合 system_prompt 回涨到 {len(analysis)} 字符"
 
 
 def test_safety_sections_never_dropped_by_slimming():
@@ -379,7 +391,7 @@ def test_shipped_skill_bodies_keep_traffic_prompt_within_guardrail():
     # 2026-12-15 用户固定偏好层拍板（+116）：「平台硬约束·统计区间」新增一条取用顺序
     # （本轮明示 > 固定偏好 > 确认/自选），换来“设了偏好就不再每轮重问、也没设时不拿全表充数”。
     # 实测 15,629，15,580→15,690（余量 61，再涨必须再拍板）。
-    assert len(prompt) < 15_690, f"两个分析剧本命中的 system_prompt 回涨到 {len(prompt)} 字符"
+    assert len(prompt) < PROMPT_CEILING, f"两个分析剧本命中的 system_prompt 回涨到 {len(prompt)} 字符"
 
 
 
@@ -401,7 +413,7 @@ def test_shipped_skill_bodies_keep_traffic_prompt_within_guardrail():
     # 2026-12-15 拍板（同上探量/区间必问 +228）：实测 16,047，15,880→16,110。
     # 2026-12-15 同平台硬约束层拍板（+1,294）：实测 17,341，16,110→17,410。
     # 2026-12-15 用户固定偏好层拍板（+116，同「统计区间」取用顺序）：实测 17,457，17,410→17,520。
-    assert len(prod_shape) < 17_520, f"生产同形载荷（含拓扑与知识库）回涨到 {len(prod_shape)} 字符"
+    assert len(prod_shape) < PROMPT_CEILING, f"生产同形载荷（含拓扑与知识库）回涨到 {len(prod_shape)} 字符"
 
     # 多源知识检索注入段必须真的在载荷里（写了但被条件分支吞掉 = 白付字数也白拍板）
     assert "（平台同步语料）" in prod_shape, "知识库归属标注未按 provider 派生（措辞回潮或注入被吞）"
@@ -439,7 +451,7 @@ def test_memory_granted_role_fits_within_guardrail(monkeypatch):
     heaviest = compose(full)
     # 先证打桩真的注入了（没注入 = 字数假低，拍板作废）
     assert "用户固定偏好" in heaviest and "用户记忆读写规范" in heaviest
-    assert len(heaviest) < 17_300, f"带固定偏好的分析回合 system_prompt 回涨到 {len(heaviest)} 字符"
+    assert len(heaviest) < PROMPT_CEILING, f"带固定偏好的分析回合 system_prompt 回涨到 {len(heaviest)} 字符"
     # 空槽位档：「问用户要不要存为偏好」必须出现（它只在能取数 + 真装了 save_memory 时注入）
     assert "存为" in compose([])
 
@@ -470,7 +482,7 @@ def test_multi_kb_prompt_shape_stays_within_guardrail():
     # 2026-12-15 拍板（同上探量/区间必问 +228）：实测 15,131，14,960→15,190。
     # 2026-12-15 同平台硬约束层拍板（+1,294）：实测 16,425，15,190→16,490。
     # 2026-12-15 用户固定偏好层拍板（+116，同上「统计区间」取用顺序）：实测 16,541，16,490→16,600。
-    assert len(shape) < 16_600, f"两库同绑的生产同形回涨到 {len(shape)} 字符"
+    assert len(shape) < PROMPT_CEILING, f"两库同绑的生产同形回涨到 {len(shape)} 字符"
     # 每多一个已接入库的增量必须是个位数级（标签写法漂移会先在这里暴露）
     single = compose_system_prompt(None, [], username="u", user_role="operator",
                                    knowledge_bases=kbs[:1], skills=skills, capabilities=rich_caps,

@@ -9,7 +9,8 @@
  * 2. 未选中/未输入时「确认发送」必须禁用；选中后点它才发送，且发的是选中项原文；
  * 3. 可改选（后点的覆盖先点的），也可再点一次取消；
  * 4. 取消只清卡，不得把答案发出去；
- * 5. answered 后卡片锁定（不可重提）并回显作答，让用户看见模型拿到的是哪句话；
+ * 5. answered/cancelled 后卡片**默认收成一行**（过程物不该继续占对话流），但留展开入口
+ *    可回看原问题与候选，展开态仍锁定（不可重提）；
  * 6. expired 显式说明“再点会作为新消息发出”，但**仍保留可提交**（不让答案无处可去）。
  */
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
@@ -92,14 +93,32 @@ describe('ChatMessageItem — ask_user 交互卡（两段式确认）', () => {
     expect(screen.getByRole('status').textContent).toContain('120');
   });
 
-  it('answered 后锁定卡片并回显作答', () => {
+  it('answered 后默认收成一行：不再显示问题与候选，只留「已作答：<原文>」', () => {
     const { onAskRespond } = renderCard({ status: 'answered', answer: '近 30 天' });
-    expect(screen.getByRole('status').textContent).toContain('已作答');
-    expect(screen.getAllByText('近 30 天').length).toBeGreaterThan(0);
-    expect(screen.queryByRole('button', { name: '确认发送' })).toBeNull();
+    const chip = screen.getByRole('button', { expanded: false });
+    expect(chip.textContent).toContain('已作答');
+    expect(chip.textContent).toContain('近 30 天');
+    expect(screen.queryByText(ASK.question)).toBeNull();
+    expect(screen.queryByRole('button', { name: '近 7 天' })).toBeNull();
+    expect(onAskRespond).not.toHaveBeenCalled();
+  });
+
+  it('点折叠条可回看原问题与候选；展开态仍锁定，再点「收起」复位', () => {
+    const { onAskRespond } = renderCard({ status: 'answered', answer: '近 30 天' });
+    fireEvent.click(screen.getByRole('button', { expanded: false }));
+    expect(screen.getByText(ASK.question)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '近 30 天' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.queryByRole('button', { name: '确认发送' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '近 7 天' }));
     expect(onAskRespond).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '收起' }));
+    expect(screen.queryByText(ASK.question)).toBeNull();
+  });
+
+  it('cancelled 同样收成一行并说出“已取消本次提问”', () => {
+    renderCard({ status: 'cancelled' });
+    expect(screen.getByRole('button', { expanded: false }).textContent).toContain('已取消本次提问');
+    expect(screen.queryByText(ASK.question)).toBeNull();
   });
 
   it('expired 仍保留可提交，并把“会作为新消息发出”说出来', () => {

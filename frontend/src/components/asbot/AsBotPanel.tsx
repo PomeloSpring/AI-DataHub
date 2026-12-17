@@ -324,6 +324,7 @@ export default function AsBotPanel({ fullscreen = false }: { fullscreen?: boolea
               onAskCancel={requestId => { void cancelAsk(requestId); }}
               onRetryTurn={() => { void retryLastTurn(); }}
               onContinueTurn={() => { void continueLastTurn(); }}
+              onFillInput={q => { setInput(q); inputRef.current?.focus(); }}
               onDismissError={dismissTurnError}
               onResend={q => { void sendMessage(q); }}
               onViewModeChange={setViewMode}
