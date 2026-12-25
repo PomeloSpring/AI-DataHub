@@ -349,14 +349,14 @@ describe('工作空间数据看板 — 详情与仪表盘组维度', () => {
     expect(useDashboardStore.getState().dashboards).toEqual([]);
     expect(useWorkspaceStore.getState().currentWorkspaceId).toBe(0);
   });
-  it('模块顺序为四项，普通用户不显示系统配置', async () => {
+  it('模块顺序为六项，普通用户不显示系统配置', async () => {
     useAuthStore.setState({ user: { id: 1, username: 'test', role: 'admin' } });
     const view = render(<TooltipProvider><MemoryRouter><SectionSwitcher current="workspace" /></MemoryRouter></TooltipProvider>);
     fireEvent.keyDown(screen.getByRole('button', { name: '切换模块' }), { key: 'Enter' });
-    // 数据看板不再是独立模块(已收进工作空间侧栏), 一级入口为首页/工作空间/数据中台/内容中心/系统配置
-    // （内容中心按 content: 菜单码反查，与其他模块同口径，不是硬编码“恒可见”）
+    // 数据看板不再是独立模块(已收进工作空间侧栏), 一级入口为首页/工作空间/数据中台/本体平台/内容中心/系统配置
+    // （本体平台按 ontology: 菜单码前缀反查、内容中心按 content: 菜单码反查，与其他模块同口径，不是硬编码“恒可见”）
     expect((await screen.findAllByRole('menuitem')).map(item => item.textContent))
-      .toEqual(['首页', '工作空间', '数据中台', '内容中心', '系统配置']);
+      .toEqual(['首页', '工作空间', '数据中台', '本体平台', '内容中心', '系统配置']);
     act(() => useAuthStore.setState({ user: { id: 2, username: 'test', role: 'user' } }));
     expect(screen.queryByRole('menuitem', { name: '系统配置' })).not.toBeInTheDocument(); view.unmount();
   });
@@ -366,7 +366,7 @@ describe('工作空间数据看板 — 详情与仪表盘组维度', () => {
     const view = render(<TooltipProvider><MemoryRouter><SectionSwitcher current="home" /></MemoryRouter></TooltipProvider>);
     fireEvent.keyDown(screen.getByRole('button', { name: '切换模块' }), { key: 'Enter' });
     const labels = (await screen.findAllByRole('menuitem')).map(i => i.textContent);
-    // 无 data:* 菜单 → 无数据中台入口; 其余仅保留有权限的
+    // 无 data:* / ontology:* 菜单 → 无数据中台/本体平台入口; 其余仅保留有权限的
     expect(labels).toEqual(['首页', '工作空间']);
     view.unmount();
     usePermissionStore.setState({ loaded: false, unrestricted: true, perms: null, allowedMenus: null });

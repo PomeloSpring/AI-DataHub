@@ -12,13 +12,13 @@
 import { useMemo, useState } from 'react';
 import {
   Archive, AlertTriangle, ArrowLeftRight, BarChart3, Blocks, BookOpen, ChevronDown, ChevronRight,
-  Crosshair, FileBarChart, FileType, FolderOpen, Loader2, PanelRightClose, Route, Sparkles,
+  Crosshair, FileBarChart, FileType, FolderOpen, Loader2, PanelRightClose, Route, Sparkles, UsersRound,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { formatSize } from '@/lib/dataGrid';
 import {
-  collectArtifacts, collectKnowledge, collectScenes, collectSkills,
+  collectArtifacts, collectDelegations, collectKnowledge, collectScenes, collectSkills,
   type CitationCard, type SceneUsageCard, type ScopeCard, type SkillUsageCard,
 } from '@/lib/conversationInsights';
 import type { ChatMessage } from '@/stores/chatStore';
@@ -283,6 +283,7 @@ export default function ConversationSidePanel({
   const knowledge = useMemo(() => collectKnowledge(messages), [messages]);
   const skills = useMemo(() => collectSkills(messages), [messages]);
   const scenes = useMemo(() => collectScenes(messages), [messages]);
+  const delegations = useMemo(() => collectDelegations(messages), [messages]);
   if (!open) return null;
   const hasDocs = artifacts.docs.length > 0;
   const hasReports = artifacts.reports.length > 0;
@@ -309,16 +310,9 @@ export default function ConversationSidePanel({
         {/* ── 会话技能 ──
             本会话每轮真正读到过哪几份作业细则（回合 meta，不是模型自述）：用户排查
             “答得不按口径”时，这里是“细则到底加载了没有”的第一手依据。 */}
-        <section className="space-y-2">
-          <SectionTitle icon={Blocks} title={t('sidePanel.skills')} />
-          {skills.turns === 0 ? (
-            <p className="text-xs text-muted-foreground">{t('sidePanel.skillsIdle')}</p>
-          ) : !skills.recorded ? (
-            /* 字段整份缺失 = 该功能上线前的历史会话，不得说成“没加载”（两件事不能混说） */
-            <p className="text-xs text-muted-foreground">{t('sidePanel.skillsUnrecorded')}</p>
-          ) : skills.cards.length === 0 ? (
-            <p className="text-xs text-muted-foreground">{t('sidePanel.skillsEmpty')}</p>
-          ) : (
+        {skills.cards.length > 0 && (
+          <section className="space-y-2">
+            <SectionTitle icon={Blocks} title={t('sidePanel.skills')} />
             <ul className="space-y-1">
               {skills.cards.map(card => (
                 <SkillRow
@@ -329,184 +323,210 @@ export default function ConversationSidePanel({
                 />
               ))}
             </ul>
-          )}
-        </section>
+          </section>
+        )}
 
         {/* ── 本次使用的分析场景 ──
             服务端注入决议（点名 + 触发词命中）的回合事实：用户排查“选了场景却答得像没选”时，
             这里是“方案到底进没进提示词”的第一手依据；拒因单独列出，不假装生效。 */}
-        <section className="space-y-2">
-          <SectionTitle icon={Route} title={t('sidePanel.scenes')} />
-          {scenes.turns === 0 ? (
-            <p className="text-xs text-muted-foreground">{t('sidePanel.scenesIdle')}</p>
-          ) : !scenes.recorded ? (
-            /* 字段整份缺失 = 该功能上线前的历史会话，不得说成“没用场景”（两件事不能混说） */
-            <p className="text-xs text-muted-foreground">{t('sidePanel.scenesUnrecorded')}</p>
-          ) : (scenes.cards.length === 0 && scenes.rejected.length === 0) ? (
-            <p className="text-xs text-muted-foreground">{t('sidePanel.scenesEmpty')}</p>
-          ) : (
-            <>
-              {scenes.cards.length > 0 && (
+        {(scenes.cards.length > 0 || scenes.rejected.length > 0) && (
+          <section className="space-y-2">
+            <SectionTitle icon={Route} title={t('sidePanel.scenes')} />
+            {scenes.cards.length > 0 && (
+              <ul className="space-y-1">
+                {scenes.cards.map(card => (
+                  <SceneRow key={card.id} card={card} onJump={onJumpToMessage} />
+                ))}
+              </ul>
+            )}
+            {scenes.rejected.length > 0 && (
+              <>
+                <p className="text-[11px] text-muted-foreground">{t('sidePanel.scenesRejectedTitle')}</p>
                 <ul className="space-y-1">
-                  {scenes.cards.map(card => (
-                    <SceneRow key={card.id} card={card} onJump={onJumpToMessage} />
+                  {scenes.rejected.map(r => (
+                    <SceneRejectedRow
+                      key={`rej-${r.id}`}
+                      title={r.title} reason={r.reason} sceneId={r.id} idx={r.idx}
+                      onJump={onJumpToMessage}
+                    />
                   ))}
                 </ul>
-              )}
-              {scenes.rejected.length > 0 && (
-                <>
-                  <p className="text-[11px] text-muted-foreground">{t('sidePanel.scenesRejectedTitle')}</p>
-                  <ul className="space-y-1">
-                    {scenes.rejected.map(r => (
-                      <SceneRejectedRow
-                        key={`rej-${r.id}`}
-                        title={r.title} reason={r.reason} sceneId={r.id} idx={r.idx}
-                        onJump={onJumpToMessage}
-                      />
-                    ))}
-                  </ul>
-                </>
-              )}
-            </>
-          )}
-        </section>
-
-        {/* ── 会话产物 ── */}
-        <section className="space-y-2">
-          <SectionTitle icon={FileBarChart} title={t('sidePanel.artifacts')} />
-
-          <div className="space-y-1.5">
-            <p className="text-[11px] text-muted-foreground">{t('sidePanel.reportDrafts')}</p>
-            {!conversationId ? (
-              <p className="text-xs text-muted-foreground">{t('sidePanel.reportDraftsNoConv')}</p>
-            ) : hasReports ? (
-              <ul className="space-y-1.5">
-                {artifacts.reports.map(r => (
-                  <li key={`report-${r.idx}`} className="space-y-1.5 rounded-md border border-border/60 bg-card p-2">
-                    <div className="flex items-start gap-1.5">
-                      <BarChart3 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-xs font-medium" title={r.title}>{r.title}</p>
-                        <p className="text-[10px] text-muted-foreground">
-                          {formatStamp(r.updatedAt) && t('sidePanel.updatedAt', { time: formatStamp(r.updatedAt) })}
-                          {r.revisions > 0 && t('sidePanel.revisions', { count: r.revisions })}
-                          {` · ${formatSize(r.size)}`}
-                        </p>
-                      </div>
-                      <JumpButton idx={r.idx} onJump={onJumpToMessage} label={t('sidePanel.jumpTo', { title: r.title })} />
-                    </div>
-                    {r.reportId > 0 ? (
-                      <div className="flex items-center gap-1.5 text-[11px] text-emerald-700">
-                        <Archive className="h-3 w-3 shrink-0" />
-                        {t('sidePanel.archivedToCenter')}
-                        <a
-                          className="ml-auto shrink-0 underline"
-                          href={`/report/${r.reportId}`}
-                          title={t('sidePanel.openInCenter')}
-                        >
-                          {t('sidePanel.goView')}
-                        </a>
-                      </div>
-                    ) : (
-                      <div className="flex items-center gap-1.5">
-                        <Button variant="outline" size="sm" className="h-6 flex-1 text-[11px]"
-                          onClick={() => onEditDraft(r.idx)}>
-                          {t('sidePanel.editDraft')}
-                        </Button>
-                        <Button size="sm" className="h-6 flex-1 text-[11px]"
-                          disabled={archivingIdx !== null}
-                          title={t('sidePanel.archiveDraftTitle')}
-                          onClick={() => onArchiveDraft(r.idx)}>
-                          {archivingIdx === r.idx
-                            ? <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                            : <Archive className="mr-1 h-3 w-3" />}
-                          {t('artifact.archive')}
-                        </Button>
-                      </div>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                {t('sidePanel.reportsEmpty')}
-              </p>
+              </>
             )}
-          </div>
+          </section>
+        )}
 
-          <div className="space-y-1.5">
-            <p className="text-[11px] text-muted-foreground">{t('sidePanel.docs')}</p>
-            {hasDocs ? (
+        {/* ── 本次协调过的智能体 ──
+            主 AS-BOT 仍是会话归属者（基线 7），这里回答的是"它请了谁帮忙、谁没请动"。
+            只在真有其事时开这个区块：委派没开（回合根本不带记账）时不摆一个永空的栏位，
+            那等于向用户宣布一个平台当前不做的事。 */}
+        {(delegations.cards.length > 0 || delegations.rejected.length > 0) && (
+          <section className="space-y-2">
+            <SectionTitle icon={UsersRound} title={t('sidePanel.delegates')} />
+            {delegations.cards.length > 0 && (
               <ul className="space-y-1">
-                {artifacts.docs.map(d => (
-                  <li key={`doc-${d.idx}`} className="flex items-center gap-1.5 rounded-md border border-border/60 bg-card px-2 py-1.5">
-                    <FileType className="h-3.5 w-3.5 shrink-0 text-primary" />
+                {delegations.cards.map(card => (
+                  <li key={card.key} className="flex items-start gap-2 text-xs">
                     <button
                       type="button"
-                      className="min-w-0 flex-1 text-left"
-                      title={t('sidePanel.openDocTitle', { title: d.title })}
-                      onClick={() => onOpenDoc(d.idx)}
+                      onClick={() => onJumpToMessage(card.idx)}
+                      className="min-w-0 flex-1 truncate text-left text-foreground hover:underline"
+                      title={card.title || card.key}
                     >
-                      <span className="block truncate text-xs font-medium">{d.title}</span>
-                      <span className="block truncate text-[10px] text-muted-foreground">
-                        {formatStamp(d.updatedAt) && t('sidePanel.updatedAt', { time: formatStamp(d.updatedAt) })}
-                        {d.revisions > 0 && t('sidePanel.docRevisions', { count: d.revisions })}
-                      </span>
+                      {card.title || card.key}
                     </button>
+                    <span className="shrink-0 text-[10px] text-muted-foreground tabular-nums">
+                      {t('sidePanel.delegatesRuns', { count: card.runs, ms: Math.round(card.ms) })}
+                      {card.failed > 0 ? t('sidePanel.delegatesFailed', { count: card.failed }) : ''}
+                    </span>
                   </li>
                 ))}
               </ul>
-            ) : (
-              <p className="text-xs text-muted-foreground">{t('sidePanel.docsEmpty')}</p>
             )}
-          </div>
+            {delegations.rejected.length > 0 && (
+              <>
+                <p className="text-[11px] text-muted-foreground">{t('sidePanel.delegatesRejectedTitle')}</p>
+                <ul className="space-y-1">
+                  {delegations.rejected.map(r => (
+                    <li key={`deleg-rej-${r.key}`} className="flex items-start gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => onJumpToMessage(r.idx)}
+                        className="min-w-0 flex-1 truncate text-left text-muted-foreground hover:underline"
+                      >
+                        {r.title || r.key}
+                      </button>
+                      <span className="shrink-0 text-[10px] text-destructive/80">{r.reason}</span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+          </section>
+        )}
 
-          <div className="space-y-1.5">
-            <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
-              <FolderOpen className="h-3 w-3" />{t('sidePanel.workspaceFiles')}
-            </p>
-            {conversationId ? (
-              <SessionFilesPanel
-                workspaceId={workspaceId} conversationId={conversationId} refreshKey={filesRefreshKey}
-              />
-            ) : (
-              <p className="text-xs text-muted-foreground">{t('sidePanel.filesEmpty')}</p>
+        {/* ── 会话产物 ── */}
+        {(conversationId || hasReports || hasDocs) && (
+          <section className="space-y-2">
+            <SectionTitle icon={FileBarChart} title={t('sidePanel.artifacts')} />
+
+            {conversationId && hasReports && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] text-muted-foreground">{t('sidePanel.reportDrafts')}</p>
+                <ul className="space-y-1.5">
+                  {artifacts.reports.map(r => (
+                    <li key={`report-${r.idx}`} className="space-y-1.5 rounded-md border border-border/60 bg-card p-2">
+                      <div className="flex items-start gap-1.5">
+                        <BarChart3 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" />
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-medium" title={r.title}>{r.title}</p>
+                          <p className="text-[10px] text-muted-foreground">
+                            {formatStamp(r.updatedAt) && t('sidePanel.updatedAt', { time: formatStamp(r.updatedAt) })}
+                            {r.revisions > 0 && t('sidePanel.revisions', { count: r.revisions })}
+                            {` · ${formatSize(r.size)}`}
+                          </p>
+                        </div>
+                        <JumpButton idx={r.idx} onJump={onJumpToMessage} label={t('sidePanel.jumpTo', { title: r.title })} />
+                      </div>
+                      {r.reportId > 0 ? (
+                        <div className="flex items-center gap-1.5 text-[11px] text-emerald-700">
+                          <Archive className="h-3 w-3 shrink-0" />
+                          {t('sidePanel.archivedToCenter')}
+                          <a
+                            className="ml-auto shrink-0 underline"
+                            href={`/report/${r.reportId}`}
+                            title={t('sidePanel.openInCenter')}
+                          >
+                            {t('sidePanel.goView')}
+                          </a>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5">
+                          <Button variant="outline" size="sm" className="h-6 flex-1 text-[11px]"
+                            onClick={() => onEditDraft(r.idx)}>
+                            {t('sidePanel.editDraft')}
+                          </Button>
+                          <Button size="sm" className="h-6 flex-1 text-[11px]"
+                            disabled={archivingIdx !== null}
+                            title={t('sidePanel.archiveDraftTitle')}
+                            onClick={() => onArchiveDraft(r.idx)}>
+                            {archivingIdx === r.idx
+                              ? <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                              : <Archive className="mr-1 h-3 w-3" />}
+                            {t('artifact.archive')}
+                          </Button>
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
-          </div>
-        </section>
+
+            {hasDocs && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] text-muted-foreground">{t('sidePanel.docs')}</p>
+                <ul className="space-y-1">
+                  {artifacts.docs.map(d => (
+                    <li key={`doc-${d.idx}`} className="flex items-center gap-1.5 rounded-md border border-border/60 bg-card px-2 py-1.5">
+                      <FileType className="h-3.5 w-3.5 shrink-0 text-primary" />
+                      <button
+                        type="button"
+                        className="min-w-0 flex-1 text-left"
+                        title={t('sidePanel.openDocTitle', { title: d.title })}
+                        onClick={() => onOpenDoc(d.idx)}
+                      >
+                        <span className="block truncate text-xs font-medium">{d.title}</span>
+                        <span className="block truncate text-[10px] text-muted-foreground">
+                          {formatStamp(d.updatedAt) && t('sidePanel.updatedAt', { time: formatStamp(d.updatedAt) })}
+                          {d.revisions > 0 && t('sidePanel.docRevisions', { count: d.revisions })}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {conversationId && (
+              <div className="space-y-1.5">
+                <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <FolderOpen className="h-3 w-3" />{t('sidePanel.workspaceFiles')}
+                </p>
+                <SessionFilesPanel
+                  workspaceId={workspaceId} conversationId={conversationId} refreshKey={filesRefreshKey}
+                />
+              </div>
+            )}
+          </section>
+        )}
 
         {/* ── 关键知识 ── */}
-        <section className="space-y-2">
-          <SectionTitle icon={Sparkles} title={t('sidePanel.knowledge')} />
-          {!hasKnowledge ? (
-            <p className="text-xs text-muted-foreground">
-              {t('sidePanel.knowledgeEmpty')}
-            </p>
-          ) : (
-            <>
-              {knowledge.scopes.length > 0 && (
-                <div className="space-y-1.5">
-                  <p className="text-[11px] text-muted-foreground">{t('sidePanel.scopes')}</p>
-                  <ul className="space-y-1.5">
-                    {knowledge.scopes.map((s, i) => (
-                      <ScopeRow key={`scope-${s.idx}-${i}`} card={s} onJump={onJumpToMessage} />
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {knowledge.citations.length > 0 && (
-                <div className="space-y-1.5">
-                  <p className="text-[11px] text-muted-foreground">{t('sidePanel.citations')}</p>
-                  <ul className="space-y-1.5">
-                    {knowledge.citations.map((ct, i) => (
-                      <CitationRow key={`cit-${ct.idx}-${i}`} card={ct} onJump={onJumpToMessage} />
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </>
-          )}
-        </section>
+        {hasKnowledge && (
+          <section className="space-y-2">
+            <SectionTitle icon={Sparkles} title={t('sidePanel.knowledge')} />
+            {knowledge.scopes.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] text-muted-foreground">{t('sidePanel.scopes')}</p>
+                <ul className="space-y-1.5">
+                  {knowledge.scopes.map((s, i) => (
+                    <ScopeRow key={`scope-${s.idx}-${i}`} card={s} onJump={onJumpToMessage} />
+                  ))}
+                </ul>
+              </div>
+            )}
+            {knowledge.citations.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] text-muted-foreground">{t('sidePanel.citations')}</p>
+                <ul className="space-y-1.5">
+                  {knowledge.citations.map((ct, i) => (
+                    <CitationRow key={`cit-${ct.idx}-${i}`} card={ct} onJump={onJumpToMessage} />
+                  ))}
+                </ul>
+              </div>
+            )}
+          </section>
+        )}
       </div>
     </aside>
   );

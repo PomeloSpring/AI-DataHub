@@ -260,7 +260,7 @@ export default function ObjectRefsPanel({
         })}
 
       <Button asChild size="sm" variant="outline" className="h-7 w-full text-xs">
-        <Link to="/data/metrics">{t('k_d97fc9c541')}</Link>
+        <Link to="/ontology/metrics">{t('k_d97fc9c541')}</Link>
       </Button>
 
       {/* 口径表单：与指标中心/维度字典页同一份组件与接口，保存后重拉当前段 */}

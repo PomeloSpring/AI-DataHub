@@ -319,29 +319,51 @@ def test_slash_options_keeps_no_silent_fallback_branch():
     assert "or resolved" not in src, "未授权 key 不得静默回退到默认问数 bot 的候选"
 
 
-# ── 7. 问数历史的作用域清单（extra_only_keys） ────────────────────────
+# ── 7. 会话历史的作用域清单（surface_keys，取代旧 extra_only_keys）──────
 
 
-def test_extra_only_keys_lists_granted_but_not_role_bound(spy, monkeypatch):
-    """问数历史要排除的 = 授权表命中 − 角色绑定命中（与切换器清单同口径去重）。"""
+def test_surface_keys_selects_by_explicit_column(monkeypatch):
+    """问数历史要排除的 = 该角色可达且 `chat_surface` 命中的 key：判据落在显式列上。
+
+    旧口径按「授权表命中 − 角色绑定命中」算，那是可达性：授第二个域助手就会把它的
+    会话从问数历史里抽走（用户视角=会话凭空消失），所以整条链换成显式字段。
+    """
+    seen = {}
+
+    def _q(sql, params=()):
+        seen["sql"] = " ".join(sql.split())
+        seen["params"] = tuple(params or ())
+        return [{"as_bot_key": "studio"}]
+
     monkeypatch.setattr(as_bots, "_role_ids_of_user", lambda *a, **k: [2])
-    spy(role_bound=[_row(key="analyst", role_id=2)],
-        granted=[_row(id_=99, key="studio", role_id=None),
-                 _row(id_=2, key="analyst", role_id=2)])
+    monkeypatch.setattr(as_bots, "_query", _q)
 
-    assert as_bots.extra_only_keys(7, 5) == ["studio"]
+    assert as_bots.surface_keys(7, 5, "studio") == ["studio"]
+    assert "b.chat_surface = %s" in seen["sql"], seen["sql"]
+    assert seen["params"][0] == "studio"
 
 
-def test_extra_only_keys_empty_without_roles(monkeypatch):
-    """无角色 → 无额外授权可排除（不凭空造 key，也不读授权表）。"""
+def test_surface_keys_empty_without_roles_never_queries(monkeypatch):
+    """无角色 → 不查库也不凭空造 key（与旧 extra_only_keys 同一条防线）。"""
+    reads = []
     monkeypatch.setattr(as_bots, "_role_ids_of_user", lambda *a, **k: [])
-    assert as_bots.extra_only_keys(7, 5) == []
+    monkeypatch.setattr(as_bots, "_query", lambda *a, **k: reads.append(a) or [])
+
+    assert as_bots.surface_keys(7, 5) == []
+    assert not reads, "无角色时仍查库 = 白烧一次连接"
 
 
-def test_extra_only_keys_is_not_used_by_default_resolution():
-    """源码级护栏：默认解析路径（不传 key）不得长出读授权表的分支。"""
+def test_surface_keys_is_not_used_by_default_resolution():
+    """源码级护栏：默认解析路径（不传 key）不得长出读表面/授权表的分支。"""
     import inspect
-    assert "extra_only_keys" not in inspect.getsource(as_bots._resolve_uncached)
+    src = inspect.getsource(as_bots._resolve_uncached)
+    assert "surface_keys" not in src
+    assert "extra_only_keys" not in src, "旧判据已退役，不得复活"
+
+
+def test_extra_only_keys_is_retired():
+    """旧可达性判据必须真的删掉：留着就会被下一个读者当 Studio 判据用。"""
+    assert not hasattr(as_bots, "extra_only_keys")
 
 
 # ── 8. 侧边 bot 的授权判据入口（workspace_id=0）──────────────────────

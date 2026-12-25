@@ -92,10 +92,11 @@ interface MenuPermGroup {
  * 现在分组以接口返回的 module 全集为准（本表只管顺序与显示名兼容），
  * 未登记的模块排最后但不丢。
  */
-const MODULE_ORDER = ['system', 'data', 'workspace', 'content'];
+const MODULE_ORDER = ['system', 'data', 'ontology', 'workspace', 'content'];
 /** 模块分组显示名回退：与顶栏模块切换同一份菜单文案（切语言即时生效） */
 const MODULE_LABEL_KEY: Record<string, string> = {
-  system: 'switcher.system', data: 'switcher.data', workspace: 'switcher.workspace', content: 'switcher.content',
+  system: 'switcher.system', data: 'switcher.data', ontology: 'switcher.ontology',
+  workspace: 'switcher.workspace', content: 'switcher.content',
 };
 
 const AI_LEVEL_LABEL: Record<string, string> = {

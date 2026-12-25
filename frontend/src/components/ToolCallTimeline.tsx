@@ -119,6 +119,17 @@ export function SingleToolItem({ tc, conversationId }: { tc: ToolCall & { _index
           {getToolLabel(tc.tool)}
         </span>
 
+        {/* 委派归属徽标：产物仍归属会话与主 AS-BOT，本标记只回答“这段是谁干的”。
+            缺它就会把子智能体的产出现在主助手一个人身上，用户无从知道多了一层协调。 */}
+        {tc.produced_by && (
+          <span
+            className="shrink-0 text-[9px] px-1 py-0.5 rounded bg-violet-500/10 text-violet-600 max-w-[30%] truncate"
+            title={i18n.t('chat:page.producedByBadge', { name: tc.produced_by })}
+          >
+            {tc.produced_by}
+          </span>
+        )}
+
         {/* Summary */}
         <span className={`truncate flex-1 min-w-0 ${failed ? 'text-destructive' : 'text-muted-foreground'}`}>
           {summary}

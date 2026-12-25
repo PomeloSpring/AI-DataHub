@@ -204,6 +204,12 @@ def build_guarded_handler(name: str, handler, qualified_name: str = ""):
         ctx = get_execution_context()
         runtime = ctx.extra.get("secure_runtime")
         current = asyncio.current_task()
+        # 子 agent 归属随参数到达（PreToolUse 从 hook 的 agent_type 经 updatedInput 注入）：
+        # 必须在进资源校验与 handler **之前**剔掉，否则它会被当成未知参数、还会留在工具
+        # 入参记账里。登记成任务局部 contextvar 后，技能正文的“已送达”判定才能按线程分桶。
+        from backend.modules.mind.execution.agent_skills_compat import extract_agent_scope
+        from backend.modules.mind.execution.sdk_tools.context import set_agent_scope
+        scope_token = set_agent_scope(extract_agent_scope(args if isinstance(args, dict) else None))
         if runtime is not None and current is not None:
             runtime.tool_tasks.add(current)
             # 任务名只为“终止回合”时能点名（secure_sdk._cancel_inflight_tools 的日志/span），
@@ -294,6 +300,8 @@ def build_guarded_handler(name: str, handler, qualified_name: str = ""):
                 "工具执行未完成：服务端内部异常（不是权限/授权拒绝）。真实错误已记录在服务端日志，"
                 "请勿向用户猜测原因，也不要让用户去改权限，先让管理员按日志核对处理。")}]}
         finally:
+            from backend.modules.mind.execution.sdk_tools.context import reset_agent_scope
+            reset_agent_scope(scope_token)
             if runtime is not None and current is not None:
                 runtime.tool_tasks.discard(current)
 

@@ -86,7 +86,7 @@ describe('chatStore', () => {
     })
     // 模式 store 是模块级单例：前一条用例切到 Studio 后不清零，后面问数用例的
     // 请求参数会被污染成 Studio 作用域。
-    useChatModeStore.setState({ extraMode: false, asBotKey: '', capability: '' })
+    useChatModeStore.setState({ studioMode: false, asBotKey: '', capability: '' })
     vi.clearAllMocks()
     window.localStorage.clear()
   })
@@ -104,7 +104,7 @@ describe('chatStore', () => {
       expect(useChatStore.getState().conversations).toEqual(convs)
       // 首屏只取一页（默认 20 条），不是一次拉全量；问数侧排除额外授权（Studio）的会话
       expect(mockClient.get).toHaveBeenCalledWith('/chat/conversations', {
-        params: { workspace_id: 7, exclude_extra_granted: true, limit: CONV_PAGE_SIZE, offset: 0 },
+        params: { workspace_id: 7, exclude_studio_surface: true, limit: CONV_PAGE_SIZE, offset: 0 },
       })
     })
 
@@ -146,7 +146,7 @@ describe('chatStore', () => {
 
     it('Studio 模式只列当前额外授权 AS-BOT 的会话（与问数历史分开）', async () => {
       useChatStore.getState().setSelectedWorkspaceId(7)
-      useChatModeStore.setState({ extraMode: true, asBotKey: 'studio' })
+      useChatModeStore.setState({ studioMode: true, asBotKey: 'studio' })
       mockClient.get.mockResolvedValue({ data: { items: [], total: 0, limit: 20, offset: 0, has_more: false } })
 
       await useChatStore.getState().loadConversations()
@@ -157,12 +157,12 @@ describe('chatStore', () => {
 
     it('额外授权模式但 key 为空时不拿空 key 精确过滤（会列全部，等于没分）', async () => {
       useChatStore.getState().setSelectedWorkspaceId(7)
-      useChatModeStore.setState({ extraMode: true, asBotKey: '' })
+      useChatModeStore.setState({ studioMode: true, asBotKey: '' })
       mockClient.get.mockResolvedValue({ data: { items: [], total: 0, limit: 20, offset: 0, has_more: false } })
 
       await useChatStore.getState().loadConversations()
       expect(mockClient.get).toHaveBeenCalledWith('/chat/conversations', {
-        params: { workspace_id: 7, exclude_extra_granted: true, limit: CONV_PAGE_SIZE, offset: 0 },
+        params: { workspace_id: 7, exclude_studio_surface: true, limit: CONV_PAGE_SIZE, offset: 0 },
       })
     })
 
@@ -202,13 +202,13 @@ describe('chatStore', () => {
       expect(s.convNextOffset).toBe(4)
       expect(s.convHasMore).toBe(false)
       expect(mockClient.get).toHaveBeenLastCalledWith('/chat/conversations', {
-        params: { workspace_id: 7, exclude_extra_granted: true, limit: CONV_PAGE_SIZE, offset: 2 },
+        params: { workspace_id: 7, exclude_studio_surface: true, limit: CONV_PAGE_SIZE, offset: 2 },
       })
     })
 
     it('续载与首屏同作用域：Studio 模式翻页不会把问数会话接进来', async () => {
       useChatStore.getState().setSelectedWorkspaceId(7)
-      useChatModeStore.setState({ extraMode: true, asBotKey: 'studio' })
+      useChatModeStore.setState({ studioMode: true, asBotKey: 'studio' })
       mockClient.get.mockResolvedValueOnce(page([1, 2], 0, 4))
       await useChatStore.getState().loadConversations()
       mockClient.get.mockResolvedValueOnce(page([3, 4], 2, 4))
@@ -438,6 +438,61 @@ describe('chatStore', () => {
         await useChatStore.getState().sendMessage('A'.repeat(40))
         expect(mockClient.post).toHaveBeenCalledWith('/chat/conversations',
           expect.objectContaining({ title: clipped }))
+      } finally { vi.unstubAllGlobals() }
+    })
+  })
+
+  describe('`/` 点名智能体被服务端拒', () => {
+    /**
+     * 计划 §六：`/` 指定 = pinned 语义，不在生效集内 → 403 显式拒，不静默忽略。
+     * 不静默的前提是“拒因真能递到用户眼前”：只弹一个“发送失败（403）”等于把
+     * 配置缺口伪装成模型行为（no-silent-degradation §1）。
+     */
+    const AGENT_403_DETAIL = '「ghost-bot」不在当前助手可协调的智能体清单里'
+      + '（未授权、已停用或未配置）。可协调：运维分析助手'
+
+    it('403 的 detail 必须进错误文案（含可协调清单），而不是只剩状态码', async () => {
+      mockClient.put.mockResolvedValue({})
+      const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({
+        ok: false,
+        status: 403,
+        json: async () => ({ detail: AGENT_403_DETAIL }),
+      }))
+      vi.stubGlobal('fetch', fetchMock)
+      useChatStore.setState({
+        currentConvId: 88, pipelineMode: null, loading: false, stopping: false,
+        draftRestore: null, selectedSiteCode: '', selectedDsId: 0,
+        messages: [{ role: 'user', content: '帮我核对慢查询' }],
+      })
+      try {
+        await useChatStore.getState().sendMessage('帮我核对慢查询', undefined, undefined,
+          { agents: ['ghost-bot'] })
+        // 上送的仍是 key（名字给模型看），而不是展示名
+        expect(JSON.parse((fetchMock.mock.calls[0][1] as any).body).selected_agents)
+          .toEqual(['ghost-bot'])
+        const last = useChatStore.getState().messages[useChatStore.getState().messages.length - 1]
+        expect(last.role).toBe('assistant')
+        expect(last.error || '').toContain(AGENT_403_DETAIL)
+        expect(last.error || '').toContain('403')
+      } finally { vi.unstubAllGlobals() }
+    })
+
+    it('非 JSON 错误体（网关页）也不得静默：给得出状态码的可见文案', async () => {
+      mockClient.put.mockResolvedValue({})
+      vi.stubGlobal('fetch', vi.fn(async (_url: string, _init?: RequestInit) => ({
+        ok: false, status: 403, json: async () => { throw new Error('not json') },
+      })))
+      useChatStore.setState({
+        currentConvId: 88, pipelineMode: null, loading: false, stopping: false,
+        draftRestore: null, selectedSiteCode: '', selectedDsId: 0,
+        messages: [{ role: 'user', content: '帮我核对慢查询' }],
+      })
+      try {
+        await useChatStore.getState().sendMessage('帮我核对慢查询', undefined, undefined,
+          { agents: ['ghost-bot'] })
+        const last = useChatStore.getState().messages[useChatStore.getState().messages.length - 1]
+        expect(last.role).toBe('assistant')
+        expect(last.error || '').toContain('403')
       } finally { vi.unstubAllGlobals() }
     })
   })
@@ -907,7 +962,8 @@ describe('chatStore', () => {
 
   describe('AS-BOT 会话隔离', () => {
     beforeEach(() => {
-      useAsBotStore.setState({ conversationId: null, loading: false, abortController: null, messages: [], conversations: [] })
+      // 侧边 bot 的 Studio 表面 key 由 loadStudioAccess 解析；单测直接给定，避免每个用例再打一次清单接口
+      useAsBotStore.setState({ conversationId: null, loading: false, abortController: null, messages: [], conversations: [], studioAsBotKey: 'studio', studioAccess: true })
     })
 
     it('新建会话会取消旧请求', () => {
@@ -1374,7 +1430,7 @@ describe('前置意图漏斗（handled_by / force_agent）', () => {
 
   it('AS-BOT 面板同口径：handled_by 落消息、force_agent 进请求体', async () => {
     useAsBotStore.setState({ conversationId: 9, messages: [], loading: false, stopping: false,
-      abortController: null })
+      abortController: null, studioAsBotKey: 'studio', studioAccess: true })
     const fetchMock = vi.fn(async () => makeSseResponse([
       ['done', {
         intent: 'intent_gate', reply: '我是 ChatBI 分析师。', handled_by: 'intent_gate',
@@ -1547,7 +1603,7 @@ describe('中断回合保留已输出内容（不只展示最后的错误）', (
 
   it('AS-BOT 面板同口径：done 带 error 不清空正文', async () => {
     useAsBotStore.setState({ conversationId: 12, messages: [], loading: false,
-      stopping: false, abortController: null })
+      stopping: false, abortController: null, studioAsBotKey: 'studio', studioAccess: true })
     vi.stubGlobal('fetch', vi.fn(async () => makeSse([
       ['token', { text: '系统当前有 3 个数据源' }],
       ['done', { intent: 'agent', reply: ERR, error: ERR, handled_by: 'agent' }],

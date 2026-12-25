@@ -1718,3 +1718,114 @@ def test_docker_cancellation_waits_for_container_removal(tmp_path):
         runtime.confirm_stopped()
         assert not runtime.unsafe
     asyncio.run(run())
+
+
+# ── 委派不扩权 / 越权委派被拒（子智能体接入的安全边界）──────────────────
+def test_delegation_never_widens_the_tool_face():
+    """子 agent 的工具面必须是主 policy.allowed 的**子集**（基线 4：只能收窄）。
+
+    被委派的那个 AS-BOT 自己可能配了更多工具（甚至系统能力面），但 AgentDefinition.tools
+    只从主授权派生 —— 否则"给角色授一个可协调助手"就等于把那个助手的能力面借过来，
+    正是 resolve_as_bots 两路分离要防的权限放大。
+    """
+    from backend.modules.mind.execution import agent_skills_compat as asc
+    from backend.modules.mind.execution.tool_policy import compile_policy
+
+    main = compile_policy({"as_bot_key": "quest", "workspace_id": 1,
+                           "tools": {"mcp": {"query": ["execute_sql"]}}})
+    sub = compile_policy({"as_bot_key": "studio", "workspace_id": 1,
+                          "tools": {"mcp": {"system": ["system_overview", "system_usage"],
+                                            "query": ["execute_sql"]}}})
+    sub_keys = {n for n in sub.allowed if str(n).startswith("mcp__")}
+    assert any("system" in n for n in sub_keys), "前置条件：被委派方确实有更宽的工具面"
+    definition, note = asc.build_agent_definition(
+        _qoder_sdk(), {"as_bot_key": "studio", "display_name": "Studio"}, main, redline="红线")
+    assert definition is not None, note
+    assert set(definition.tools or []) <= set(main.allowed)
+    assert not any("system" in t for t in (definition.tools or []))
+
+
+def test_unreachable_delegate_is_neither_rendered_nor_authorized(monkeypatch):
+    """越权委派被拒：声明了但角色不可达的 key 不进生效集，`Agent` 调它必被 PreToolUse 拒。
+
+    提示词渲染与授权裁决共用**同一份**生效集（ctx.extra["_delegates"]），所以这条一次
+    覆盖两处：不会出现"提示词里写着它、调它却被拒"的分裂口径。
+    """
+    from backend.modules.mind.execution import agent_skills_compat as asc
+    from backend.modules.mind.execution import as_bots
+    from backend.modules.mind.execution.models import ExecutionContext
+
+    monkeypatch.setattr(as_bots, "resolve_selectable_as_bots",
+                        lambda *a, **kw: [{"as_bot_key": "chatbi", "display_name": "ChatBI 问数"}])
+    effective = as_bots.resolve_delegatable_as_bots(
+        1, "analyst", user_id=7, declared_keys=["chatbi", "studio-insider"], main_key="quest")
+    assert [r["as_bot_key"] for r in effective] == ["chatbi"]
+
+    ctx = ExecutionContext(user_id=7, workspace_id=1, extra={
+        "_delegates": {str(r["as_bot_key"]): {"display_name": r["display_name"]}
+                       for r in effective},
+        "_native_skills": {"visible": []}})
+    assert asc.authorize_builtin(ctx, "Agent", {"subagent_type": "chatbi"})[0] is True
+    allowed, reason = asc.authorize_builtin(ctx, "Agent", {"subagent_type": "studio-insider"})
+    assert allowed is False and "不在本会话可协调的智能体清单里" in reason
+
+
+def test_delegation_creates_no_new_execution_channel():
+    """委派不得长出第二个取数口：子 agent 只能用受治理的 MCP 工具名（护栏 §1）。
+
+    本用例锁的是装配层的形状：AgentDefinition.tools 只会出现 `mcp__` 前缀的名字，
+    既不含 CLI 内置读写执行工具，也不含任何裸工具名（那会绕开 resource_guard 的
+    全限定名判定）。
+    """
+    from backend.modules.mind.execution import agent_skills_compat as asc
+    from backend.modules.mind.execution.tool_policy import compile_policy
+
+    main = compile_policy({"as_bot_key": "quest", "workspace_id": 1,
+                           "tools": {"standard": ["read", "bash"],
+                                     "mcp": {"query": ["execute_sql"]}}})
+    definition, note = asc.build_agent_definition(
+        _qoder_sdk(), {"as_bot_key": "chatbi", "display_name": "ChatBI"}, main, redline="红线")
+    assert definition is not None, note
+    assert all(str(t).startswith("mcp__") for t in (definition.tools or [])), definition.tools
+    assert "mcp__datahub_query__execute_sql" in (definition.tools or [])
+
+
+def _qoder_sdk():
+    import qodercn_agent_sdk as sdk
+    return sdk
+
+
+def test_guard_denial_keeps_the_three_causes_apart():
+    """守卫拒因必须分层外发（不同病因的处置动作完全不同）。
+
+    实测：ask_user 被拒时真实异常是「AS-BOT 权限已变化」（digest 假变更），但两处 deny
+    共用一句“未授权该工具或权限已变化”，把用户引去翻一个根本没有配置项的面板（ask_user
+    属机制组，面板不渲染）—— 缺陷被文案藏住了。
+    """
+    from backend.modules.mind.execution.secure_sdk import guard_denial_reason
+
+    assert guard_denial_reason(PermissionError("当前 AS-BOT 未授权该工具")) == "当前 AS-BOT 未授权该工具"
+    assert "权限已变化" in guard_denial_reason(PermissionError("AS-BOT 权限已变化，请重新发送消息"))
+    assert "Harness" in guard_denial_reason(PermissionError("Harness 已停用或删除"))
+    # 空原因也要给可操作文案，不得回空串（空串会被 CLI 渲染成“没理由就拒”）
+    assert guard_denial_reason(PermissionError("   ")).strip()
+
+
+def test_non_permission_error_never_leaks_internals_in_denial():
+    """非 PermissionError（DB 异常等）原文可能带主机/连接串，一律只回通用文案。"""
+    from backend.modules.mind.execution.secure_sdk import guard_denial_reason
+
+    text = guard_denial_reason(RuntimeError("connect to 10.0.0.7:3306 for user 'adh' timed out"))
+    for secret in ("10.0.0.7", "3306", "adh", "timed out"):
+        assert secret not in text, text
+    assert text.strip()
+
+
+def test_merged_denial_sentence_is_not_reintroduced():
+    """源码级护栏：那句把两种病因压成一句的文案不得回到 secure_sdk。"""
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parent.parent
+           / "backend/modules/mind/execution/secure_sdk.py").read_text(encoding="utf-8")
+    assert "当前会话未授权该工具或权限已变化" not in src
+    assert src.count("guard_denial_reason(") >= 4, "两处 deny 都要走分层文案"

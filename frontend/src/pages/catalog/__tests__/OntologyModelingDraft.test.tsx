@@ -30,7 +30,8 @@ vi.mock('@/api/metrics', () => ({
  *    JSON 只作折叠附录（旧「查看草案」弹窗不得复活）；
  * 4. 发布/丢弃都由服务端草案状态驱动，动作后重拉真值（不出现点了没反应、标记还在）；
  * 5. 无 ontology:publish 权限不渲染发布入口（不给死开关）；基线失效/草案损坏必须禁用并说明；
- * 6. 进化中心是**页内页签**（左栏「跨模型」分区，2026-11-21 替换原「建模待办」），点击只切画布、不跳独立路由。
+ * 6. 关系图谱 / 业务术语 / 标签管理 / 建模体检 / 进化中心已拆成独立页面（本体平台侧栏各一条路由），
+ *    建模页左栏不再内嵌这些页签，只保留模型级建模页签与「全部模型」。
  */
 
 const EFF_DOC = {
@@ -451,15 +452,12 @@ describe('本体建模 · 草案工作区（双视图 + 可视化审阅）', () 
     expect(vi.mocked(client.delete)).not.toHaveBeenCalled();
   });
 
-  it('进化中心并入建模页：点左侧入口只切画布，不跳独立路由', async () => {
+  it('关系图谱/业务术语/标签管理/建模体检/进化中心已拆成独立页面：建模页左栏不再内嵌这些页签', async () => {
     renderPage();
-    // 未选模型也必须可达（跨模型视图），所以入口是 tab 而不是 link
-    const entry = await screen.findByRole('tab', { name: /进化中心/ });
-    await userEvent.click(entry);
-    // 画布就地渲染进化中心（2026-12-04 四页签）：语义待办（含原「待建/核绑定」）与字典缺口同页
-    expect(await screen.findByRole('tab', { name: '语义待办' })).toBeTruthy();
-    expect(screen.getByRole('tab', { name: '字典缺口' })).toBeTruthy();
-    // 旧入口（/data/asset-pool 独立页）已不存在，页内渲染不依赖任何旧路由
-    expect(screen.queryByText('建模待办')).toBeNull();
+    // 未选模型时左栏只留「全部模型」（其它控件都在模型选中后的建模页签里）
+    await screen.findByRole('tab', { name: /全部模型/ });
+    for (const name of [/关系图谱/, /业务术语/, /标签/, /建模体检/, /进化中心/]) {
+      expect(screen.queryByRole('tab', { name })).toBeNull();
+    }
   });
 });

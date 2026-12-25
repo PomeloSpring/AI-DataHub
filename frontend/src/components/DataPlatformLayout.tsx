@@ -2,8 +2,8 @@ import { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import {
   Database, FileText, Settings, LogOut, Menu, Palette, UserCircle, X, ChevronLeft, ChevronRight,
-  GitBranch, RefreshCw, Activity, Shield, ShieldCheck, Ruler, Brain, Boxes, Terminal, Layers,
-  FunctionSquare, BarChart3, Compass, Workflow, Signpost
+  GitBranch, RefreshCw, Activity, Shield, ShieldCheck, Ruler, Brain, Terminal, Layers,
+  FunctionSquare, Compass, Workflow, Signpost
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
@@ -50,24 +50,22 @@ export const DATA_PLATFORM_MENU_ITEMS = [
   { key: '/data/tables', icon: FileText, labelKey: 'data.tables' },
   { key: '/data/playground', icon: Terminal, labelKey: 'data.playground' },
   /* 数据资产段：接进来之后形成/维护的资产（上一段「数据源」是“把数据接进来”）。
-     段内顺序按「浏览型资产在前、配置型资产在后」：数据集 → 本体建模 → 指标与维度
-     → 分析场景 → 决策建议；与 adh_menu_registry 的 section/sort 逐项一致
-     （knowledge_graph_page_retire_migration.sql）。 */
+     段内顺序按「浏览型资产在前、配置型资产在后」：数据集 → 分析场景 → 决策建议；
+     与 adh_menu_registry 的 section/sort 逐项一致
+     （knowledge_graph_page_retire_migration.sql）。
+     2026-12-24 起「本体建模 / 关系图谱 / 指标与维度」已迁入独立一级模块「本体平台」
+     （/ontology/*，见 docker/mysql/ontology_platform_menu_migration.sql），此处不再列入口。 */
   { section: 'section.assets' },
   { key: '/data/datasets', icon: Layers, labelKey: 'data.datasets' },
-  /* 菜单文案与 adh_menu_registry.label 同步（三者一个名字）：旧值「数据建模」与库内「本体工作区」飘移 */
-  { key: '/data/ontology', icon: Boxes, labelKey: 'data.ontology' },
-  /* 进化中心（2026-11-21 拍板）：已并入「本体建模」页的 evolution 页签（替换原「建模待办」位置）。
-     侧栏不再单列；菜单登记同步下线，权限码 menu_key 改挂 data:ontology，
-     见 docker/mysql/evolution_center_merge_migration.sql。 */
-  /* 建模待办已并入「本体建模」的左侧「跨模型」分区（页内页签），不再占侧栏菜单位；
+  /* 进化中心（2026-11-21 拍板）：曾并入本体建模的 evolution 页签；
+     2026-12-24 随本体平台独立成为其一级侧栏入口 /ontology/evolution（旧 data:evolution 行 is_active=0）。 */
+  /* 建模待办已并入「本体建模」的左侧「跨模型」分区（页内页签），不再占侧栏菜单项；
      菜单/权限点登记同批退出，见 docker/mysql/asset_pool_retire_migration.sql */
   /* SQL 示例对已下线（与数据集重合），菜单登记与权限点同批退出：
      见 docker/mysql/sql_pairs_retire_migration.sql 与 App.tsx 的路由注释 */
-  { key: '/data/metrics', icon: BarChart3, labelKey: 'data.metrics' },
-  /* 关系图谱（2026-11-25 拍板）：图已是「本体建模」的 graph 页签，同步知识库/图谱生成
-     也收到建模页工具栏；独立页下线，菜单/权限点登记同批退出
-     （见 docker/mysql/knowledge_graph_page_retire_migration.sql 与 App.tsx 路由注释） */
+  /* 关系图谱（2026-11-25 拍板）：曾并入「本体建模」graph 页签；
+     2026-12-24 随本体平台独立成为其一级侧栏入口 /ontology/graph
+     （见 docker/mysql/ontology_platform_menu_migration.sql 与 App.tsx 路由注释） */
   /* 分析场景(原「快速路径」, 系统配置迁入): 会改变 AI 取数行为的语料资产 */
   { key: '/data/scenario', icon: Workflow, labelKey: 'data.scenario' },
   /* 决策建议（配置面）：条件引用指标/维度字典，本质是口径资产，与本段的

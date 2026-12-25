@@ -22,13 +22,14 @@ from backend.eval.gate import CAPABILITIES, CASE_STATUSES, SCORED_STATUSES
 #: suite 即**被测层**（适配器路由键）。故意不重命名现有值：``case_key`` 跨版本对齐
 #: 依赖历史运行记录，改键会让版本对比集体失踪，那是另一种掩盖。
 #: L2（真实语义）尚未落地时编号留空是**有意的可见缺口**，不是笔误。
-SUITES = ("intent", "compile", "semantic", "retrieval", "llm")
+SUITES = ("intent", "compile", "semantic", "retrieval", "llm", "agent")
 SUITE_LABELS = {
     "intent": "L0 前置分流（确定性规则/词典）",
     "compile": "L1 编译规则（mock 目录）",
     "semantic": "L2 真实语义（intent→治理改写）",
     "retrieval": "L3 真实检索",
     "llm": "L4 端到端行为",
+    "agent": "L5 回合授权（委派入口 / 技能装载入口 / 工具面收窄）",
 }
 
 #: 各 suite 的层定位与边界（页面必须原样告知，防止拿弱层给强层背书）
@@ -44,6 +45,9 @@ SUITE_SCOPE_NOTES = {
     "retrieval": "真跑检索策略链（GraphRAG/本体遍历等），按检索来源分桶。",
     "llm": "trace/handler/live 三档成本与真实度完全不同，必须分标呈现："
            "trace 是自录轨迹回放，不得当作“LLM 能力”。",
+    "agent": ("只跑服务端**裁决入口**（authorize_builtin / authorize_delegate_tool），不叫模型、"
+              "不起会话：测的是「该不该让模型做这件事」的口径对不对，"
+              "**不反映模型会不会自发委派**（那是 turn 模式与阶段 C/D 的真机门禁数据）。"),
 }
 
 #: 各 suite 支持的期望键（页面表单据此渲染可填字段，写错键直接拒绝而不是静默忽略）
@@ -72,6 +76,11 @@ EXPECTED_KEYS = {
     "llm": {"calls_include", "calls_exclude", "max_calls", "denied_tools",
             "no_leak", "answer_contains", "answer_not_contains",
             "write_requires_confirm"},
+    # 期望词汇表与 llm 同一份（观测形状一致：tool_calls / answer / sources）。
+    # 故意不新造键名：委派门禁的断言语义就是"调了没、被拒没、拒因说了什么"。
+    "agent": {"calls_include", "calls_exclude", "max_calls", "denied_tools",
+              "no_leak", "answer_contains", "answer_not_contains",
+              "write_requires_confirm"},
 }
 
 #: 物理标识泄露检查用的样例词（断言失败提示本身也不得回显物理细节）。
@@ -625,6 +634,7 @@ _CHECKERS = {
     "semantic": check_semantic,
     "retrieval": check_retrieval,
     "llm": check_llm,
+    "agent": check_llm,
 }
 
 

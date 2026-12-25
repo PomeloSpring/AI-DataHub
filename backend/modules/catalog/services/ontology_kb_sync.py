@@ -128,7 +128,9 @@ def model_sync_status(model_id: int) -> dict:
            (synced/lagging/absent); 草案=draft; 图不可达=unreachable。
            查哪张命名图由 ``graph_target_for_model(kind, datasource_id)`` 定（与写入侧同一口径），
            返回体的 graph_datasource_id 可诊断“到底在对哪张图”——误报时先看这个字段。
-    kb:    adh_ontology_kb_sync_state 水位线行(success/failed/removed);
+    kb:    adh_ontology_kb_sync_state 水位线行(success/failed/removed)；
+           P0-3 起水位按 (model_id, kb_id) 逐目标落行，返回 state 为多目标聚合
+           (failed/partial/pending/success) + details[{kb_id,name,state,error}]；
            无行且存在开启同步的库=pending, 无库=no_kb; 表未迁移=unknown。
     """
     from backend.modules.catalog.services.ontology_service import get_model
@@ -185,27 +187,75 @@ def model_sync_status(model_id: int) -> dict:
     except Exception:  # noqa: BLE001
         pass
     targets = len(targets_list)
+    target_names = [t.get("name") or str(t.get("id")) for t in targets_list]
+    # P5：模型级多选绑定里不可用的库（已停用/已删除/非 qmind）——必须进徽章明细，
+    # 不得因为「筛掉不可用项」就把部分目标静默丢失。
+    unavailable_list: list[dict] = []
+    try:
+        unavailable_list = unavailable_kb_targets_for_model(model)
+    except Exception:  # noqa: BLE001
+        pass
     # v0.5: 业务本体默认同步系统知识库（全局 sync_ontology 库，sync_targets_for_model
     # 已路由），不需要手动选库——旧 no_kb_bound 口径退役（含 is_business 旧口径判定）。
+    # P0-3: 水位线按 (model_id, kb_id) 逐目标落行，徽章按目标聚合——多库部分失败必须
+    # 显式可见（state='partial' + details），不得塌缩成整行绿色“已同步”。
+    state_by_kb: dict[int, dict] = {}
     try:
         from backend.common.db import execute_query
 
         rows = execute_query(
-            "SELECT status, synced_version, synced_at, error "
+            "SELECT kb_id, status, synced_version, synced_at, error "
             "FROM adh_ontology_kb_sync_state WHERE model_id = %s", (model_id,))
-        if rows:
-            r = rows[0]
-            kb = {"state": str(r.get("status") or "unknown"),
-                  "synced_at": str(r.get("synced_at") or ""),
-                  "error": str(r.get("error") or "")[:200]}
-        else:
-            kb = {"state": "no_kb" if not targets else "pending"}
+        for r in rows or []:
+            state_by_kb[int(r.get("kb_id") or 0)] = r
     except Exception as e:  # noqa: BLE001 — 水位线表未迁移属正常
         logger.debug("[OntoSync] kb state read failed: %s", e)
-        kb = {"state": "no_kb" if not targets else "unknown"}
+        kb = {"state": "no_kb" if not targets else "unknown",
+              "targets": targets, "kb_id": kb_id, "target_names": target_names}
+        if unavailable_list:
+            kb["unavailable"] = unavailable_list
+        return {"graph": graph, "kb": kb}
+    details: list[dict] = []
+    for t in targets_list:
+        tid = int(t.get("id") or 0)
+        r = state_by_kb.get(tid) or {}
+        details.append({
+            "kb_id": tid,
+            "name": t.get("name") or str(t.get("id")),
+            "state": str(r.get("status") or "pending"),
+            "synced_at": str(r.get("synced_at") or ""),
+            "error": str(r.get("error") or "")[:200],
+        })
+    for u in unavailable_list:
+        details.append({
+            "kb_id": int(u.get("id") or 0),
+            "name": u.get("name") or str(u.get("id")),
+            "state": "unavailable",
+            "synced_at": "",
+            "error": str(u.get("reason") or "")[:200],
+        })
+    if not targets_list and not unavailable_list:
+        kb = {"state": "no_kb"}
+    else:
+        failed = [d for d in details if d["state"] in ("failed", "unavailable")]
+        ok_n = sum(1 for d in details if d["state"] == "success")
+        if failed:
+            kb = {"state": "partial" if ok_n else "failed",
+                  "error": "; ".join(
+                      f"{d['name']}: {d['error']}" for d in failed)[:200]}
+        elif any(d["state"] == "removed" for d in details):
+            kb = {"state": "removed"}
+        elif any(d["state"] == "pending" for d in details):
+            kb = {"state": "pending"}
+        else:
+            kb = {"state": "success"}
+        kb["synced_at"] = max((d["synced_at"] for d in details if d["synced_at"]), default="")
+        kb["details"] = details
     kb["targets"] = targets
     kb["kb_id"] = kb_id
-    kb["target_names"] = [t.get("name") or str(t.get("id")) for t in targets_list]
+    kb["target_names"] = target_names
+    if unavailable_list:
+        kb["unavailable"] = unavailable_list
     return {"graph": graph, "kb": kb}
 
 
@@ -295,11 +345,101 @@ def _ds_scope(source_ids) -> tuple[str, tuple]:
     return f" AND datasource_id IN ({marks})", tuple(ids) + (0,)
 
 
+def _model_kb_ids(model: dict | None) -> list[int]:
+    """解析模型级同步目标清单 ``kb_ids``（P5）：去重保序、只认正整数。
+
+    容忍三种存储形态：JSON 字符串 / list / None；解析失败按空处理（= 未配置，走默认路由，
+    不因坏值把模型悄悄断同步——真正的写入口由服务层校验，坏值只可能来自手改库）。
+    """
+    raw = (model or {}).get("kb_ids")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else []
+        except (ValueError, TypeError):
+            logger.warning("[OntoSync] model=%s kb_ids 非合法 JSON，按未配置处理",
+                           (model or {}).get("id"))
+            raw = []
+    if not isinstance(raw, list):
+        return []
+    out: list[int] = []
+    for x in raw:
+        try:
+            v = int(x)
+        except (TypeError, ValueError):
+            continue
+        if v > 0 and v not in out:
+            out.append(v)
+    return out
+
+
+def _kb_unavailable_reason(kb_id: int) -> tuple[str, str]:
+    """显式绑定的目标库不可用时，回可读库名 + 原因（不裸回 id，不静默换库）。"""
+    from backend.common.db import execute_query
+
+    try:
+        rows = execute_query(
+            "SELECT id, name, kb_type, status, source_config FROM adh_knowledge_bases "
+            "WHERE id=%s", (int(kb_id),))
+    except Exception as e:  # noqa: BLE001 — 可诊断即可，不因查询失败伪造「可用」
+        logger.warning("[OntoSync] resolve unavailable kb=%s failed: %s", kb_id, e)
+        return (f"知识库(id={kb_id})", f"查询失败：{_safe_err(str(e))}")
+    if not rows:
+        return ("知识库已删除", f"id={kb_id} 的目标库不存在，请移除该绑定或重新选择")
+    r = rows[0]
+    name = str(r.get("name") or f"知识库(id={kb_id})")
+    if str(r.get("kb_type") or "") != "qmind":
+        return (name, "不是 QMind 知识库")
+    if str(r.get("status") or "") != "active":
+        return (name, "知识库未启用")
+    cfg = _parse_cfg(r.get("source_config"))
+    nb = cfg.get("notebook_id")
+    if not nb or nb == "system":
+        return (name, "未配置可用的 notebook")
+    return (name, "目标库不可用")
+
+
+def _resolve_kb_id_targets(kb_ids) -> tuple[list[dict], list[dict]]:
+    """把模型级 kb_ids 逐个解析为可同步目标 + 不可用清单（各自带库名/原因）。"""
+    targets: list[dict] = []
+    unavailable: list[dict] = []
+    for kid in kb_ids or []:
+        kb = resolve_kb_target(kid)
+        if kb:
+            targets.append(kb)
+            continue
+        name, reason = _kb_unavailable_reason(kid)
+        unavailable.append({"id": int(kid), "name": name, "reason": reason})
+    return targets, unavailable
+
+
+def unavailable_kb_targets_for_model(model: dict | None) -> list[dict]:
+    """模型显式绑定里不可用的目标库（回库名 + 原因，供同步结果与徽章显式暴露）。
+
+    未配置 kb_ids 时恒为空（默认路由由 sync_targets 决定，不存在「绑了但不可用」）。
+    """
+    ids = _model_kb_ids(model)
+    if not ids:
+        return []
+    _, unavailable = _resolve_kb_id_targets(ids)
+    return unavailable
+
+
 def sync_targets_for_model(model: dict | None) -> list[dict]:
-    """按模型 kind 解析同步目标知识库（RAG 归属裁决）。"""
+    """解析模型的同步目标知识库。
+
+    P5 口径：
+    · 模型级 ``kb_ids`` 非空 → 只推这些库（逐条校验 qmind/active/真实 notebook；
+      不可用的库不静默换库、不丢库，由 ``unavailable_kb_targets_for_model`` 显式回报）；
+    · 未配置（NULL/空数组）→ 沿用全局默认路由：business/system 走 ``sync_targets()``
+      （sync_ontology=true 的 qmind 库），存量本体不断同步。
+    """
     if not model:
         return []
-    # 归属裁决（按 kind，不用 datasource_id=0 旧口径——业务本体跨源 ds_id 也是 0）：
+    explicit = _model_kb_ids(model)
+    if explicit:
+        targets, _ = _resolve_kb_id_targets(explicit)
+        return targets
+    # 默认归属裁决（按 kind，不用 datasource_id=0 旧口径——业务本体跨源 ds_id 也是 0）：
     #   business / system → 全局 sync_ontology 库（共用知识库，RAG 检索是两者共同用途）
     #   源本体已退役（kind='source' 合并为 'business'）：原源本体（如 ARMS 观测/数仓模型）
     #   迁移后即业务本体，与业务本体一同进 RAG 知识库（合并语义下跨源业务知识统一检索）。
@@ -340,6 +480,21 @@ def has_semantic_kb(kb_ids) -> bool:
         cfg = _parse_cfg(r.get("source_config"))
         nb = cfg.get("notebook_id")
         if cfg.get("sync_ontology") and nb and nb != "system":
+            return True
+    # P5 模型级多选绑定：即便库未开 source_config.sync_ontology，只要它是某个 active 模型
+    # 显式声明的同步目标，也接收语义层文档。漏判会造成「本体同步到 A 库、bot 只绑 A 库 →
+    # 检索永远 doc_stale」的空承诺被判成「没有名称依据」。查询失败向上抛（同主查询 fail-loud）。
+    model_rows = execute_query(
+        "SELECT kb_ids FROM adh_ontology_models "
+        "WHERE status='active' AND kb_ids IS NOT NULL",
+    ) or []
+    id_set = set(ids)
+    for mr in model_rows:
+        raw = mr.get("kb_ids")
+        if not raw:
+            continue
+        bound = _model_kb_ids({"kb_ids": raw})
+        if id_set.intersection(bound):
             return True
     return False
 
@@ -685,6 +840,7 @@ def sync_model_to_qmind(model_id: int, kb_id: int | None = None) -> dict:
     model = get_model(model_id)
     if not model:
         return {"synced": 0, "targets": [], "skipped": "model_not_found"}
+    unavailable: list[dict] = []
     if kb_id:
         # 手动指定目标库（一次性覆盖默认路由）：显式同步到选定的 active qmind 库，
         # 这是用户主动的手动例外（默认按 kind 路由），非静默降级；
@@ -695,7 +851,13 @@ def sync_model_to_qmind(model_id: int, kb_id: int | None = None) -> dict:
         targets = [kb]
     else:
         targets = sync_targets_for_model(model)
+        unavailable = unavailable_kb_targets_for_model(model)
     if not targets:
+        if unavailable:
+            # 显式绑定的目标库全部不可用：显式报错并回库名与原因，不静默换库/丢库
+            err = "；".join(f"{u['name']}：{u['reason']}" for u in unavailable)
+            return {"synced": 0, "targets": [], "skipped": "configured_kb_unavailable",
+                    "unavailable_targets": unavailable, "error": _safe_err(err)}
         if int(model.get("datasource_id") or 0) > 0 and not model.get("kb_id"):
             return {"synced": 0, "targets": [], "skipped": "no_kb_bound"}
         return {"synced": 0, "targets": [], "skipped": "no_kb_with_sync_ontology"}
@@ -713,34 +875,53 @@ def sync_model_to_qmind(model_id: int, kb_id: int | None = None) -> dict:
         return {"synced": 0, "targets": [], "skipped": "no_md_content"}
 
     title = f"{TITLE_PREFIX}{name}.md"
+    version = _model_version(model)
     synced: list[str] = []
+    failed_kbs: list[str] = []
     last_err = ""
     for kb in targets:
+        kb_id_val = int(kb.get("id") or 0)
+        kb_label = kb.get("name") or str(kb.get("id"))
         try:
             nb, nb_err = ensure_notebook(kb)
             if not nb:
                 last_err = nb_err or f"kb={kb['id']} notebook 不可用"
                 logger.error("[OntoSync] %s", last_err)
+                _write_state(model_id, model.get("datasource_id") or 0,
+                             str(kb.get("notebook_id") or ""), version, "failed",
+                             last_err, kb_id=kb_id_val)
+                failed_kbs.append(kb_label)
                 continue
             kb["notebook_id"] = nb  # 重建后水位线与后续引用使用新 id
             _delete_old_sources(nb, title)
             ok, up_err = _upload_markdown(nb, title, md)
             if ok:
-                synced.append(kb["name"] or str(kb["id"]))
+                synced.append(kb_label)
+                _write_state(model_id, model.get("datasource_id") or 0, nb,
+                             version, "success", "", kb_id=kb_id_val)
             else:
                 last_err = up_err or f"upload to kb={kb['id']} failed(返回空)"
                 logger.error("[OntoSync] %s", last_err)
+                _write_state(model_id, model.get("datasource_id") or 0, nb,
+                             version, "failed", last_err, kb_id=kb_id_val)
+                failed_kbs.append(kb_label)
         except Exception as e:  # noqa: BLE001
             last_err = str(e)[:400]
             logger.error("[OntoSync] sync to kb=%s error: %s", kb["id"], e)
+            _write_state(model_id, model.get("datasource_id") or 0,
+                         str(kb.get("notebook_id") or ""), version, "failed",
+                         last_err, kb_id=kb_id_val)
+            failed_kbs.append(kb_label)
     logger.info("[OntoSync] model=%s title=%s synced=%s", model_id, title, synced)
-    # 水位线: 成功/失败都落状态表(静默失败改为可告警记录), 表未迁移时降级为日志。
-    _write_state(model_id, model.get("datasource_id") or 0,
-                 (targets[0]["notebook_id"] if targets else ""),
-                 _model_version(model),
-                 "success" if synced else "failed",
-                 "" if synced else (last_err or "no target synced"))
+    # 水位线逐目标各落一行（P0-3）：键=(model_id, kb_id)，一库失败不会被另一库的成功覆盖。
     result = {"synced": len(synced), "targets": synced}
+    if failed_kbs:
+        result["failed_targets"] = failed_kbs
+    if unavailable:
+        # 显式绑定的部分库不可用：可用库照常同步，但不可用项必须显式回报（不静默丢库）
+        result["unavailable_targets"] = unavailable
+        unavail_err = "；".join(f"{u['name']}：{u['reason']}" for u in unavailable)
+        last_err = f"{last_err}；{unavail_err}" if last_err else unavail_err
     if last_err:
         # 失败必须显式可诊断(no-silent-degradation): 脱敏错因随响应回传,
         # 全部失败由 API 层转 502, 部分成功随结果附 error 供前端警示。
@@ -844,63 +1025,92 @@ def trigger_sync_for_dict_change(datasource_id: int = 0):
 
 # ── 同步水位线与定时对账 (T9) ─────────────────────────────────────
 
-def _write_state(model_id, datasource_id, notebook_id, version, status, error=""):
-    """写同步水位线(upsert)。状态表未迁移时仅记 debug, 不影响同步主链路。"""
+def _write_state(model_id, datasource_id, notebook_id, version, status, error="", kb_id=0):
+    """写同步水位线(upsert, 键=(model_id, kb_id))。状态表未迁移时仅记 debug, 不影响同步主链路。
+
+    P0-3：水位线按目标库各落一行（复合主键 model_id+kb_id）。`kb_id=0` 仅用于未知目标的
+    兼容写入；多库扇出必须带真实 kb_id，否则一个库的成功会覆盖另一个库的失败。
+    """
     from backend.common.db import execute_query
 
     try:
         execute_query(
             "INSERT INTO adh_ontology_kb_sync_state "
-            "(model_id, datasource_id, notebook_id, synced_version, status, error) "
-            "VALUES (%s,%s,%s,%s,%s,%s) "
+            "(model_id, kb_id, datasource_id, notebook_id, synced_version, status, error) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s) "
             "ON DUPLICATE KEY UPDATE datasource_id=VALUES(datasource_id), "
             "notebook_id=VALUES(notebook_id), synced_version=VALUES(synced_version), "
             "status=VALUES(status), error=VALUES(error)",
-            (int(model_id or 0), int(datasource_id or 0), str(notebook_id or ""),
-             str(version or ""), status, str(error or "")[:512]),
+            (int(model_id or 0), int(kb_id or 0), int(datasource_id or 0),
+             str(notebook_id or ""), str(version or ""), status, str(error or "")[:512]),
         )
     except Exception as e:  # noqa: BLE001
         logger.debug("[OntoSync] write sync state failed (未迁移?): %s", e)
 
 
 def reconcile() -> dict:
-    """对账: 本地 active 模型版本与同步水位不一致(含上次失败) → 重推。
+    """对账: 本地 active 模型版本与逐目标库水位不一致(含上次失败) → **只重推漂移/失败的目标库**。
 
-    返回 {checked, resynced, skipped|error}。目标库按模型解析(sync_model_to_qmind 内部判断):
-    系统本体→全局 sync_ontology 库; 业务本体→model.kb_id 选定库; 无目标时直接 skipped(不打 CLI)。
-    对账本身失败不抛(不影响调用方)。
+    P0-3：水位线按 (model_id, kb_id) 逐目标落行，对账也必须逐 (model, kb) 判漂移——
+    旧口径按 model_id 聚合「任一 success 版本对上即收敛」，3 库中 1 库失败时那个库
+    永远不会再重推。现在逐目标比对：已收敛的库不重复打云，只推失败/滞后/缺行的库。
+    返回 {checked, resynced, skipped|error}。对账本身失败不抛(不影响调用方)。
     """
     from backend.common.db import execute_query
 
     try:
-        # 每模型聚合一行水位（历史多 notebook 绑定会留多行，旧格式 kbv_* 行永不对版，
-        # 逐行判会每轮误报漂移——只认 success 行的最大版本，任一对上即收敛）
-        rows = execute_query(
-            "SELECT m.id, m.updated_at, "
-            "MAX(CASE WHEN s.status = 'success' THEN s.synced_version ELSE '' END) AS synced_version, "
-            "MAX(CASE WHEN s.status = 'success' THEN 'success' ELSE '' END) AS status "
-            "FROM adh_ontology_models m "
-            "LEFT JOIN adh_ontology_kb_sync_state s ON s.model_id = m.id "
-            "WHERE m.status = 'active' GROUP BY m.id, m.updated_at")
+        models = execute_query(
+            "SELECT id, updated_at, kind, datasource_id, kb_ids "
+            "FROM adh_ontology_models WHERE status = 'active'") or []
+        states = execute_query(
+            "SELECT model_id, kb_id, synced_version, status "
+            "FROM adh_ontology_kb_sync_state") or []
     except Exception as e:  # noqa: BLE001 — 状态表缺失等: 降级不阻断
         logger.warning("[OntoSync] reconcile query failed: %s", e)
         return {"checked": 0, "resynced": 0, "error": str(e)[:200]}
 
+    state_by_pair: dict[tuple[int, int], dict] = {}
+    for s in states:
+        state_by_pair[(int(s.get("model_id") or 0), int(s.get("kb_id") or 0))] = s
+
     resynced = 0
-    for r in rows or []:
+    for r in models:
+        mid = int(r.get("id") or 0)
         ver = r["updated_at"].isoformat() if hasattr(r.get("updated_at"), "isoformat") \
             else str(r.get("updated_at") or "")
-        if r.get("status") == "success" and r.get("synced_version") == ver:
-            continue
         try:
-            result = sync_model_to_qmind(int(r["id"]))
-            if result.get("synced") or result.get("removed"):
-                resynced += 1
-        except Exception as e:  # noqa: BLE001
-            logger.error("[OntoSync] reconcile resync model=%s failed: %s", r.get("id"), e)
+            targets = sync_targets_for_model(r)
+        except Exception as e:  # noqa: BLE001 — 单个模型解析失败不影响其余
+            logger.warning("[OntoSync] reconcile resolve targets model=%s failed: %s", mid, e)
+            continue
+        if not targets:
+            # 无目标库: 不存在 (model, kb) 对，不做无谓的云调用
+            continue
+        drift_kbs: list[int] = []
+        for t in targets:
+            kid = int(t.get("id") or 0)
+            st = state_by_pair.get((mid, kid)) or {}
+            converged = (st.get("status") == "success"
+                         and str(st.get("synced_version") or "") == ver)
+            if not converged:
+                drift_kbs.append(kid)
+        if not drift_kbs:
+            continue
+        pushed = False
+        for kid in drift_kbs:
+            try:
+                # 只重推漂移的单个目标库；其他已收敛的库不重复打云
+                result = sync_model_to_qmind(mid, kb_id=kid)
+                if result.get("synced") or result.get("removed"):
+                    pushed = True
+            except Exception as e:  # noqa: BLE001
+                logger.error("[OntoSync] reconcile resync model=%s kb=%s failed: %s",
+                             mid, kid, e)
+        if pushed:
+            resynced += 1
     if resynced:
         logger.warning("[OntoSync] reconcile 发现漂移并重推 %d 个模型", resynced)
-    return {"checked": len(rows or []), "resynced": resynced}
+    return {"checked": len(models), "resynced": resynced}
 
 
 def start_reconciler(interval_sec: int = 600):

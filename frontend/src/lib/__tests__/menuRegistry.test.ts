@@ -3,6 +3,7 @@ import {
   CONTENT_MENU_ENTRIES,
   DATA_MENU_ENTRIES,
   GLOBAL_MENU_ENTRIES,
+  ONTOLOGY_MENU_ENTRIES,
   SYSTEM_MENU_ENTRIES,
   WORKSPACE_ID_PLACEHOLDER,
   WORKSPACE_MENU_ENTRIES,
@@ -16,7 +17,7 @@ const fallback = (menus: string[], extra: { workspaceId?: number | null; workspa
 describe('resolveGlobalMenuFallback — 有权限菜单清单里的第一个', () => {
   it('按导航顺序取第一个，不取后端 menus 数组的字母序', () => {
     /* 后端 /roles/current/permissions 的 menus 是 sorted() 的字母序（content:* 恒在 data:* 前）。
-       拿它当"第一个"会把人随机送进某个模块；这里必须按导航顺序：工作空间 → 数据中台 → 内容中心 → 系统配置。 */
+       拿它当"第一个"会把人随机送进某个模块；这里必须按导航顺序：工作空间 → 数据中台 → 本体平台 → 内容中心 → 系统配置。 */
     expect(fallback(['content:drafts', 'data:tables', 'workspace:reports'], { workspaceId: 7 }))
       .toEqual({ state: 'path', path: '/ws/7/reports' });
     expect(fallback(['content:drafts', 'data:tables'], { workspaceId: 7 }))
@@ -54,12 +55,25 @@ describe('resolveGlobalMenuFallback — 有权限菜单清单里的第一个', (
 });
 
 describe('全局落点清单自检', () => {
-  it('模块顺序：工作空间 → 数据中台 → 内容中心 → 系统配置', () => {
+  it('模块顺序：工作空间 → 数据中台 → 本体平台 → 内容中心 → 系统配置', () => {
     expect(GLOBAL_MENU_ENTRIES).toEqual([
       ...WORKSPACE_MENU_ENTRIES,
       ...DATA_MENU_ENTRIES,
+      ...ONTOLOGY_MENU_ENTRIES,
       ...CONTENT_MENU_ENTRIES,
       ...SYSTEM_MENU_ENTRIES,
+    ]);
+  });
+
+  it('本体平台清单顺序：本体建模 → 关系图谱 → 指标与维度 → 业务术语 → 标签管理 → 建模体检 → 进化中心', () => {
+    expect(ONTOLOGY_MENU_ENTRIES.map(e => e.menuKey)).toEqual([
+      'ontology:modeling',
+      'ontology:graph',
+      'ontology:metrics',
+      'ontology:glossary',
+      'ontology:tags',
+      'ontology:health',
+      'ontology:evolution',
     ]);
   });
 
@@ -76,7 +90,7 @@ describe('全局落点清单自检', () => {
 
   it('只有工作空间项带 id 占位（其余模块路由不带）', () => {
     expect(WORKSPACE_MENU_ENTRIES.every(e => e.path.includes(WORKSPACE_ID_PLACEHOLDER))).toBe(true);
-    expect([...DATA_MENU_ENTRIES, ...CONTENT_MENU_ENTRIES, ...SYSTEM_MENU_ENTRIES]
+    expect([...DATA_MENU_ENTRIES, ...ONTOLOGY_MENU_ENTRIES, ...CONTENT_MENU_ENTRIES, ...SYSTEM_MENU_ENTRIES]
       .some(e => e.path.includes(WORKSPACE_ID_PLACEHOLDER))).toBe(false);
   });
 });

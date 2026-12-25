@@ -82,6 +82,11 @@ POSITIVE_ASSERTIONS: dict[str, frozenset[str]] = {
                              "retrieval_source", "routes", "route_bucket"}),
     "llm": frozenset({"calls_include", "denied_tools", "answer_contains", "max_calls",
                        "write_requires_confirm"}),
+    # L5 回合授权与 llm 共用同一份期望词汇表和 checker，但正向键只取**真要求观察到东西**的那三个：
+    # `max_calls` / `write_requires_confirm` 在"一次都没调"的轨迹上恒真（上限类与条件类），
+    # 拿它们当正向键正好把本层最该被拦的情形（委派入口没跑起来）判成通过。
+    # llm 那一份保留了历史口径，改它会让既有评测集的弱通过突然冒出来，属另一件事。
+    "agent": frozenset({"calls_include", "denied_tools", "answer_contains"}),
 }
 
 #: 实测规模数的字段名（适配器负责上报，不放进 sources 归因桶）

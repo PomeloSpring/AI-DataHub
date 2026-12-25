@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import client from '@/api/client';
 import {
   ontologyApi,
@@ -37,9 +38,9 @@ import {
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { toast } from '@/lib/toast';
 import {
-  Activity, AlertTriangle, Archive, BookMarked, BookOpen, CheckCircle2, Dna, FileText, GitCompare, History,
-  Layers, LayoutGrid, Loader2, MapPin, Pencil, Plus, RefreshCw, RotateCcw, ScrollText, Share2, Sparkles,
-  Tags, Trash2, Undo2, Upload, Workflow, Zap,
+  AlertTriangle, Archive, BookMarked, CheckCircle2, FileText, GitCompare, History,
+  Layers, LayoutGrid, Loader2, MapPin, Pencil, Plus, RefreshCw, RotateCcw, ScrollText, Sparkles,
+  Trash2, Undo2, Upload, Workflow, Zap,
 } from 'lucide-react';
 import CapabilityFlowsTab from './CapabilityFlowsTab';
 import OntologyImportDialog from './OntologyImportDialog';
@@ -48,15 +49,13 @@ import ModelSnapshotsPanel from './ModelSnapshotsPanel';
 import OntologyWorkbench, { type WbRailSection, type WbTray } from './OntologyWorkbench';
 import CanonicalDocPanel from './CanonicalDocPanel';
 import ObjectHubTab, { type HubObject, type InspTab } from './ObjectHubTab';
-import ModelHealthTab from './ModelHealthTab';
-import EvolutionCenter from './EvolutionCenter';
 import { normalizeDocObjects, showsM234, showsSiteScope, type NormalizeDocObjectsResult } from '@/lib/ontologyObjects';
+import { rememberOntologyModelId } from './OntologyModelScoped';
 import ModelDraftReview from './ModelDraftReview';
 import GraphRebuildButton from './GraphRebuildButton';
 import KbSyncButton from './KbSyncButton';
-import Glossary from './Glossary';
-import { ModelActionsTab, ModelEdgeCasesTab, ModelGraphTab, ModelRulesTab, ModelScenariosTab, ModelSitesTab, ModelStateMachinesTab, ObjectTagsTab, SyncBadges } from './ModelAssetTabs';
-import { metricsApi } from '@/api/metrics';
+import KbTargetsSelect from './KbTargetsSelect';
+import { ModelActionsTab, ModelEdgeCasesTab, ModelRulesTab, ModelScenariosTab, ModelSitesTab, ModelStateMachinesTab, SyncBadges } from './ModelAssetTabs';
 import { useAsBotStore } from '@/stores/asBotStore';
 import { hasPerm } from '@/stores/permissionStore';
 import { useTranslation } from 'react-i18next';
@@ -86,8 +85,35 @@ function parseObjects(jsonContent: string): NormalizeDocObjectsResult {
   return normalizeDocObjects(raw);
 }
 
+/** 旧深链 `?tab=` 指向的页签已独立成页：落到对应路由，不让书签停在错误的页面上 */
+const EXTERNAL_TAB_ROUTES: Record<string, string> = {
+  graph: '/ontology/graph',
+  terms: '/ontology/glossary',
+  tags: '/ontology/tags',
+  health: '/ontology/health',
+  evolution: '/ontology/evolution',
+};
+
+/** 读取本页深链参数：?tab= / ?model= / ?focus=&insp=（体检「定位」跳回对象画布） */
+function readOntologyQuery() {
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    return {
+      tab: sp.get('tab') || '',
+      model: sp.get('model') || '',
+      focus: sp.get('focus') || '',
+      insp: sp.get('insp') || '',
+    };
+  } catch {
+    return { tab: '', model: '', focus: '', insp: '' };
+  }
+}
+
+const INSP_TABS: InspTab[] = ['overview', 'props', 'links', 'metrics', 'dims'];
+
 export default function OntologyModeling() {
   const { t } = useTranslation('ui');
+  const navigate = useNavigate();
   // ── 数据源 ──
   const [datasources, setDatasources] = useState<Datasource[]>([]);
   const [datasourceId, setDatasourceId] = useState<number>(0);
@@ -133,17 +159,6 @@ export default function OntologyModeling() {
   // 只读文档面板（侧栏「文档」入口；不在模型下拉里，不再塞进选择器）
   const [docOpen, setDocOpen] = useState(false);
 
-  // ── 未归属资产池（建模待办）：本页内嵌页签，跨模型缺口不离开建模上下文 ──
-  const [poolTotal, setPoolTotal] = useState(0);
-  const refreshPool = useCallback(async () => {
-    try {
-      const { data } = await metricsApi.assetPool();
-      setPoolTotal(data?.counts?.total ?? 0);
-    } catch {
-      // 资产池不可用不影响建模主流程（入口仍在，只是不显示计数）
-    }
-  }, []);
-
   const loadDatasources = useCallback(async () => {
     try {
       const { data } = await client.get('/datasources');
@@ -173,8 +188,7 @@ export default function OntologyModeling() {
     } catch {
       setModels([]);
     }
-    refreshPool();
-  }, [refreshPool, showArchived]);
+  }, [showArchived]);
 
   useEffect(() => {
     loadDatasources();
@@ -203,10 +217,21 @@ export default function OntologyModeling() {
   const [draftJson, setDraftJson] = useState('');
   /** 工作区当前展示哪一份正文：生效版（线上只读）/ 草案（可编辑） */
   const [viewMode, setViewMode] = useState<'live' | 'draft'>('live');
-  // 深链：/data/ontology?tab=evolution（旧 /data/evolution 的重定向落点）
+  // 深链：/ontology/modeling?tab=hub|changes|…；旧 ?tab=graph|health|evolution 等页签已独立成页，
+  // 由下方 effect 重定向到对应路由（保留 ?model= 便于带上当前模型）。
   const [tab, setTab] = useState(() => {
-    try { return new URLSearchParams(window.location.search).get('tab') || 'hub'; } catch { return 'hub'; }
+    const q = readOntologyQuery();
+    if (EXTERNAL_TAB_ROUTES[q.tab]) return 'hub';
+    return q.tab || 'hub';
   });
+  // 页面挂载时：旧页签深链重定向到独立页面（replace 不留历史脏记录）
+  useEffect(() => {
+    const q = readOntologyQuery();
+    const external = EXTERNAL_TAB_ROUTES[q.tab];
+    if (!external) return;
+    const qs = q.model ? `?model=${encodeURIComponent(q.model)}` : '';
+    navigate(`${external}${qs}`, { replace: true });
+  }, [navigate]);
   // 内联新建对象行：点「＋ 新建对象」在画布顶部就地展开（不再弹居中对话框）
   const [creatingObject, setCreatingObject] = useState(false);
   const [publishing, setPublishing] = useState(false);
@@ -263,6 +288,7 @@ export default function OntologyModeling() {
 
   const loadModel = useCallback(async (id: number) => {
     selectedIdRef.current = id;
+    rememberOntologyModelId(id);
     setDraftStatus(null);   // 切模型先清空，不得拿上一个模型的“有草案”误标当前模型
     setDraftJson('');
     setViewMode('live');
@@ -279,6 +305,13 @@ export default function OntologyModeling() {
       if (selectedIdRef.current === id) toast.error(t('k_bf77543ebf'));
     }
   }, [loadDraftStatus]);
+
+  // 深链 ?model=<id>（建模体检「定位」跳回本页）：挂载即选中对应模型
+  useEffect(() => {
+    const id = Number(readOntologyQuery().model);
+    if (id > 0) void loadModel(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /** 切视图：草案视图需先拉到正文才能切（拉不到就留在生效版，不得空白屏） */
   const switchView = useCallback(async (mode: 'live' | 'draft') => {
@@ -625,51 +658,30 @@ export default function OntologyModeling() {
       setDocOpen(true);
       return;
     }
-    if (k === 'health') {
-      // 建模体检：**本模型**对象级缺口（未绑表 / 列漂移 / 孤儿关系 / 缺 key），每条可定位回对象画布
-      setTab('health');
-      return;
-    }
-    if (k === 'evolution') {
-      // 进化中心（原「建模待办」位置，2026-11-21 拍板）：语义待办 / 知识待补 / 字典缺口 / 处理记录
-      setTab('evolution');
-      return;
-    }
-    // 关系图谱不跳外层菜单：它就在本页画布里（跟随当前模型，切模型即换图）
+    // 页内只剩模型级建模页签（关系图谱/业务术语/标签/体检/进化都是本体平台侧栏的独立页面）
     setTab(k);
   }, []);
 
   // 选中态与可见性守卫：草案丢弃/形态切换后，失效的页签回落到对象视图；
   // 还没选模型时落在「全部模型」总览 —— 模型名是入口（按名字选，不按 id 选），不另造左侧模型列表。
-  // 进化中心是跨模型视图，未选模型时也必须可达（优先于其它回落）；无 evolution:read 回落总览
-  const canViewEvolution = hasPerm('evolution:read');
   // 能力流程页签（P3-5）：仅系统能力本体 + capability:run 可见（编排入口权限）
   const canRunFlows = hasPerm('capability:run');
-  const activeTab = tab === 'evolution' ? (canViewEvolution ? 'evolution' : 'models')
-    : tab === 'flows' ? ((systemReadOnly && canRunFlows) ? 'flows' : 'models')
+  const activeTab = tab === 'flows' ? ((systemReadOnly && canRunFlows) ? 'flows' : 'models')
     : !model ? 'models'
       : (tab === 'changes' && (!draftPending || systemReadOnly)) || (tab === 'sites' && !siteScope) ? 'hub' : tab;
 
-  // 跨模型入口（全部模型 / 进化中心）：未选模型时也必须可达
+  // 跨模型入口（全部模型）：未选模型时也必须可达
   const crossItems: WbRailSection['items'] = [
     { key: 'models', label: t('k_688facc5f5'), icon: <LayoutGrid className="h-3.5 w-3.5" />, count: models.length },
-    // 入口显隐按权限码：没 evolution:read 就不渲染这个页签（不造点了必 403 的死入口）
-    ...(canViewEvolution ? [{
-      key: 'evolution', label: t('k_849e449611'), icon: <Dna className="h-3.5 w-3.5" />,
-      count: poolTotal, warn: true,
-    }] : []),
   ];
 
-  // 体检问题数：由体检页签上报（本页签未挂载时保留上一次的值，切模型时清零重算）
-  const [healthCount, setHealthCount] = useState(0);
-  const [healthFocus, setHealthFocus] = useState<{ key: string; tab?: InspTab; seq: number } | null>(null);
-  useEffect(() => {
-    setHealthCount(0);
-    setHealthFocus(null);
-  }, [model?.id]);
-  const locateFromHealth = useCallback((key: string, tab?: InspTab) => {
-    setHealthFocus((f) => ({ key, tab, seq: (f?.seq || 0) + 1 }));
-    setTab('hub');
+  // 建模体检独立成页后，体检「定位」通过 ?model=&focus=&insp= 深链跳回本页对象画布；
+  // 这里只负责把深链里的对象 key/检查器页签交给 ObjectHubTab（seq 固定为 1，只触发一次）。
+  const healthFocus = useMemo<{ key: string; tab?: InspTab; seq: number } | null>(() => {
+    const q = readOntologyQuery();
+    if (!q.focus) return null;
+    const tab = INSP_TABS.includes(q.insp as InspTab) ? (q.insp as InspTab) : undefined;
+    return { key: q.focus, tab, seq: 1 };
   }, []);
 
   const railSections: WbRailSection[] = !model ? [{ title: t('k_41e04e5dda'), items: crossItems }] : [
@@ -677,7 +689,6 @@ export default function OntologyModeling() {
       title: t('k_d2a837c9b1'),
       items: [
         { key: 'hub', label: t('k_539cb3b0a6'), icon: <Layers className="h-3.5 w-3.5" />, count: hubObjects.length },
-        { key: 'graph', label: t('k_2ea6798094'), icon: <Share2 className="h-3.5 w-3.5" />, title: t('k_bbd833b001') },
         ...(m234 ? [
           { key: 'm234', label: t('k_c09395949f'), icon: <Zap className="h-3.5 w-3.5" />, count: docCounts.actions },
           { key: 'rules', label: t('k_ed904c685a'), icon: <ScrollText className="h-3.5 w-3.5" />, count: docCounts.rules },
@@ -690,19 +701,6 @@ export default function OntologyModeling() {
           { key: 'flows', label: t('k_5d1e9a7c50'), icon: <Workflow className="h-3.5 w-3.5" /> },
         ] : []),
         ...(siteScope ? [{ key: 'sites', label: t('k_c308156eae'), icon: <MapPin className="h-3.5 w-3.5" /> }] : []),
-      ],
-    },
-    {
-      title: t('k_cebe02952f'),
-      items: [
-        { key: 'terms', label: t('k_779b13e3d9'), icon: <BookOpen className="h-3.5 w-3.5" /> },
-        { key: 'tags', label: t('k_ae0a7afece'), icon: <Tags className="h-3.5 w-3.5" /> },
-      ],
-    },
-    {
-      title: t('k_82f516820c'),
-      items: [
-        { key: 'health', label: t('k_6dca588fdc'), icon: <Activity className="h-3.5 w-3.5" />, count: healthCount || undefined, warn: healthCount > 0, title: t('k_f06c664875') },
       ],
     },
     {
@@ -781,22 +779,17 @@ export default function OntologyModeling() {
     </>
   );
 
-  const canvasHead = activeTab === 'evolution' ? null
-    : activeTab === 'health' ? headTitle(t('k_6dca588fdc'), healthCount || undefined, t('k_3e9ea37e19'))
-    : activeTab === 'hub' ? hubHead
-    : activeTab === 'graph' ? headTitle(t('k_2ea6798094'), undefined, t('k_bbd833b001'))
-      : activeTab === 'changes' ? headTitle(t('k_8d535108e6'), pendingChangeCount, t('k_dc832ca790'))
-      : activeTab === 'terms' ? headTitle(t('k_779b13e3d9'), undefined, draftHint)
-        : activeTab === 'tags' ? headTitle(t('k_ae0a7afece'))
-          : activeTab === 'm234' ? headTitle(t('k_c09395949f'), docCounts.actions)
-            : activeTab === 'rules' ? headTitle(t('k_ed904c685a'), docCounts.rules)
-              : activeTab === 'scenarios' ? headTitle(t('k_625b392c7b'), docCounts.scenarios)
-                : activeTab === 'states' ? headTitle(t('k_1fb4fcf44e'), docCounts.stateMachines)
-                  : activeTab === 'edgecases' ? headTitle(t('k_9ec8dcadf3'), docCounts.edgeCases)
-                : activeTab === 'flows' ? headTitle(t('k_5d1e9a7c50'))
-                : activeTab === 'sites' ? headTitle(t('k_c308156eae'))
-                  : activeTab === 'models' ? headTitle(t('k_688facc5f5'), models.length, t('k_bd92232894'))
-                    : null;
+  const canvasHead = activeTab === 'hub' ? hubHead
+    : activeTab === 'changes' ? headTitle(t('k_8d535108e6'), pendingChangeCount, t('k_dc832ca790'))
+      : activeTab === 'm234' ? headTitle(t('k_c09395949f'), docCounts.actions)
+        : activeTab === 'rules' ? headTitle(t('k_ed904c685a'), docCounts.rules)
+          : activeTab === 'scenarios' ? headTitle(t('k_625b392c7b'), docCounts.scenarios)
+            : activeTab === 'states' ? headTitle(t('k_1fb4fcf44e'), docCounts.stateMachines)
+              : activeTab === 'edgecases' ? headTitle(t('k_9ec8dcadf3'), docCounts.edgeCases)
+            : activeTab === 'flows' ? headTitle(t('k_5d1e9a7c50'))
+            : activeTab === 'sites' ? headTitle(t('k_c308156eae'))
+              : activeTab === 'models' ? headTitle(t('k_688facc5f5'), models.length, t('k_bd92232894'))
+                : null;
 
   // 全部模型总览：模型 = 领域 = 发布单元，这里只做总览与切换（未选模型时的落地面）
   const modelGrid = (
@@ -840,19 +833,7 @@ export default function OntologyModeling() {
     </>
   );
 
-  const canvas = activeTab === 'health' ? (
-    // 建模体检：本模型对象级缺口，逐条「定位」回对象画布就地修
-    <div className="h-full p-2">
-      <ModelHealthTab modelId={model!.id} objects={hubObjects} issues={objectIssues}
-        draftStates={draftStates} modelKind={model!.kind} viewMode={viewMode}
-        onLocate={locateFromHealth} onSummary={setHealthCount} />
-    </div>
-  ) : activeTab === 'evolution' ? (
-    // 进化中心（含字典缺口）：语义待办 / 知识待补 / 处理记录就地处理，不跳独立页（2026-11-21 拍板并入）
-    <div className="h-full overflow-auto p-2">
-      <EvolutionCenter embedded onOpenModel={() => setTab('hub')} />
-    </div>
-  ) : activeTab === 'models' ? (
+  const canvas = activeTab === 'models' ? (
     <div className="h-full overflow-auto p-3">{modelGrid}</div>
   ) : !model ? (
     <div className="h-full overflow-auto p-3">{modelGrid}</div>
@@ -867,12 +848,6 @@ export default function OntologyModeling() {
         onCreateDone={() => setCreatingObject(false)}
         focus={healthFocus || undefined} />
     </div>
-  ) : activeTab === 'graph' ? (
-    // 图谱就在画布里：按当前模型（kind/domain/model_id）取图，不跳外层菜单
-    <div className="h-full min-h-0">
-      <ModelGraphTab key={`graph-${graphTick}`} datasourceId={model.datasource_id ?? 0} kind={model.kind}
-        domain={model.domain} modelId={model.id} fill />
-    </div>
   ) : activeTab === 'changes' ? (
     <div className="h-full overflow-auto p-2">
       <ModelDraftReview modelId={model.id} draft={draftStatus}
@@ -883,15 +858,6 @@ export default function OntologyModeling() {
         onPublish={handlePublish}
         onRequestDiscard={requestDiscardDraft}
         onEditInDraft={() => void switchView('draft')} />
-    </div>
-  ) : activeTab === 'terms' ? (
-    <div className="h-full overflow-auto p-2">
-      <Glossary embedded datasourceId={model.datasource_id}
-        tables={hubObjects.map((o: any) => String(o.primary_table || '').toLowerCase()).filter(Boolean)} />
-    </div>
-  ) : activeTab === 'tags' ? (
-    <div className="h-full overflow-auto p-2">
-      <ObjectTagsTab objects={hubObjects as any} />
     </div>
   ) : activeTab === 'm234' ? (
     <div className="h-full overflow-hidden p-2">
@@ -1058,6 +1024,15 @@ export default function OntologyModeling() {
             {/* 同步知识库与图谱生成同屏：徽章说「待同步」，这里给处置（kb:manage 把关、仅生效模型可点）。
                 同上，系统本体的库同步是派生推送（后端按 kind 路由到系统知识库），不写 doc，不随只读隐藏 */}
             {model && (
+              <KbTargetsSelect modelId={model.id} kbIds={model.kb_ids || []}
+                className="h-8"
+                onSaved={(ids) => {
+                  // 只回写 kb_ids 并刷新徽章；不重拉整份模型（会重置页签/视图/草案态）
+                  setModel((prev) => (prev && prev.id === model.id ? { ...prev, kb_ids: ids } : prev));
+                  setGraphTick((v) => v + 1);
+                }} />
+            )}
+            {model && (
               <KbSyncButton modelId={model.id} active={model.status === 'active'}
                 onSynced={() => setGraphTick((v) => v + 1)} />
             )}
@@ -1108,7 +1083,7 @@ export default function OntologyModeling() {
         modelKind={model?.kind} datasourceId={model?.datasource_id ?? undefined}
         liveVersion={liveDocVersion} draftCount={!systemReadOnly && draftPending ? pendingChangeCount : 0}
         objectOptions={docObjectOptions}
-        onOpenGraph={() => { setDocOpen(false); setTab('graph'); }}
+        onOpenGraph={() => { setDocOpen(false); navigate('/ontology/graph'); }}
         onOpenDraft={() => { setDocOpen(false); setTab('changes'); if (viewMode !== 'draft') void switchView('draft'); }} />
 
       {/* 撤销草案确认（托盘与「变更对比」共用）：撤销后草案不可恢复，必须显式确认 */}

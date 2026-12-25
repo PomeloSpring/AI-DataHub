@@ -83,34 +83,79 @@ def _ctx():
     return get_execution_context()
 
 
-def _record_fetched(ctx, name: str) -> None:
+def _record_fetched(ctx, name: str, bucket: str | None = None) -> None:
     """把"本回合真取回过这份正文"记进回合上下文（供 secure_sdk 落 meta.skills_fetched）。"""
     extra = getattr(ctx, "extra", None)
     if not isinstance(extra, dict) or not name:
         return
-    fetched = extra.setdefault(FETCHED_KEY, [])
-    if isinstance(fetched, list) and name not in fetched:
-        fetched.append(name)
+    _append_bucketed(extra, FETCHED_KEY, _bucket_of(ctx, bucket), str(name).strip())
 
 
-def _record_fetched_ref(ctx, skill: str, key: str) -> None:
+def _record_fetched_ref(ctx, skill: str, key: str, bucket: str | None = None) -> None:
     """把"本回合真取回过这份 ref"记进回合上下文（同回合同一份 ref 不重复下发）。"""
     extra = getattr(ctx, "extra", None)
     if not isinstance(extra, dict) or not skill or not key:
         return
-    token = f"{skill}::{key}"
-    fetched = extra.setdefault(REF_FETCHED_KEY, [])
-    if isinstance(fetched, list) and token not in fetched:
-        fetched.append(token)
+    _append_bucketed(extra, REF_FETCHED_KEY, _bucket_of(ctx, bucket), f"{skill}::{key}")
 
 
-def _delivered_refs(ctx) -> set[str]:
+def _delivered_refs(ctx, bucket: str | None = None) -> set[str]:
     extra = getattr(ctx, "extra", None) or {}
-    return {str(x) for x in (extra.get(REF_FETCHED_KEY) or []) if str(x).strip()}
+    names = _slot_list(extra, REF_FETCHED_KEY, _bucket_of(ctx, bucket))
+    return {str(x) for x in (names or []) if str(x).strip()}
 
 
 def _runtime(ctx):
     return (getattr(ctx, "extra", None) or {}).get("secure_runtime")
+
+
+# ── 归属分桶（与子 agent 同源的身份维度）───────────────────────────────
+# 三个“已送达”键（RESIDENT / FETCHED / ATTACHED）的身份从 `name` 变成
+# `(agent 桶, name)`：子 agent 与主助手跑同一个进程内 MCP server，而正文到达是按线程
+# 隔离的 —— 主线程常驻过的那份，子 agent **没看到**。裸名会把子 agent 的取回判成
+# “已在上下文”只回一句说明，口径在它那里整轮丢失且全程静默。
+# 落地形态沿用 `backend_sessions` 的“按维度分槽”手法：主线程继续用原键（meta.skills_*
+# 与侧栏消费的是纯名单，改成 tuple 会把落库与展示格式一起打碎），子线程写 `<键>_by_agent`
+# 下的分槽。身份构造口只有一个：`agent_skills_compat.scope_key`。
+BY_AGENT_SUFFIX = "_by_agent"
+
+
+def _bucket_of(ctx, bucket: str | None = None) -> str:
+    """本次调用的归属桶：调用方显式给的 > handler 任务上下文 > 主线程。"""
+    if bucket:
+        return str(bucket)
+    from backend.modules.mind.execution.sdk_tools.context import get_agent_scope
+    return get_agent_scope()
+
+
+def _slot_list(extra: dict, key: str, bucket: str) -> list:
+    """取（必要时创建）该桶的名单；主线程沿用原键，子线程用 `_by_agent` 分槽。"""
+    from backend.modules.mind.execution.agent_skills_compat import MAIN_AGENT_BUCKET
+    if bucket == MAIN_AGENT_BUCKET:
+        val = extra.get(key)
+        if isinstance(val, dict):          # RESIDENT_KEY 的 {"loaded": [...], ...} 形态
+            return val.setdefault("loaded", [])
+        if isinstance(val, list):
+            return val
+        extra[key] = []
+        return extra[key]
+    slot = extra.get(key + BY_AGENT_SUFFIX)
+    if not isinstance(slot, dict):
+        slot = {}
+        extra[key + BY_AGENT_SUFFIX] = slot
+    bucket_list = slot.get(bucket)
+    if not isinstance(bucket_list, list):
+        bucket_list = []
+        slot[bucket] = bucket_list
+    return bucket_list
+
+
+def _append_bucketed(extra: dict, key: str, bucket: str, value: str) -> None:
+    if not value:
+        return
+    bucket_list = _slot_list(extra, key, bucket)
+    if value not in bucket_list:
+        bucket_list.append(value)
 
 
 def _bound_skill_names(ctx) -> list[str]:
@@ -127,14 +172,15 @@ def _bound_skill_names(ctx) -> list[str]:
     return [str(n) for n in as_bots.collect_skill_names([as_bot]) if str(n).strip()]
 
 
-def _delivered_skill_names(ctx) -> list[str]:
-    """本轮正文已经到达模型的技能（常驻 ∪ 模型取回 ∪ 工具边界附带）—— 同一份不重复下发。"""
+def _delivered_skill_names(ctx, bucket: str | None = None) -> list[str]:
+    """该归属桶内正文已经到达模型的技能（常驻 ∪ 取回 ∪ 附带）—— 同一份不重复下发。
+
+    跨桶**不**合并：子 agent 有自己独立的上下文，主线程常驻的那份对它不存在。
+    """
     extra = getattr(ctx, "extra", None) or {}
     out: list[str] = []
     for key in (RESIDENT_KEY, FETCHED_KEY, ATTACHED_KEY):
-        val = extra.get(key)
-        names = val.get("loaded") if isinstance(val, dict) else val
-        for n in (names or []):
+        for n in (_slot_list(extra, key, _bucket_of(ctx, bucket)) or []):
             text = str(n).strip()
             if text and text not in out:
                 out.append(text)
@@ -252,7 +298,8 @@ def _record_guide(ctx, *, skill: str, status: str, started_at: float, ref: str =
         logger.debug("[skill_tools] skill_guide 记账跳过: %s", e)
 
 
-def _load_skill_ref(ctx, skill_name: str, ref_key: str, started: float):
+def _load_skill_ref(ctx, skill_name: str, ref_key: str, started: float,
+                    bucket: str | None = None):
     """取回某份**参考剧本**（渐进披露第三层）。绑定校验已由调用方完成。
 
     四道硬门（缺一道就是“静默降级”）：
@@ -285,7 +332,7 @@ def _load_skill_ref(ctx, skill_name: str, ref_key: str, started: float):
         }, is_error=True)
 
     token = f"{skill_name}::{ref_key}"
-    if token in _delivered_refs(ctx):
+    if token in _delivered_refs(ctx, bucket):
         _record_guide(ctx, skill=skill_name, status="success", started_at=started,
                       ref=ref_key, already_in_prompt=True)
         return _text({
@@ -311,8 +358,9 @@ def _load_skill_ref(ctx, skill_name: str, ref_key: str, started: float):
         body = body[:SKILL_GUIDE_MAX_CHARS]
 
     _record_guide(ctx, skill=skill_name, status="success", started_at=started,
-                  ref=ref_key, guide_chars=len(body), truncated=truncated)
-    _record_fetched_ref(ctx, skill_name, ref_key)
+                  ref=ref_key, guide_chars=len(body), truncated=truncated,
+                  agent_bucket=_bucket_of(ctx, bucket))
+    _record_fetched_ref(ctx, skill_name, ref_key, bucket)
     payload = {
         "name": skill_name,
         "ref": ref_key,
@@ -334,6 +382,9 @@ async def load_skill_guide(args):
     """按需取回本助手已绑定技能的作业细则正文（SKILL.md body）或其某份参考剧本（ref）。"""
     started = time.time()
     ctx = _ctx()
+    # 本次调用的发起 agent（主线程 = "__main__"）：由 compat.guarded 从 PreToolUse 注入的
+    # 归属字段登记成任务局部 contextvar。正文送达按线程隔离，所以“已送达”判定必须带这一维。
+    bucket = _bucket_of(ctx)
     want = str(args.get("name") or "").strip()
     want_ref = str(args.get("ref") or "").strip()
     bound = _bound_skill_names(ctx)
@@ -376,9 +427,9 @@ async def load_skill_guide(args):
     if want_ref:
         # 指定了 ref：只取那一份参考剧本，**不**走正文的“已送达就不重发”短路 ——
         # 正文与 ref 是两层资源，正文到没到与这份剧本该不该发无关。
-        return _load_skill_ref(ctx, hit, want_ref, started)
+        return _load_skill_ref(ctx, hit, want_ref, started, bucket)
 
-    if hit in _delivered_skill_names(ctx):
+    if hit in _delivered_skill_names(ctx, bucket):
         # 正文本轮已到达模型（提示词常驻，或已随某个工具结果附带，或此前已取回）：
         # 再下发一份纯属重复占位，直接告诉模型不必调
         _record_guide(ctx, skill=hit, status="success", started_at=started,
@@ -412,8 +463,9 @@ async def load_skill_guide(args):
     missing = [n for n in needs if not any(str(a).rsplit("__", 1)[-1] == n for a in allowed)] if allowed else []
 
     _record_guide(ctx, skill=hit, status="success", started_at=started,
-                  guide_chars=len(body), truncated=truncated, missing_requires=missing)
-    _record_fetched(ctx, hit)
+                  guide_chars=len(body), truncated=truncated, missing_requires=missing,
+                  agent_bucket=bucket)
+    _record_fetched(ctx, hit, bucket)
     payload = {
         "name": hit,
         "display_name": skill.get("display_name") or hit,
@@ -443,27 +495,24 @@ async def load_skill_guide(args):
     return _text(payload)
 
 
-def _record_attached(ctx, name: str, group: str = "") -> None:
+def _record_attached(ctx, name: str, group: str = "", bucket: str | None = None) -> None:
     """把"本回合已随工具结果附带过这份正文"记进回合上下文（供 secure_sdk 落 meta.skills_attached）。"""
     extra = getattr(ctx, "extra", None)
     if not isinstance(extra, dict) or not name:
         return
-    attached = extra.setdefault(ATTACHED_KEY, [])
-    if isinstance(attached, list) and name not in attached:
-        attached.append(name)
+    _append_bucketed(extra, ATTACHED_KEY, _bucket_of(ctx, bucket), str(name).strip())
     if group:
-        groups = extra.setdefault(ATTACHED_GROUP_KEY, [])
-        if isinstance(groups, list) and group not in groups:
-            groups.append(group)
+        _append_bucketed(extra, ATTACHED_GROUP_KEY, _bucket_of(ctx, bucket), group)
 
 
-def _delivered_groups(ctx) -> list[str]:
-    """本回合已附带过细则的互斥组名（同组第二份不再下发，理由见 guide_block_for_tool）。"""
-    groups = (getattr(ctx, "extra", None) or {}).get(ATTACHED_GROUP_KEY)
-    return [str(g) for g in (groups or []) if str(g).strip()]
+def _delivered_groups(ctx, bucket: str | None = None) -> list[str]:
+    """该归属桶已附带过细则的互斥组名（同组第二份不再下发，理由见 guide_block_for_tool）。"""
+    extra = getattr(ctx, "extra", None) or {}
+    return [str(g) for g in (_slot_list(extra, ATTACHED_GROUP_KEY, _bucket_of(ctx, bucket)) or [])
+            if str(g).strip()]
 
 
-def guide_block_for_tool(ctx, tool_suffix: str) -> str:
+def guide_block_for_tool(ctx, tool_suffix: str, bucket: str | None = None) -> str:
     """工具边界披露：本回合**首次**用到某域的工具时，返回该域技能的作业细则块（无匹配回空串）。
 
     为什么在这里给而不是写进系统提示词：提示词常驻是"每回合都为可能不发生的任务付费"，
@@ -484,8 +533,9 @@ def guide_block_for_tool(ctx, tool_suffix: str) -> str:
     bound = _bound_skill_names(ctx)
     if not bound:
         return ""
-    delivered = set(_delivered_skill_names(ctx))
-    delivered_groups = set(_delivered_groups(ctx))
+    bucket = _bucket_of(ctx, bucket)
+    delivered = set(_delivered_skill_names(ctx, bucket))
+    delivered_groups = set(_delivered_groups(ctx, bucket))
     pinned = {str(x).strip() for x in ((getattr(ctx, "extra", None) or {}).get(PINNED_KEY) or [])
               if str(x).strip()}
     from backend.modules.mind.execution import as_bots
@@ -518,7 +568,7 @@ def guide_block_for_tool(ctx, tool_suffix: str) -> str:
         truncated = len(body) > SKILL_GUIDE_MAX_CHARS
         if truncated:
             body = body[:SKILL_GUIDE_MAX_CHARS]
-        _record_attached(ctx, name, group=group)
+        _record_attached(ctx, name, group=group, bucket=bucket)
         _record_guide(ctx, skill=name, status="success", started_at=time.time(),
                       attached_via_tool=tool_suffix, guide_chars=len(body), truncated=truncated)
         title = str(skill.get("display_name") or name)
@@ -531,7 +581,7 @@ def guide_block_for_tool(ctx, tool_suffix: str) -> str:
     return ""
 
 
-def named_guide_block(ctx, name: str, *, note: str = "") -> str:
+def named_guide_block(ctx, name: str, *, note: str = "", bucket: str | None = None) -> str:
     """按**技能名**取作业细则块（handler 自己在拒收时点名，不靠工具边界匹配）；不给回空串。
 
     与 ``guide_block_for_tool`` 的区别与理由：那份靠 frontmatter ``requires_any`` 与本次
@@ -544,7 +594,8 @@ def named_guide_block(ctx, name: str, *, note: str = "") -> str:
     不得依赖本函数一定送达。
     """
     hit = _match_bound(name, _bound_skill_names(ctx))
-    if not hit or hit in _delivered_skill_names(ctx):
+    bucket = _bucket_of(ctx, bucket)
+    if not hit or hit in _delivered_skill_names(ctx, bucket):
         return ""
     from backend.modules.mind.execution import as_bots
     skill = (as_bots.load_skills([hit]) or [{}])[0]
@@ -555,7 +606,7 @@ def named_guide_block(ctx, name: str, *, note: str = "") -> str:
     if truncated:
         body = body[:SKILL_GUIDE_MAX_CHARS]
     group = str(skill.get("exclusive_group") or "").strip()
-    _record_attached(ctx, hit, group=group)
+    _record_attached(ctx, hit, group=group, bucket=bucket)
     _record_guide(ctx, skill=hit, status="success", started_at=time.time(),
                   attached_via="handler", guide_chars=len(body), truncated=truncated)
     title = str(skill.get("display_name") or hit)
@@ -565,7 +616,8 @@ def named_guide_block(ctx, name: str, *, note: str = "") -> str:
     return f"## 技能作业细则 · {title}\n{head}\n\n{body}"
 
 
-def attach_to_result(ctx, tool_suffix: str, result, max_chars: int | None = None):
+def attach_to_result(ctx, tool_suffix: str, result, max_chars: int | None = None,
+                     bucket: str | None = None):
     """工具边界披露的**接线点**：`compat.guarded` 在工具成功返回后调用，把该域细则挂到结果尾部。
 
     读细则失败**不掩藏**（no-silent-degradation §1）：不因此把成功的工具调用判成失败（那是拿
@@ -573,7 +625,7 @@ def attach_to_result(ctx, tool_suffix: str, result, max_chars: int | None = None
     ``max_chars`` 是业务结果与细则的总字符上限；细则放不下时显式截断并提示按需取回。
     """
     try:
-        block = guide_block_for_tool(ctx, tool_suffix)
+        block = guide_block_for_tool(ctx, tool_suffix, bucket=bucket)
     except Exception:  # noqa: BLE001 — 附件失败不得改写字典外的业务结果
         logger.exception("[skill_tools] 作业细则附带失败: %s", tool_suffix)
         block = (f"⚠ 技能「{tool_suffix}」所属域的作业细则未能随本次结果下发（服务端读取异常，"

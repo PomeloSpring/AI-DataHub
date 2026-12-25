@@ -19,7 +19,10 @@
     "contentProduction": "内容生产",
     "contentConfig": "编排配置",
     "contentKnowledge": "知识运营",
-    "studioCapabilities": "系统能力"
+    "studioCapabilities": "系统能力",
+    "ontologyModeling": "本体建模",
+    "ontologySemantic": "语义层",
+    "ontologyGovernance": "治理"
   },
   "studio": {
     "semantic": "语义资产",
@@ -54,6 +57,17 @@
     "sync": "物化任务",
     "syncLogs": "运行记录",
     "udfs": "UDF 管理"
+  },
+  "ontology": {
+    "modeling": "本体建模",
+    "graph": "关系图谱",
+    "metrics": "指标与维度",
+    "glossary": "业务术语",
+    "tags": "标签管理",
+    "health": "建模体检",
+    "evolution": "进化中心",
+    "noAccessTitle": "当前角色没有本体平台的菜单权限",
+    "noAccessDesc": "请联系管理员在「系统配置 → 角色权限 → 菜单与功能」中授予以下任一权限码后重试："
   },
   "system": {
     "models": "模型中心",
@@ -107,12 +121,14 @@
     "home": "首页",
     "workspace": "工作空间",
     "data": "数据中台",
+    "ontology": "本体平台",
     "content": "内容中心",
     "system": "系统配置"
   },
   "home": {
     "workspaceDesc": "看板与智能问数",
     "dataDesc": "数据源 / 本体建模 / 安全",
+    "ontologyDesc": "本体建模 / 语义层 / 治理",
     "contentDesc": "创作 / 审核 / 发布",
     "systemDesc": "模型 / AS-BOT / 用户"
   },

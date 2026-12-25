@@ -90,6 +90,7 @@ def _execute_agent_mode(task: dict) -> list:
             for attempt in range(max(0, min(int(task.get("max_retries") or 0), 3)) + 1):
                 response = _wait(task, lambda: _run_async(call("mind.analyze_question", 
                     q.get("question", ""), task["task_config"], task["_identity"],
+                    as_bot_key=str(task.get("as_bot_key") or ""),
                     check=lambda: _check_running(task))))
                 if not response.get("retryable") or response.get("_analysis_results") or attempt >= min(int(task.get("max_retries") or 0), 3):
                     break

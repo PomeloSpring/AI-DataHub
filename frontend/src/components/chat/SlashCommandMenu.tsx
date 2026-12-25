@@ -14,7 +14,7 @@
 // 授权数据源覆盖范围内就不候选（与提示词注入同一判定）。因权限被隐去的条数由 `sceneNote`
 // 如实告知，不能让人以为“没配场景”。空栏仍灰显不可点、不计入 ←→ 步数（不当死开关）。
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Sparkles, Clock, Terminal, Layers, Wrench } from 'lucide-react';
+import { Sparkles, Clock, Terminal, Layers, Wrench, UsersRound } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 
@@ -45,6 +45,12 @@ export interface SlashSceneOption { key: string; name: string; description: stri
  * key = `capability:<action_key>`，选中后作为 `slash_command` 上送。
  */
 export interface SlashCapabilityOption { key: string; label: string; description: string; read_only: boolean }
+/**
+ * 可协调智能体候选（委派）：服务端算出的**生效集** = `tools.delegates` 声明 ∩ 角色可达。
+ * 交集外的 key 不会下发（选了必被 403，不给假选项）；选中结果是 `selected_agents`，
+ * 语义是“本轮必须协调它”，**不是**把会话换成另一个助手（主 AS-BOT 仍是管家）。
+ */
+export interface SlashAgentOption { key: string; display_name: string; description: string }
 /**
  * 思考模式候选（与服务端 slash_commands.MODES 同 key）：由输入卡片底行渲染，不进 `/` 分栏。
  *
@@ -78,10 +84,14 @@ export interface SlashOptionsPayload {
   capabilities_hidden?: number;
   /** 能力候选加载失败的原因（非空时必须显式提示，不得当成“没有能力”） */
   capabilities_error?: string;
+  /** 可协调智能体候选（服务端未开启委派时为空数组） */
+  agents?: SlashAgentOption[];
+  /** 服务端委派开关状态：关了就不能给出“选了能生效”的期待 */
+  delegation_enabled?: boolean;
 }
 
 /** 内容类别（场景/能力/技能/定时任务/指令）；recent 是跨类别的「最近使用」视图，不是新能力。 */
-export type SlashKind = 'scene' | 'capability' | 'skill' | 'task' | 'command';
+export type SlashKind = 'scene' | 'capability' | 'skill' | 'task' | 'command' | 'agent';
 export type SlashGroupId = 'recent' | SlashKind;
 /**
  * 面板作用域：问数（query）与 Studio 看到的**不是同一批类别**。
@@ -99,21 +109,24 @@ export type SlashItem =
   | { kind: 'command'; id: string; label: string; description: string; command: string; action: string }
   // 能力项的选中结果与指令同形（都是 slash_command 上送），故带 command/action 两字段；
   // action 恒为空：能力一律走模型，不存在“选中即执行”的客户端动作。
-  | { kind: 'capability'; id: string; label: string; description: string; command: string; action: string };
+  | { kind: 'capability'; id: string; label: string; description: string; command: string; action: string }
+  // 智能体项的真标识取 `agent`（key）；label 只用于展示业务名（ui-resource-display）。
+  | { kind: 'agent'; id: string; label: string; description: string; agent: string };
 
 export interface SlashGroup { id: SlashGroupId; labelKey: SlashGroupLabelKey; items: SlashItem[] }
 
-type SlashGroupLabelKey = 'slash.groupRecent' | 'slash.groupScene' | 'slash.groupCapability' | 'slash.groupSkill' | 'slash.groupTask' | 'slash.groupCommand';
+type SlashGroupLabelKey = 'slash.groupRecent' | 'slash.groupScene' | 'slash.groupCapability' | 'slash.groupSkill' | 'slash.groupTask' | 'slash.groupCommand' | 'slash.groupAgent';
 
 /** 分栏标题只存 key：文案在渲染期经 t() 取（模块顶层常量会冻结语言） */
 const GROUP_LABEL_KEYS: Record<SlashGroupId, SlashGroupLabelKey> = {
   recent: 'slash.groupRecent', scene: 'slash.groupScene', capability: 'slash.groupCapability',
   skill: 'slash.groupSkill', task: 'slash.groupTask', command: 'slash.groupCommand',
+  agent: 'slash.groupAgent',
 };
 /** 固定类别（无论有无候选都出栏位，用户看到的结构不随配置漂移）+ 最近使用打头。 */
 const FIXED_GROUPS_BY_SCOPE: Record<SlashScope, SlashKind[]> = {
-  query: ['scene', 'skill', 'task', 'command'],
-  studio: ['capability', 'skill', 'command'],
+  query: ['scene', 'agent', 'skill', 'task', 'command'],
+  studio: ['capability', 'agent', 'skill', 'command'],
 };
 /** 「最近使用」栏只给一眼看完的量：太长就失去"快捷"的意义。 */
 const RECENT_LIMIT = 8;
@@ -127,6 +140,7 @@ const SCOPE_ALIASES: Record<string, SlashGroupId> = {
   skill: 'skill', skills: 'skill', '\u6280\u80fd': 'skill',
   command: 'command', commands: 'command', '\u6307\u4ee4': 'command', '\u547d\u4ee4': 'command',
   task: 'task', tasks: 'task', '\u4efb\u52a1': 'task', '\u5b9a\u65f6\u4efb\u52a1': 'task',
+  agent: 'agent', agents: 'agent', '\u667a\u80fd\u4f53': 'agent', '\u5b50\u667a\u80fd\u4f53': 'agent',
 };
 /** 底行与空态里给用户的用法提示（与 SCOPE_ALIASES 同源）；调用期取当前语言 */
 export const scopeHint = (): string => i18n.t('chat:slash.scopeHint');
@@ -265,7 +279,7 @@ export function buildSlashGroups(
   if (!options) return [];
   const { scope: wanted, keyword: q } = parseSlashQuery(query);
   const hit = (...texts: string[]) => !q || texts.some(t => (t || '').toLowerCase().includes(q));
-  const fixed = FIXED_GROUPS_BY_SCOPE[scope] || FIXED_GROUPS_BY_SCOPE.query;
+  const fixedBase = FIXED_GROUPS_BY_SCOPE[scope] || FIXED_GROUPS_BY_SCOPE.query;
 
   // 场景行 id 用 key，但 key 缺失时退回业务名：同组撞 React key 会渲染出重复行，
   // 且那些多出来的节点 Esc 也关不掉（reconciliation 认不了它们）——历史缺陷。
@@ -287,7 +301,17 @@ export function buildSlashGroups(
     .map(c => ({ kind: 'capability' as const, id: c.key, label: c.label,
                  description: c.description, command: c.key, action: '' }));
 
-  const byKind: Record<SlashKind, SlashItem[]> = { scene, capability, skill, task, command };
+  // 智能体行同样“没拿到 key 就显式拒”（与场景同一口径）：不能把一个 undefined 挂上 chip
+  // 再当“已指定”发出去，那会被服务端的 403 挡在门外而用户看不出原因。
+  const agent: SlashItem[] = (options.agents || []).filter(a => hit(a.display_name, a.key, a.description))
+    .map(a => ({ kind: 'agent' as const, id: `agent:${a.key}`, label: a.display_name || a.key,
+                 description: a.description, agent: a.key }));
+
+  // 智能体栏是**条件型入口**：委派没开、或本轮没有可协调对象时整栏不出。其余固定栏空着
+  // 只代表"这次没配"，这一栏空着代表平台根本不做这件事 —— 摆出来就是空气承诺。
+  const fixed = fixedBase.filter(k => k !== 'agent' || agent.length > 0);
+
+  const byKind: Record<SlashKind, SlashItem[]> = { scene, capability, skill, task, command, agent };
   // 「最近使用」同样受作用域约束：问数下不列能力项、Studio 下不列场景/任务，
   // 否则切模式后会在另一个模式的最近栏里看到点不到的东西。
   const pool = new Map<string, SlashItem>();
@@ -315,6 +339,7 @@ export function buildSlashGroups(
 
 const ICONS: Record<SlashKind, typeof Sparkles> = {
   scene: Layers, capability: Wrench, skill: Sparkles, task: Clock, command: Terminal,
+  agent: UsersRound,
 };
 
 /**

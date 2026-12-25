@@ -1,7 +1,7 @@
 /**
  * EvolutionCenter — 语义资产的待办与审批台（2026-12-04 重设计）。
  *
- * 归属：「本体建模」页的 evolution 页签（/data/evolution 仅重定向），与本体建模、
+ * 归属：本体平台的 evolution 入口（/ontology/evolution 渲染建模页 evolution 页签），与本体建模、
  * 指标与维度同族；系统配置不放这里。
  *
  * 设计口径（用户反馈“看不懂、不会用”后收敛）：
@@ -679,7 +679,7 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
                         {kind === 'binding_gap' && (
                           // 绑定问题不是“要不要建”，是绑没绑对：去本体建模核对
                           <Button size="sm" variant="outline" className="h-6 text-[11px]"
-                            onClick={() => (onOpenModel ? onOpenModel() : navigate('/data/ontology'))}>
+                            onClick={() => (onOpenModel ? onOpenModel() : navigate('/ontology/modeling'))}>
                             <ExternalLink className="h-3 w-3 mr-1" />{t('k_7254c7b001')}
                           </Button>
                         )}
@@ -1267,7 +1267,7 @@ export default function EvolutionCenter({ embedded = false, onOpenModel }: {
             objectName: p.target_hint || p.title || '', description: p.content || '',
           }));
           setActiveProposal(null);
-          if (onOpenModel) onOpenModel(); else navigate('/data/ontology');
+          if (onOpenModel) onOpenModel(); else navigate('/ontology/modeling');
         }}
         onApplied={ref => { if (activeProposal) void markApplied(activeProposal, ref); }}
       />

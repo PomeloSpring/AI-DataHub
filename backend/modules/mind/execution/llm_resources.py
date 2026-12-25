@@ -100,6 +100,36 @@ def resolve_effective_model(turn_model: str = "", layer_model: str = "") -> str:
             or platform_default_model_ref() or (QODER_MODEL or "").strip())
 
 
+def cli_model_name(backend: str, ref: str) -> str:
+    """把平台内部模型引用换成**该 Harness 能直接下发给 CLI** 的模型名。
+
+    为什么需要它（实测缺陷，不是预防性设计）：`resolve_effective_model` 产出的
+    是平台内部引用 `{provider}/{model_name}`（如 `openai/deepseek-v4.1-flash`）。主线程在
+    claude 直连时会经 `anthropic_direct.resolve_direct_channel` 归一成供应商真实模型名
+    （`deepseek-v4.1-flash`），所以能跑；而 `AgentDefinition.model` 直接把内部引用发给了
+    CLI → 实测子智能体 237ms 就 `400 Model not exist`（错因见 `adh_llm_spans
+    kind='delegation'` 的 error_text）。两个口径必须只在此处归一，不得在调用方各剔一次
+    前缀（剔前缀是猜供应商命名，不是解析）。
+
+    拿不到可用通道时**返回空串而不是原 ref**：空串在下游被当成“不给子智能体指定模型”，
+    它继承主会话已生效的模型 —— 比塞一个 CLI 不认的名字然后整次委派失败更诚实。
+    """
+    ref = str(ref or "").strip()
+    if not ref:
+        return ""
+    if (backend or "qoder") != "claude":
+        # qoder 网关侧 options.model 本来就收这个写法（与主线程同源），无需再归一。
+        return ref
+    from backend.modules.mind.execution import anthropic_direct as ad
+
+    try:
+        channel = ad.resolve_direct_channel(ref)
+    except Exception as e:  # noqa: BLE001 — 主线程会自己报错，这里只负责不给子线程递错名
+        logger.warning("子智能体模型归一失败（不指定模型，继承主会话）: %s", e)
+        return ""
+    return str((channel or {}).get("model") or "").strip()
+
+
 def resolve_system_llm_model(ref: str = "") -> dict:
     """按引用解析系统 LLM 配置.
 

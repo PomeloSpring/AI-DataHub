@@ -122,3 +122,140 @@ class TestSaveDraftRename:
         assert _family_updates(log) == []
         # 主 UPDATE 参数无 name 插值：[json, yaml, md, count, now, id]
         assert len(_main_update(log)) == 6
+
+
+# ── 草案通道 / 改名通道 / 顶层变更点（P0-1：三通道同源校验）──────────
+
+def _fake_model(**over):
+    base = {"id": 1, "status": "draft", "datasource_id": 7, "kind": "business",
+            "name": "旧名字", "domain": "", "json_content": "{}",
+            "datasource_name": "test-alb"}
+    base.update(over)
+    return base
+
+
+def _draft_updates(log):
+    return [p for s, p in log
+            if s.startswith("UPDATE adh_ontology_models SET draft_json_content")]
+
+
+def _self_rename_updates(log):
+    return [p for s, p in log
+            if s.startswith("UPDATE adh_ontology_models SET name = %s WHERE id = %s")]
+
+
+def _run_draft_only(monkeypatch, name_arg, collide=False):
+    log = []
+    monkeypatch.setattr(ontology_service, "get_model", lambda mid: _fake_model())
+    monkeypatch.setattr(ontology_service, "get_metadata_conn", lambda: _RecConn(log, collide))
+    monkeypatch.setattr(ontology_service, "_now", lambda: "2026-01-01 00:00:00")
+    ontology_service.save_draft_only(1, json.dumps({"objects": []}), name=name_arg)
+    return log
+
+
+class TestDraftChannelRename:
+    def test_draft_rename_collision_rejected(self, monkeypatch):
+        """草案通道改名也必须撞名 fail-loud（历史缺陷：裸 UPDATE 绕过检查）。"""
+        with pytest.raises(ValueError, match="已存在同名模型"):
+            _run_draft_only(monkeypatch, "被占用的名字", collide=True)
+
+    def test_draft_rename_rewrites_family_and_sets_name(self, monkeypatch):
+        log = _run_draft_only(monkeypatch, "新名字")
+        assert _family_updates(log) == [("新名字", 7, "旧名字", 1)]
+        main = _draft_updates(log)
+        assert len(main) == 1
+        assert main[0][-2:] == ("新名字", 1)
+
+    def test_draft_save_without_name_keeps_name(self, monkeypatch):
+        log = _run_draft_only(monkeypatch, None)
+        assert _family_updates(log) == []
+        main = _draft_updates(log)
+        assert len(main) == 1 and len(main[0]) == 5
+
+    def test_draft_rename_blank_name_rejected(self, monkeypatch):
+        with pytest.raises(ValueError, match="不能为空"):
+            _run_draft_only(monkeypatch, "  ")
+
+
+class TestRenameModel:
+    def _run(self, monkeypatch, name_arg, **model_over):
+        log = []
+        monkeypatch.setattr(ontology_service, "get_model",
+                            lambda mid: _fake_model(**model_over))
+        monkeypatch.setattr(ontology_service, "get_metadata_conn", lambda: _RecConn(log))
+        monkeypatch.setattr(ontology_service, "get_draft", lambda mid: {"has_draft": False})
+        synced = []
+        monkeypatch.setattr(ontology_service, "_trigger_kb_sync",
+                            lambda mid: synced.append(mid))
+        out = ontology_service.rename_model(1, name_arg, created_by="tester")
+        return log, out, synced
+
+    def test_rename_updates_self_and_family(self, monkeypatch):
+        log, out, synced = self._run(monkeypatch, "新名字")
+        assert out["mode"] == "updated" and out["changed_fields"] == ["name"]
+        assert _family_updates(log) == [("新名字", 7, "旧名字", 1)]
+        assert _self_rename_updates(log) == [("新名字", 1)]
+        # 草案模型不动知识库，也不得写草案列（不凭空造待发布草案）
+        assert synced == [] and _draft_updates(log) == []
+
+    def test_rename_same_name_is_unchanged(self, monkeypatch):
+        log, out, synced = self._run(monkeypatch, "旧名字")
+        assert out["mode"] == "unchanged"
+        assert [p for s, p in log if s.startswith("UPDATE")] == []
+        assert synced == []
+
+    def test_rename_active_triggers_kb_sync(self, monkeypatch):
+        _, out, synced = self._run(monkeypatch, "新名字", status="active")
+        assert out["mode"] == "updated" and synced == [1]
+
+    def test_rename_system_or_archived_rejected(self, monkeypatch):
+        with pytest.raises(ValueError, match="声明目录"):
+            self._run(monkeypatch, "新名字", kind="system")
+        with pytest.raises(ValueError, match="已归档"):
+            self._run(monkeypatch, "新名字", status="archived")
+
+
+class TestPatchModelScalarsRename:
+    def test_name_only_delegates_to_rename_model(self, monkeypatch):
+        seen = {}
+
+        def fake_rename(model_id, name, *, created_by=""):
+            seen["args"] = (model_id, name, created_by)
+            return {"mode": "updated", "changed_fields": ["name"]}
+
+        def _boom(*a, **k):
+            raise AssertionError("仅改名不得写草案列")
+
+        monkeypatch.setattr(ontology_service, "get_model", lambda mid: _fake_model())
+        monkeypatch.setattr(ontology_service, "get_draft",
+                            lambda mid: {"draft": "", "has_draft": False})
+        monkeypatch.setattr(ontology_service, "rename_model", fake_rename)
+        monkeypatch.setattr(ontology_service, "save_draft_only", _boom)
+        out = ontology_service.patch_model_scalars(1, {"name": "新名字"}, created_by="u")
+        assert seen["args"] == (1, "新名字", "u")
+        assert out["changed_fields"] == ["name"]
+
+    def test_name_with_doc_field_forwards_name_to_draft(self, monkeypatch):
+        seen = {}
+
+        def fake_draft(model_id, content, name=None, created_by="", strict=False):
+            seen["name"] = name
+            return {"validation_warnings": [], "destructive": False, "draft_pending": True}
+
+        monkeypatch.setattr(ontology_service, "get_model", lambda mid: _fake_model())
+        monkeypatch.setattr(ontology_service, "get_draft", lambda mid: {
+            "draft": json.dumps({"domain": "", "description": "", "sources": []}),
+            "has_draft": False,
+        })
+        monkeypatch.setattr(ontology_service, "save_draft_only", fake_draft)
+        out = ontology_service.patch_model_scalars(
+            1, {"name": "新名字", "domain": "零售"}, created_by="u")
+        assert seen["name"] == "新名字"
+        assert set(out["changed_fields"]) == {"name", "domain"}
+
+    def test_same_name_is_noop(self, monkeypatch):
+        monkeypatch.setattr(ontology_service, "get_model", lambda mid: _fake_model())
+        monkeypatch.setattr(ontology_service, "get_draft",
+                            lambda mid: {"draft": json.dumps({}), "has_draft": False})
+        out = ontology_service.patch_model_scalars(1, {"name": "旧名字"})
+        assert out["mode"] == "unchanged"

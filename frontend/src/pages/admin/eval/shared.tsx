@@ -8,7 +8,10 @@ import { Badge } from '@/components/ui/badge';
 import { useTranslation } from 'react-i18next';
 import { t as tr } from '@/i18n/runtime';
 
-export type Suite = 'compile' | 'semantic' | 'retrieval' | 'llm';
+/** 与服务端 `backend.eval.contract.SUITES` 同集：漏一项，新播的层就在页面上
+ * 不可选、不可筛（用例躺在库里却没人看得见），而运行与门禁都照常通过 —— 静默的
+ * 「配了但看不见」。加层时必须同批改这里。 */
+export type Suite = 'intent' | 'compile' | 'semantic' | 'retrieval' | 'llm' | 'agent';
 export type CaseStatus = 'active' | 'known_defect' | 'retired';
 
 export interface SuiteMeta {

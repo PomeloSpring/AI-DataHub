@@ -27,6 +27,34 @@ def get_execution_context() -> ExecutionContext:
     return _context_var.get() or ExecutionContext()
 
 
+# 工具调用的**发起 agent** 归属（主线程 = "__main__"）。
+# 为何需要它：子 agent 与主助手跑同一个进程内 MCP server，而“正文已送达”的记账必须按
+# 线程分桶（否则子 agent 取细则会被判成“已在上下文”只回一句说明，口径在它那里整轮丢失）。
+# 为何走 contextvar 而不是 ctx.extra：并行子 agent 下“最近一次 hook”的全局指针必然串号，
+# 而每次工具调用是一个独立 asyncio 任务 —— contextvar 天然按任务隔离。默认值与
+# `agent_skills_compat.MAIN_AGENT_BUCKET` 逐字一致（由 tests/test_agent_attribution.py 锁定）。
+_agent_scope_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "tool_agent_scope", default="__main__"
+)
+
+
+def set_agent_scope(bucket: str):
+    """工具调用开始时登记归属，返回 token 供 finally 回滚。"""
+    return _agent_scope_var.set(str(bucket or "__main__"))
+
+
+def reset_agent_scope(token) -> None:
+    try:
+        _agent_scope_var.reset(token)
+    except Exception:  # noqa: BLE001 — token 属于另一上下文时不得影响工具调用
+        pass
+
+
+def get_agent_scope() -> str:
+    """当前工具调用的归属桶名；未经登记的回主线程桶（不猜是哪个子 agent）。"""
+    return _agent_scope_var.get() or "__main__"
+
+
 def record_unattended_query(ctx, *, sql, datasource_id, dialect, columns, rows,
                             row_count, truncated, source) -> bool:
     """无人值守报告的取数结果采集点（定时任务专用，唯一入口）。

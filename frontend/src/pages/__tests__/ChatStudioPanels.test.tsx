@@ -81,6 +81,7 @@ const QUERY: ChatAsBot = {
 const STUDIO: ChatAsBot = {
   id: 99, as_bot_key: 'studio', name: 'studio', display_name: 'Studio 开发模式',
   description: '系统能力', models: [], is_default: false, available: true, grant_source: 'extra',
+  chat_surface: 'studio',
 }
 
 const setup = (selectedAsBotKey: string) => {

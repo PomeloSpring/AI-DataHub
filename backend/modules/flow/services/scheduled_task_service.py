@@ -27,6 +27,16 @@ def _generate_id():
 #: Chat 指令）若还带这些字段，一律在落库前剥掉——落进库只会变成"配了但没人读"的空承诺。
 TASK_CONFIG_INTERNAL_KEYS = ("as_bot_key", "waker_key", "datasource_id", "datasource_ids",
                              "agent_name", "agent_names", "mcp_server_id", "mcp_server_ids")
+# 补充（本批）：`as_bot_key` 现在**另有独立列**（adh_scheduled_tasks.as_bot_key，任务选定的
+# 智能体）。它是执行配置，必须走列而不是 task_config：塞进配置会被上面这份清单剥掉，
+# 表现为"保存成功但配置被吞"。列值同样每次执行按属主角色可达性 fail-closed 复验。
+
+
+def _clean_as_bot_key(value) -> str:
+    """归一任务选定的智能体 key：非字符串/首尾空白/None 一律收成串，空串=沿用属主角色默认。"""
+    if value is not None and not isinstance(value, str):
+        raise ValueError("任务选定的智能体标识必须是字符串")
+    return str(value or "").strip()
 
 
 def sanitize_task_config(config) -> dict:
@@ -117,7 +127,9 @@ class ScheduledTaskService:
         """Create a new scheduled task. Returns the new task ID."""
         if int(owner_id or 0) <= 0:
             raise PermissionError("创建任务必须有可信创建者")
-        data = {**data, "task_config": sanitize_task_config(data.get("task_config"))}
+        # 先归一再校验：validate 里会按属主角色复核这个 key（越权即 PermissionError→API 422）
+        data = {**data, "task_config": sanitize_task_config(data.get("task_config")),
+                "as_bot_key": _clean_as_bot_key(data.get("as_bot_key"))}
         from backend.core.task_runtime import call
         call("mind.validate_task_as_bot", {**data, "owner_id": owner_id, "workspace_id": workspace_id})
         task_id = _generate_id()
@@ -127,16 +139,17 @@ class ScheduledTaskService:
             with conn.cursor() as cur:
                 cur.execute(
                     "INSERT INTO adh_scheduled_tasks "
-                    "(id, name, description, task_type, task_config, report_template_key, "
+                    "(id, name, description, task_type, as_bot_key, task_config, report_template_key, "
                     "cron_expression, timezone, channel_id, notify_on_success, notify_on_failure, "
                     "is_active, workspace_id, owner_id, timeout_seconds, max_retries, "
                     "created_at, updated_at) "
-                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                     (
                         task_id,
                         data["name"],
                         data.get("description", ""),
                         data["task_type"],
+                        data.get("as_bot_key") or None,
                         json.dumps(data["task_config"]),
                         data.get("report_template_key"),
                         data["cron_expression"],
@@ -185,6 +198,10 @@ class ScheduledTaskService:
                 self._normalize_task(existing)
                 if isinstance(data.get("task_config"), dict):
                     data = {**data, "task_config": sanitize_task_config(data["task_config"])}
+                # as_bot_key 走"键存在即显式赋值"：显式 null/空 = 改回「沿用属主角色默认」，
+                # 与「不传这个字段 = 不改」不是一回事（否则界面清不掉已选的智能体）。
+                if "as_bot_key" in data:
+                    data = {**data, "as_bot_key": _clean_as_bot_key(data.get("as_bot_key"))}
                 merged = {**existing, **{k: v for k, v in data.items() if v is not None},
                           "owner_id": existing.get("owner_id"), "workspace_id": existing.get("workspace_id") or 0}
                 from backend.core.task_runtime import call
@@ -211,6 +228,10 @@ class ScheduledTaskService:
                 if "task_config" in data and data["task_config"] is not None:
                     updates.append("task_config = %s")
                     params.append(json.dumps(data["task_config"]))
+
+                if "as_bot_key" in data:
+                    updates.append("as_bot_key = %s")
+                    params.append(data["as_bot_key"] or None)
 
                 if "channel_id" in data:
                     updates.append("channel_id = %s")

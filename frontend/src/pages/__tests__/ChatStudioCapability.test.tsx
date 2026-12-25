@@ -88,7 +88,7 @@ const METRIC_PANEL = {
   pickable: false, sub_kinds: SUB_KINDS, keyword: '',
   items: [{ id: 3, name: '订单金额', extra: 'GMV' }],
   total: 1, page: 1, page_size: 20, has_more: false,
-  notes: ['这里列的是已启用的口径行；停用或草稿状态的口径不在清单里，请到「数据中台 → 指标与维度」维护。'],
+  notes: ['这里列的是已启用的口径行；停用或草稿状态的口径不在清单里，请到「本体平台 → 指标与维度」维护。'],
 }
 
 /** 维度子类型：本体那一类没码 → 如实禁用 + 写权限码原因（不静默少返） */
@@ -173,11 +173,12 @@ const QUERY: ChatAsBot = {
 const STUDIO: ChatAsBot = {
   id: 99, as_bot_key: 'studio', name: 'studio', display_name: 'Studio 开发模式',
   description: '系统能力', models: [], is_default: false, available: true, grant_source: 'extra',
+  chat_surface: 'studio',
 }
 
 /**
  * `capability` = 最左侧菜单当前选中的系统能力（WorkspaceLayout 写 `chatModeStore`，页面只读）。
- * 这里必须把 `extraMode`/`asBotKey` 一并**预置**成页面会算出来的值：页面挂载 effect 发现作用域没变
+ * 这里必须把 `studioMode`/`asBotKey` 一并**预置**成页面会算出来的值：页面挂载 effect 发现作用域没变
  * 就早退，不会用 `setMode` 把 `capability` 清空（预置成别的值会被清掉，清单列就打不开了）。
  */
 const setup = (selectedAsBotKey: string, capability = '') => {
@@ -188,7 +189,7 @@ const setup = (selectedAsBotKey: string, capability = '') => {
   } as any)
   const isStudio = selectedAsBotKey === 'studio'
   useChatModeStore.setState({
-    extraMode: isStudio, asBotKey: isStudio ? selectedAsBotKey : '', capability,
+    studioMode: isStudio, asBotKey: isStudio ? selectedAsBotKey : '', capability,
   })
   return render(<MemoryRouter><Chat /></MemoryRouter>)
 }
@@ -204,7 +205,7 @@ describe('Studio 技能卡片（主区空态）与系统能力清单', () => {
     panelFail = false
     editorCalls.length = 0
     // 模式 store 是跨组件共享的：每条用例从「问数、未选能力」起步，别让上一条的状态漏进来
-    useChatModeStore.setState({ extraMode: false, asBotKey: '', capability: '' })
+    useChatModeStore.setState({ studioMode: false, asBotKey: '', capability: '' })
   })
 
   afterEach(() => { cleanup() })

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 from backend.modules.mind.execution import capacity
+from backend.modules.mind.execution import agent_skills_compat as asc
 from backend.modules.mind.execution.models import ExecutionResult
 from backend.modules.mind.execution.sdk_tools.context import set_execution_context, ExecutionContextVar
 from backend.modules.mind.execution.tool_policy import check_tool
@@ -128,6 +129,23 @@ def verify_runtime_cli(timeout: int = 30) -> dict:
     return {"ok": True, "cli_path": cli, "version": version, "reason": ""}
 
 
+def guard_denial_reason(exc: BaseException | None = None) -> str:
+    """把工具守卫的拒因**分层**回给模型与用户，不许合成一句。
+
+    `check_tool` 抛的 PermissionError 全是我们自己写的中文短句（不含物理标识），可以直接
+    外发；而三种拒因的处置动作完全不同：「当前 AS-BOT 未授权该工具」= 去配权限；
+    「AS-BOT 权限已变化」= 重新发一次即可；「Harness 已停用或删除」= 找管理员。
+    历史缺陷：两处 deny 共用“未授权该工具或权限已变化”一句，把“权限被拒”与“假变更”
+    混在一起，用户只能去翻一个根本没有配置项的面板（ask_user 属机制组，面板不渲染）。
+    非 PermissionError（DB 异常等）原文可能带主机/连接串，一律只回通用文案 + 落日志。
+    """
+    if isinstance(exc, PermissionError):
+        text = str(exc).strip()
+        if text:
+            return text
+    return "当前会话工具权限校验未通过，请重新发送消息（细节见服务端日志）"
+
+
 def build_options(adapter, task, backend):
     from backend.modules.mind.execution.sdk_tools.compat import load_sdk
     from backend.modules.mind.execution.sdk_tools import build_tool_servers
@@ -159,9 +177,13 @@ def build_options(adapter, task, backend):
         try:
             await run_owned_sync(check_tool, ctx, name)
             return sdk.PermissionResultAllow(updated_input=args)
+        except PermissionError as exc:
+            # 可预期的治理拒：按原因分层回传（日志用 warning，不再伪报成异常栈）
+            logger.warning("SDK 权限校验拒绝: %s — %s", name, exc)
+            return sdk.PermissionResultDeny(message=guard_denial_reason(exc))
         except Exception:
-            logger.exception("SDK 权限校验拒绝: %s", name)
-            return sdk.PermissionResultDeny(message="当前会话未授权该工具或权限已变化")
+            logger.exception("SDK 权限校验异常: %s", name)
+            return sdk.PermissionResultDeny(message=guard_denial_reason())
 
     # ── 本轮工具轮次上限（本仓侧强制）────────────────────────────
     # 取证（会话 1783069459151，logs/probe_max_turns_semantics.py 复核）：交互 resume 链路上
@@ -183,6 +205,7 @@ def build_options(adapter, task, backend):
 
     async def before_tool(data, tool_use_id, context):
         name = data.get("tool_name", "")
+        agent_type = str((data or {}).get("agent_type") or "")
         if interactions.has_pending(ctx.extra):
             # 本回合有一次提问 / SQL 审批正在同流等用户作答：作答到达前不放行其它工具
             # （不计入轮次）。同流挂起后模型本就在等这条工具返回，这里只是防御性兜底：
@@ -204,13 +227,60 @@ def build_options(adapter, task, backend):
                         (ctx.extra or {}).get("chat_mode") or "", name)
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                            "permissionDecisionReason": mode_reason}}
+        if asc.is_builtin_tool(name):
+            # CLI 内置工具（Agent / Skill / Read / Bash …）**不走 can_use_tool**（实测 F6：
+            # 全程零回调而 Read 真返了文件全文），所以 PreToolUse 是唯一拦截点。
+            # 放在轮次计数与模式门控**之后**：委派与装载都是真工具调用，一样占名额。
+            allowed, reason = asc.authorize_builtin(ctx, name, (data or {}).get("tool_input") or {},
+                                                    agent_type)
+            if not allowed:
+                logger.info("内置工具被服务端守卫拒绝: tool=%s agent=%s", name, agent_type or "-")
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                               "permissionDecision": "deny",
+                                               "permissionDecisionReason": reason}}
+            if agent_type and (data or {}).get("agent_id"):
+                # 子线程首次调用：回填 agent_id（`Agent` 那次在主线程，拿不到）
+                asc.attach_child_agent_id(ctx, agent_type, str(data["agent_id"]))
+            if name == asc.AGENT_TOOL_NAME:
+                # 委派并始记账（完成时在 _execute_stream 的 task_notification 里收口）。
+                import time as _t
+                args = (data or {}).get("tool_input") or {}
+                key = str(args.get("subagent_type") or args.get("agent") or "").strip()
+                delegates_now, _skills_now = asc.builtin_turn_state(ctx)
+                asc.record_delegation(ctx, agent_key=key,
+                                      display=str((delegates_now.get(key) or {}).get("display_name")
+                                                  or key),
+                                      status="started", started_at=_t.time(),
+                                      task_text=str(args.get("prompt") or ""))
+            if name == asc.SKILL_TOOL_NAME:
+                # 原生装载成功→记第四通道（CLI 侧工具不进我们的 handler，旧三通道看不到它）。
+                _sk = (data or {}).get("tool_input") or {}
+                asc.mark_native_loaded(ctx, str(_sk.get("skill") or _sk.get("name") or ""),
+                                       agent_bucket=agent_type)
+            # 子线程归属随参数下发（handler 拿不到 tool_use_id，并行子 agent 下全局指针必串号）。
+            args = (data or {}).get("tool_input")
+            if isinstance(args, dict) and asc.inject_agent_scope(data, agent_type):
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                               "updatedInput": args}}
+            return {}
+        narrow_ok, narrow_reason = asc.authorize_delegate_tool(ctx, name, agent_type)
+        if not narrow_ok:
+            # 子线程越出自己声明的工具面：CLI 不会拦（实测阶段 A ③），只能在这里拦。
+            logger.info("子智能体工具面收窄拒绝: agent=%s tool=%s", agent_type or "-", name)
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                           "permissionDecision": "deny",
+                                           "permissionDecisionReason": narrow_reason}}
         try:
             await run_owned_sync(check_tool, ctx, name)
             return {}
-        except Exception:
-            logger.exception("SDK 执行前守卫拒绝: %s", name)
+        except PermissionError as exc:
+            logger.warning("SDK 执行前守卫拒绝: %s — %s", name, exc)
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                           "permissionDecisionReason": "当前会话未授权该工具或权限已变化"}}
+                                           "permissionDecisionReason": guard_denial_reason(exc)}}
+        except Exception:
+            logger.exception("SDK 执行前守卫异常: %s", name)
+            return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                           "permissionDecisionReason": guard_denial_reason()}}
 
     # 上下文压缩可见性（PreCompact / PostCompact）
     # CLI 的 autoCompact 会在回合中间自行压缩上下文（阈值与触发时机归 CLI，平台不接管，
@@ -236,7 +306,9 @@ def build_options(adapter, task, backend):
     env = {k: None for k in os.environ if k not in ("PATH", "LANG", "LC_ALL")}
     home = str(runtime.runtime_dir)
     env.update({"HOME": home, "XDG_CONFIG_HOME": home, "TMPDIR": str(runtime.runtime_dir / "tmp"),
-                "QODERCN_CONFIG_DIR": home + "/qoder-cn"})
+                # 技能发现目录必须与 agent_skills_compat.sdk_skill_dir **同源**（唯一解析点）：
+                # 两处各拼一次路径就是"物化写到 A、CLI 从 B 读"的静默失效。
+                "QODERCN_CONFIG_DIR": str(asc.sdk_config_dir("qoder", home))})
 
     # 分析场景（quick_path）的主体门控：与 `/` 候选、管理页可见性说明同一个判定函数。
     # 不能只过滤展示层 —— 否则靠触发词就能把别人主体的场景正文（含对象/指标编排）
@@ -289,13 +361,122 @@ def build_options(adapter, task, backend):
     #               所以 None 会让 spawn 直接 TypeError，而“删掉键”等于把宿主真实值
     #               原样留给子进程（凭据泄漏）。claude 分支里把剥除意图翻译成显式置空。
     _skill_state: dict = {}
+    # ── 阶段 C/D 双轨：原生技能装载 + 子智能体委派 ────────────────────────
+    # 全部在**轮次起点**算一次，物化目录 / options.skills / PreToolUse 接受集 / 提示词
+    # 四处共用同一份结果（少共用一处就会出现"能选到但读不到"或"看得见但调不动"）。
+    # 模型解析前置到这里：子 agent 的 `model` 必须走同一个 resolve_effective_model，
+    # 不能为子 agent 另取一个默认型号（那是第二套模型真值源）。
+    from backend.modules.mind.execution.llm_resources import (
+        cli_model_name, resolve_effective_model)
+    model = resolve_effective_model(ctx.extra.get("model_ref") or "", adapter.model) or None
+    # 子 agent 的 `model` 必须是“CLI 能直接下发的模型名”，不是平台内部引用：实测主线程
+    # 经 claude 直连通道把 `openai/deepseek-v4.1-flash` 归一成 `deepseek-v4.1-flash` 后能跑，
+    # 而子线程拿到裸 ref 被 CLI 直发 → 237ms 就 `400 Model not exist`。归一只此一处
+    # （llm_resources.cli_model_name）；归一不出来就留空 = 不指定，继承主会话已生效的模型。
+    delegate_model = cli_model_name(backend, model or "") or None
+    bound_skills = as_bots.load_skills(as_bots.collect_skill_names([policy.as_bot]))
+    supported = asc.capabilities_supported(sdk)
+    native_skills: dict = {"visible": [], "reasons": {}, "materialized": [], "skipped": [],
+                           "error": ""}
+    if asc.native_skills_enabled():
+        if "skills" not in supported or "setting_sources" not in supported:
+            # 开关开了但后端不支持：不静默当成"没有技能"，把原因留在回合事实里可见。
+            native_skills["error"] = "该 Harness 不提供 options.skills / setting_sources，无法原生装载技能"
+            logger.warning("[exec] %s", native_skills["error"])
+        else:
+            from backend.modules.mind.execution.prompt_composer import select_native_skills
+            _visible, _gate_reasons = select_native_skills(
+                bound_skills, policy.manifest(), task.question or "",
+                pinned=list(ctx.extra.get("selected_skills") or []))
+            _mat = asc.materialize_skills(backend, home, [{"name": n} for n in _visible])
+            native_skills = {"visible": _mat["materialized"], "reasons": _gate_reasons,
+                             "materialized": _mat["materialized"], "skipped": _mat["skipped"],
+                             "error": ""}
+            # 未入选原因也回写进技能装载原因（提示词的「已绑定技能」行靠它写明去处）：
+            # 不写就会被后面的通用文案盖成另一个病因（与 _take_by_score 同一历史误诊点）。
+            for _k, _v in (_gate_reasons or {}).items():
+                native_skills["reasons"][_k] = _v
+
+    delegates: list = []
+    delegate_notes: list = []
+    delegate_faces: dict = {}      # as_bot_key → 注册时声明的工具面（hook 强制执行）
+    agents_map: dict = {}
+    if asc.delegation_enabled() and list(getattr(policy, "delegates", ()) or ()):
+        if "agents" not in supported or "agent_definition" not in supported:
+            delegate_notes.append({"reason": "该 Harness 不提供 AgentDefinition，本轮不开放委派"})
+        else:
+            delegates = as_bots.resolve_delegatable_as_bots(
+                ctx.workspace_id, ctx.user_role or "", ctx.user_id,
+                declared_keys=list(policy.delegates),
+                main_key=str(policy.as_bot.get("as_bot_key") or ""))
+            # 子 agent 的 prompt 必须复用常驻红线段（缺文件直接抛，不降级为无约束运行）。
+            _redline = asc.redline_section()
+            _payload_bytes = 0
+            for _row in delegates:
+                _key = str(_row.get("as_bot_key") or "")
+                if not _key:
+                    continue
+                # 子 agent 的技能只给**本轮已物化且过主授权门控**的那几份（基线 4：
+                # 只能收窄）。不在这里物化 delegate 自己绑而未入主集的技能：那会突破
+                # 「AS-BOT.skills 是唯一可装载集」的口径，还会让主助手能调到别人的剧本。
+                _definition, _note = asc.build_agent_definition(
+                    sdk, _row, policy, model=delegate_model, redline=_redline,
+                    native_skill_names=native_skills["visible"])
+                if _definition is None:
+                    delegate_notes.append(_note)
+                    continue
+                # 只有真正注册上的那份才进强制口径（被体积上限/字段不支持丢掉的不在这里）
+                delegate_faces[_key] = list(_note.get("tools") or ())
+                _payload_bytes += (len(str(getattr(_definition, "prompt", "") or ""))
+                                   + len(str(getattr(_definition, "description", "") or "")))
+                if _payload_bytes > asc.MAX_AGENT_PAYLOAD_BYTES:
+                    # E2BIG 历史教训（180,943 字节 argv 单参数上限）：N 份子 prompt 进
+                    # initialize 载荷是乘法。超限**整批不开**并写明原因，不静默只注册前几个。
+                    agents_map = {}
+                    delegate_notes.append({"reason": f"子智能体定义合计超过 "
+                                                     f"{asc.MAX_AGENT_PAYLOAD_BYTES} 字节体积上限，本轮不开放委派"})
+                    break
+                agents_map[_key] = _definition
+    # 子转录定位三元组之二：转录目录（会话隔离根），回合起点就知道
+    ctx.extra["_sdk_transcript_dir"] = str(home)
+    ctx.extra["_native_skills"] = native_skills
+    # 可协调集 = **真正注册进了 agents** 的那些：否则提示词与 PreToolUse 会接受一个
+    # 模型调不到的名字（选了没生效）；被丢弃的连同原因留在 _delegate_notes 可见。
+    # tools = 注册时声明的工具面，由 authorize_delegate_tool 在授权链上强制执行
+    # （实测 AgentDefinition.tools 不被 CLI 当收窄，见 agent_skills_compat 注释）。
+    ctx.extra["_delegates"] = {
+        str(r.get("as_bot_key")): {"display_name": str(r.get("display_name") or r.get("name") or ""),
+                                   "name": str(r.get("name") or ""),
+                                   "tools": delegate_faces.get(str(r.get("as_bot_key"))) or []}
+        for r in delegates if str(r.get("as_bot_key")) in agents_map}
+    ctx.extra["_delegate_notes"] = delegate_notes
+    _effective_delegates = [r for r in delegates if str(r.get("as_bot_key")) in agents_map]
+    # 用户用 `/` 点名的智能体（pinned 语义）：API 入口已按生效集 403 复验，这里只处理
+    # “能过入口但本轮因后端不支持/体积上限而没注册上”的残余情形 —— 不静默丢掉用户的指定。
+    _pinned_agents = [str(x).strip() for x in (ctx.extra.get("selected_agents") or [])
+                      if str(x).strip()]
+    _pinned_hit = [r for r in _effective_delegates if str(r.get("as_bot_key")) in _pinned_agents]
+    ctx.extra["_agent_usage"] = {
+        "used": [{"key": str(r.get("as_bot_key")),
+                  "display_name": str(r.get("display_name") or r.get("name") or ""),
+                  "pinned": True} for r in _pinned_hit],
+        "rejected": [{"key": k, "display_name": _delegate_display(ctx, k),
+                      "reason": ("本轮未开放委派（后端不支持或开关未启）" if not agents_map
+                                 else "该智能体不在本轮可协调清单内（未授权、已停用或未注册）")}
+                     for k in _pinned_agents
+                     if k not in {str(r.get("as_bot_key")) for r in _pinned_hit}],
+    }
+    from backend.modules.mind.execution.prompt_composer import agent_turn_directive
+    ctx.extra["_agent_turn_directive"] = agent_turn_directive(
+        "、".join(str(r.get("display_name") or r.get("name") or r.get("as_bot_key"))
+                  for r in _pinned_hit))
     prompt = compose_system_prompt(
         policy.as_bot, [policy.as_bot], ctx.username, ctx.user_role,
         # 提示词组装属轮次起点：知识库元信息走配置事实缓存（写时失效 + 短 TTL）。
         # 知识库里“内容”仍由检索工具实时读取，缓存的只是 id/name/kb_type 清单。
         knowledge_bases=as_bots.load_knowledge_bases(
             policy.as_bot.get("knowledge_base_ids") or [], use_cache=True),
-        skills=as_bots.load_skills(as_bots.collect_skill_names([policy.as_bot])),
+        skills=bound_skills,
         quick_paths=quick_paths,
         # 选了但没生效的场景（不存在/未启用/主体无权）：必须写进提示词让用户看见，
         # 不能默默换个方案把答案交出去（no-silent-degradation）
@@ -328,6 +509,10 @@ def build_options(adapter, task, backend):
         # Studio `@` 选中的具体目标资源（服务端内部键，已在 API 入口按可见性复验）：
         # 只写进提示词的「本轮用户指定的目标资源」段，不参与任何权限裁决。
         studio_targets=list(ctx.extra.get("studio_targets") or []),
+        # 本轮原生技能可见集（与物化/授权同一份）与生效可协调子智能体：
+        # 空集/开关关时两个参数都是空，提示词相应整段不渲染（不广告调不到的入口）。
+        native_skills=native_skills,
+        delegates=_effective_delegates,
     )
     # 本轮常驻了哪几份技能正文回写回合上下文：load_skill_guide 据此把“重复下发”降成
     # 一句“已在上下文”（pinned / 单职责角色 / 无人值守仍走常驻展开，那些不必再拉）。
@@ -340,9 +525,24 @@ def build_options(adapter, task, backend):
     ctx.extra["_mode_turn_directive"] = mode_turn_directive(
         str(ctx.extra.get("chat_mode") or ""), policy.manifest(),
         sql_approval=str(ctx.extra.get("sql_approval") or ""))
-    common = dict(tools=[], allowed_tools=sorted(policy.allowed), permission_mode="default",
-                  setting_sources=[], cwd=str(runtime.workspace), add_dirs=[], env=env,
-                  mcp_servers=servers, agents={},
+    # `tools` 是内置工具集的**真正开关**（实测 F1：`agents={}` 并关不掉内置子 agent，
+    # 而 F2：`tools=[...]` 下发的集合精确等于那几项）。默认仍为空集 = 一个内置工具都不给；
+    # 只在对应开关生效且本轮确实有可装载集/已注册子 agent 时定向开最小集。
+    _base_tools: list[str] = []
+    if native_skills["visible"]:
+        _base_tools.append(asc.SKILL_TOOL_NAME)
+    if agents_map:
+        _base_tools.append(asc.AGENT_TOOL_NAME)
+    common = dict(tools=_base_tools,
+                  # 内置工具名一并进 allowed_tools：它们不是 policy.allowed 的成员（那条
+                  # 只装 MCP 全限定名），不显式列出 CLI 会当作待确认动作处理。
+                  allowed_tools=sorted(policy.allowed) + _base_tools,
+                  permission_mode="default",
+                  # 技能发现需要 `setting_sources` 含 "user"（实测 F5）；不开原生装载时回到 []
+                  # （与改造前逐字一致，不顺手打开用户配置面）。
+                  setting_sources=(["user"] if native_skills["visible"] else []),
+                  cwd=str(runtime.workspace), add_dirs=[], env=env,
+                  mcp_servers=servers, agents=agents_map,
                   # 系统提示词落会话运行目录（runtime/，模型不可见）的文件、走 --system-prompt-file：
                   # 整份塞进 argv 会撞 Linux 单参数上限（32×PAGE_SIZE=131072 字节）。本链路当前
                   # 约 64KB 还没撞，但技能/场景再涨就会重演无人值守那次 E2BIG（CLI 进程根本起不来），
@@ -350,6 +550,11 @@ def build_options(adapter, task, backend):
                   system_prompt=as_file_option(prompt, runtime.runtime_dir),
                   resume=runtime.sdk_session_id or None,
                   max_turns=limits["max_tool_rounds"],
+                  # 原生技能装载：两侧语义一致（`[]` 才是关闭，None 不是），所以**始终显式传**；
+                  # 开关关时为空列表 = 与改造前逐字一致（不让 CLI 自己扫目录往里塞）。
+                  # 资产口径仍由服务端唯一裁决：可见集 = AS-BOT.skills ∩ 能力门控 ∩ 互斥组
+                  # ∩ 作用域（见 prompt_composer.select_native_skills），未入选的不落盘。
+                  skills=list(native_skills["visible"]),
                   include_partial_messages=True,
                   can_use_tool=permit,
                   hooks={"PreToolUse": [sdk.HookMatcher(hooks=[before_tool])],
@@ -366,8 +571,7 @@ def build_options(adapter, task, backend):
     # 历史缺陷有两个，均已收口：① build_options 不读 config，AS-BOT 没绑模型且执行层
     # 也没配时直接落 SDK Auto，.env 的 QODER_MODEL 不生效（子进程 env 已被剥除，
     # 仅能走 SDK options）；② 模型中心「设为默认」在链上没消费点，设与不设都命中不到。
-    from backend.modules.mind.execution.llm_resources import resolve_effective_model
-    model = resolve_effective_model(ctx.extra.get("model_ref") or "", adapter.model) or None
+    # （本轮的 `model` 已在组装子智能体定义前取过，这里不取第二次 —— 两个槽位一个真值源。）
 
     # 可观测登记“本回合实际跑在哪条层、哪个模型通道”：两条通道的计量单位不同
     # （Qoder=credit 不报 token / 直连=token 没有 credit），不分开就会汇总错。
@@ -391,12 +595,11 @@ def build_options(adapter, task, backend):
     return sdk.QoderAgentOptions(**common, cli_path=_sdk_cli_path(adapter),
                                 model=model,
                                 auth=AccessTokenAuthOptions(access_token=token),
-                                # skills=[] 是刻意为空，不是漏配：SDK 自带的技能目录从文件系统加载，
-                                # 会绕过本平台的技能资产口径（adh_skills DB 行覆盖文件、按 AS-BOT 绑定、
-                                # requires_any 能力门控、互斥组、`/` 点名 pinned、无人值守 force_all）。
-                                # 技能正文的披露由 prompt_composer + load_skill_guide 自己管（见
-                                # sdk_tools.MECHANISM_GROUPS），不能让 CLI 自己扫目录往里塞。
-                                strict_mcp_config=True, allowed_mcp_server_names=list(servers), skills=[])
+                                # `skills` 已由 common 显式传入（关闭就是 []）：SDK 自带的技能
+                                # 目录从文件系统加载，会绕过本平台的技能资产口径（按 AS-BOT 绑定、
+                                # requires_any 能力门控、互斥组、`/` 点名 pinned）——所以只有
+                                # select_native_skills 算出的那几份会被物化与放行。
+                                strict_mcp_config=True, allowed_mcp_server_names=list(servers))
 
 
 def _build_claude_options(sdk, adapter, common: dict, env: dict, home: str, model, ctx):
@@ -1065,6 +1268,107 @@ def _drain_deferred_events(extra: dict) -> list:
     return drained
 
 
+def _capabilities_payload(task, runtime) -> dict:
+    """本轮能力清单 = policy.manifest() + 委派/原生装载的**生效事实**。
+
+    为什么不能只给 manifest：面板上“该助手能干什么”必须能回答“为什么配了 delegate
+    却调不到”（能力静默掉档最难排）。这里把后端能力探测结果、本轮真注册上的子 agent
+    与被丢弃的原因一起透出（只给展示名与原因文案，不送 key 列表以外的内部标识）。
+    """
+    data = dict(runtime.policy.manifest())
+    extra = task.context.extra or {}
+    delegates, native = asc.builtin_turn_state(task.context)
+    data["available_delegates"] = [{"key": k, "display_name": v.get("display_name") or k}
+                                   for k, v in delegates.items()]
+    data["native_skills"] = {"enabled": asc.native_skills_enabled(),
+                             "visible": list(native.get("visible") or []),
+                             "skipped": list(native.get("skipped") or []),
+                             "error": str(native.get("error") or "")}
+    data["delegation_notes"] = list(extra.get("_delegate_notes") or [])
+    return data
+
+
+def _delegate_display(ctx, key: str) -> str:
+    """子智能体 key → 业务展示名（拿不到回 key 本身，不编造另一个名字）。"""
+    delegates, _skills = asc.builtin_turn_state(ctx)
+    hit = delegates.get(str(key or "")) or {}
+    return str(hit.get("display_name") or hit.get("name") or key or "").strip()
+
+
+def _delegation_label(task, tool_name: str, tool_input) -> str:
+    """该次工具调用是否由委派产生 → 展示名（否则空串）。
+
+    只对 `Agent` 工具与子线程内的调用打标：主线程自己的动作不该多一个无关徽标。
+    """
+    ctx = task.context
+    delegates, _skills = asc.builtin_turn_state(ctx)
+    if not delegates:
+        return ""
+    if tool_name == asc.AGENT_TOOL_NAME and isinstance(tool_input, dict):
+        return _delegate_display(ctx, str(tool_input.get("subagent_type")
+                                             or tool_input.get("agent") or ""))
+    return ""
+
+
+def _tag_produced_by(tracker, tool_call_id: str, label: str) -> None:
+    """把徽标写回 tracker 记录（落库与历史回放靠它，不能只活在 SSE 流里）。"""
+    record = getattr(tracker, "_records", {}).get(tool_call_id or "")
+    if isinstance(record, dict):
+        record["produced_by"] = label
+
+
+def _delegation_progress(task, kind: str, msg) -> dict | None:
+    """子任务生命周期消息 → 既有 `progress` 事件（不新造 SSE 事件类型）。
+
+    文案口径：「正在请『X』协助…」用展示名而非 key（ui-resource-display）；终态把
+    completed/failed 回写到回合委派记账（审计里能看到耗时与结局）。
+    """
+    ctx = task.context
+    data = getattr(msg, "data", None) or {}
+    key = str(getattr(msg, "task_type", "") or data.get("task_type") or "").strip()
+    display = _delegate_display(ctx, key) or str(getattr(msg, "description", "") or "").strip()
+    if kind == "TaskNotificationMessage":
+        status = str(getattr(msg, "status", "") or data.get("status") or "").strip() or "completed"
+        import time as _t
+        # 收口事件常常不带 task_type（实测：span 名退化成 `delegate:`、duration 恒 0）。
+        # 从**已开账那条**回填身份与开始时间；SDK 自己报了 duration_ms 时优先用它（权威值），
+        # 折算成开始时间后走同一份记账口径。
+        opened = asc.open_delegation(ctx)
+        usage = getattr(msg, "usage", None)
+        usage_ms = (usage or {}).get("duration_ms") if isinstance(usage, dict) else None
+        key = key or str(opened.get("agent_key") or "")
+        display = display or str(opened.get("display_name") or "")
+        if isinstance(usage_ms, (int, float)) and usage_ms > 0:
+            # 两个锚点取更早的那个：开账时刻（我们看到 `Agent` 调用）与 SDK 自报占用反推的时刻。
+            # 取较晚的会低估委派成本（墙钟与子线程自报谁都不比对方假，但小的那个总少算一截）。
+            derived = _t.time() - float(usage_ms) / 1000.0
+            started_at = min(float(opened.get("started_at") or derived), derived)
+        else:
+            started_at = float(opened.get("started_at") or _t.time())
+        summary = str(getattr(msg, "summary", "") or data.get("summary") or "")
+        # 失败必须带上可诊断的原因（审计与用户两侧可见），不能只记“失败了”：
+        # 实测子线程 295ms 就失败而错因全丢，只能去翻日志猜（no-silent-degradation）。
+        reason = ("" if status in ("completed", "success")
+                  else asc.delegation_failure_reason(data=data, summary=summary))
+        asc.record_delegation(ctx, agent_key=key, display=display,
+                              status="completed" if status in ("completed", "success") else status,
+                              started_at=started_at,
+                              result_text=summary, error_text=reason)
+        tail = {"completed": "已完成协助", "failed": "协助失败", "stopped": "协助已中止"}.get(status, "已结束")
+        display_name = display or key or '子智能体'
+        message = f"「{display_name}」{tail}"
+        if reason:
+            # 把原因同句告知：进度条是用户唯一能直接看到的那一层，只写“失败”等于让人去猜
+            message = f"{message}：{reason}"
+    else:
+        message = (f"正在请「{display or key or '子智能体'}」协助…"
+                   if kind == "TaskStartedMessage" else
+                   f"「{display or key or '子智能体'}」仍在处理…")
+    return {"type": "progress", "stage": "delegation", "message": message,
+            "elapsed": (getattr(msg, "usage", None) or {}).get("duration_ms")
+            if isinstance(getattr(msg, "usage", None), dict) else None}
+
+
 def mode_denied_tool(ctx, tool_name: str) -> tuple[bool, str]:
     """本轮模式是否硬禁该工具（`slash_commands.MODES[].deny_tools`，`before_tool` 真门控）。
 
@@ -1126,7 +1430,8 @@ def build_turn_prompt(adapter, task, *, include_history: bool) -> str:
     """
     prompt = adapter._prompt_with_attachments(task, include_history=include_history)
     extra = task.context.extra or {}
-    for key in ("_scene_turn_directive", "_studio_target_turn_directive", "_mode_turn_directive"):
+    for key in ("_scene_turn_directive", "_studio_target_turn_directive", "_mode_turn_directive",
+                "_agent_turn_directive"):
         directive = str(extra.get(key) or "").strip()
         if directive:
             prompt = f"{prompt}\n\n{directive}"
@@ -1221,7 +1526,7 @@ async def _execute_stream(adapter, task, backend):
         _obs_phase("sdk_connect", _el)
         _t1 = _time.time()
         await run_owned_sync(runtime.record_client, client)
-        yield {"type": "capabilities", "data": runtime.policy.manifest()}
+        yield {"type": "capabilities", "data": _capabilities_payload(task, runtime)}
         prompt = build_turn_prompt(
             adapter, task,
             # claude 直连首轮（CLI 侧无转录）时必须带历史；qoder 链路维持原口径不变。
@@ -1269,7 +1574,28 @@ async def _execute_stream(adapter, task, backend):
                                 emitted_text = True
                                 yield {"type": "token", "text": block.text}
                         elif type(block).__name__ == "ToolUseBlock":
-                            yield tracker.on_tool_use(block)
+                            event = tracker.on_tool_use(block)
+                            # 委派产生的工具行打 produced_by 徽标（展示名，不是裸 key）：
+                            # 用户要看得见“这段是谁干的”，而产物仍归属会话与主 AS-BOT。
+                            label = _delegation_label(task, str(getattr(block, "name", "") or ""),
+                                                      getattr(block, "input", None))
+                            if label:
+                                event["produced_by"] = label
+                                _tag_produced_by(tracker, getattr(block, "id", ""), label)
+                            yield event
+                elif kind == "SystemMessage" and getattr(msg, "subtype", "") == "init":
+                    # 记下 CLI 自报的清单与平台那份的差集（纯观测，不参与裁决）：
+                    # 实测 claude 侧会把自带的 15 项技能与 general-purpose 等内置 agent
+                    # 一起列进来，qoder 侧只列我们物化的那几份。不记就答不了
+                    # "装载率低是我们的问题还是上下文末尾全是别人的清单"。
+                    asc.record_harness_face(task.context.extra,
+                                            getattr(msg, "data", None) or {}, backend)
+                elif kind in ("TaskStartedMessage", "TaskProgressMessage", "TaskNotificationMessage"):
+                    # 子任务生命周期→**已有**的 progress 事件（不新造 SSE 类型）：前端
+                    # chatStream 的 progress 分支已经会把 stage/message 渲成时间线与 loadingStep。
+                    event = _delegation_progress(task, kind, msg)
+                    if event:
+                        yield event
                 elif kind == "UserMessage":
                     for block in (msg.content if isinstance(msg.content, list) else []):
                         if type(block).__name__ == "ToolResultBlock":
@@ -1391,6 +1717,30 @@ async def _execute_stream(adapter, task, backend):
                                    ((task.context.extra or {}).get(ATTACHED_KEY) or []) if str(x).strip()]
         meta["skills_fetched"] = [str(x).strip() for x in
                                   ((task.context.extra or {}).get(FETCHED_KEY) or []) if str(x).strip()]
+        # 本回合的委派事实（主 AS-BOT 协调了谁、耗时与结局）：审计与答复苏徽标的唯一依据。
+        # 恒写空列表：“本轮没委派”同样是让用户看得见的事实，不是缺字段。
+        # 三元组补齐后才投影出去（delegations_of 是副本，回填必须打在原始账上）
+        asc.close_open_delegations(task.context)   # 没收到终态通知的那几笔显式标 aborted，不留悬空账
+        asc.attach_transcript_locators(asc._raw_delegations(task.context),
+                                       session_id=runtime.sdk_session_id,
+                                       directory=(task.context.extra or {}).get(
+                                           "_sdk_transcript_dir") or "")
+        meta["delegations"] = asc.delegations_of(task.context)
+        _native = (task.context.extra or {}).get("_native_skills") or {}
+        meta["skills_native"] = {"visible": [str(x) for x in (_native.get("visible") or [])],
+                                 "skipped": list(_native.get("skipped") or []),
+                                 "error": str(_native.get("error") or ""),
+                                 # Harness 自报清单与平台那份的差集（阶段门 C 的归因数据）
+                                 "harness": dict(_native.get("harness") or {})}
+        meta["delegate_notes"] = list((task.context.extra or {}).get("_delegate_notes") or [])
+        # 本轮“用户点名了哪个智能体 / 点名了但没生效的是谁与为何”：与场景同一口径，
+        # 拒因一并记（no-silent-degradation）。
+        _agent_usage = (task.context.extra or {}).get("_agent_usage") or {}
+        meta["agents_pinned"] = list(_agent_usage.get("used") or [])
+        meta["agents_rejected"] = list(_agent_usage.get("rejected") or [])
+        # 第四通道（阶段 C）：本轮经 CLI `Skill` 工具实际装载过哪几份细则（按线程归属）。
+        # 阶段门 C 要拿它算“正文实际装载率”，不记就是拿不到门禁数据。
+        meta["skills_native_loaded"] = asc.native_loaded_of(task.context)
         # 本回合实际生效的分析场景（点名 + 触发词命中）与“选了但没生效”的拒因：
         # 侧栏据此回答“这句答案到底按哪份方案做的”。两个键**恒写**（空列表 = 本轮确实
         # 没有场景参与），与 skills_* 同判据：整片缺键 = 字段上线前的历史会话，

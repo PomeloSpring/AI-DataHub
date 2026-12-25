@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, useMemo, useCallback, Fragment } from 'react';
+import { createPortal } from 'react-dom';
 import { useParams, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
@@ -6,7 +7,7 @@ import {
   Plus, MessageSquare, Trash, X,
   MoreHorizontal, Pencil, Check, Cpu,
   Loader2, Maximize2, Minimize2, Paperclip, FileText, Box, FolderOpen,
-  Globe, AlertTriangle, Sparkles, Terminal, ListChecks, Archive, Square, Workflow,
+  Globe, AlertTriangle, Sparkles, Terminal, ListChecks, Archive, Square, Workflow, UsersRound,
   Search, Wrench, Boxes, PanelLeftClose, ChevronDown, Target, Compass, Zap, ShieldCheck,
 } from 'lucide-react';
 import { toast } from '@/lib/toast';
@@ -76,7 +77,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { TOUR } from '@/lib/onboarding/guides';
 import { useChatStore } from '../stores/chatStore';
 import type { AttachmentInfo, PendingAttachment, CloudFileRef, ChatReportDraft } from '../stores/chatStore';
-import { ATTACH_MAX_FILES, validateLocalAttachment, filesFromClipboard } from '../stores/chatStore';
+import { ATTACH_MAX_FILES, isStudioSurface, validateLocalAttachment, filesFromClipboard } from '../stores/chatStore';
 import { setThemeOverride } from '../stores/themeStore';
 import { useChatModeStore } from '../stores/chatModeStore';
 import Model3DViewer from '../components/chat/Model3DViewer';
@@ -115,6 +116,7 @@ import StudioCapabilityPanel, {
   studioDetailPath, type StudioPanelItem,
 } from '../components/chat/StudioCapabilityPanel';
 import StudioSkillCards from '../components/chat/StudioSkillCards';
+import StudioSurfaceEntry, { CHAT_HEADER_SLOT_ID } from '../components/chat/StudioSurfaceEntry';
 // 「知识库」面板的逐条「编辑」复用内容中心的编辑器，不另造第二套（两套必飘）
 import ArticleEditor from './content/ArticleEditor';
 import client from '../api/client';
@@ -182,6 +184,10 @@ const MAX_PINNED_SKILLS = 2;
 // 模型会挑一份先执行，结果取决于它先读到哪份），所以超上限在选择环节就提醒。
 const MAX_PINNED_SCENES = 2;
 
+// 单轮最多指定几个可协调智能体：服务端 `tools.delegates` 上限就是 3（E2BIG 与成本），
+// 这里取 2：同时点两个会让“本轮必须协调谁”变成含糊指令（与场景同一理由）。
+const MAX_PINNED_AGENTS = 2;
+
 // 一次批量删除的上限：与服务端 _MAX_BATCH_DELETE 同口径。前端先卡住而不是递上去
 // 被整批 400 拒回（那会连带已勾选项也删不了）。
 const MAX_BATCH_DELETE = 50;
@@ -190,7 +196,8 @@ export default function Chat() {
   const { t } = useTranslation(['chat', 'common', 'menu']);
   const { workspaceId: urlWorkspaceId } = useParams<{ workspaceId: string }>();
   const navigate = useNavigate();
-  const independent = useLocation().pathname.startsWith('/ask/');
+  const location = useLocation();
+  const independent = location.pathname.startsWith('/ask/');
   const [conversationsOpen, setConversationsOpen] = useState(false);
   const conversationError = useChatStore(s => s.conversationError);
   const [input, setInput] = useState('');
@@ -216,6 +223,9 @@ export default function Chat() {
   const [pickedSkills, setPickedSkills] = useState<string[]>([]);
   // `/` 选中的分析场景 id（与候选同源下发）：服务端按主体权限裁决后强制注入查询方案
   const [pickedScenes, setPickedScenes] = useState<string[]>([]);
+  // `/` 点名的可协调智能体 key（= 告诉主 AS-BOT 本轮必须协调它，不是切到另一个助手）：
+  // 服务端按与运行时同一个生效集 403 复验，不在集内不候选。
+  const [pickedAgents, setPickedAgents] = useState<string[]>([]);
   const [pickedCommand, setPickedCommand] = useState('');
   // Studio `@` 目标资源：两段式（先选类型 → 输入名称关键字搜索），服务端契约层同样拒绝全量列表
   const [studioQuery, setStudioQuery] = useState<StudioQuery | null>(null);
@@ -241,7 +251,7 @@ export default function Chat() {
   // 历史附件文件已随会话清理(session-file 404/无路径)的标记,键含会话与位置
   const [brokenAtts, setBrokenAtts] = useState<Record<string, boolean>>({});
   const [preview3d, setPreview3d] = useState<AttachmentInfo | null>(null);
-  // 会话右侧栏（产物 + 关键知识）的展开偏好按模式分键存，声明在 extraMode 判定之后（初值要读对模式的键）
+  // 会话右侧栏（产物 + 关键知识）的展开偏好按模式分键存，声明在 studioMode 判定之后（初值要读对模式的键）
   // 会话产物落盘后递增（侧栏文件清单只靠 conversationId 变化会漏掉同会话新产物）
   const [filesRefreshKey, setFilesRefreshKey] = useState(0);
   // 会话历史批量管理：批量模式开关 + 已勾选项 + 确认弹框与进行中标记。
@@ -261,6 +271,11 @@ export default function Chat() {
   // **不能预填进输入框**：输入框是单行 <input>，浏览器会把换行全部剥掉 ——
   // ```chart 围栏被压成一行后图表就废了（静默改内容，比不带更坏）。
   const [handoff, setHandoff] = useState<{ text: string; draft: HandoffDraft } | null>(null);
+  // 助手切换（问数↔问数、Studio→问数）的确认态：切换会新开会话，必须先提醒（用户拍板 2026-12-24）。
+  const [switchAsk, setSwitchAsk] = useState<{ key: string; label: string; turns: number } | null>(null);
+  // 顶栏挂载槽（WorkspaceLayout 的 header）：拿到就把 Studio 入口 portal 过去，
+  // 拿不到（独立外壳 / jsdom 无 shell）则回退到页内原位渲染 —— 不因为换壳就没入口。
+  const [headerSlot, setHeaderSlot] = useState<HTMLElement | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // 首页/阅读页带入的问题（sessionStorage 一次性契约）：挂载时只取进 state，不在那一步写输入框——
@@ -365,68 +380,123 @@ export default function Chat() {
     setBatchMode(false); setSelectedIds([]); setBatchConfirm(false);
   }, [selectedWorkspaceId]);
 
-  // 模式切换器（Query 问数 / Studio 等额外授权模式）：
-  // 只有存在**额外授权**（grant_source === 'extra'）的可用 AS-BOT 时才渲染 —— 没有 Studio
-  // 授权的角色看不到任何切换器，单模式用户无感知（页面外观也保持零变化）。
-  // Query 固定指向角色 1:1 绑定的那个 AS-BOT；每个额外授权项一个 Tab（标签用它的 display_name）。
-  // 位置说明：模式判定必须早于 `/`、`@` 面板（它们按模式换候选面），所以放在状态区之后、
-  // 而不是跟着输入卡片一起声明 —— 两处各算一遍必然漂移。
-  const modeTabs = useMemo(() => {
-    const usable = asBots.filter(w => w.available !== false);
-    const extras = usable.filter(w => w.grant_source === 'extra');
-    if (!extras.length) return null;
-    const roleBound = usable.filter(w => (w.grant_source || 'role') === 'role');
-    const tabs: Array<{ key: string; label: string; hint: string; kind: 'query' | 'extra' }> = [];
-    if (roleBound.length) {
-      const quest = roleBound.find(w => w.is_default) || roleBound[0];
-      tabs.push({ key: quest.as_bot_key, label: t('page.modeQuery'), hint: quest.description || '', kind: 'query' });
-    }
-    extras.forEach((w) => {
-      tabs.push({
-        key: w.as_bot_key,
-        label: w.display_name || w.name || w.as_bot_key,
-        hint: w.description || '',
-        kind: 'extra',
-      });
-    });
-    return tabs.length > 1 ? tabs : null;
+  // 顶部**不再放助手切换器**（用户拍板 2026-12-24）：它与输入框里的 `/` 快捷方式歧义 ——
+  // 两处都能“选智能体”，但语义不同：切换器换的是**会话归属的主助手**（必新开会话），
+  // `/` 选的是**本轮要协调的子智能体**（会话仍归主助手）。同名控件两套语义就是误导。
+  // 真要用某个领域助手 → `/` 里选它（pinned 语义）；要换会话主助手 → 从角色默认/历史进入。
+  //
+  // 外壳语义按会话表面 chat_surface 判，不再按 grant_source：后者回答"你怎么拿到这个助手"
+  // （可达性），与"它长在哪个界面上"无关。历史缺陷是拿额外授权当 Studio —— 任何新域的
+  // 问数助手一授权就错穿暗色外壳、`/` 换成能力面板、`@` 换成目标域、历史还被抽走。
+  // 问数落点：首个可用的非 Studio 表面助手（角色 1:1 绑定的默认项优先）。
+  // 它是“从 Studio 回问数”的唯一目标 —— 没有它就会“进得去 Studio、回不来”。
+  const queryAnchor = useMemo(() => {
+    const usable = asBots.filter(w => w.available !== false && !isStudioSurface(w));
+    const hit = usable.find(w => w.is_default) || usable[0];
+    if (!hit) return null;
+    return {
+      key: String(hit.as_bot_key || ''),
+      label: String(hit.display_name || hit.name || hit.as_bot_key || t('page.modeQuery')),
+      hint: String(hit.description || ''),
+      kind: 'query' as const,
+    };
   }, [asBots, t]);
 
-  // 当前所处模式：**只由切换器判定** —— 没有额外授权就没有"第二种模式"，外观零变化；
-  // 选中 key 落在 Tab 之外（会话绑定的 bot 已不可用等）时按 Query 处理，不猜成 Studio。
+  // Studio 会话表面入口（可达才非空）：与切换器同源判定（isStudioSurface），
+  // 由 Chat 唯一一处算出后 portal 到顶栏槽位；不可达的用户这里恒为 null = 顶栏零变化。
+  const studioEntry = useMemo(() => {
+    const hit = asBots.filter(w => w.available !== false).find(w => isStudioSurface(w));
+    if (!hit) return null;
+    return {
+      key: String(hit.as_bot_key || ''),
+      label: String(hit.display_name || hit.name || hit.as_bot_key || ''),
+      hint: String(hit.description || ''),
+    };
+  }, [asBots]);
+
+  // 当前所处模式：**只由 Studio 入口 + 会话生效助手判定** —— Studio 不可达就没有
+  // "第二种会话表面"，外观零变化（单助手用户不该因为后端多登记了一个 bot 就冒出徽标）。
+  // 徽章显示的是**会话归属的主助手**（不是 `/` 点名的子智能体）：后者只影响本轮协调，
+  // 会话仍归主助手 —— 把两者混进一个徽章就是上一轮切换器歧义的根源。
   const activeModeTab = useMemo(() => {
-    if (!modeTabs) return null;
-    const key = selectedAsBotKey || modeTabs[0].key;
-    return modeTabs.find(tab => tab.key === key) || null;
-  }, [modeTabs, selectedAsBotKey]);
-  const extraMode = activeModeTab?.kind === 'extra';
+    if (!studioEntry) return null;
+    const key = selectedAsBotKey || queryAnchor?.key || studioEntry.key || '';
+    if (!key) return null;
+    if (key === studioEntry.key) {
+      return { key, label: studioEntry.label, hint: studioEntry.hint, kind: 'studio' as const };
+    }
+    const hit = asBots.find(w => String(w.as_bot_key) === String(key) && w.available !== false);
+    if (!hit) return null;
+    const label = String(hit.display_name || hit.name || hit.as_bot_key || t('page.modeQuery'));
+    return {
+      key: String(hit.as_bot_key || ''),
+      label,
+      hint: String(hit.description || ''),
+      kind: isStudioSurface(hit) ? ('studio' as const) : ('query' as const),
+    };
+  }, [studioEntry, queryAnchor, selectedAsBotKey, asBots, t]);
+  // Studio 外壳（暗色主题 / 能力面板 / `@` 目标域 / 历史作用域）的唯一判据：
+  // **当前生效助手是不是 Studio 表面**，与它怎么被授权到手无关。
+  const studioMode = activeModeTab?.kind === 'studio';
 
   /**
-   * 模式切换入口：问数 → Studio 时先问要不要把当前问数内容带过去。
-   *
-   * 只在「问数 → 额外授权模式」且切换确实会清空消息时才问（未绑定 AS-BOT 的历史会话
-   * 切换只是绑定、消息留着，不需要交接）；其余切换保持原有直接切换，不打扰。
+   * 会话表面切换（问数 ↔ Studio）。**切换必然新开会话**（会话与 AS-BOT 一一绑定，
+   * 后端对中途换 bot 恒 409），所以不能点了就走：
+   * - 目标会话会保留消息（绑着无 AS-BOT 的历史会话）→ 直接切，无损失；
+   * - 问数 → Studio 且有可带内容 → 交接确认框（可带入 / 不带入 / 取消）；
+   * - 其余方向且当前会话有内容 → 新开会话确认框（必须提醒会开新窗口）；
+   * - 当前会话是空的 → 直接切 + toast 告知"新会话已开始"（没有东西会丢，不制造无谓打断）。
    */
-  const requestModeSwitch = (tab: { key: string; label: string; kind: 'query' | 'extra' }) => {
-    const curKey = selectedAsBotKey || modeTabs?.[0]?.key || '';
+  const requestModeSwitch = (tab: { key: string; label: string; kind: 'query' | 'studio' }) => {
+    const curKey = selectedAsBotKey || queryAnchor?.key || studioEntry?.key || '';
     if (tab.key === curKey) return;
     const { messages: msgs, currentConvId: convId, selectedAsBotKey: boundKey } = useChatStore.getState();
     // 与 chatStore.setSelectedAsBotKey 同口径：未绑定 AS-BOT 的历史会话切换后消息仍在
     const keepsMessages = convId != null && !boundKey;
+    const turnCount = msgs.filter(m => (m as any).role === 'user').length;
     const clearHandoff = () => { setHandoff(null); };
-    if (extraMode || tab.kind !== 'extra' || keepsMessages) {
+    if (keepsMessages || turnCount === 0) {
       clearHandoff();
       setSelectedAsBotKey(tab.key);
+      if (!keepsMessages) {
+        toast.success(t('page.modeSwitch.switchedToast', { name: tab.label }));
+      }
       return;
     }
-    const draft = buildHandoffDraft(msgs);
-    if (!draft.turns.length) {
-      // 没有任何可带的内容（空会话/全是空占位气泡）：不弹框，直接切
-      clearHandoff();
-      setSelectedAsBotKey(tab.key);
+    if (tab.kind === 'studio') {
+      const draft = buildHandoffDraft(msgs);
+      if (!draft.turns.length) {
+        // 没有任何可带的内容（全是空占位气泡）：退到通用新开会话确认，不弹一个"带入空东西"的框
+        setSwitchAsk({ key: tab.key, label: tab.label, turns: turnCount });
+        return;
+      }
+      setHandoffAsk({ key: tab.key, label: tab.label, draft });
       return;
     }
-    setHandoffAsk({ key: tab.key, label: tab.label, draft });
+    setSwitchAsk({ key: tab.key, label: tab.label, turns: turnCount });
+  };
+
+  // 返回问数时的落点已前置到 queryAnchor（activeModeTab 需要它）。
+
+  /** Studio 入口点击：已在 Studio 表面就切回问数，否则切进 Studio —— 同一个入口两面都能回。 */
+  const toggleStudioSurface = () => {
+    if (studioMode) {
+      if (!queryAnchor) return;      // 角色只能到 Studio：没有可回的问数助手，不猜目标
+      requestModeSwitch(queryAnchor);
+      return;
+    }
+    if (!studioEntry) return;
+    requestModeSwitch({ key: studioEntry.key, label: studioEntry.label, kind: 'studio' });
+  };
+
+  /** 确认切换（非 Studio 方向）：只切换并新开会话，不带内容。 */
+  const applyQuerySwitch = () => {
+    const ask = switchAsk;
+    if (!ask) return;
+    setSwitchAsk(null);
+    setHandoff(null);
+    setSelectedAsBotKey(ask.key);
+    toast.success(t('page.modeSwitch.switchedToast', { name: ask.label }));
   };
 
   /** 确认切换：带入 = 先渲染交接文本再切（切换会清空消息，顺序不能反）。 */
@@ -455,11 +525,20 @@ export default function Chat() {
   /** 移除带入内容：只撤掉带入块，不动输入框里用户自己写的字。 */
   const removeHandoff = () => setHandoff(null);
 
+  // 顶栏挂载槽查找：WorkspaceLayout 与 Chat 同一次 commit 渲染，以 DOM 就绪后取一次；
+  // 路由切换（工作空间变更 / 进出 ask 外壳）后重取，避免 portal 到已卸载的节点。
+  useEffect(() => {
+    const grab = () => setHeaderSlot(document.getElementById(CHAT_HEADER_SLOT_ID));
+    grab();
+    const raf = requestAnimationFrame(grab);
+    return () => cancelAnimationFrame(raf);
+  }, [location.pathname]);
+
   // 会话右侧栏（产物 + 关键知识）：偏好按模式分键存（问数默认收起 / Studio 默认展开），
-  // 所以声明必须落在 extraMode 之后 —— 初值要读对模式的键，切模式时再读回该模式的偏好。
-  const sidePanelKey = extraMode ? SIDE_PANEL_KEY_STUDIO : SIDE_PANEL_KEY;
-  const [sidePanelOpen, setSidePanelOpen] = useState(() => readSidePanelPref(extraMode));
-  useEffect(() => { setSidePanelOpen(readSidePanelPref(extraMode)); }, [extraMode]);
+  // 所以声明必须落在 studioMode 之后 —— 初值要读对模式的键，切模式时再读回该模式的偏好。
+  const sidePanelKey = studioMode ? SIDE_PANEL_KEY_STUDIO : SIDE_PANEL_KEY;
+  const [sidePanelOpen, setSidePanelOpen] = useState(() => readSidePanelPref(studioMode));
+  useEffect(() => { setSidePanelOpen(readSidePanelPref(studioMode)); }, [studioMode]);
   const toggleSidePanel = () => setSidePanelOpen(prev => {
     const next = !prev;
     try { localStorage.setItem(sidePanelKey, next ? '1' : '0'); } catch {
@@ -581,6 +660,10 @@ export default function Chat() {
           capabilities: data?.capabilities || [],
           capabilities_hidden: data?.capabilities_hidden || 0,
           capabilities_error: data?.capabilities_error || '',
+          // 可协调智能体候选（委派）：服务端已按 delegates ∩ 角色可达算好生效集；
+          // 开关关时就是空数组，面板不长出一个“选了必被拒”的类别。
+          agents: data?.agents || [],
+          delegation_enabled: !!data?.delegation_enabled,
         });
         // 档位可用性由服务端逐档裁决（与发送时 403 同一个判定）：当前选中档不可用时落到第一个
         // 可用档；一档都不可用就置空（本轮不指定模式）并由输入框显式写原因 —— 不静默降级。
@@ -603,7 +686,7 @@ export default function Chat() {
   }, [selectedWorkspaceId, selectedDsId, selectedSiteCode, selectedAsBotKey]);
 
   // `/` 面板按模式换类别：Studio 下是「能力 / 技能 / 指令」（场景与定时任务不属 Studio 口径）
-  const slashMenu = useSlashMenu(slashOptions, slashQuery, extraMode ? 'studio' : 'query');
+  const slashMenu = useSlashMenu(slashOptions, slashQuery, studioMode ? 'studio' : 'query');
   const slashOpen = slashQuery !== null;
   // Esc 的优先级要靠 ref 判：输入框的 keydown 先跑（React 挂在容器上），但同批
   // 里 state 还没提交，全局监听看到的是“面板还开着”——那时只该退出选择，
@@ -616,7 +699,7 @@ export default function Chat() {
   const mentionOpen = mentionQuery !== null && !slashOpen;
 
   // Studio 下 `@` 是目标资源面板（两段式：先选类型 → 输入名称关键字搜索，不展开全量）
-  const studioOpen = extraMode && studioQuery !== null && !slashOpen;
+  const studioOpen = studioMode && studioQuery !== null && !slashOpen;
   // 阶段 1 的类型菜单按已输入的类型名收窄；一个都没命中就退回全量（不显示成“没有可选类型”）
   const studioKindList = useMemo(() => {
     const kw = studioQuery?.kind ? '' : (studioQuery?.keyword || '').trim().toLowerCase();
@@ -629,17 +712,17 @@ export default function Chat() {
 
   // 对话历史折叠偏好按模式读回（两套键各记各的）
   useEffect(() => {
-    setConvCollapsed(localStorage.getItem(extraMode ? CONV_COLLAPSED_KEY_STUDIO : CONV_COLLAPSED_KEY_QUERY) === '1');
+    setConvCollapsed(localStorage.getItem(studioMode ? CONV_COLLAPSED_KEY_STUDIO : CONV_COLLAPSED_KEY_QUERY) === '1');
     // 切模式是上下文变化：移动端抽屉态必须一起收掉。留着的话，折叠偏好一生效
     // （桌面端没有任何 md 覆盖）它就变成 absolute 浮层，直接盖在主区上；浮层底色还是
     // 半透明的（同一元素上 bg-muted/30 在 CSS 里排在 bg-background 之后，会把它盖成 30%），
     // 底下主区的标题与输入框文字会透上来叠字 —— 截图里的“顶栏按钮压标题/输入框两行字”就是它。
     setConversationsOpen(false);
-  }, [extraMode]);
+  }, [studioMode]);
   const applyConvCollapsed = (next: boolean) => {
     setConvCollapsed(next);
     try {
-      localStorage.setItem(extraMode ? CONV_COLLAPSED_KEY_STUDIO : CONV_COLLAPSED_KEY_QUERY, next ? '1' : '0');
+      localStorage.setItem(studioMode ? CONV_COLLAPSED_KEY_STUDIO : CONV_COLLAPSED_KEY_QUERY, next ? '1' : '0');
     } catch {
       // 隐私模式/配额写不进去：本次折叠照常生效，只是不跨刷新记住
     }
@@ -647,14 +730,14 @@ export default function Chat() {
 
   // 离开 Studio：清掉目标面板状态（问数下 `@` 是文件引用，不能带着 Studio 的半截状态）
   useEffect(() => {
-    if (extraMode) return;
+    if (studioMode) return;
     setStudioQuery(null);
     setStudioTargets([]);
     setStudioKinds([]);
     setStudioKindLabels({});
     setStudioItems([]);
     setStudioError('');
-  }, [extraMode]);
+  }, [studioMode]);
 
   // 类型清单：面板一开就要有，**即使已经直接把类型名打了出来**（`@看板`）也必须拉。
   // 原因：阶段 2 的标题、选中后的 chip 都要用业务 label，缺了清单就会退化成裸 kind key（ui-resource-display）。
@@ -1129,6 +1212,22 @@ export default function Chat() {
         }
       }
       setInput(rest);
+    } else if (item.kind === 'agent') {
+      if (!item.agent) {
+        toast.error(t('page.agentMissingKey', { label: item.label }));
+        applied = false;
+        setSlashQuery(null);
+        return;
+      }
+      if (!pickedAgents.includes(item.agent)) {
+        if (pickedAgents.length >= MAX_PINNED_AGENTS) {
+          toast.error(t('page.agentLimit', { max: MAX_PINNED_AGENTS }));
+          applied = false;
+        } else {
+          setPickedAgents(prev => [...prev, item.agent]);
+        }
+      }
+      setInput(rest);
     } else if (item.kind === 'skill') {
       if (!pickedSkills.includes(item.name)) {
         if (pickedSkills.length >= MAX_PINNED_SKILLS) {
@@ -1227,7 +1326,7 @@ export default function Chat() {
     const caret = e.target.selectionStart ?? v.length;
     setInput(v);
     // 检索词变了就重算清单，高亮由 useSlashMenu 归回首条
-    if (extraMode) {
+    if (studioMode) {
       // Studio：`@` 是目标资源两段式（不再引用文件）；`/` 是能力面板
       const sq = studioQueryOf(v, caret);
       setStudioQuery(sq);
@@ -1356,6 +1455,7 @@ export default function Chat() {
     const opts: NonNullable<Parameters<typeof sendMessage>[3]> = {
       ...(pickedSkills.length ? { skills: pickedSkills } : {}),
       ...(pickedScenes.length ? { scenes: pickedScenes } : {}),
+      ...(pickedAgents.length ? { agents: pickedAgents } : {}),
       ...(pickedCommand ? { command: pickedCommand } : {}),
       ...(cloudRefs.length ? { cloudFiles: cloudRefs } : {}),
       ...(studioTargets.length ? { studioTargets } : {}),
@@ -1372,6 +1472,7 @@ export default function Chat() {
     // 带入内容随本轮发出去了：带入块一并收掉（不留在卡片上指向已发送的旧文本）
     setHandoff(null);
     setPickedScenes([]);
+    setPickedAgents([]);
     setPickedCommand('');
     setSlashQuery(null);
     setCloudRefs([]);
@@ -1816,26 +1917,26 @@ export default function Chat() {
   // 临时覆盖表面主题，**不改用户保存的主题**；切回 Query 或离开本页即恢复。覆盖收在
   // themeStore 唯一入口（见 setThemeOverride），布局重挂 / 用户在顶栏切主题都不会把它冲掉。
   useEffect(() => {
-    setThemeOverride(extraMode ? 'studio' : null);
+    setThemeOverride(studioMode ? 'studio' : null);
     return () => setThemeOverride(null);
-  }, [extraMode]);
+  }, [studioMode]);
 
   // 模式共享给最左侧导航（WorkspaceLayout 按模式换一整套侧栏）。判定仍只在这里做，
   // 导航只读不重算 —— 两处各算一遍必然漂移。
   const setChatMode = useChatModeStore(s => s.setMode);
   useEffect(() => {
-    const nextKey = extraMode ? (selectedAsBotKey || '') : '';
+    const nextKey = studioMode ? (selectedAsBotKey || '') : '';
     const prev = useChatModeStore.getState();
     // 作用域没变就不动（挂载时也一样）：否则会多打一次列表请求。
-    if (prev.extraMode === extraMode && prev.asBotKey === nextKey) return;
-    setChatMode(extraMode, nextKey);
+    if (prev.studioMode === studioMode && prev.asBotKey === nextKey) return;
+    setChatMode(studioMode, nextKey);
     // 模式换了 → 会话历史作用域跟着换（Studio 只列当前 AS-BOT 的会话，问数列其余的）。
     // 先清空旧清单：不等新清单回来，列表里不留上一模式的会话。
     if (useChatStore.getState().selectedWorkspaceId) {
       useChatStore.setState({ conversations: [], convTotal: 0, convHasMore: false, convNextOffset: 0 });
       void loadConversations();
     }
-  }, [extraMode, selectedAsBotKey, setChatMode, loadConversations]);
+  }, [studioMode, selectedAsBotKey, setChatMode, loadConversations]);
   // 离开 Chat 页就退回问数模式：否则在别的页（如看板）侧栏会停在 Studio 那套。
   // 依赖只有稳定的 action，所以只在卸载时跑；不放在上面的 effect 里，否则换 AS-BOT
   // 时 cleanup 会先把模式打回 false 再设回去，侧栏闪一下。
@@ -1859,11 +1960,11 @@ export default function Chat() {
   // 防止超宽屏把正文拉成一行几百字。
   // 侧栏**真的在页面上渲染**的口径（唯一裁决点）：展开偏好 + 有东西可看。
   // 问数下新会话空态没有产物也没有知识可摘，侧栏不渲染；Studio 是开发态，空态也把面板摊开
-  // （用户拍板：Studio 产物面板默认打开），所以空态放宽只对 extraMode 生效。
+  // （用户拍板：Studio 产物面板默认打开），所以空态放宽只对 studioMode 生效。
   // 正文列放开全宽的前提是“右侧那段留白已被侧栏接管”——直接用 sidePanelOpen 判宽度就会出现
   // “点一下文件夹，欢迎页/输入卡片被拉满屏、侧栏却没出现”。
   // 宽度、侧栏渲染、入口按钮三处一律读这一个标志，不得各写各的条件。
-  const sidePanelShown = sidePanelOpen && (messages.length > 0 || extraMode);
+  const sidePanelShown = sidePanelOpen && (messages.length > 0 || studioMode);
   const CHAT_COLUMN_W = sidePanelShown
     ? 'w-full min-w-0 max-w-[1400px]'   // 右侧那段留白已被侧栏接管，正文列再守 75% 就是双重留白
     : 'w-[90%] min-w-0 max-w-[1400px]';
@@ -1889,7 +1990,7 @@ export default function Chat() {
         onSwitchModel={openModelPicker}
       />
       <div className={`relative rounded-2xl border bg-card shadow-sm transition-colors focus-within:ring-2 ${
-        extraMode
+        studioMode
           ? 'border-amber-500/40 focus-within:border-amber-500 focus-within:ring-amber-500/15'
           : 'border-border/70 focus-within:border-primary/50 focus-within:ring-primary/10'
       }`}>
@@ -1995,7 +2096,7 @@ export default function Chat() {
         )}
 
         {/* 已选技能 / 场景 / 指令 chip：发送前就能看清本轮要用什么，不对着空输入框猜 */}
-        {(pickedSkills.length > 0 || pickedScenes.length > 0 || pickedCommand) && (
+        {(pickedSkills.length > 0 || pickedScenes.length > 0 || pickedAgents.length > 0 || pickedCommand) && (
           <div className="flex items-center gap-1.5 px-3 pt-3 flex-wrap">
             {pickedScenes.map(id => (
               <Badge key={id} variant="secondary" className="gap-1 pr-1 text-xs">
@@ -2003,6 +2104,16 @@ export default function Chat() {
                 {slashOptions?.scenes?.find(s => s.key === id)?.name || t('page.sceneFallback')}
                 <button className="hover:text-destructive" title={t('page.removeSceneTitle')}
                   onClick={() => setPickedScenes(prev => prev.filter(x => x !== id))}>
+                  <X className="h-3 w-3" />
+                </button>
+              </Badge>
+            ))}
+            {pickedAgents.map(key => (
+              <Badge key={key} variant="secondary" className="gap-1 pr-1 text-xs">
+                <UsersRound className="h-3 w-3" />
+                {slashOptions?.agents?.find(a => a.key === key)?.display_name || key}
+                <button className="hover:text-destructive" title={t('page.removeAgentTitle')}
+                  onClick={() => setPickedAgents(prev => prev.filter(x => x !== key))}>
                   <X className="h-3 w-3" />
                 </button>
               </Badge>
@@ -2050,7 +2161,7 @@ export default function Chat() {
             onPaste={handlePaste}
             placeholder={stopping
               ? t('page.inputStopping')
-              : extraMode
+              : studioMode
                 ? t('page.inputPlaceholderExtra', { name: activeModeTab?.label || '' })
                 : t('page.inputPlaceholder')}
             className="h-11 border-0 bg-transparent px-3 text-[15px] shadow-none focus-visible:ring-0 focus-visible:ring-offset-0"
@@ -2170,13 +2281,13 @@ export default function Chat() {
             aria-label={sidePanelShown ? t('page.sidePanelCollapse') : t('page.sidePanelExpand')}
             title={sidePanelShown
               ? t('page.sidePanelCollapseTitle')
-              : (messages.length > 0 || extraMode)
+              : (messages.length > 0 || studioMode)
                 ? t('page.sidePanelExpandTitle')
                 : t('page.sidePanelEmptyTitle')}
             // 问数空态没有产物/关键知识可摘，侧栏不渲染：与其给一颗点了只会把正文列拉宽、
             // 画面却什么都不发生的按钮，不如显式禁用并把原因写在 title 里。
             // Studio 空态照样渲染侧栏（产物面板默认打开），所以不禁用。
-            disabled={messages.length === 0 && !extraMode}
+            disabled={messages.length === 0 && !studioMode}
             onClick={toggleSidePanel}>
             <FolderOpen className="h-4 w-4" />
           </Button>
@@ -2184,7 +2295,7 @@ export default function Chat() {
             title={slashTriggerNote()}
             className="ml-1 hidden min-w-0 truncate text-xs text-muted-foreground/70 sm:block"
           >
-            {extraMode
+            {studioMode
               ? t('slash.inputHintStudio', { slash: slashTriggerHint(), mention: studioTriggerHint() })
               : t('slash.inputHint', { slash: slashTriggerHint(), mention: mentionTriggerHint() })}
           </span>
@@ -2465,7 +2576,7 @@ export default function Chat() {
 
       {/* Studio 系统能力清单：最左侧菜单点了某项能力后列在这里（只列条目）。
           与会话历史同层级、各自独立滚动；关掉即回到主区空态的「技能卡片」。 */}
-      {extraMode && studioCapability && (
+      {studioMode && studioCapability && (
         <StudioCapabilityPanel
           capability={studioCapability}
           workspaceId={selectedWorkspaceId}
@@ -2495,72 +2606,45 @@ export default function Chat() {
       {/* Main chat area */}
       <div className="min-w-0 flex-1 flex flex-col overflow-hidden">
         {/* 模式色带：仅额外授权模式（Studio 等）铺一条强调色，问数模式不渲染 ——
-            顶栏 / 输入卡片 / 欢迎语同走 extraMode 口径，不得各写各的判定。 */}
-        {extraMode && (
+            顶栏 / 输入卡片 / 欢迎语同走 studioMode 口径，不得各写各的判定。 */}
+        {studioMode && (
           <div aria-hidden className="h-0.5 w-full flex-shrink-0 bg-gradient-to-r from-amber-500 via-amber-400/60 to-transparent" />
         )}
         {/* Header */}
-        <div className={`flex items-center justify-between gap-3 overflow-x-auto px-3 md:px-6 py-3 border-b flex-shrink-0 ${extraMode ? 'border-amber-500/30 bg-amber-500/[0.06]' : ''}`}>
+        <div className={`flex items-center justify-between gap-3 overflow-x-auto px-3 md:px-6 py-3 border-b flex-shrink-0 transition-colors duration-300 ${studioMode ? 'border-amber-500/30 bg-amber-500/[0.06]' : ''}`}>
           <div className="flex shrink-0 items-center gap-2">
             <Button className={convCollapsed ? '' : 'md:hidden'} variant="ghost" size="icon" aria-label={convCollapsed ? t('page.convExpandAria') : t('page.openConvListAria')} title={convCollapsed ? t('page.convExpandTitle') : undefined} onClick={() => { if (convCollapsed) applyConvCollapsed(false); setConversationsOpen(true); }}><MessageSquare className="h-4 w-4" /></Button>
             <Bot className="h-6 w-6 text-primary" />
             <h1 className="text-lg font-bold">{independent ? t('page.workspaceTitle') : t('menu:workspace.chat')}</h1>
-            {/* 当前模式徽标：切换器在右侧，但"我现在在哪个模式"必须一眼可辨（会话中尤甚）。 */}
+            {/* 当前会话表面徽标：切换器已撤（与 `/` 快捷方式歧义），但"这个会话归谁"必须一眼可辨。 */}
             {activeModeTab && (
               <Badge
                 variant="outline"
                 data-chat-mode={activeModeTab.kind}
                 title={activeModeTab.hint || undefined}
                 className={`gap-1.5 px-2 py-0.5 text-xs font-medium ${
-                  extraMode
+                  studioMode
                     ? 'border-amber-500/50 bg-amber-500/10 text-amber-400'
                     : 'border-primary/30 bg-primary/5 text-primary'
                 }`}
               >
-                {extraMode ? <Wrench className="h-3 w-3" /> : <Search className="h-3 w-3" />}
+                {studioMode ? <Wrench className="h-3 w-3" /> : <Search className="h-3 w-3" />}
                 {activeModeTab.label}
                 <span className="hidden lg:inline text-[11px] opacity-80">
-                  · {t(extraMode ? 'page.modeExtraHint' : 'page.modeQueryHint')}
+                  · {t(studioMode ? 'page.modeExtraHint' : 'page.modeQueryHint')}
                 </span>
               </Badge>
             )}
           </div>
           <div ref={modelPickerRef} className="flex items-center gap-2" data-tour={TOUR.chatModel}>
-            {/* 模式切换器（Query 问数 / Studio 等额外授权模式）：无额外授权时不渲染。
-                切换即新开会话（会话与 AS-BOT 一一绑定，后端对中途换 bot 恒 409）。
-                形态 = 胶囊分段 + 图标：选中态按模式分色（问数走主题主色，额外授权走琥珀），
-                不靠"哪个字更亮"这种单一线索。 */}
-            {modeTabs && (
-              <div
-                className="inline-flex h-9 items-center gap-0.5 rounded-full border bg-muted/40 p-1"
-                role="tablist"
-                aria-label={t('page.modeSwitchAria')}
-              >
-                {modeTabs.map((tab) => {
-                  const active = (selectedAsBotKey || modeTabs[0].key) === tab.key;
-                  const Icon = tab.kind === 'extra' ? Wrench : Search;
-                  return (
-                    <button
-                      key={tab.key}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      title={tab.hint || undefined}
-                      onClick={() => requestModeSwitch(tab)}
-                      className={`inline-flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
-                        active
-                          ? (tab.kind === 'extra'
-                              ? 'bg-amber-500 text-amber-950 shadow-sm'
-                              : 'bg-primary text-primary-foreground shadow-sm')
-                          : 'text-muted-foreground hover:bg-muted hover:text-foreground'
-                      }`}
-                    >
-                      <Icon className="h-3.5 w-3.5" />
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
+            {/* Studio 会话表面入口：有顶栏槽位就 portal 过去（与版本公告并排），
+                没有槽位（独立外壳 / 测试环境）就原位渲染，不能因为换壳就把入口弄丢。 */}
+            {studioEntry && !headerSlot && (
+              <StudioSurfaceEntry
+                entry={studioEntry}
+                active={studioMode}
+                onSwitch={toggleStudioSurface}
+              />
             )}
             {/* 模型选择器:
                 - AS-BOT 清单未拉取完成前**什么都不渲染**：旧写法把「还没加载」当成「确实没配
@@ -2667,16 +2751,16 @@ export default function Chat() {
           <div className="flex flex-1 min-h-0 flex-col justify-center px-6">
             <div className={`${CHAT_COLUMN} flex flex-col gap-10`} data-chat-column>
             <div className="flex flex-col items-center gap-4">
-              <BotAvatar size={52} className={extraMode ? 'rounded-full ring-2 ring-amber-500/40 ring-offset-2 ring-offset-background' : undefined} />
+              <BotAvatar size={52} className={studioMode ? 'rounded-full ring-2 ring-amber-500/40 ring-offset-2 ring-offset-background' : undefined} />
               <p className="text-[26px] font-semibold">{t('page.welcome', { name: assistantName })}</p>
               <p className="text-[15px] text-muted-foreground">
-                {extraMode ? t('page.welcomeSubExtra', { name: activeModeTab?.label || assistantName }) : t('page.welcomeSub')}
+                {studioMode ? t('page.welcomeSubExtra', { name: activeModeTab?.label || assistantName }) : t('page.welcomeSub')}
               </p>
             </div>
             {/* Studio 空态给「技能卡片」：点一张卡把它的预制对话模板填进输入框。
                 系统能力清单已由最左侧菜单承担（用户 2026-12-12 口径），主区不再重复铺一遍；
                 选中某项能力后由清单列接管，卡片收起（关掉清单列即回到这里）。 */}
-            {extraMode && !studioCapability && (
+            {studioMode && !studioCapability && (
               <StudioSkillCards
                 skills={slashOptions?.skills || []}
                 loading={!slashOptions && !slashError}
@@ -2921,6 +3005,35 @@ export default function Chat() {
               {batchDeleting && <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />}
               {t('page.confirmDelete')}
             </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Studio 会话表面入口挂到顶栏公告旁（与页内 fallback 二选一，不会双份）：
+          切换走同一个 requestModeSwitch，保留“问数 → Studio 先问要不要带入”的交接确认。 */}
+      {studioEntry && headerSlot && createPortal(
+        <StudioSurfaceEntry
+          entry={studioEntry}
+          active={studioMode}
+          onSwitch={toggleStudioSurface}
+        />,
+        headerSlot,
+      )}
+
+      {/* 助手切换确认：会话与助手一一绑定，切换会**新开会话**（后端对中途换 bot 恒 409）。
+          不提醒就会让用户以为“当前会话换了个人回答”，实际历史已被切走。 */}
+      <Dialog open={!!switchAsk} onOpenChange={(open) => { if (!open) setSwitchAsk(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t('page.modeSwitch.dialogTitle', { name: switchAsk?.label || '' })}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-2 text-sm">
+            <p>{t('page.modeSwitch.dialogBody', { turns: switchAsk?.turns || 0 })}</p>
+            <p className="text-xs text-muted-foreground">{t('page.modeSwitch.dialogNote')}</p>
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" size="sm" onClick={() => setSwitchAsk(null)}>{t('common:action.cancel')}</Button>
+            <Button size="sm" onClick={applyQuerySwitch}>{t('page.modeSwitch.confirm')}</Button>
           </div>
         </DialogContent>
       </Dialog>

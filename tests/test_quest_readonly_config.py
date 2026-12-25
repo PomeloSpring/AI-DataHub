@@ -244,25 +244,31 @@ def test_mode_bots_stay_out_of_default_candidates_and_resolve_only_by_grant():
     mode_keys = {r["as_bot_key"] for r in rows}
     grants = _rows(
         "SELECT g.role_id, g.as_bot_key FROM adh_role_as_bot_grants g "
-        "JOIN adh_as_bots b ON b.as_bot_key = g.as_bot_key WHERE b.is_active = 1")
+        "JOIN adh_as_bots b ON b.as_bot_key = g.as_bot_key WHERE b.is_active = 1 "
+        "ORDER BY g.role_id, g.as_bot_key")
     if not grants:
         pytest.skip("库里没有角色级额外授权")
 
-    granted_role = int(grants[0]["role_id"])
-    granted_key = grants[0]["as_bot_key"]
+    # **逐条**授权都验，而不是只看 grants[0]：旧写法在本仓新增一条域助手授权（委派链需要）后
+    # 第一行变了，红转绿却什么也没证明——不变量的覆盖面取决于行序是用例自身缺陷。
+    for grant in grants:
+        role_id, granted_key = int(grant["role_id"]), grant["as_bot_key"]
+        # 默认路径（不传 key）：模式型 bot 一个都不能出现 —— 否则等于无操作即获系统能力
+        default_bots = as_bots._resolve_uncached([role_id], "", False)
+        leaked = sorted({b["as_bot_key"] for b in default_bots} & mode_keys)
+        assert not leaked, f"角色 {role_id} 的默认候选池混进了模式型 AS-BOT: {leaked}"
 
-    # 默认路径（不传 key）：模式型 bot 一个都不能出现 —— 否则等于无操作即获系统能力
-    default_bots = as_bots._resolve_uncached([granted_role], "", False)
-    leaked = sorted({b["as_bot_key"] for b in default_bots} & mode_keys)
-    assert not leaked, f"默认候选池混进了模式型 AS-BOT: {leaked}"
+        # 显式 key：必须经授权表命中，且来源标成 extra
+        explicit = as_bots._resolve_uncached([role_id], granted_key, False)
+        assert explicit and explicit[0]["as_bot_key"] == granted_key
+        assert explicit[0]["grant_source"] == "extra"
 
-    # 显式 key：必须经授权表命中，且来源标成 extra
-    explicit = as_bots._resolve_uncached([granted_role], granted_key, False)
-    assert explicit and explicit[0]["as_bot_key"] == granted_key
-    assert explicit[0]["grant_source"] == "extra"
-
-    # 未授权的角色显式点名该 key：必须 fail-closed，不得回退默认 bot
-    other_role = _rows("SELECT id FROM adh_roles WHERE id <> %s ORDER BY id LIMIT 1", (granted_role,))
-    if other_role:
+    # 未授权的角色显式点名模式型 bot：必须 fail-closed，不得回退默认 bot。
+    # 靠“拿第一条别的角色”而不是行序碰运气：先排除真的拿到该 key 的那些角色。
+    probe_key = sorted(mode_keys)[0]
+    granted_roles = {int(g["role_id"]) for g in grants if g["as_bot_key"] == probe_key}
+    candidates = [r for r in _rows("SELECT id, name FROM adh_roles ORDER BY id LIMIT 30")
+                  if int(r["id"]) not in granted_roles and str(r.get("name") or "") != "admin"]
+    if candidates:
         with pytest.raises(PermissionError):
-            as_bots._resolve_uncached([int(other_role[0]["id"])], granted_key, False)
+            as_bots._resolve_uncached([int(candidates[0]["id"])], probe_key, False)

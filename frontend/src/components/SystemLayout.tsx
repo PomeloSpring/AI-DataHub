@@ -73,7 +73,7 @@ export const SYSTEM_MENU_ITEMS = [
   { key: '/system/sandbox', icon: Server, labelKey: 'system.sandbox' },
   { key: '/system/observability', icon: Waypoints, labelKey: 'system.observability' },
   { key: '/system/eval', icon: FlaskConical, labelKey: 'system.eval' },
-  /* 进化中心已迁入数据中台「数据资产」段（/data/evolution）：它是语义资产的生产/验收面，
+  /* 进化中心已迁入本体平台「治理」段（/ontology/evolution）：它是语义资产的生产/验收面，
      不属于系统配置（AI 模板/凭据/运维域）。旧路由 /system/evolution 在 App.tsx 保留重定向。 */
   { section: 'section.system' },
   // 与迁移里的菜单登记同一位置(menu_key='system:release-notes', section='系统', sort=75)

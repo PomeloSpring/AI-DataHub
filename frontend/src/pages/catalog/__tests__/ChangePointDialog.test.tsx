@@ -323,6 +323,19 @@ describe('变更点提交对话框', () => {
     await waitFor(() => expect(patchScalars).toHaveBeenCalledWith(7, { domain: '新领域' }));
   });
 
+  /** 模型改名入口：name 进同一变更点提交（未改字段不提交），名称取自服务端回的名称 */
+  it('文档信息页签：改名随变更点提交，未改字段不进 patch', async () => {
+    renderDialog();
+    await userEvent.click(await screen.findByRole('tab', { name: '文档信息' }));
+    const nameInput = await screen.findByLabelText('模型名称');
+    await waitFor(() => expect(nameInput).toHaveValue('联耀业务本体'));
+    await userEvent.clear(nameInput);
+    await userEvent.type(nameInput, '联耀业务本体V2');
+    await userEvent.click(submitBtn());
+
+    await waitFor(() => expect(patchScalars).toHaveBeenCalledWith(7, { name: '联耀业务本体V2' }));
+  });
+
   /**
    * 跨系统关系（两个系统各建一个业务模型、不合并）：target 属其他生效模型时
    * 必须显示「业务名（模型名）」而不退回裸 key（ui-resource-display §1），

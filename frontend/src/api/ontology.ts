@@ -16,6 +16,8 @@ export interface OntologyModelSummary {
   deployment_count?: number;
   deployments?: { site: string; datasource: string }[];
   kb_id?: number | null;
+  /** 模型级同步目标知识库 id 清单（空/缺省 = 沿用全局默认同步目标） */
+  kb_ids?: number[];
   /** 有未发布的草案（服务端派生布尔，不含正文）：左侧列表据此提醒“AS-BOT 改了但还没生效” */
   has_draft?: boolean;
   created_by: string;
@@ -411,8 +413,8 @@ export const ontologyApi = {
   ) =>
     client.patch<ObjectPatchResult>(
       `/catalog/ontology/models/${id}/objects/${encodeURIComponent(objectKey)}`, body),
-  /** doc 顶层标量变更点（domain/description/sources），只落草案；不支持 name */
-  patchScalars: (id: number, patch: { domain?: string; description?: string; sources?: string[] }) =>
+  /** doc 顶层标量变更点（domain/description/sources）+ 模型改名（name，立即生效） */
+  patchScalars: (id: number, patch: { domain?: string; description?: string; sources?: string[]; name?: string }) =>
     client.patch<ModelScalarsPatchResult>(`/catalog/ontology/models/${id}`, patch),
   /** 发布前快照清单（不含正文） */
   snapshots: (id: number) =>
@@ -438,9 +440,17 @@ export const ontologyApi = {
   archive: (id: number) => client.post<OntologyModel>(`/catalog/ontology/models/${id}/archive`),
   restore: (id: number) => client.post<OntologyModel>(`/catalog/ontology/models/${id}/restore`),
   syncKb: (id: number, kbId?: number | null) => client.post<
-    { synced?: number; removed?: number; skipped?: string; targets?: string[]; error?: string }>(
+    { synced?: number; removed?: number; skipped?: string; targets?: string[]; error?: string;
+      failed_targets?: string[];
+      unavailable_targets?: { id: number; name: string; reason: string }[] }>(
     `/catalog/ontology/models/${id}/kb-sync`, null,
     { params: kbId ? { kb_id: kbId } : {} }),
+  /** 模型级同步目标多选（P5）：空数组 = 清空绑定，沿用全局默认路由；需 kb:manage */
+  setKbTargets: (id: number, kbIds: number[]) =>
+    client.put<{
+      success: boolean; model_id: number; kb_ids: number[];
+      mode: 'explicit' | 'default'; target_names: string[]; removed_kb_ids: number[];
+    }>(`/catalog/ontology/models/${id}/kb`, { kb_ids: kbIds }),
   kbSyncOptions: () =>
     client.get<{ items: { id: number; name: string }[] }>('/catalog/ontology/kb-sync-options'),
   remove: (id: number) => client.delete(`/catalog/ontology/models/${id}`),

@@ -8,6 +8,11 @@ export interface ScheduledTask {
   description: string;
   /** 工作空间定时任务只有 Agent 分析形态；SQL 定时任务在数据中台的数据同步里配置 */
   task_type: 'agent';
+  /**
+   * 任务选定的执行智能体（NULL/缺省 = 沿用属主角色默认）。
+   * 选定不等于扩权：保存与执行都按属主角色可达性 fail-closed 复验，Studio 表面不可选。
+   */
+  as_bot_key?: string | null;
   task_config: TaskConfig;
   report_template_key: string | null;
   cron_expression: string;
@@ -143,6 +148,8 @@ export interface ScheduledTaskCreateRequest {
   name: string;
   description?: string;
   /** 任务类型由服务端固定为 agent，请求体不再接受 task_type */
+  /** 执行智能体：'' / null = 沿用属主角色默认（显式传才会覆盖既有选择） */
+  as_bot_key?: string | null;
   task_config: TaskConfig;
   report_template_key?: string;
   cron_expression: string;
@@ -210,6 +217,32 @@ export async function triggerScheduledTask(id: number): Promise<{ status: 'queue
 
 export async function regenerateWebhookToken(id: number): Promise<{ webhook_token: string }> {
   const { data } = await client.post(`/scheduled-tasks/tasks/${id}/regenerate-webhook-token`);
+  return data;
+}
+
+export interface TaskAsBotOption {
+  as_bot_key: string;
+  display_name: string;
+  description?: string;
+  available?: boolean;
+  reason?: string;
+  is_default?: boolean;
+  grant_source?: string;
+}
+
+export interface TaskAsBotOptionsResponse {
+  items: TaskAsBotOption[];
+  default_as_bot_key?: string;
+  reason?: string;
+  /** 被排除的 Studio 表面项数（界面要能说明"少掉的那个去哪了"，不静默少列） */
+  studio_skipped?: number;
+}
+
+/** 任务表单「执行智能体」候选：属主角色可达集，已排除 Studio 表面（与保存/执行同一判据） */
+export async function listTaskAsBotOptions(workspaceId?: number): Promise<TaskAsBotOptionsResponse> {
+  const { data } = await client.get('/scheduled-tasks/as-bot-options', {
+    params: workspaceId ? { workspace_id: workspaceId } : {},
+  });
   return data;
 }
 

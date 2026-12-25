@@ -325,3 +325,79 @@ def test_execute_sql_dialect_failure_is_not_masked_as_retry(monkeypatch):
     assert "1064" not in payload["error"] and "rum_event" not in payload["error"]
     by_status = {r["status"]: r for r in audits}
     assert "1064" in by_status["error"]["error"], "对内审计必须留真实错因"
+
+
+# ── 6. 委派链路不得变成第二条取数口（计划 §五：阶段门 D 的护城河前）──────────────
+DELEGATION_FILES = (
+    "backend/modules/mind/execution/agent_skills_compat.py",
+    "backend/modules/mind/execution/secure_sdk.py",
+    "backend/modules/mind/execution/sdk_tools/compat.py",
+)
+
+
+def test_delegate_thread_sql_uses_the_same_guarded_chain(monkeypatch):
+    """子智能体线程调 `execute_sql` 走的仍是同一串守卫链。
+
+    要红的具体情形：委派上线后给子线程开了一条“自己的取数入口”（或把子 agent
+    当身份源），那会绕过 `check_tool`/资源范围/出站收口，而它看上去只是“多了个助手”。
+    本用例钉住三点：① `check_tool` 前置 + 复检照旧两次；② 数据权限仍按**用户角色**裁决
+    （身份由服务端 ctx 注入，不是子 agent 自报，基线 3）；③ PreToolUse 注进来的
+    子线程归属只在记账维度用，不得泄到 handler 入参里把工具打成“未知参数”。
+    """
+    import asyncio
+
+    from backend.modules.mind.execution import agent_skills_compat as asc
+    from backend.modules.mind.execution import resource_guard, tool_policy
+    from backend.modules.mind.execution.sdk_tools import compat
+
+    checked = []
+    monkeypatch.setattr(tool_policy, "check_tool",
+                        lambda ctx, name: checked.append(name))
+    scoped = {}
+
+    def fake_scope(ctx, name, args):
+        scoped.update(name=name, keys=sorted(args or {}))
+        return args
+
+    monkeypatch.setattr(resource_guard, "validate_tool_resources", fake_scope)
+    captured = {}
+
+    def fake_exec(sql, datasource_id, user_context, workspace_id,
+                  database="", federated_names=None, timeout_sec=None):
+        captured.update(sql=sql, user=user_context, ws=workspace_id)
+        return pd.DataFrame([{"a": 1}]), 5, 1
+
+    monkeypatch.setattr(qexec, "execute_query_with_permission", fake_exec)
+    monkeypatch.setattr(qt, "_huge_scan_guard", lambda sql, ds: None)
+    # 本轮确实注册过子智能体（与 secure_sdk 写完的 ctx.extra 同形状）
+    token = _set_ctx({"_delegates": {"ops-agent": {"display_name": "运维分析助手",
+                                                  "tools": ["mcp__datahub_query__execute_sql"]}}})
+    guarded = compat.build_guarded_handler(
+        "execute_sql", execute_sql, "mcp__datahub_query__execute_sql")
+    try:
+        result = asyncio.run(guarded({"sql": "SELECT a FROM t LIMIT 10",
+                                      asc.AGENT_SCOPE_ARG: "ops-agent"}))
+    finally:
+        ctxmod.ExecutionContextVar.reset(token)
+
+    assert not result.get("isError"), _payload(result)
+    assert checked == ["mcp__datahub_query__execute_sql"] * 2, "委派不得跳过复检或前置裁决"
+    assert captured["user"] == {"user_id": 42, "username": "alice"}, \
+        "子线程取数的身份仍是属主，不是智能体自报（基线 3：智能体不管理数据源）"
+    assert asc.AGENT_SCOPE_ARG not in scoped["keys"], "归属标记不得泄漏进 handler 入参"
+
+
+def test_delegation_layer_has_no_raw_execution_path():
+    """源码守卫：委派与原生装载整层不得出现直连数据源的符号。
+
+    为什么只能这样钉：子 agent 的工具面就是主 `policy.allowed` 的子集，本身不新增工具；
+    一旦有人为了“让子智能体快一点”在这里拼一个直连口，行为用例会照旧绿（它用不到），
+    但治理链已被绕过 —— 跟 `test_handler_has_no_bypass_reference` 同一手法。
+    """
+    root = Path(__file__).resolve().parents[1]
+    for rel in DELEGATION_FILES:
+        src = (root / rel).read_text(encoding="utf-8")
+        assert "get_connection" not in src, f"{rel} 不得直连数据源"
+        assert not re.search(r"\bexecute_query\b(?!_with_permission)", src), \
+            f"{rel} 不得调用未治理的 execute_query"
+        assert "DatasourceManager" not in src, f"{rel} 不得自己拿数据源管理器取数"

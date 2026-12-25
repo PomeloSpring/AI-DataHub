@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useParams } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate, useParams, useLocation } from 'react-router-dom';
 import { useAuthStore } from './stores/authStore';
 import { usePermissionStore } from './stores/permissionStore';
 import { useThemeStore, applyTheme } from './stores/themeStore';
@@ -8,6 +8,7 @@ import { useThemePackGuard } from './components/ThemeMenuItems';
 import { WorkspaceEntry, WorkspaceBoundary } from './components/WorkspaceRoute';
 import SystemLayout from './components/SystemLayout';
 import DataPlatformLayout from './components/DataPlatformLayout';
+import OntologyLayout from './pages/catalog/OntologyLayout';
 import ContentLayout from './components/ContentLayout';
 import ContentPreview from './pages/content/ContentPreview';
 import MyDrafts from './pages/content/MyDrafts';
@@ -54,9 +55,12 @@ import QualityOverview from './pages/quality/QualityOverview';
 import QualityRules from './pages/quality/QualityRules';
 import LineageGraph from './pages/lineage/LineageGraph';
 import OntologyModeling from './pages/catalog/OntologyModeling';
-import MetricsCenter from './pages/catalog/MetricsCenter';
-import TagsManager from './pages/catalog/TagsManager';
+import OntologyGraphPage from './pages/catalog/OntologyGraphPage';
+import OntologyHealthPage from './pages/catalog/OntologyHealthPage';
 import Glossary from './pages/catalog/Glossary';
+import TagsManager from './pages/catalog/TagsManager';
+import EvolutionCenter from './pages/catalog/EvolutionCenter';
+import MetricsCenter from './pages/catalog/MetricsCenter';
 import Datasets from './pages/datasets/Datasets';
 import DatasetDetail from './pages/datasets/DatasetDetail';
 import SyncTasks from './pages/sync/SyncTasks';
@@ -89,6 +93,12 @@ function RedirectToPage() {
   const { id, dashboardId } = useParams();
   const targetId = id ?? dashboardId;
   return <Navigate to={`/page/${targetId}`} replace />;
+}
+
+/** 旧路由重定向：保留查询串（?tab=evolution 等深链参数原样透传，不能丢） */
+function RedirectKeepQuery({ to }: { to: string }) {
+  const location = useLocation();
+  return <Navigate to={{ pathname: to, search: location.search }} replace />;
 }
 
 export default function App() {
@@ -173,22 +183,19 @@ export default function App() {
           <Route index element={null} />
           <Route path="datasources" element={<Admin embeddedTab="datasources" />} />
           <Route path="tables" element={<Admin embeddedTab="metadata" />} />
-          <Route path="ontology" element={<OntologyModeling />} />
-          {/* 进化中心已并入「本体建模」页（2026-11-21 拍板：进化中心放到本体建模里，替换建模待办），
-              侧栏不再单列入口；旧地址保留重定向兼容书签，落点是建模页的 evolution 页签 */}
-          <Route path="evolution" element={<Navigate to="/data/ontology?tab=evolution" replace />} />
-          {/* 建模待办不再是独立页：它作为「本体建模」页左侧「跨模型」分区的页内页签渲染
-              （用户 2026-11-19：建模待办不要跳转了，直接在建模页里实现），
-              路由与侧栏菜单、菜单/权限点登记同批退出。 */}
-          {/* 指标与维度: 语义模型层全局权威主页(唯一编辑源); 本体页仅保留结构编辑 */}
-          <Route path="metrics" element={<MetricsCenter />} />
+          {/* 本体建模/关系图谱/指标与维度/业务术语/标签管理已迁入独立一级模块「本体平台」
+              （/ontology/*，见 docker/mysql/ontology_platform_menu_migration.sql）；旧地址重定向
+              并透传查询串，兼容书签与深链 */}
+          <Route path="ontology" element={<RedirectKeepQuery to="/ontology/modeling" />} />
+          <Route path="evolution" element={<RedirectKeepQuery to="/ontology/evolution" />} />
+          <Route path="metrics" element={<RedirectKeepQuery to="/ontology/metrics" />} />
           <Route path="datasets" element={<Datasets />} />
           <Route path="datasets/:id" element={<DatasetDetail />} />
-          <Route path="tags" element={<TagsManager />} />
+          <Route path="tags" element={<RedirectKeepQuery to="/ontology/tags" />} />
           {/* SQL 示例对已下线（与数据集重合：问答 SQL 的沉淀单位就是数据集），
               菜单/权限点同步退出登记，见 docker/mysql/sql_pairs_retire_migration.sql */}
           <Route path="scenario" element={<AnalysisScenarios />} />
-          <Route path="glossary" element={<Glossary />} />
+          <Route path="glossary" element={<RedirectKeepQuery to="/ontology/glossary" />} />
           <Route path="quality" element={<QualityOverview />} />
           <Route path="quality/rules" element={<QualityRules />} />
           <Route path="lineage" element={<LineageGraph />} />
@@ -203,13 +210,33 @@ export default function App() {
           <Route path="sync/dag/:workflowId" element={<DagEditor />} />
           <Route path="sync/dag-runs/:runId" element={<DagRunDetail />} />
           <Route path="udfs" element={<UdfManagement />} />
-          {/* 本体图谱已并入「本体建模」的 graph 页签（含图谱生成/同步知识库/文档投影），
-              独立的「关系图谱」页下线；旧地址重定向兼容书签 */}
-          <Route path="knowledge-graph" element={<Navigate to="/data/ontology" replace />} />
+          {/* 本体图谱/进化中心已并入独立一级模块「本体平台」的菜单入口（/ontology/*）；
+              旧地址重定向兼容书签 */}
+          <Route path="knowledge-graph" element={<RedirectKeepQuery to="/ontology/graph" />} />
           {/* 决策建议（配置面）: 决策树是引用指标/维度字典的口径资产, 与本体建模同族, 故在数据中台 */}
           <Route path="decisions" element={<DecisionTreeConfig />} />
           <Route path="playground" element={<Playground />} />
           {/* 个人设置:在数据中台框架下渲染 */}
+          <Route path="profile" element={<Profile />} />
+          <Route path="memory" element={<MemorySettings />} />
+        </Route>
+
+        {/* Ontology Platform mode: /ontology/*（独立一级模块，见 docker/mysql/ontology_platform_menu_migration.sql） */}
+        <Route path="/ontology" element={<PrivateRoute><OntologyLayout /></PrivateRoute>}>
+          {/* 落地页不写死跳某个子页：由 Layout 内的菜单守卫按「侧栏顺序里第一个可进项」决定；
+              模块零权限时 Layout 主区显式提示缺少哪些权限码 */}
+          <Route index element={null} />
+          {/* 侧栏每个入口都是独立页面（各有自己的页头与画布），不再共用「本体建模」
+              页的内嵌页签；关系图谱 / 建模体检自带模型选择器（见 OntologyModelScoped） */}
+          <Route path="modeling" element={<OntologyModeling key="ontology-modeling" />} />
+          <Route path="graph" element={<OntologyGraphPage />} />
+          <Route path="glossary" element={<Glossary />} />
+          <Route path="tags" element={<TagsManager />} />
+          <Route path="health" element={<OntologyHealthPage />} />
+          <Route path="evolution" element={<EvolutionCenter />} />
+          {/* 指标与维度：语义层计算逻辑的权威主页（唯一编辑源；自数据中台 /data/metrics 迁入） */}
+          <Route path="metrics" element={<MetricsCenter />} />
+          {/* 个人设置/记忆：与其它模块框架同口径 */}
           <Route path="profile" element={<Profile />} />
           <Route path="memory" element={<MemorySettings />} />
         </Route>
@@ -257,8 +284,8 @@ export default function App() {
           <Route path="notification-channels" element={<NotificationChannels />} />
           <Route path="report-templates" element={<ReportTemplates />} />
           <Route path="knowledge-base" element={<KnowledgeBase />} />
-          {/* 旧本体图路由重定向到数据中台本体建模 */}
-          <Route path="knowledge-graph" element={<Navigate to="/data/ontology" replace />} />
+          {/* 旧本体图路由重定向到本体平台关系图谱 */}
+          <Route path="knowledge-graph" element={<RedirectKeepQuery to="/ontology/graph" />} />
           <Route path="settings" element={<Admin embeddedTab="brand" />} />
           {/* 版本公告(顶栏公告面板的数据源, 仅 admin) */}
           <Route path="release-notes" element={<ReleaseNotesManager />} />
@@ -271,8 +298,8 @@ export default function App() {
           <Route path="sandbox" element={<SandboxManagement />} />
           <Route path="observability" element={<Observability />} />
           <Route path="eval" element={<EvalManagement />} />
-          {/* 进化中心已并入「本体建模」页（建模页内 evolution 页签），旧地址重定向兼容书签 */}
-          <Route path="evolution" element={<Navigate to="/data/ontology?tab=evolution" replace />} />
+          {/* 进化中心已迁入本体平台（/ontology/evolution），旧地址重定向兼容书签 */}
+          <Route path="evolution" element={<RedirectKeepQuery to="/ontology/evolution" />} />
           {/* 旧地址重定向: 书签与外部链接不能凭空 404 */}
           <Route path="knowledge-management" element={<Navigate to="/data/scenario" replace />} />
           <Route path="dashboards" element={<Dashboard />} />

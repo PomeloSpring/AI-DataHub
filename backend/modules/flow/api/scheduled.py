@@ -101,6 +101,9 @@ class ScheduledTaskCreate(BaseModel):
     name: str
     description: Optional[str] = ""
     task_type: str = "agent"  # 工作空间定时任务只有 Agent 分析形态（SQL 定时在数据中台的数据同步）
+    # 执行智能体（可空=沿用属主角色默认）。越权 key 由 mind.validate_task_as_bot 按属主
+    # 角色可达性当场拒（422）；Studio 表面的智能体一律不可选（基线 5）。
+    as_bot_key: Optional[str] = None
     task_config: dict
     report_template_key: Optional[str] = None
     cron_expression: str
@@ -118,6 +121,8 @@ class ScheduledTaskUpdate(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
     task_type: Optional[str] = None
+    # 显式 null / 空串 = 改回「沿用属主角色默认」；不传 = 不改（见 service 的键存在判定）
+    as_bot_key: Optional[str] = None
     task_config: Optional[dict] = None
     report_template_key: Optional[str] = None
     cron_expression: Optional[str] = None
@@ -164,6 +169,18 @@ def list_scheduled_tasks(
     """
     return scheduled_task_service.list_tasks(workspace_id=workspace_id, page=page, size=size,
         owner_id=user["user_id"])
+
+
+@router.get("/as-bot-options")
+def list_as_bot_options(workspace_id: int = Query(0, description="Workspace ID"),
+                        user: dict = Depends(get_current_user)):
+    """任务表单「执行智能体」候选：属主角色可达集，排除 Studio 表面，标出默认项。
+
+    与执行侧同一判据（`chat_surface` + 角色可达性）：界面上能选的，保存与执行也一定能用；
+    反过来选不到的一定是被拒的那类，不给人"能选但必失败"的假选项。
+    """
+    return get_callback("mind.as_bot_options")(
+        {"user_id": user["user_id"], "workspace_id": workspace_id})
 
 
 @router.get("/skill-options")

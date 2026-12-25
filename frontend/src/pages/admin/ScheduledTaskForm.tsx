@@ -23,6 +23,8 @@ import {
   regenerateWebhookToken,
   listNotificationChannels,
   listSkillOptions,
+  listTaskAsBotOptions,
+  type TaskAsBotOption,
   type ScheduledTask,
   type ScheduledTaskCreateRequest,
   type TaskQuestion,
@@ -156,6 +158,11 @@ export default function ScheduledTaskForm({ task, onClose }: Props) {
   const [notifyOnSuccess, setNotifyOnSuccess] = useState(true);
   const [notifyOnFailure, setNotifyOnFailure] = useState(true);
   const [reportTemplateKey, setReportTemplateKey] = useState('');
+  // 执行智能体（'' = 沿用属主角色默认）。可选，不可扩权：候选已由服务端按角色可达性
+  // 过滤并排除 Studio 表面，保存/执行还会各复核一次（越权 422 / 执行显式失败）。
+  const [asBotKey, setAsBotKey] = useState('');
+  const [asBotOptions, setAsBotOptions] = useState<TaskAsBotOption[]>([]);
+  const [asBotReason, setAsBotReason] = useState('');
 
   // Advanced
   const [timeoutSeconds, setTimeoutSeconds] = useState(300);
@@ -210,6 +217,7 @@ export default function ScheduledTaskForm({ task, onClose }: Props) {
     setNotifyOnSuccess(task.notify_on_success);
     setNotifyOnFailure(task.notify_on_failure);
     setReportTemplateKey(task.report_template_key || '');
+    setAsBotKey(task.as_bot_key || '');
     setTimeoutSeconds(task.timeout_seconds);
     setMaxRetries(task.max_retries);
     setIsActive(task.is_active);
@@ -270,6 +278,20 @@ export default function ScheduledTaskForm({ task, onClose }: Props) {
     setProcessMeta(prev => ({ ...prev, sql_steps: 0, steps_omitted: 0, incomplete: false }));
   };
 
+  // 智能体候选：新建与编辑都要（新建时默认项就是"留空=按角色默认"的那个）。
+  // 没有候选时把原因写给人看，不摆一个空的、点了没反应的选择框。
+  useEffect(() => {
+    let cancelled = false;
+    listTaskAsBotOptions(workspaceId)
+      .then(res => {
+        if (cancelled) return;
+        setAsBotOptions(res.items || []);
+        setAsBotReason(res.reason || '');
+      })
+      .catch(() => { if (!cancelled) setAsBotReason(t('schedule.form.asBotLoadFailed')); });
+    return () => { cancelled = true; };
+  }, [workspaceId, t]);
+
   // 技能候选按当前用户角色实时解析（任务不持有 AS-BOT）；没有候选时把原因写给人看
   useEffect(() => {
     if (!task) return;
@@ -294,8 +316,10 @@ export default function ScheduledTaskForm({ task, onClose }: Props) {
       toast.error(t('schedule.form.cronRequired')); return;
     }
 
-    // 任务只带问题清单：AS-BOT 与数据源都不选——能力与可查范围按当前用户的角色实时继承，
+    // 任务带问题清单 + （可选）执行智能体。数据源仍然不选：可查范围由角色授权唯一裁决，
     // 让用户去选一个他看不见也管不了的内部标识，等于把平台职责推给使用者。
+    // 智能体是用户能理解的业务身份（"数据分析师"），所以允许点名，但选定不扩权——
+    // 服务端按属主角色可达性复核，越权与 Studio 表面都在保存口 422。
     if (questions.some(q => !q.question?.trim())) {
       toast.error(t('schedule.form.questionRequired')); return;
     }
@@ -344,6 +368,8 @@ export default function ScheduledTaskForm({ task, onClose }: Props) {
       notify_on_success: notifyOnSuccess,
       notify_on_failure: notifyOnFailure,
       report_template_key: reportTemplateKey || undefined,
+      // 显式带值（含空串）：PUT 是整体覆盖，不带就等于每次保存都把已选智能体静默清掉
+      as_bot_key: asBotKey || null,
       timeout_seconds: timeoutSeconds,
       max_retries: maxRetries,
       is_active: isActive,
@@ -675,6 +701,29 @@ export default function ScheduledTaskForm({ task, onClose }: Props) {
           </div>
         </div>
       )}
+
+      {/* ── 执行智能体 ─────────────────────────────────────── */}
+      <div className="space-y-1.5">
+        <Label>{t('schedule.form.asBot')}</Label>
+        <Select value={asBotKey || 'default'} onValueChange={v => setAsBotKey(v === 'default' ? '' : v)}>
+          <SelectTrigger><SelectValue placeholder={t('schedule.form.asBotDefault')} /></SelectTrigger>
+          <SelectContent onCloseAutoFocus={(e: any) => e.preventDefault()}>
+            <SelectItem value="default">
+              {t('schedule.form.asBotDefault')}
+              {asBotOptions.some(o => o.is_default) ? '' : t('schedule.form.asBotNoBound')}
+            </SelectItem>
+            {asBotOptions.map(opt => (
+              <SelectItem key={opt.as_bot_key} value={opt.as_bot_key} disabled={opt.available === false}>
+                {opt.display_name || opt.as_bot_key}
+                {opt.available === false ? `（${opt.reason || t('schedule.form.asBotUnavailable')}）` : ''}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <p className="text-xs text-muted-foreground">
+          {asBotReason || t('schedule.form.asBotNote')}
+        </p>
+      </div>
 
       {/* ── Notification & Report ───────────────────────────── */}
       <div className="grid grid-cols-2 gap-4 min-w-0">

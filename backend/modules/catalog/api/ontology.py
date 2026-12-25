@@ -43,6 +43,23 @@ def _allowed_source_ids(user: dict) -> set:
     return set(role_service.get_user_allowed_datasources(int(user.get("user_id") or 0), 0))
 
 
+def _viewer_idents(user: dict) -> set:
+    """调用者身份标识集（user_id + 用户名），仅用于「无物理归属」模型的归属裁决。
+
+    无主源且无 deploy_sites 的本体不再全员可见（fail-closed），仅创建者可见
+    （见 ``ontology_service.can_view_model``）。身份只信服务端解析（安全护栏 §2）。
+    """
+    idents: set = set()
+    uid = user.get("user_id")
+    if uid:
+        idents.add(str(uid))
+    for k in ("username", "name"):
+        v = str(user.get(k) or "").strip()
+        if v:
+            idents.add(v)
+    return idents
+
+
 # ═══════════════════════════════════════════════════════════════════
 # 生成本体草案：自动创建 AS-BOT 会话 + 派发『生成本体模型』任务
 # ═══════════════════════════════════════════════════════════════════
@@ -70,15 +87,29 @@ def _datasource_brief(datasource_id: int) -> tuple:
     return str(row.get("name") or ""), count
 
 
-# 系统能力任务固定由 Studio AS-BOT 执行（侧边 bot 与系统能力任务同一口径）。
-# Studio 是 role_id=NULL 的模式型 bot，只能靠**显式 key** 命中 adh_role_as_bot_grants；
-# 未授权即 PermissionError → 403，**绝不回退角色默认 bot**（回退 = 静默降级成问数 bot，
-# 任务会拿不到本体生成工具后空跑，正是 no-silent-degradation 禁止的假成功）。
-_STUDIO_AS_BOT_KEY = "studio"
+# 系统能力任务固定由 **Studio 表面**的 AS-BOT 执行（侧边 bot 与系统能力任务同一口径）。
+# 判据是 `adh_as_bots.chat_surface='studio'` 这个显式字段，不是 key 等于 "studio"：
+# 写入口已保证 Studio 表面全局唯一（_validate_chat_surface），所以解析结果至多一个。
+# 未授权即 403，**绝不回退角色默认 bot**（回退 = 静默降级成问数 bot，任务会拿不到
+# 本体生成工具后空跑，正是 no-silent-degradation 禁止的假成功）。
+_STUDIO_SURFACE = "studio"
+#: Studio 模式型 bot 靠授权表额外可达，只能以**显式 key** 命中 adh_role_as_bot_grants。
+_DENY_MSG = ("当前角色未授权 Studio（系统能力）AS-BOT：{reason}。"
+             "『生成本体模型』属系统能力任务，只能由 Studio 执行，已拒绝派发。"
+             "请到「系统配置 → 角色管理」为该角色额外授权 Studio 后重试。")
+
+
+def _studio_as_bot_key(user: dict, workspace_id: int) -> str:
+    """该用户可达的 Studio 表面 AS-BOT key；没有则空串（由调用方 fail-closed 拒派发）。"""
+    from backend.modules.mind.execution import as_bots as as_bot_resolver
+
+    keys = as_bot_resolver.surface_keys(int(user.get("user_id") or 0), workspace_id,
+                                       _STUDIO_SURFACE)
+    return keys[0] if keys else ""
 
 
 def _resolve_task_policy(user: dict, workspace_id: int):
-    """解析『生成本体模型』任务用的 AS-BOT 生效策略（固定 Studio，fail-closed）。
+    """解析『生成本体模型』任务用的 AS-BOT 生效策略（固定 Studio 表面，fail-closed）。
 
     不传 key 的默认路径只读角色绑定（永不读授权表），拿到的是问数 bot；系统能力任务
     必须显式点名 Studio，否则授权面与执行面不是同一个 bot。
@@ -86,17 +117,18 @@ def _resolve_task_policy(user: dict, workspace_id: int):
     from backend.modules.mind.execution.models import ExecutionContext
     from backend.modules.mind.execution.tool_policy import resolve_policy
 
+    studio_key = _studio_as_bot_key(user, workspace_id)
+    if not studio_key:
+        raise HTTPException(status_code=403, detail=_DENY_MSG.format(
+            reason="该角色可达的智能体里没有 Studio 表面的助手"))
     ctx = ExecutionContext(user_id=int(user.get("user_id") or 0),
                            user_role=user.get("role") or "",
                            workspace_id=workspace_id,
-                           extra={"as_bot_key": _STUDIO_AS_BOT_KEY})
+                           extra={"as_bot_key": studio_key})
     try:
         return resolve_policy(ctx)
     except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=(
-            f"当前角色未授权 Studio（系统能力）AS-BOT：{exc}。"
-            "『生成本体模型』属系统能力任务，只能由 Studio 执行，已拒绝派发。"
-            "请到「系统配置 → 角色管理」为该角色额外授权 Studio 后重试。")) from exc
+        raise HTTPException(status_code=403, detail=_DENY_MSG.format(reason=exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -834,7 +866,7 @@ def list_models(
     allowed = _allowed_source_ids(user)
     items = ontology_service.list_models(
         datasource_id, include_archived=include_archived,
-        allowed_datasource_ids=allowed)
+        allowed_datasource_ids=allowed, viewer_idents=_viewer_idents(user))
     # 部署摘要（契约徽标依据，部署绑定派生）：≥2 站 → 前端展示「契约模型 · N 站部署」
     dep = _deployment_summary()
     for it in items or []:
@@ -995,7 +1027,7 @@ def get_model_sites(model_id: int, user: dict = Depends(get_current_user)):
     （contract_objects[].allowed_sites，空 = 未收紧，沿用模型级全部声明站点）。
     """
     model = ontology_service.get_model(model_id)
-    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user), _viewer_idents(user)):
         raise HTTPException(status_code=404, detail="模型不存在")
     from backend.common.db.metadata_db import get_metadata_conn
     from backend.core.site_service import model_deploy_sites, model_object_site_rules
@@ -1129,7 +1161,7 @@ def get_object_column_options(model_id: int, object_key: str, table: str = "",
     拿不到列时返回空清单 + 可读 note（不假装有候选，也不让前端猜列名）。
     """
     model = ontology_service.get_model(model_id)
-    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user), _viewer_idents(user)):
         raise HTTPException(status_code=404, detail="模型不存在")
     from backend.common.db.metadata_db import get_metadata_conn
 
@@ -1214,7 +1246,7 @@ def get_object_fragment(model_id: int, object_key: str,
     响应里的 ``hydrated`` 如实标出 MD 档带了字典口径、json/yaml 是原文。
     """
     model = ontology_service.get_model(model_id)
-    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user), _viewer_idents(user)):
         raise HTTPException(status_code=404, detail="模型不存在")
     try:
         return ontology_service.get_object_fragment(model_id, object_key, as_=as_)
@@ -1237,10 +1269,11 @@ def get_external_objects(model_id: int, user: dict = Depends(get_current_user)):
     GET /models 同口径（按用户授权数据源收口，空授权 fail-closed 返回空清单）。
     """
     model = ontology_service.get_model(model_id)
-    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user), _viewer_idents(user)):
         raise HTTPException(status_code=404, detail="模型不存在")
     items = ontology_service.list_external_objects(
-        model_id, allowed_datasource_ids=_allowed_source_ids(user))
+        model_id, allowed_datasource_ids=_allowed_source_ids(user),
+        viewer_idents=_viewer_idents(user))
     note = "" if items else (
         "没有其他已发布的同域本体模型：跨系统关系的目标必须在另一个已生效模型里（先发布对侧模型）")
     return {"items": items, "note": note}
@@ -1449,7 +1482,7 @@ def get_model(model_id: int, user: dict = Depends(get_current_user)):
     model = ontology_service.get_model(model_id)
     if not model:
         raise HTTPException(status_code=404, detail="模型不存在")
-    if not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+    if not ontology_service.can_view_model(model, _allowed_source_ids(user), _viewer_idents(user)):
         # 不泄露存在性：不可见即 404（不回 403 提示“存在但无权”）
         raise HTTPException(status_code=404, detail="模型不存在")
     return model
@@ -1474,7 +1507,7 @@ def view_model(
     `cached` 标记如实回传（前端/排查能分辨命中与重算，不静默）。
     """
     model = ontology_service.get_model_meta(model_id)
-    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user), _viewer_idents(user)):
         raise HTTPException(status_code=404, detail="模型不存在")
     if fmt not in ("internal", "palantir"):
         raise HTTPException(status_code=400, detail="format 仅支持 internal|palantir")
@@ -1527,7 +1560,7 @@ def get_model_sync_doc(model_id: int, user: dict = Depends(get_current_user)):
     不上云（脱敏红线，见 ontology-modeling §6）。
     """
     model = ontology_service.get_model(model_id)
-    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user), _viewer_idents(user)):
         raise HTTPException(status_code=404, detail="模型不存在")
     from ..services import ontology_kb_sync
     return {"markdown": ontology_kb_sync._render_cloud_doc(model)}
@@ -1556,11 +1589,14 @@ def save_model(model_id: int, req: dict):
 
 @router.patch("/models/{model_id}")
 def patch_model_scalars(model_id: int, req: dict, user: dict = Depends(get_current_user)):
-    """doc **顶层**标量变更点（``domain`` / ``description`` / ``sources``），只落草案。
+    """doc **顶层**标量变更点（``domain`` / ``description`` / ``sources``）与**模型改名** ``name``。
 
     与 PUT /models/{id} 的区别：那条是整份正文直改（对 active 模型会立即级联），本条只改
-    文档级元信息、不碰任何对象，落草案等 publish。**不支持 ``name``**：草案改名会绕过
-    ``save_draft`` 的「同名模型（含历史版本）」撞名检查造成版本家族错乱，服务层显式拒。
+    文档级元信息与模型名、不碰任何对象，落草案等 publish。
+
+    ``name`` 是模型行元数据（不在 doc 里，**立即生效**）：与 ``save_draft`` 同源校验
+    （撞名 fail-loud + 同名历史版本同步改名，见 ``_rename_model_family``），
+    仅改名不改正文时不写草案列（不凭空造待发布草案）。
 
     权限：API 中间件按 ``ontology:save`` 码把关（``PATCH /api/catalog/ontology/models/*``
     方法限定条目），服务层再过 ``require_write_perm`` 双重把关。
@@ -1574,7 +1610,7 @@ def patch_model_scalars(model_id: int, req: dict, user: dict = Depends(get_curre
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     patch = req if isinstance(req, dict) else {}
     if not patch:
-        raise HTTPException(status_code=400, detail="至少提供 domain/description/sources 之一")
+        raise HTTPException(status_code=400, detail="至少提供 domain/description/sources/name 之一")
     try:
         return ontology_service.patch_model_scalars(
             model_id, patch,
@@ -1667,7 +1703,7 @@ def get_model_draft_content(model_id: int, user: dict = Depends(get_current_user
     model = ontology_service.get_model(model_id)
     if not model:
         raise HTTPException(status_code=404, detail="模型不存在")
-    if not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+    if not ontology_service.can_view_model(model, _allowed_source_ids(user), _viewer_idents(user)):
         raise HTTPException(status_code=404, detail="模型不存在")
     try:
         return ontology_service.get_draft_content(model_id)
@@ -1722,7 +1758,7 @@ def list_model_snapshots(model_id: int, user: dict = Depends(get_current_user)):
     GET /models/{id} 一致 —— 不可见即 404。
     """
     model = ontology_service.get_model(model_id)
-    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user)):
+    if not model or not ontology_service.can_view_model(model, _allowed_source_ids(user), _viewer_idents(user)):
         raise HTTPException(status_code=404, detail="模型不存在")
     from ..services import ontology_snapshots
 
@@ -1943,10 +1979,13 @@ def kb_sync_options():
 
 @router.put("/models/{model_id}/kb")
 def set_model_kb(model_id: int, req: dict, user: dict = Depends(get_current_user)):
-    """为模型选定目标知识库(业务本体同步去向); 改绑后自动重推/下线旧库。
+    """设置模型级同步目标知识库清单（P5 多选；改绑后异步重推新目标/下线旧库）。
 
-    权限：按 ontology-modeling §9.2 归 ``kb:manage``。但 ``ontology:save`` 的宽 pattern
-    （``/api/catalog/ontology/models*`` + PUT）同样命中本路径，而中间件只能“任一持码
+    请求体：``{"kb_ids": [1, 2]}``（空数组 = 清空绑定，沿用全局 sync_ontology 默认路由）；
+    旧单值 ``{"kb_id": N}`` 仍走已退役的 ``set_model_kb``（显式拒绝，不静默生效）。
+
+    权限：按 ontology-modeling §9.2，挂接/改绑知识库归 ``kb:manage``；但 ``ontology:save``
+    的宽 pattern（``/api/catalog/ontology/models*`` + PUT）同样命中本路径，而中间件只能“任一持码
     pattern 命中即放行”，表达不了“这条必须是 kb:manage” → 持 save 不持 kb:manage 的角色
     （如 analyst）能改绑知识库。这里补第二道闸，取数与中间件同源（adh_role_perms）。
     """
@@ -1958,6 +1997,8 @@ def set_model_kb(model_id: int, req: dict, user: dict = Depends(get_current_user
             status_code=403,
             detail="为模型选定目标知识库需要「kb:manage」权限（当前角色未授予）")
     try:
+        if "kb_ids" in req:
+            return ontology_service.set_model_kb_targets(model_id, req.get("kb_ids"))
         return ontology_service.set_model_kb(model_id, req.get("kb_id"))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

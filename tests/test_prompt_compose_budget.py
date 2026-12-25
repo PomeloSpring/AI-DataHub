@@ -686,3 +686,82 @@ if __name__ == "__main__":
 
 if __name__ == "__main__":
     pytest.main([__file__, "-q"])
+
+
+# ── 子智能体段与原生装载措辞（阶段 C/D 新增的常驻体积）─────────────────
+def test_delegate_section_is_omitted_when_there_is_nothing_to_delegate():
+    """空生效集**整段不渲染**：给模型一段"可以协调但一个名字都没有"就是空气承诺。"""
+    from backend.modules.mind.execution.prompt_composer import _delegate_lines
+
+    assert _delegate_lines([]) == [] and _delegate_lines(None) == []
+    lines = _delegate_lines([{"as_bot_key": "chatbi", "display_name": "ChatBI 问数",
+                             "description": "业务问数"}])
+    text = "\n".join(lines)
+    assert "## 可协调的智能体" in text and "ChatBI 问数" in text
+    # 委派定位（管家不变、子 agent 只回结论）必须写死在段里，否则模型会把摘要直接抄给用户
+    assert "主助手与最终负责人" in text and "子集" in text
+
+
+def test_delegate_section_stays_within_a_small_footprint():
+    """最多 3 个 delegate，整段体积必须远小于一条技能正文（E2BIG 复发的乘法因子）。"""
+    from backend.modules.mind.execution.prompt_composer import _delegate_lines
+
+    rows = [{"as_bot_key": f"bot-{i}", "display_name": f"助手{i}",
+             "description": "面向特定领域的专项助手" * 6} for i in range(3)]
+    text = "\n".join(_delegate_lines(rows))
+    assert len(text) < 2000, f"可协调智能体段 {len(text)} 字符，超出预算需重新拍板"
+
+
+def test_native_skill_wording_points_at_the_cli_skill_tool():
+    """阶段 C 双轨：可见集非空时措辞指向 CLI `Skill`，且**不得同时**广告自建取回口。
+
+    两个入口并存 = 模型先读到哪个就调哪个，另一个变死配置（与"正文不常驻"的实测教训同源）。
+    """
+    from backend.modules.mind.execution.prompt_composer import _routing_lines, _skill_lines
+
+    caps = {"tools": [{"name": "mcp__datahub_skills__load_skill_guide"},
+                      {"name": "mcp__datahub_semantic__run_semantic_query"}]}
+    skills = [{"name": "data-analysis", "display_name": "数据分析", "intent": "查数分析",
+               "description": "契约", "system_prompt": "正文", "requires_any": ["run_semantic_query"]},
+              {"name": "screen-builder", "display_name": "大屏", "intent": "做看板",
+               "description": "契约", "system_prompt": "正文", "requires_any": ["create_data_screen"]}]
+    native = "\n".join(_skill_lines(skills, [], {}, native=True) + _routing_lines(skills, caps, native=True))
+    legacy = "\n".join(_skill_lines(skills, [], {}) + _routing_lines(skills, caps))
+    assert "`Skill(" in native and "load_skill_guide" not in native
+    assert "load_skill_guide" in legacy and "`Skill(" not in legacy
+
+
+def test_agent_turn_directive_is_empty_when_nothing_pinned():
+    """没点名不拼空段（与场景/Studio 目标作业行同一口径）。"""
+    from backend.modules.mind.execution.prompt_composer import agent_turn_directive
+
+    assert agent_turn_directive("") == "" and agent_turn_directive("   ") == ""
+    text = agent_turn_directive("ChatBI 问数")
+    assert "必须" in text and "ChatBI 问数" in text
+
+
+def test_subagent_prompt_reuses_the_resident_redline_without_duplication():
+    """红线段在子 agent prompt 里只出现**一次**：compose 侧已常驻一份，子线程各自一份。
+
+    锁两点：① 子 agent prompt 拼的是同一份常量（不是另写文案，防双写漂移）；
+    ② 主提示词不会因为注册了 N 个 agent 而把红线段按 N 倍计入本轮体积
+    （AgentDefinition 走 initialize 载荷，不进 --system-prompt 文件）。
+    """
+    from backend.modules.mind.execution import agent_skills_compat as asc
+    from backend.modules.mind.execution.prompt_composer import DATA_SOURCE_BLACKBOX_RULES
+
+    redline = asc.redline_section()
+    assert DATA_SOURCE_BLACKBOX_RULES in redline and "## 敏感数据合规" in redline
+    prompt = asc.subagent_prompt({"as_bot_key": "chatbi", "display_name": "ChatBI",
+                                  "persona": {}, "system_prompt": ""}, redline)
+    assert prompt.count(DATA_SOURCE_BLACKBOX_RULES) == 1
+
+    caps = {"tools": [{"name": "mcp__datahub_semantic__run_semantic_query"}]}
+    prompt_main = compose_system_prompt(
+        {"as_bot_key": "quest", "display_name": "问数", "persona": {}, "system_prompt": "",
+         "tools": {}, "skills": [], "chart_enabled": True},
+        [{"as_bot_key": "quest", "chart_enabled": True, "tools": {}}],
+        "tester", "analyst", skills=[], capabilities=caps, question="本月订单量",
+        delegates=[{"as_bot_key": "chatbi", "display_name": "ChatBI 问数", "description": "问数"}])
+    assert prompt_main.count(DATA_SOURCE_BLACKBOX_RULES) == 1, "红线段被按 agent 数重复计入主提示词"
+    assert len(prompt_main) < PROMPT_CEILING, f"加入可协调段后主提示词超闸门: {len(prompt_main)}"

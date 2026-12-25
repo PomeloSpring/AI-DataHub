@@ -8,7 +8,7 @@
 // ⑤ 会话技能 = 回合 meta 的三条通道（常驻/附带/取回），计"回合数"不等同"条目数"，
 //    字段整份缺失是历史会话（未记录），绝不等于"没加载"。
 import { describe, expect, it } from 'vitest';
-import { collectArtifacts, collectKnowledge, collectScenes, collectSkills, toSceneRefs } from '../conversationInsights';
+import { collectArtifacts, collectKnowledge, collectDelegations, collectScenes, collectSkills, toSceneRefs } from '../conversationInsights';
 
 const assistant = (over: Record<string, any> = {}) => ({
   role: 'assistant', content: '结论正文', reply: '结论正文', ...over,
@@ -368,5 +368,53 @@ describe('collectSkills', () => {
       .toEqual([{ id: '9', title: '客诉', pinned: true, reason: '' }]);
     expect(toSceneRefs('not-json')).toEqual([]);
     expect(toSceneRefs([{ title: '无 id 的脏项' }, null, { id: '  ' }])).toEqual([]);
+  });
+});
+
+
+describe('collectDelegations — 本轮协调过的智能体（计划 §5/§6）', () => {
+  it('按业务名聚合协调次数与耗时（委派不是免费的，成本要看得见）', () => {
+    const out = collectDelegations([
+      assistant({
+        delegations: [
+          { agent_key: 'ops', display_name: '运维分析助手', status: 'completed', duration_ms: 1200 },
+          { agent_key: 'ops', display_name: '运维分析助手', status: 'failed', duration_ms: 800 },
+        ],
+      }),
+    ]);
+    expect(out.recorded).toBe(true);
+    expect(out.cards).toHaveLength(1);
+    expect(out.cards[0]).toMatchObject({ title: '运维分析助手', runs: 2, failed: 1, ms: 2000 });
+  });
+
+  it('点名了但没协调上的单列（不混进"协调过"里，也不静默丢掉）', () => {
+    const out = collectDelegations([
+      assistant({
+        delegations: [],
+        agents_rejected: [{ key: 'fin', display_name: '财务分析助手', reason: '未授权' }],
+      }),
+    ]);
+    expect(out.cards).toEqual([]);
+    expect(out.rejected).toEqual([{ key: 'fin', title: '财务分析助手', reason: '未授权', idx: 0 }]);
+    expect(out.recorded).toBe(true);
+  });
+
+  it('字段整份缺失 = 委派上线前的会话（recorded=false，不得说成"没协调过"）', () => {
+    const out = collectDelegations([assistant()]);
+    expect(out.recorded).toBe(false);
+    expect(out.turns).toBe(1);
+    expect(out.cards).toEqual([]);
+  });
+
+  it('空数组 = 本轮真的没委派（recorded=true）：两种"没有"必须分得开', () => {
+    expect(collectDelegations([assistant({ delegations: [] })]).recorded).toBe(true);
+  });
+
+  it('用户消息不参与聚合（只有回合 meta 才是事实源）', () => {
+    const out = collectDelegations([
+      { role: 'user', content: 'q', delegations: [{ agent_key: 'x' }] } as any,
+    ]);
+    expect(out.cards).toEqual([]);
+    expect(out.turns).toBe(0);
   });
 });

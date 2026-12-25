@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import {
   MessageSquare, Database, Settings, Sparkles, ArrowRight, Palette, UserCircle, LogOut, Brain,
-  Newspaper, Folder, LayoutDashboard, type LucideIcon, Compass
+  Newspaper, Folder, LayoutDashboard, type LucideIcon, Compass, Boxes
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -298,10 +298,13 @@ export default function Home() {
   // 系统配置仍按 admin（SystemLayout 对非 admin 硬跳转，给入口等于空承诺）
   const showAsk = menuAccess.ready && menuAccess.allowed('workspace:chat');
   const showData = menuAccess.ready && menuAccess.prefixAllowed('data:');
+  // 本体平台（独立一级模块）：显隐口径与 SectionSwitcher 同源（ontology:* 前缀反查）
+  const showOntology = menuAccess.ready && menuAccess.prefixAllowed('ontology:');
   const showContent = menuAccess.ready && menuAccess.prefixAllowed('content:');
   const mods: Array<{ key: string; icon: LucideIcon; title: string; desc: string; go: () => void }> = [
     ...(showAsk ? [{ key: 'ws', icon: Folder, title: tMenu('switcher.workspace'), desc: tMenu('home.workspaceDesc'), go: goWorkspace }] : []),
     ...(showData ? [{ key: 'data', icon: Database, title: tMenu('switcher.data'), desc: tMenu('home.dataDesc'), go: () => navigate('/data') }] : []),
+    ...(showOntology ? [{ key: 'ontology', icon: Boxes, title: tMenu('switcher.ontology'), desc: tMenu('home.ontologyDesc'), go: () => navigate('/ontology') }] : []),
     ...(showContent ? [{ key: 'content', icon: Newspaper, title: tMenu('switcher.content'), desc: tMenu('home.contentDesc'), go: goContent }] : []),
     ...(isAdmin ? [{ key: 'sys', icon: Settings, title: tMenu('switcher.system'), desc: tMenu('home.systemDesc'), go: () => navigate('/system') }] : []),
   ];

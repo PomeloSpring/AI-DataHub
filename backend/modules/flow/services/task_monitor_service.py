@@ -529,19 +529,26 @@ class TaskMonitorService:
         return {"task_id": task_id, "removed": True}
 
     def kb_sync_state(self) -> list:
-        """本体知识库同步水位线（模型名 + 目标 + 同步版本/状态/错误）。
+        """本体知识库同步水位线（模型名 + 目标库 + 同步版本/状态/错误）。
+
         列名对齐运行时 schema：水位线表用 synced_at（无 updated_at）。
+        P0-3 起水位线按 (model_id, kb_id) 逐目标各一行：返回 kb_id + kb_name
+        （非裸 id），kb_id=0 的迁移前旧行没有可读库名时由前端按占位呈现。
         """
         rows = execute_query(
-            "SELECT s.model_id, m.name AS model_name, s.notebook_id, s.synced_version, "
-            "s.status, s.error, s.synced_at "
-            "FROM adh_ontology_kb_sync_state s LEFT JOIN adh_ontology_models m ON m.id=s.model_id "
+            "SELECT s.model_id, m.name AS model_name, s.kb_id, k.name AS kb_name, "
+            "s.notebook_id, s.synced_version, s.status, s.error, s.synced_at "
+            "FROM adh_ontology_kb_sync_state s "
+            "LEFT JOIN adh_ontology_models m ON m.id=s.model_id "
+            "LEFT JOIN adh_knowledge_bases k ON k.id=s.kb_id "
             "ORDER BY s.synced_at DESC LIMIT 200")
         items = []
         for row in rows or []:
             _iso(row, "synced_at")
             if not row.get("model_name"):
                 row["model_name"] = "模型已删除"
+            if not row.get("kb_name"):
+                row["kb_name"] = "未关联知识库" if not int(row.get("kb_id") or 0) else "知识库已删除"
             row["error_hint"] = _error_hint("", row.get("error"))
             row.pop("error", None)
             items.append(row)

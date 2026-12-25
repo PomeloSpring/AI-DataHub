@@ -309,6 +309,8 @@ export function applyStreamEvent(
             tool_call_id: data.tool_call_id,
             tool: data.tool,
             arguments: data.arguments,
+            // 委派产生的步骤带归属徽标（服务端只给展示名）：不带上它就看不出“这段是外援干的”。
+            ...(data.produced_by ? { produced_by: data.produced_by } : {}),
           }],
           process: [...(last!.process || []), {
             kind: 'tool' as const,
@@ -535,6 +537,10 @@ export function finalizeAssistantMessage(args: {
       : toSceneRefs(doneData.scenes_used).map(r => ({ id: r.id, title: r.title, pinned: r.pinned })),
     scenes_rejected: doneData.scenes_rejected == null ? undefined
       : toSceneRefs(doneData.scenes_rejected).map(r => ({ id: r.id, title: r.title, reason: r.reason })),
+    // 本轮委派事实（主 AS-BOT 协调了谁）与“点名了但没能协调上”的智能体：同样区分
+    // “键缺失 = 旧服务端没记账”与“空数组 = 本轮真的没委派”。
+    delegations: doneData.delegations == null ? undefined : doneData.delegations,
+    agents_rejected: doneData.agents_rejected == null ? undefined : doneData.agents_rejected,
     // 可观测关联键:赞踩反馈据此写入 adh_message_feedback 并能在 Trace 详情回显
     trace_id: doneData.trace_id,
     message_uuid: doneData.message_uuid,

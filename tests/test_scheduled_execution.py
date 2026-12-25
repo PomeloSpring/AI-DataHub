@@ -50,7 +50,16 @@ def scheduled_as_bot(monkeypatch):
     def query(sql, params=(), fetchone=False):
         state["queries"].append((sql, params))
         if "adh_as_bots" in sql:
-            return [copy.deepcopy(state["as_bot"])] if state["enabled"] else []
+            if not state["enabled"]:
+                return []
+            if "adh_role_as_bot_grants" in sql:
+                # 额外授权表（resolve_as_bots 的显式 key 支路 / resolve_selectable 的第二查）：
+                # 按 SQL 形状区分——带 grants JOIN 的才回授权行，避免把授权行混进默认候选池
+                rows = copy.deepcopy(state.get("granted") or [])
+                if "b.as_bot_key = %s" in sql:
+                    rows = [r for r in rows if r["as_bot_key"] == params[-1]]
+                return rows
+            return [copy.deepcopy(state["as_bot"])]
         if "adh_mcp_servers" in sql:
             assert "workspace_id" not in sql and params == (9,)
             return copy.deepcopy(state["server"])
@@ -888,8 +897,8 @@ def _patch_analyze(monkeypatch, *responses):
     """替身：`mind.analyze_question` 经回调表按属性名实时解析，因此直接 monkeypatch 模块属性。"""
     from backend.modules.mind.execution import scheduled_analysis as sa
     calls = []
-    async def fake(question, config, identity, check=None):
-        calls.append(question)
+    async def fake(question, config, identity, check=None, as_bot_key=""):
+        calls.append((question, as_bot_key))
         return responses[min(len(calls) - 1, len(responses) - 1)]
     monkeypatch.setattr(sa, "analyze_question", fake)
     return calls
@@ -903,7 +912,8 @@ def test_agent_retries_transient_then_succeeds(monkeypatch):
                            {"status": "success", "_analysis_results": [{"status": "success"}]})
     out = executor._execute_agent_mode(_agent_task(max_retries=2))
     assert out[0]["status"] == "success" and out[0]["attempts"] == 2
-    assert calls == ["统计", "统计"]
+    # 元组第二项是任务行选定的智能体：没选就是空串（沿用属主角色默认）
+    assert calls == [("统计", ""), ("统计", "")]
 
 
 def test_agent_non_retryable_not_repeated(monkeypatch):
@@ -926,6 +936,17 @@ def test_agent_partial_results_are_not_retried(monkeypatch):
                             "_analysis_results": [{"status": "success"}]})
     out = executor._execute_agent_mode(_agent_task(max_retries=2))
     assert out[0]["attempts"] == 1 and len(calls) == 1
+
+
+def test_agent_mode_threads_stored_as_bot_key(monkeypatch):
+    """任务行选定的智能体必须带到执行侧：只在保存时校验、执行时按默认 bot 跑 = 换人执行。"""
+    monkeypatch.setattr(executor, "_check_running", lambda task: None)
+    monkeypatch.setattr(executor, "_persist_progress", lambda task: None)
+    calls = _patch_analyze(monkeypatch, {"status": "success", "_analysis_results": [{}]})
+    task = _agent_task()
+    task["as_bot_key"] = "analyst"
+    executor._execute_agent_mode(task)
+    assert calls == [("统计", "analyst")]
 
 
 # ── 时区 Beat：墙钟分钟匹配 + DST 安全运行键 ──────────────
@@ -1204,3 +1225,201 @@ def test_unfixed_task_still_matches_quick_paths(monkeypatch, tmp_path, scheduled
     sa._build_oneshot_options(run)
     assert seen == ["quick_paths"]
     assert run.ctx.extra.get("pinned_skill_names") in (None, [])
+
+
+# ── 任务选定智能体（adh_scheduled_tasks.as_bot_key 独立列） ──────────────────
+# 本批之前的口径是"任务不持有 AS-BOT，一律按属主角色默认"。现在允许任务**选定**一个
+# 智能体，但选定 ≠ 扩权：key 仍走 resolve_as_bots 的显式支路按属主角色复核（不在可达集
+# 即拒），可查范围与取数工具仍由角色授权 + policy.allowed 唯一裁决；Studio 表面一律不可选。
+
+def _granted_bot(key="analyst", surface="chat", display="数据分析师"):
+    return {"id": 2, "as_bot_key": key, "name": key, "display_name": display,
+            "role_id": None, "chat_surface": surface, "system_prompt": "",
+            "knowledge_base_ids": [], "mcp_server_ids": [], "models": [],
+            "tools": {"mcp": {"semantic": ["get_metrics", "run_semantic_query"]}}}
+
+
+def test_task_as_bot_key_selects_granted_bot(scheduled_as_bot):
+    """选到"角色额外可达"的另一个助手，但可查范围仍按角色（不因子 agent 出现新执行口）。"""
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    scheduled_as_bot["granted"] = [_granted_bot()]
+    profile = sa.load_profile({}, IDENTITY, "analyst")
+    assert profile["as_bot_key"] == "analyst"
+    assert profile["as_bot_display"] == "数据分析师"
+    assert profile["sources"] == {8}
+    assert SEMANTIC_QUERY in profile["tools"]
+
+
+def test_task_as_bot_key_outside_reach_fails_closed(scheduled_as_bot):
+    """越权 key（角色既没绑也没被授权）当场拒，不回退默认 bot 跑一份"以为换了人"的报告。"""
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    scheduled_as_bot["granted"] = [_granted_bot()]
+    with pytest.raises(sa.ScheduledScopeError) as exc:
+        sa.load_profile({}, IDENTITY, "ghost")
+    assert exc.value.code == "ASBOT_REQUIRED"
+    assert "任务调度页" in str(exc.value)
+
+
+def test_task_as_bot_cannot_be_studio_surface(scheduled_as_bot):
+    """拍板基线 5：Studio 不进定时任务。判据是 chat_surface，不是 key 叫什么名字。"""
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    scheduled_as_bot["granted"] = [_granted_bot(key="studio-x", surface="studio")]
+    with pytest.raises(sa.ScheduledScopeError) as exc:
+        sa.load_profile({}, IDENTITY, "studio-x")
+    assert exc.value.code == "SCHEDULED_STUDIO_NOT_ALLOWED"
+
+
+def test_as_bot_options_excludes_studio_and_marks_default(scheduled_as_bot):
+    """表单候选与执行同一判据：能选的一定能用，Studio 项如实计数而不是静默少列。"""
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    scheduled_as_bot["granted"] = [_granted_bot(key="studio-x", surface="studio"),
+                                   _granted_bot(key="eng", display="数据工程师")]
+    out = sa.as_bot_options({"user_id": 7, "workspace_id": 3})
+    keys = [i["as_bot_key"] for i in out["items"]]
+    assert "studio-x" not in keys and "eng" in keys and "sales" in keys
+    assert out["default_as_bot_key"] == "sales" and out["studio_skipped"] == 1
+    assert next(i for i in out["items"] if i["as_bot_key"] == "sales")["is_default"] is True
+
+
+def test_as_bot_options_without_identity_is_explicit(scheduled_as_bot):
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    out = sa.as_bot_options({"user_id": 0})
+    assert out["items"] == [] and out["reason"]
+
+
+def test_validate_task_as_bot_threads_stored_column(scheduled_as_bot):
+    """保存/执行入口都从任务列取 key（不是 task_config：那里的 as_bot_key 会被 sanitize 剥掉）。"""
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    scheduled_as_bot["granted"] = [_granted_bot()]
+    task = {"task_type": "agent", "task_config": {"questions": ["统计"]},
+            "owner_id": 7, "workspace_id": 3, "as_bot_key": "analyst"}
+    assert sa.validate_task_as_bot(task)["as_bot_key"] == "analyst"
+
+
+def test_unattended_verify_accepts_pinned_bot(scheduled_as_bot):
+    """verify 按钉住的 key 复核：只比角色默认会把正常任务判成"绑定已变化"而中止。"""
+    from backend.modules.mind.execution import scheduled_analysis as sa
+    scheduled_as_bot["granted"] = [_granted_bot()]
+    profile = sa.load_profile({}, IDENTITY, "analyst")
+    runtime = profile["context"].extra["secure_runtime"]
+    runtime.verify()
+    runtime.as_bot_key = "sales"      # 换一个 key 去复核 = 与生效策略不是同一个 bot
+    with pytest.raises(sa.ScheduledScopeError):
+        runtime.verify()
+
+
+class _FakeCur:
+    def __init__(self, sink):
+        self._sink = sink
+
+    def execute(self, sql, params=None):
+        self._sink.append((sql, params))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _FakeConn:
+    """只满足 scheduled_task_service 用到的游标/事务面，不连真库。"""
+
+    def __init__(self):
+        self.statements = []
+
+    def cursor(self):
+        return _FakeCur(self.statements)
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_scheduled_as_bot_key_column_is_persisted(monkeypatch, scheduled_as_bot):
+    """独立列必须真的落库（历史缺陷：塞进 task_config 被内部键清单剥掉=保存成功但配置被吞）。"""
+    from backend.modules.flow.services import scheduled_task_service as svc
+    scheduled_as_bot["granted"] = [_granted_bot()]
+    conn = _FakeConn()
+    monkeypatch.setattr(svc, "get_metadata_conn", lambda: conn)
+    task_id = svc.ScheduledTaskService().create_task(
+        {"name": "t", "task_type": "agent", "as_bot_key": "analyst",
+         "task_config": {"questions": ["统计"], "as_bot_key": "should-be-stripped"},
+         "cron_expression": "0 9 * * *"}, owner_id=7, workspace_id=3)
+    insert = next(s for s in conn.statements if "INSERT INTO adh_scheduled_tasks" in s[0])
+    assert "as_bot_key" in insert[0].split("VALUES")[0]      # 列在 SQL 里，不是被吞掉
+    assert insert[1][4] == "analyst"                          # task_type 之后那一列
+    config_json = next(v for v in insert[1] if isinstance(v, str) and v.startswith('{"questions"'))
+    assert "as_bot_key" not in json.loads(config_json)        # task_config 里不留影子
+    assert task_id
+
+
+def test_update_task_clears_as_bot_key_only_when_explicit(monkeypatch, scheduled_as_bot):
+    """「不传=不改」与「传 null/空=改回沿用角色默认」必须分清，否则界面清不掉已选智能体。"""
+    from backend.modules.flow.services import scheduled_task_service as svc
+    scheduled_as_bot["granted"] = [_granted_bot()]
+    existing = {"id": 1, "name": "t", "task_type": "agent", "as_bot_key": "analyst",
+                "task_config": {"questions": ["统计"]}, "owner_id": 7, "workspace_id": 3,
+                "cron_expression": "0 9 * * *", "is_active": 1, "timeout_seconds": 300,
+                "max_retries": 0, "description": "", "timezone": "Asia/Shanghai"}
+
+    class _TxnConn(_FakeConn):
+        def begin(self):
+            pass
+
+    conn = _TxnConn()
+
+    def cursor():
+        cur = _FakeCur(conn.statements)
+        cur.fetchone = lambda: dict(existing)
+        cur.rowcount = 1
+        return cur
+
+    monkeypatch.setattr(svc, "get_metadata_conn", lambda: conn)
+    monkeypatch.setattr(_FakeCur, "__enter__", lambda self: cursor())
+    svc.ScheduledTaskService().update_task(1, {"name": "改名"})
+    update = next(s for s in conn.statements if "UPDATE adh_scheduled_tasks SET" in s[0])
+    assert "as_bot_key = %s" not in update[0]
+    conn.statements.clear()
+    svc.ScheduledTaskService().update_task(1, {"as_bot_key": None})
+    update = next(s for s in conn.statements if "UPDATE adh_scheduled_tasks SET" in s[0])
+    assert "as_bot_key = %s" in update[0] and update[1][-2] is None
+
+
+def test_api_rejects_unauthorized_as_bot_with_422(monkeypatch):
+    """越权/Studio key 必须在保存口就 422，不能"保存成功、执行时才炸"（用户在界面看到成功）。"""
+    from backend.core import task_runtime
+    from backend.modules.flow.api import scheduled as api
+
+    seen = {}
+
+    def fake_validate(task):
+        seen.update(task)
+        if str(task.get("as_bot_key") or "") in ("ghost", "studio"):
+            raise PermissionError("未授权使用所选 AS-BOT")
+        return {}
+
+    def get_callback(name):
+        assert name == "mind.validate_task_as_bot"
+        return fake_validate
+
+    monkeypatch.setattr(task_runtime, "get_callback", get_callback)
+    from fastapi import HTTPException
+    with pytest.raises(HTTPException) as exc:
+        api.create_scheduled_task(api.ScheduledTaskCreate(
+            name="t", task_type="agent", as_bot_key="ghost", cron_expression="0 9 * * *",
+            task_config={"questions": ["统计"]}), user={"user_id": 7, "role": "admin"})
+    assert exc.value.status_code == 422 and seen["as_bot_key"] == "ghost"
+    assert "所选 AS-BOT" in str(exc.value.detail)
+
+
+def test_as_bot_options_endpoint_lists_reachable_bots(monkeypatch):
+    """候选端点必须走回调表白名单（不新增 flow→mind 的 L2 横向 import）。"""
+    from backend.modules.flow.api import scheduled as api
+    captured = {}
+    monkeypatch.setattr(api, "get_callback",
+                        lambda name: (captured.update({"name": name}) or (lambda ident: {"items": []})))
+    api.list_as_bot_options(workspace_id=3, user={"user_id": 7})
+    assert captured["name"] == "mind.as_bot_options"

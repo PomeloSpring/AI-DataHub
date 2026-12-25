@@ -188,15 +188,26 @@ def test_task_config_without_question_is_refused():
         'site_code': 'cn', 'questions': [{'question': '统计'}]}
 
 
-def test_as_bot_candidate_endpoints_are_retired():
-    """不选 AS-BOT 就没有“给前端列候选”的接口：两个读端点与回调登记同步退役。"""
+def test_per_task_as_bot_migration_endpoints_stay_retired():
+    """旧「给已有任务换 bot」那一套（迁移判定 + 按任务列候选）仍然退役，不复活。"""
     from backend.modules.flow.api import scheduled as api
     from backend.core import task_runtime
     assert not hasattr(api, 'existing_task_as_bot_options')
-    assert not any(str(getattr(r, 'path', '')).endswith('as-bot-options') for r in api.router.routes)
-    assert not hasattr(sa, 'as_bot_options')
-    assert 'mind.as_bot_options' not in task_runtime._CALLBACKS
     assert 'mind.needs_as_bot_migration' not in task_runtime._CALLBACKS
+    assert not any(str(getattr(r, 'path', '')).endswith('/as-bots') for r in api.router.routes)
+
+
+def test_task_as_bot_candidate_endpoint_is_wired():
+    """§7 新契约：定时任务可选执行智能体 → 必须有候选口，且候选由服务端算。
+
+    与旧那套的区别是语义：这是「建/改任务时挑一个不扩权的 agent」，不是「给存量任务
+    换 bot 前先判断要不要迁移」。候选里排除 Studio 表面（基线 5），越权 key 保存即拒。
+    """
+    from backend.modules.flow.api import scheduled as api
+    from backend.core import task_runtime
+    assert callable(sa.as_bot_options)
+    assert 'mind.as_bot_options' in task_runtime._CALLBACKS
+    assert any(str(getattr(r, 'path', '')).endswith('/as-bot-options') for r in api.router.routes)
 
 
 def test_explicit_unknown_as_bot_key_fails_closed(scheduled_as_bot):
@@ -232,3 +243,44 @@ def test_load_knowledge_bases_error_names_missing_ids(monkeypatch):
         as_bots.load_knowledge_bases([3, 4])
     assert '[3]' in str(exc.value)  # 悬空 id 可见，便于清理绑定
     assert as_bots.load_knowledge_bases([4])[0]['id'] == 4  # 无悬空时正常返回
+
+
+# ── §3 `tools.delegates` 写入口校验：存在性/启用/能当 CLI agent 名 ──────────────
+def _delegate_rows(monkeypatch, rows):
+    from backend.modules.platform.api import as_bots as api
+    monkeypatch.setattr(api, 'execute_query', lambda *a, **k: rows)
+    return api
+
+
+def test_delegate_write_rejects_missing_and_inactive(monkeypatch):
+    api = _delegate_rows(monkeypatch, [{'as_bot_key': 'ops', 'is_active': 0}])
+    with pytest.raises(HTTPException) as exc:
+        api._validate_tools_payload({'delegates': ['ghost', 'ops']})
+    assert exc.value.status_code == 422 and '不存在' in str(exc.value.detail)
+
+    api = _delegate_rows(monkeypatch, [{'as_bot_key': 'ops', 'is_active': 0}])
+    with pytest.raises(HTTPException) as exc:
+        api._validate_tools_payload({'delegates': ['ops']})
+    assert '已停用' in str(exc.value.detail)
+
+
+def test_delegate_write_rejects_key_that_can_never_be_registered(monkeypatch):
+    """存在且启用的 AS-BOT，key 却带空格 → 运行时 `build_agent_definition` 会丢掉它。
+
+    实测踩过：历史行 `Operations Manager` 整行通过存在性校验，配置保存成功，
+    但每轮都静默不注册子智能体（提示词里没有「可协调」段、模型从不委派）——
+    正是本函数注释要防的"空气承诺"，所以必须写时就拒并给出改法。
+    """
+    api = _delegate_rows(monkeypatch, [{'as_bot_key': 'Operations Manager', 'is_active': 1}])
+    with pytest.raises(HTTPException) as exc:
+        api._validate_tools_payload({'delegates': ['Operations Manager']})
+    assert exc.value.status_code == 422
+    assert '不能作为子智能体名' in str(exc.value.detail)
+    assert 'AS-BOT 配置' in str(exc.value.detail)      # 说清去哪儿改
+    assert 'Operations Manager' in str(exc.value.detail)   # 点名是哪一个
+
+
+def test_delegate_write_accepts_legal_registered_key(monkeypatch):
+    api = _delegate_rows(monkeypatch, [{'as_bot_key': 'ops.agent-1', 'is_active': 1}])
+    api._validate_tools_payload({'delegates': ['ops.agent-1']})
+    api._validate_tools_payload({'delegates': []})   # 空清单 = 不委派，同样合法

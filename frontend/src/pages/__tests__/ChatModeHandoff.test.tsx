@@ -39,6 +39,7 @@ const QUERY: ChatAsBot = {
 const STUDIO: ChatAsBot = {
   id: 99, as_bot_key: 'studio', name: 'studio', display_name: 'Studio 开发模式',
   description: '系统能力', models: [], is_default: false, available: true, grant_source: 'extra',
+  chat_surface: 'studio',
 }
 
 const CHART_FENCE = [
@@ -54,7 +55,8 @@ const MESSAGES = [
 
 const composer = () => document.querySelector('input[data-tour="chat-input"]') as HTMLInputElement
 const carriedBox = () => screen.getByLabelText('带入的问数内容（可编辑）') as HTMLTextAreaElement
-const studioTab = () => screen.getByRole('tab', { name: /Studio/ })
+// Studio 已从助手切换器摘出（它是另一种会话表面），入口在顶栏式按钮上，两面都能切
+const studioTab = () => screen.getByRole('button', { name: /Studio/ })
 const carryButton = () => screen.getByRole('button', { name: '带入这些内容' })
 
 const setup = (messages: any[], selectedAsBotKey: string | null = 'analyst') => {
@@ -151,13 +153,19 @@ describe('问数 → Studio 的交接', () => {
     expect(screen.queryByText(/把当前问数内容带到/)).not.toBeInTheDocument()
   })
 
-  it('从 Studio 切回问数：不弹交接确认（交接只服务问数 → Studio）', () => {
+  it('从 Studio 切回问数：不弹交接确认（交接只服务问数 → Studio），但会弹新开会话提醒', () => {
     setup(MESSAGES, 'studio')
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Query' }))
+    // 同一个入口在 Studio 表面下就是“返回问数”
+    fireEvent.click(studioTab())
 
-    expect(useChatStore.getState().selectedAsBotKey).toBe('analyst')
     expect(screen.queryByText(/把当前问数内容带到/)).not.toBeInTheDocument()
+    // 切换仍会新开会话，必须提醒（用户拍板 2026-12-24）
+    expect(screen.getByText(/切换会新开一个会话/)).toBeInTheDocument()
+    expect(useChatStore.getState().selectedAsBotKey).toBe('studio')
+
+    fireEvent.click(screen.getByRole('button', { name: /切换并新开会话/ }))
+    expect(useChatStore.getState().selectedAsBotKey).toBe('analyst')
   })
 
   it('移除带入内容：带入块消失，输入框里用户写的字不动', () => {

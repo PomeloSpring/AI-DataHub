@@ -49,7 +49,8 @@ describe('SSE 发送入口带 Accept-Language', () => {
 
   it('AS-BOT 端点同样带上语言', async () => {
     const calls = captureFetch();
-    useAsBotStore.setState({ conversationId: 42, messages: [], loading: false, abortController: null } as any);
+    useAsBotStore.setState({ conversationId: 42, messages: [], loading: false, abortController: null,
+      studioAsBotKey: 'studio', studioAccess: true } as any);
     await useAsBotStore.getState().sendMessage('hello');
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain('/api/pipeline/send/stream');

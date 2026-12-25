@@ -17,6 +17,11 @@ def string_list(value, field):
     return list(dict.fromkeys(x.strip() for x in value))
 
 
+# 展示投影字段（由请求语言决定取值）：**不得进策略 digest**，理由见 compile_policy 里的注释。
+# 只这一处声明，新增语言相字段时往这里加，不要在调用点再拼一份。
+LANG_PROJECTION_KEYS = frozenset({"display_name", "description", "i18n", "i18n_fallback_fields"})
+
+
 def normalize_tools(raw):
     if raw is None or raw == "":
         raw = {}
@@ -68,8 +73,17 @@ def normalize_tools(raw):
     if not isinstance(functions_raw, dict):
         raise ValueError("functions 必须是对象")
     functions = {"disabled": string_list(functions_raw.get("disabled"), "functions.disabled")}
+    # ── 可协调子智能体（委派）：JSON 内声明，零迁移，与 tools.scenarios 同套路 ──────
+    # 这里只存**声明**，不是生效集：生效集还要与该用户角色可达的 AS-BOT 取交集
+    # （见 as_bots.resolve_delegatable_as_bots），交集外的 key 既不渲染进提示词也不被
+    # PreToolUse 接受。声明面与可达面分开是必须的 —— 否则改一次角色授权就会悄悄改配置。
+    # 上限 3 的理由是 E2BIG（N 份子 prompt 进 initialize 载荷是乘法），超限显式拒。
+    from backend.modules.mind.execution.agent_skills_compat import MAX_DELEGATES
+    delegates = string_list(raw.get("delegates"), "delegates")
+    if len(delegates) > MAX_DELEGATES:
+        raise ValueError(f"可协调智能体最多 {MAX_DELEGATES} 个（提示词体积与委派成本上限）")
     return {"groups": list(mcp), "standard": standard, "mcp": mcp, "external": external,
-            "functions": functions,
+            "functions": functions, "delegates": delegates,
             # 面板**显式写过**哪几个组（含勾成空）：与“从未配过”必须可区分 ——
             # 技能细则壳的自动接入靠它判定“管理员显式清空了 skills 组”而非“没配过”。
             # 存排序名单而不是 set：本结构会进 AS-BOT 配置缓存（RedisCache 用
@@ -93,6 +107,10 @@ class ToolPolicy:
     # 功能动作被拒的**原因码**（与 unavailable 同键）：区分菜单不可见 / 域未对 AI 开放 /
     # 涉密上界 / 角色无码 / AS-BOT 关闭 / 写动作级别不足，供清单分类与测试断言。
     unavailable_codes: dict = field(default_factory=dict, compare=False)
+    # 声明的可协调子智能体 key（**未**与角色可达集求交；生效集在轮次起点算，见
+    # secure_sdk.build_options）。不参与 digest：digest 只覆盖「谁是这个 AS-BOT + 能调哪些
+    # 工具」，委派面变化本来就随 tools JSON 一起进 digest。
+    delegates: tuple = ()
     # 本次全量解析读到的 DB 事实（owner/as_bot/role_perms）：同一 HTTP 请求内下游
     # （claim_session）可作为 inputs 复用，只重编译不重读；不参与 digest/比较。
     resolved_inputs: dict = field(default_factory=dict, compare=False)
@@ -113,6 +131,10 @@ class ToolPolicy:
         return {"as_bot_key": self.as_bot["as_bot_key"], "version": self.digest,
                 "tools": [{"name": name, "description": self.descriptions.get(name) or labels.get(name.rsplit("__", 1)[-1], name.rsplit("__", 1)[-1])}
                           for name in sorted(self.allowed)],
+                # 声明的可协调子智能体（真值只到“这个 AS-BOT 写了哪些 key”）；
+                # 本轮实际可协调谁还要过角色可达交集，由 build_options 算完后补进
+                # capabilities 事件（available_delegates），不在这里冒充裁决结果。
+                "declared_delegates": list(self.delegates),
                 "workspace_scope": "仅当前会话", "empty": not self.allowed,
                 "unavailable_tools": [{"name": name, "reason": reason,
                                       "reason_code": self.unavailable_codes.get(name, "")}
@@ -235,11 +257,20 @@ def compile_policy(as_bot, ceiling=None, role_perms=None, menu_gates=None):
                  for g, ns in selection.items()}
     selection = {g: ns for g, ns in selection.items() if ns}
     external = {sid: [n for n in ns if f"mcp__external_{sid}__{n}" in allowed] for sid, ns in external.items()}
-    payload = {"as_bot": as_bot, "allowed": sorted(allowed)}
+    # digest 只覆盖“授权事实”，必须剔除**按请求语言改写的展示投影**。
+    # 为什么（实测缺陷）：`as_bots._normalize` 会用 `i18n.localize_display` 覆写
+    # display_name/description（无英文时还加 i18n_fallback_fields）；而 `check_tool` 是在
+    # `run_in_executor` 线程里重算策略的，语言上下文与轮次起点不一定一致 —— 同一份配置
+    # 于是算出两个 digest，表现为“什么都没改却突然报 AS-BOT 权限已变化”（实测：同一回合
+    # 内第 1/2 次工具通过、第 3 次 ask_user 被拒）。展示字段对裁决没有任何信息量（授权只看
+    # tools/skills/models/allowed），留在 digest 里只会制造假变更。
+    payload = {"as_bot": {k: v for k, v in as_bot.items() if k not in LANG_PROJECTION_KEYS},
+               "allowed": sorted(allowed)}
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
     return ToolPolicy(as_bot, standard, selection, external, frozenset(allowed), digest,
                       function_names=function_names, unavailable=unavailable,
-                      unavailable_codes=unavailable_codes)
+                      unavailable_codes=unavailable_codes,
+                      delegates=tuple(tools.get("delegates") or ()))
 
 
 def is_system_scope(policy: ToolPolicy) -> bool:

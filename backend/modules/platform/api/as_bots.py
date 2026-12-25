@@ -55,6 +55,9 @@ class AsBotPayload(BaseModel):
     max_tool_rounds: Optional[StrictInt] = None
     chart_enabled: bool = True
     permission_mode: str = "inherit"
+    # 会话表面：chat=问数界面 / studio=Studio 界面。**与授权来源无关**（grant_source 是
+    # 可达性，本字段是界面归属），所以新域的问数型助手不会继承 Studio 外壳。
+    chat_surface: str = "chat"
     workspace_id: int = 0
     is_active: bool = True
     # 双语：{field: {locale: text}}；仅 display_name/description 支持 en-US
@@ -83,6 +86,7 @@ class AsBotUpdate(BaseModel):
     max_tool_rounds: Optional[StrictInt] = None
     chart_enabled: Optional[bool] = None
     permission_mode: Optional[str] = None
+    chat_surface: Optional[str] = None
     workspace_id: Optional[int] = None
     is_active: Optional[bool] = None
     # 双语覆盖层（更新时不合并、直接替换：编辑器提交的就是当前完整值）
@@ -99,6 +103,29 @@ _JSON_FIELDS = ("persona", "tools", "mcp_server_ids", "knowledge_base_ids", "ski
 _LIST_FIELDS = ("mcp_server_ids", "knowledge_base_ids", "skills", "models")
 
 
+CHAT_SURFACES = ("chat", "studio")
+#: 只能有一个 AS-BOT 承担的表面。Studio 界面（暗色壳 / `@` 目标域 / 历史隔离）按「唯一」设计：
+#: 出现两个会让一次会话落在哪个界面取决于查询顺序（用户视角=串界面），所以写入口当场拒。
+SINGLE_SURFACE = ("studio",)
+
+
+def _validate_chat_surface(value: str, bot_key: str = "") -> str:
+    """值域 + 唯一性校验：非法值与"第二个 Studio 表面"都当场 422，不留到运行时猜。"""
+    surface = str(value or "chat").strip().lower()
+    if surface not in CHAT_SURFACES:
+        raise HTTPException(422, "会话表面只能是 chat 或 studio（收到 " + repr(value) + "）")
+    if surface in SINGLE_SURFACE:
+        placeholders = ", ".join(["%s"] * len(SINGLE_SURFACE))
+        rows = execute_query(
+            f"SELECT as_bot_key FROM adh_as_bots WHERE chat_surface IN ({placeholders}) "
+            "AND as_bot_key <> %s", (surface, bot_key or "")) or []
+        if rows:
+            raise HTTPException(
+                422, f"已有一个 Studio 表面的智能体「{rows[0]['as_bot_key']}」："
+                       "Studio 界面只认一个归属，请把新助手设为 chat 或先改另一个")
+    return surface
+
+
 def _ensure_columns():
     """幂等确保 adh_as_bots 含 knowledge_base_ids / models 列(镜像 knowledge_bases 的建表自愈).
 
@@ -109,6 +136,8 @@ def _ensure_columns():
         "COMMENT '引用的共享知识库 ID 列表' AFTER datasource_ids",
         "ALTER TABLE adh_as_bots ADD COLUMN models JSON "
         "COMMENT 'Chat 端可选模型列表(model_ref 字符串数组)' AFTER skills",
+        "ALTER TABLE adh_as_bots ADD COLUMN chat_surface VARCHAR(16) NOT NULL DEFAULT 'chat' "
+        "COMMENT '会话表面: chat=问数界面 / studio=Studio 界面' AFTER permission_mode",
     ):
         try:
             execute_write(ddl)
@@ -498,6 +527,7 @@ def create_as_bot(req: AsBotPayload):
         raise HTTPException(status_code=400, detail=f"as_bot_key '{key}' 已存在")
     _check_execution_layer(req.execution_layer_id)  # 在 try 外：配置错误要报 422，不能裹成 500
     _validate_turn_limits(req.turn_timeout_s, req.max_tool_rounds)
+    _validate_tools_payload(req.tools or {})
     now = _now()
     try:
         as_bot_id = execute_insert(
@@ -505,8 +535,9 @@ def create_as_bot(req: AsBotPayload):
                (as_bot_key, name, display_name, description, category, system_prompt,
                 persona, tools, mcp_server_ids, knowledge_base_ids, skills, models,
                 execution_layer_id, turn_timeout_s, max_tool_rounds, chart_enabled,
-                permission_mode, is_active, workspace_id, i18n, created_at, updated_at, created_by)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'admin')""",
+                permission_mode, chat_surface, is_active, workspace_id, i18n,
+                created_at, updated_at, created_by)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'admin')""",
             (
                 key, req.name or key, req.display_name, req.description, req.category,
                 req.system_prompt,
@@ -521,6 +552,7 @@ def create_as_bot(req: AsBotPayload):
                 req.max_tool_rounds,
                 1 if req.chart_enabled else 0,
                 req.permission_mode,
+                _validate_chat_surface(req.chat_surface, req.as_bot_key or req.name),
                 1 if req.is_active else 0,
                 req.workspace_id or 0,
                 json.dumps(req.i18n or {}, ensure_ascii=False),
@@ -532,6 +564,50 @@ def create_as_bot(req: AsBotPayload):
     except Exception as e:  # noqa: BLE001
         logger.error("Create as-bot failed: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _validate_tools_payload(tools: dict) -> None:
+    """工具面写入前校验（包含新的 `tools.delegates`），失败回 422。
+
+    为何不拖到运行时：委派 key 写错名字或超上限时，运行侧只会表现为“提示词里没这一段、
+    模型从不委派”——那类静默不生效比直接报错难排得多（与角色授权写时校 bot 存在同一取向）。
+    目标不存在/已停用同样当场拒：一个不存在的子智能体永远进不了生效集，留着就是空气承诺。
+    """
+    from backend.modules.mind.execution.tool_policy import normalize_tools
+    try:
+        normalized = normalize_tools(tools)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    delegates = normalized.get("delegates") or []
+    if not delegates:
+        return
+    placeholders = ", ".join(["%s"] * len(delegates))
+    rows = execute_query(
+        f"SELECT as_bot_key, is_active FROM adh_as_bots WHERE as_bot_key IN ({placeholders})",
+        tuple(delegates)) or []
+    found = {str(r["as_bot_key"]): bool(r["is_active"]) for r in rows}
+    missing = [k for k in delegates if k not in found]
+    if missing:
+        raise HTTPException(422, "可协调智能体不存在：" + "、".join(missing)
+                            + "（请先到「AS-BOT 配置」创建该助手，或从清单里移除）")
+    inactive = [k for k in delegates if not found.get(k)]
+    if inactive:
+        raise HTTPException(422, "可协调智能体已停用：" + "、".join(inactive)
+                            + "（启用后才能委派，不得配一个调不到的入口）")
+    # key 形状必须能当 CLI 侧的 agent 名：实测只能取字母/数字开头 + [._-]。
+    # 不在此拒的话，带空格的 key（历史 AS-BOT 里确实存在）会整行通过校验，
+    # 到运行时才被 `build_agent_definition` 丢掉 —— 那就是本函数注释想防的“空气承诺”。
+    from backend.modules.mind.execution import agent_skills_compat as asc
+    bad_name = []
+    for k in delegates:
+        try:
+            asc.validate_agent_key(k)
+        except ValueError:
+            bad_name.append(k)
+    if bad_name:
+        raise HTTPException(422, "可协调智能体的 key 不能作为子智能体名：" + "、".join(bad_name)
+                            + "（只能由字母/数字开头，后接字母、数字、下划线、点或短横）。"
+                              "请在「AS-BOT 配置」把该助手的 key 改成合规写法，或从清单里移除。")
 
 
 @router.put("/{as_bot_id}")
@@ -548,7 +624,9 @@ def update_as_bot(as_bot_id: int, req: AsBotUpdate, user: dict = Depends(get_cur
     if "tools" in data or "mcp_server_ids" in data:
         from backend.modules.mind.execution.tool_policy import compile_policy
         try:
-            compile_policy({**_normalize(dict(existing)), **data})
+            merged = {**_normalize(dict(existing)), **data}
+            compile_policy(merged)
+            _validate_tools_payload(merged.get("tools") or {})
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
     # 显式传了 null 的字段（清空回“沿用上层”）不能被 exclude_none 吞掉：清空与“没传”是两件事。
@@ -569,6 +647,11 @@ def update_as_bot(as_bot_id: int, req: AsBotUpdate, user: dict = Depends(get_cur
         if field in data:
             updates.append(f"{field} = %s")
             params.append(data[field])
+    # chat_surface 不进上面的裸写循环：值域与「Studio 只认一个」必须当场校。
+    if "chat_surface" in data:
+        updates.append("chat_surface = %s")
+        params.append(_validate_chat_surface(data["chat_surface"],
+                                             existing.get("as_bot_key") or ""))
     if "execution_layer_id" in explicit:
         updates.append("execution_layer_id = %s")
         params.append(int(req.execution_layer_id or 0) or None)

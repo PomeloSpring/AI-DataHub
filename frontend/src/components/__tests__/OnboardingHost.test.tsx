@@ -188,7 +188,7 @@ describe('不该盖向导的页面', () => {
 describe('模块卡片按权限过滤', () => {
   it('只有数据中台权限时不给工作空间与系统配置入口', async () => {
     usePermissionStore.setState({
-      loaded: true, unrestricted: false, allowedMenus: ['data:datasources', 'data:metrics'], perms: null,
+      loaded: true, unrestricted: false, allowedMenus: ['data:datasources', 'data:datasets'], perms: null,
     });
     backend([], {});
     renderHost('/data/datasources');

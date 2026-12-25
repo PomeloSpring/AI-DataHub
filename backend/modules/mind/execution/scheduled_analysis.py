@@ -74,6 +74,9 @@ class UnattendedRuntime:
     backend: str = SDK_BACKEND
     ceiling: object = None
     user_role: str = ""
+    # 任务钉住的 AS-BOT（空=按属主角色默认）。verify 必须按**同一个 key** 复核：
+    # 只拿角色默认 bot 比，钉了智能体的任务会在第一次工具调用时被误判成"绑定已变化"。
+    as_bot_key: str = ""
     policy: object = None
     root: object = None
     layer_bound: bool = True
@@ -100,8 +103,16 @@ class UnattendedRuntime:
             raise ScheduledScopeError("本次无人值守运行已终止，不再执行工具", "RUN_CLOSED")
         # 与 load_profile 同一份 live 档配置缓存（写时失效），不额外实读放大延迟。
         from backend.modules.mind.execution import as_bots
-        current = as_bots.default_as_bot(as_bots.resolve_as_bots(
-            self.workspace_id, self.user_role, "", self.user_id, use_cache=True, live=True))
+        wanted = str(self.as_bot_key or "")
+        try:
+            rows = as_bots.resolve_as_bots(self.workspace_id, self.user_role, wanted,
+                                          self.user_id, use_cache=True, live=True)
+        except PermissionError as exc:
+            raise ScheduledScopeError(
+                "任务选定的智能体已被收回授权或停用，本轮中止，下次执行按新配置进行",
+                "ASBOT_REQUIRED") from exc
+        current = (next((r for r in rows if str(r.get("as_bot_key") or "") == wanted), None)
+                   if wanted else as_bots.default_as_bot(rows))
         bound = str(((self.policy.as_bot or {}) if self.policy else {}).get("as_bot_key") or "")
         if not current or str(current.get("as_bot_key") or "") != bound:
             raise ScheduledScopeError("任务属主的角色 AS-BOT 绑定已变化，本轮中止，下次执行按新配置进行",
@@ -176,11 +187,24 @@ def _profile(ctx, policy, backend: str = SDK_BACKEND) -> dict:
             "tools": sorted(registered), "unavailable": unavailable}
 
 
-def load_profile(config, identity) -> dict:
+def _asbot_required_error(exc, chosen: str) -> ScheduledScopeError:
+    """属主角色解析不出可用 AS-BOT 的统一显式文案（两处 raise 共用，避免双写漂移）。"""
+    hint = ("任务选定的智能体已不可用或已被收回授权，请到任务调度页改选"
+            if chosen else "请管理员在「AS-BOT 配置」为该角色绑定 AS-BOT")
+    return ScheduledScopeError(f"任务无法按属主角色继承分析能力：{exc}（{hint}）",
+                              "ASBOT_REQUIRED")
+
+
+def load_profile(config, identity, as_bot_key: str = "") -> dict:
     """按任务属主的角色实时解析 AS-BOT、执行层与可查范围（每次工具调用重走一遍）。
 
     只信持久化的任务属主（`identity` 由服务端从任务 owner_id 解析），不接受请求体/LLM 传身份、
     AS-BOT 或数据源（护栏 §2、§7）。授权变化在工具边界立即生效，不留已撤权的执行窗口。
+
+    `as_bot_key` 只允许来自**任务行自己的列**（adh_scheduled_tasks.as_bot_key，用户在任务
+    表单里选、保存时已按属主角色 fail-closed 复验）：传了就走 `resolve_as_bots` 的显式 key
+    支路（角色绑定未命中再查授权表，都没有即 PermissionError，绝不回退默认 bot），
+    留空则与改造前逐字一致（按属主角色取默认 AS-BOT）。
     """
     from backend.modules.mind.execution.tool_policy import resolve_policy
     from backend.modules.mind.execution.resource_guard import bind_resources
@@ -192,21 +216,20 @@ def load_profile(config, identity) -> dict:
     if user_id <= 0:
         raise ScheduledScopeError("无人值守分析缺少可信属主身份", "OWNER_REQUIRED")
 
+    chosen = str(as_bot_key or "").strip()
     ctx = ExecutionContext(user_id=user_id, workspace_id=workspace_id, datasource_id=0,
-                           extra={"as_bot_key": ""})
+                           extra={"as_bot_key": chosen})
     try:
         # as_bot_key 留空 = 按属主角色取默认 AS-BOT（与 Chat 同一解析路径）。
         # 先不带 ceiling 解析一次，只为拿到 AS-BOT——它可能绑了执行层，而层的
         # allowed_tools 就是 ceiling 的来源（不先定层就无法算上限）。
         probe = resolve_policy(ctx, None)
     except PermissionError as exc:
-        raise ScheduledScopeError(
-            f"任务无法按属主角色继承分析能力：{exc}（请管理员在「AS-BOT 配置」为该角色绑定 AS-BOT）",
-            "ASBOT_REQUIRED") from exc
+        raise _asbot_required_error(exc, chosen) from exc
     layer = _execution_layer(workspace_id, probe.as_bot)
     runtime = UnattendedRuntime(user_id=user_id, workspace_id=workspace_id,
                                 layer_id=layer["layer_id"], backend=layer["backend"],
-                                ceiling=layer["ceiling"])
+                                ceiling=layer["ceiling"], as_bot_key=chosen)
     ctx.extra["secure_runtime"] = runtime
     try:
         # 第二次按真实 ceiling 重编译，并用 inputs 复用同一批 DB 事实
@@ -215,12 +238,17 @@ def load_profile(config, identity) -> dict:
         policy = resolve_policy(ctx, layer["ceiling"],
                                 inputs=getattr(probe, "resolved_inputs", None) or None)
     except PermissionError as exc:
-        raise ScheduledScopeError(
-            f"任务无法按属主角色继承分析能力：{exc}（请管理员在「AS-BOT 配置」为该角色绑定 AS-BOT）",
-            "ASBOT_REQUIRED") from exc
+        raise _asbot_required_error(exc, chosen) from exc
     runtime.policy = policy
     runtime.user_role = ctx.user_role
     ctx.extra["as_bot_key"] = policy.as_bot["as_bot_key"]
+    # 拍板基线 5：Studio 不进定时任务。判据用**会话表面**（chat_surface）而不是
+    # key=="studio"：表面是显式配置，命名可以变；系统能力面的作业方式依赖现场纠偏，
+    # 无人值守里没有可纠偏的人，跑出来的东西没人把关。
+    if str((policy.as_bot or {}).get("chat_surface") or "").strip().lower() == "studio":
+        raise ScheduledScopeError(
+            "定时任务不能选 Studio（系统能力面）的智能体：无人值守没有可纠偏的现场，"
+            "请到任务调度页改选问数类智能体", "SCHEDULED_STUDIO_NOT_ALLOWED")
 
     sites = authorized_sites(user_id, workspace_id) or []
     concrete = [s for s in sites if isinstance(s, dict) and s.get("site_code")
@@ -241,7 +269,10 @@ def load_profile(config, identity) -> dict:
     short_names = {str(name).rsplit("__", 1)[-1] for name in policy.allowed}
     missing = REQUIRED_TOOLS - short_names
     if missing:
-        raise ScheduledScopeError("定时分析需要角色 AS-BOT 授权语义查询（run_semantic_query）",
+        # 「生效 agent 是否具备取数工具」的校验就落在这里 + NAME_SOURCE_TOOLS：两者都从
+        # policy.allowed 派生，不再新建一个“能不能取数”的标志位（第二真值源必然漂移）。
+        who = "任务选定的智能体" if chosen else "角色 AS-BOT"
+        raise ScheduledScopeError(f"定时分析需要{who}授权语义查询（run_semantic_query）",
                                   "TOOL_NOT_ALLOWED")
     if not (NAME_SOURCE_TOOLS & short_names):
         # 没授权实时目录时，必须确认绑定的知识库真在接收语义层文档；否则无名称依据。
@@ -260,6 +291,10 @@ def load_profile(config, identity) -> dict:
                 "TOOL_NOT_ALLOWED")
 
     profile = _profile(ctx, policy, layer["backend"])
+    # 生效智能体随 profile 带走：执行记录与报告要能回答“这轮是谁跑的”（父子归属同口径）
+    profile["as_bot_key"] = str((policy.as_bot or {}).get("as_bot_key") or "")
+    profile["as_bot_display"] = str((policy.as_bot or {}).get("display_name")
+                                    or (policy.as_bot or {}).get("name") or "")
     profile["sources"] = sources
     profile["site_code"] = site
     profile["site_labels"] = [str(s.get("display_name") or s.get("site_code")) for s in concrete]
@@ -312,14 +347,18 @@ def _resolve_process(config: dict, policy) -> dict:
 def validate_task_as_bot(task) -> dict | None:
     """保存与执行前的统一自检：任务形态 + 属主角色能否解析出可用 AS-BOT 与可查范围。
 
-    任务不持有 AS-BOT/数据源，因此这里校验的是"属主角色当前可用"，而不是配置字段齐全；
+    任务可以**选定**智能体（adh_scheduled_tasks.as_bot_key 独立列），但选定不等于扩权：
+    key 一律再走 `resolve_as_bots` 的显式支路按属主角色复核（不在可达集即 PermissionError
+    → API 层 422），数据源与可查范围仍由角色授权唯一裁决。
+    不选（NULL/空）时与改造前逐字一致：按属主角色取默认 AS-BOT。
     角色后来被改（换绑 AS-BOT、收回数据源）由每次工具调用的实时裁决拦住，不在保存时冻结。
     """
     if task.get("task_type") != "agent":
         raise ScheduledScopeError("工作空间定时任务只有 Agent 分析形态；SQL 定时任务请在"
                                   "数据中台的数据同步里配置", "TASK_TYPE_INVALID")
     return load_profile(task.get("task_config") or {}, {
-        "user_id": task.get("owner_id"), "workspace_id": task.get("workspace_id") or 0})
+        "user_id": task.get("owner_id"), "workspace_id": task.get("workspace_id") or 0},
+        as_bot_key=str(task.get("as_bot_key") or ""))
 
 
 def skill_options(identity: dict) -> dict:
@@ -354,6 +393,51 @@ def skill_options(identity: dict) -> dict:
     return {"items": items, "bound": bound,
             "reason": "" if items else "当前角色的 AS-BOT 没有绑定带作业细则的技能，"
                                        "可请管理员在「AS-BOT 配置」里绑定"}
+
+
+def as_bot_options(identity: dict) -> dict:
+    """任务表单「执行智能体」候选：属主角色可达集，**排除 Studio 表面**，标出角色默认项。
+
+    与执行口径同源（同一个 `resolve_selectable_as_bots` + `chat_surface` 判据），避免出现
+    "界面上能选、保存后执行必中止"的两套口径。不可用项**如实列出并给原因**（no-silent-
+    degradation §1），不静默少返；解析不到任何候选时用 `reason` 讲清为什么。
+    """
+    from backend.modules.mind.execution import as_bots
+
+    user_id = int((identity or {}).get("user_id") or 0)
+    workspace_id = int((identity or {}).get("workspace_id") or 0)
+    if user_id <= 0:
+        return {"items": [], "reason": "缺少可信属主身份，无法解析角色可用的智能体"}
+    try:
+        rows = as_bots.resolve_selectable_as_bots(workspace_id, "", user_id=user_id,
+                                                 include_unavailable=True)
+    except (PermissionError, ValueError, RuntimeError) as exc:
+        return {"items": [], "reason": f"当前角色没有可解析的智能体（{exc}）"}
+    items, studio_skipped = [], 0
+    for row in rows:
+        if str(row.get("chat_surface") or "").strip().lower() == "studio":
+            studio_skipped += 1   # 基线 5：Studio 不进定时任务，界面不列、后端也拒
+            continue
+        item = {"as_bot_key": row.get("as_bot_key"),
+                "display_name": row.get("display_name") or row.get("name") or row.get("as_bot_key"),
+                "description": row.get("description") or "",
+                "available": bool(row.get("available", True)),
+                "grant_source": row.get("grant_source") or "role"}
+        if not item["available"]:
+            item["reason"] = row.get("unavailable_reason") or "配置不可用"
+        items.append(item)
+    default = as_bots.default_as_bot([r for r in rows if r.get("available", True)]) or {}
+    default_key = str(default.get("as_bot_key") or "")
+    for item in items:
+        item["is_default"] = item["as_bot_key"] == default_key
+    reason = ""
+    if not items:
+        reason = ("当前角色没有可用于定时任务的智能体（未绑定 AS-BOT）" if not studio_skipped
+                  else "当前角色可达的智能体只有 Studio（系统能力面）：它不进定时任务，"
+                       "请先为该角色绑定问数类智能体")
+    return {"items": items, "default_as_bot_key": default_key, "reason": reason,
+            # 被排除的 Studio 项数如实报出：界面能说清"少列的那个去哪了"，不当没看见
+            "studio_skipped": studio_skipped}
 
 
 SCHEDULED_GUIDANCE = (
@@ -805,7 +889,8 @@ def _build_oneshot_options(run: "_ScheduledRun"):
 
 
 async def analyze_question(question: str, config: dict, identity: dict, check=None,
-                           on_event=None, cancel_event=None) -> dict:
+                           on_event=None, cancel_event=None,
+                           as_bot_key: str = "") -> dict:
     """无人值守分析单题入口：qodercli -q 一次性任务模式（sdk.query 单发）。
 
     每个 question 一次独立运行（无 resume/会话状态，不走 ChatService 会话派发）；工具面与
@@ -821,7 +906,7 @@ async def analyze_question(question: str, config: dict, identity: dict, check=No
     if not question.strip():
         return {"status": "failed", "error_code": "EMPTY_QUESTION"}
     try:
-        profile = await asyncio.to_thread(load_profile, config, identity)
+        profile = await asyncio.to_thread(load_profile, config, identity, as_bot_key)
     except (PermissionError, ValueError, HTTPException) as exc:
         logger.warning("定时分析授权拒绝: %s", exc)
         return {"status": "failed", "error_code": getattr(exc, "code", "ASBOT_SCOPE_DENIED"),

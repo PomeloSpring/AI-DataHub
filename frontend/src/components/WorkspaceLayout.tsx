@@ -27,6 +27,7 @@ import { SidebarMenuSkeleton } from './SidebarMenuSkeleton';
 import { pruneEmptySections } from '@/lib/menuUtils';
 import SectionSwitcher from './SectionSwitcher';
 import ReleaseNotesButton from './ReleaseNotesButton';
+import { CHAT_HEADER_SLOT_ID } from './chat/StudioSurfaceEntry';
 import { TOUR, navTour } from '@/lib/onboarding/guides';
 import { useGuideStore } from '@/stores/guideStore';
 import { WorkspaceDeleteDialog } from './WorkspaceDeleteDialog';
@@ -85,11 +86,14 @@ export function workspaceMenuItems(
  * - 不进 `lib/menuRegistry` 的全局落点清单：落点守卫按路由判，而 Studio 五项共用
  *   Chat 路由，拿它们当落点会把人送进同一个页。
  *
- * 「语义资产」是唯一带 `menuKeys`（多码并集）的一项（用户 2026-12-12 口径）：它把
+ * 「语义资产」是唯一带 `menuPrefixes`（前缀显隐）的一项（用户 2026-12-12 口径）：它把
  * 本体 + 指标 + 维度三类语义口径资产归到一项，面板内按子类型切换、各按自己的码裁决。
- * 显隐取 `data:ontology` ∪ `data:metrics` —— 只持其中一类码的角色也得能进这个入口
- * （否则「只看得到指标」的人连面板都点不开）；**选中/高亮仍用主码 `data:ontology`**，
- * 它是面板请求的 capability 码，服务端会落到该角色第一个可用的子类型。
+ * 2026-12-24 本体平台独立一级模块后：菜单真值已迁到 `ontology:*`（metrics/glossary/tags/
+ * graph/evolution 均改挂 ontology:*，见 docker/mysql/ontology_platform_menu_migration.sql），
+ * 显隐改为 `prefixAllowed('ontology:')` —— 不再用 `allowed('data:metrics')` 并集（旧菜单行
+ * 已 is_active=0，拿旧码当第二真值源会变成双口径）。
+ * **`menuKey: 'data:ontology'` 保留**：它是 Studio capability 标识（studio_panels.CAPABILITIES
+ * 的字典键 + chatModeStore.capability 存量会话值），不是菜单真值 —— 双身份，勿当飘移修掉。
  */
 export function studioMenuItems(workspaceId: string | number | undefined, tMenu: (key: string) => string) {
   const chatPath = `/ws/${workspaceId}/chat`;
@@ -97,9 +101,9 @@ export function studioMenuItems(workspaceId: string | number | undefined, tMenu:
     { section: tMenu('section.studioCapabilities') },
     { key: chatPath, menuKey: 'system:dashboards', icon: ChartNoAxesCombined, label: tMenu('studio.dashboards') },
     { key: chatPath, menuKey: 'data:datasets', icon: Database, label: tMenu('studio.datasets') },
-    // 排在「数据集」之下（用户口径）；两个菜单码任一可见即渲染这一项
+    // 排在「数据集」之下（用户口径）；menuPrefixes = ontology:* 任一可见即渲染这一项
     {
-      key: chatPath, menuKey: 'data:ontology', menuKeys: ['data:ontology', 'data:metrics'],
+      key: chatPath, menuKey: 'data:ontology', menuPrefixes: ['ontology:'],
       icon: Boxes, label: tMenu('studio.semantic'),
     },
     { key: chatPath, menuKey: 'system:knowledge-base', icon: BookOpen, label: tMenu('studio.knowledge') },
@@ -296,7 +300,7 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
   // 会把无权限的分组先画出来再抽走 → 菜单闪一下消失），改为同高骨架
   const menuAccess = useMenuAccess();
   // 当前是不是 Studio（额外授权）模式 —— 由 Chat 页的切换器写入，这里只读不重算
-  const { extraMode, capability, setCapability } = useChatModeStore();
+  const { studioMode, capability, setCapability } = useChatModeStore();
   // 菜单文案多语言：label 在渲染期从 menu 语言包取（切语言即时重渲染）。
   // key 与 adh_menu_registry.menu_key 一一对应（冒号落点号，见 i18n.menuI18nKey）；
   // 显隐反查仍用原 menu_key（toMenuKey + 权限码口径不动）。
@@ -308,14 +312,17 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
   // 完整菜单清单（守卫按它判「当前路径命中哪个菜单项」与「第一个可进项」），
   // 渲染用的 menuItems 再按权限过滤 —— 守卫不能只看过滤后的清单，否则无权限页无从判被拒。
   const allMenuItems = useMemo(
-    () => (extraMode ? studioMenuItems(workspaceId, tMenuFn) : routeMenuItems),
-    [extraMode, routeMenuItems, tMenuFn, workspaceId],
+    () => (studioMode ? studioMenuItems(workspaceId, tMenuFn) : routeMenuItems),
+    [studioMode, routeMenuItems, tMenuFn, workspaceId],
   );
   const menuItems = menuAccess.ready ? pruneEmptySections(
     allMenuItems.filter(item => {
       if (!('key' in item)) return true;
-      // `menuKeys` = 该项由多个菜单码共同决定显隐（任一可见即渲染）——「语义资产」覆盖
-      // 本体与指标/维度两类菜单；只按主码判会把「只看得到指标」的角色整个入口抹掉。
+      // `menuPrefixes` = 该项按菜单码前缀显隐（任一前缀下有可见菜单即渲染）——
+      // 「语义资产」用 ['ontology:'] 覆盖 ontology:modeling/metrics/glossary/tags/... 全部语义资产菜单。
+      const prefixes = (item as any).menuPrefixes as string[] | undefined;
+      if (prefixes?.length) return prefixes.some(p => menuAccess.prefixAllowed(p));
+      // `menuKeys` = 该项由多个菜单码共同决定显隐（任一可见即渲染）
       const unionKeys = (item as any).menuKeys as string[] | undefined;
       if (unionKeys?.length) return unionKeys.some(k => menuAccess.allowed(k));
       return menuAccess.allowed((item as any).menuKey ?? toMenuKey((item as any).key));
@@ -330,7 +337,7 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
     items: routeMenuItems,
     toMenuKey,
     rootPath: workspaceId ? `/ws/${workspaceId}` : undefined,
-    enabled: module === 'workspace' && !extraMode,
+    enabled: module === 'workspace' && !studioMode,
   });
 
   const currentPath = location.pathname;
@@ -525,6 +532,11 @@ export default function WorkspaceLayout({ module = 'workspace' }: { module?: 'wo
             </>}
           </div>
           <div className="flex shrink-0 items-center gap-2">
+            {/* Chat 会话表面（Studio）切换入口的挂载槽：`contents` 让空槽不占 flex 间距，
+                Chat 页有内容时 portal 进来才成为一个按钮。判据只在 Chat 一处算（见
+                components/chat/StudioSurfaceEntry），shell 不自己判断谁是 Studio 表面。 */}
+            <div className="contents" id={CHAT_HEADER_SLOT_ID} />
+
             {/* 版本公告: 与模块切换器左侧常驻(三套布局同口径) */}
             <ReleaseNotesButton />
 

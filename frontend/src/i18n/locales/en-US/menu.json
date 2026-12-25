@@ -19,7 +19,10 @@
     "contentProduction": "Production",
     "contentConfig": "Curation",
     "contentKnowledge": "Knowledge Operations",
-    "studioCapabilities": "System Capabilities"
+    "studioCapabilities": "System Capabilities",
+    "ontologyModeling": "Ontology Modeling",
+    "ontologySemantic": "Semantic Layer",
+    "ontologyGovernance": "Governance"
   },
   "studio": {
     "semantic": "Semantic Assets",
@@ -54,6 +57,17 @@
     "sync": "Materialize Tasks",
     "syncLogs": "Run Records",
     "udfs": "UDF Management"
+  },
+  "ontology": {
+    "modeling": "Ontology Modeling",
+    "graph": "Knowledge Graph",
+    "metrics": "Metrics & Dimensions",
+    "glossary": "Business Glossary",
+    "tags": "Tags",
+    "health": "Modeling Health",
+    "evolution": "Evolution Center",
+    "noAccessTitle": "No access to the Ontology Platform",
+    "noAccessDesc": "Ask an administrator to grant one of these permission codes in System Config → Roles → Menu & Functions:"
   },
   "system": {
     "models": "Model Center",
@@ -107,12 +121,14 @@
     "home": "Home",
     "workspace": "Workspace",
     "data": "Data Platform",
+    "ontology": "Ontology Platform",
     "content": "Content Center",
     "system": "System Config"
   },
   "home": {
     "workspaceDesc": "Dashboards and AI Q&A",
     "dataDesc": "Data sources / Ontology / Security",
+    "ontologyDesc": "Ontology / Semantic layer / Governance",
     "contentDesc": "Authoring / Review / Publishing",
     "systemDesc": "Models / AS-BOT / Users"
   },

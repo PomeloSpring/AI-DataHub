@@ -8,7 +8,8 @@
 1. 语义取数真源显式化：resolve JOIN models 按域裁决（source 已退役），
    业务域取数认非 system 模型、系统域认 system 模型（不靠 id ASC 意外命中）；
 2. 可见性：business 按触达数据源授权过滤（空集=不可见，fail-closed），抽象业务本体（无主源
-   无 deploy_sites）与 system 本体全员可见；
+   无 deploy_sites）不再全员可见（2026-12-24 安全修正）：仅创建者可见（fail-closed）；
+   system 本体仍全员可见；
 3. 知识库路由：business/system → 全局 sync_ontology 库（源本体退役，不再有“不做 RAG”分支）；
 4. enforcer 数据源步 fail-closed：空授权=拒绝（历史缺陷：`if allowed_ds and` 放行）。
 """
@@ -21,6 +22,37 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from backend.modules.catalog.services import ontology_kb_sync, ontology_service  # noqa: E402
+
+
+class _FakeCursor:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=None):
+        return None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _FakeConn:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def cursor(self):
+        return _FakeCursor(self._rows)
 
 
 # ── 语义取数真源（按 kind 裁决）─────────────────────────────
@@ -88,11 +120,38 @@ class TestModelVisibility:
         self._scope(monkeypatch, [7])
         assert ontology_service.can_view_model(self._model("business", 7), set()) is False
 
-    def test_abstract_business_and_system_visible_to_all(self, monkeypatch):
-        """无具体数据源归属的抽象业务本体（scope 空）与 system 本体全员可见。"""
+    def test_abstract_business_visible_only_to_creator(self, monkeypatch):
+        """无数据源归属的抽象业务本体（scope 空）不再全员可见（安全缺口）：仅创建者可见。"""
         self._scope(monkeypatch, [])
-        assert ontology_service.can_view_model(self._model("business", 0), set()) is True
+        model = self._model("business", 0)
+        model["created_by"] = "1778154925"
+        # 他人（空身份/别的用户）一律不可见（fail-closed）
+        assert ontology_service.can_view_model(model, set()) is False
+        assert ontology_service.can_view_model(model, {7}, {"other"}) is False
+        # 创建者本人可见（user_id 或用户名命中 created_by）
+        assert ontology_service.can_view_model(model, set(), {"1778154925"}) is True
+        # 无 created_by 的残缺行：无人可见（不得退回“全员”）
+        orphan = self._model("business", 0)
+        assert ontology_service.can_view_model(orphan, set(), {"anyone"}) is False
+        # system 本体仍全员可见（平台元数据层）
         assert ontology_service.can_view_model(self._model("system", 0), set()) is True
+
+    def test_list_models_hides_unowned_business_model(self, monkeypatch):
+        """列表口同口径：无归属业务本体对非创建者也不得出现。"""
+        rows = [{
+            "id": 1, "datasource_id": 0, "name": "语料本体", "kind": "business",
+            "domain": "", "status": "active", "object_count": 0, "kb_id": None,
+            "created_by": "owner", "created_at": "2026-01-01 00:00:00",
+            "updated_at": "2026-01-01 00:00:00", "deploy_sites": None, "has_draft": 0,
+        }]
+        monkeypatch.setattr(ontology_service, "get_metadata_conn", lambda: _FakeConn(rows))
+        monkeypatch.setattr(ontology_service, "_model_scope_ids_from_row", lambda r, m: set())
+        monkeypatch.setattr("backend.core.site_service.datasource_name_id_map", lambda: {})
+        assert [m["id"] for m in ontology_service.list_models(allowed_datasource_ids={7})] == []
+        assert [m["id"] for m in ontology_service.list_models(
+            allowed_datasource_ids={7}, viewer_idents={"other"})] == []
+        got = ontology_service.list_models(allowed_datasource_ids={7}, viewer_idents={"owner"})
+        assert [m["id"] for m in got] == [1]
 
     def test_none_means_internal_unrestricted(self):
         assert ontology_service.can_view_model(self._model("business", 7), None) is True
@@ -124,7 +183,8 @@ class TestKbRouting:
 
     def test_model_kb_selection_retired(self):
         """per-model 选库入口退役：显式拒绝，不静默忽略。"""
-        with pytest.raises(ValueError, match="知识库归属已统一"):
+        # P5 反转：单值入口仍显式拒绝（不静默生效），多选走 set_model_kb_targets
+        with pytest.raises(ValueError, match="单值选库入口已退役"):
             ontology_service.set_model_kb(1, 4)
 
 

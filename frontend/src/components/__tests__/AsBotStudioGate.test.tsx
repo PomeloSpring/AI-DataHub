@@ -70,7 +70,11 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); });
 
-const grantStudio = () => { asBots = [{ as_bot_key: 'studio', name: 'studio', available: true }]; };
+const grantStudio = () => { asBots = [{ as_bot_key: 'studio', name: 'studio', available: true,
+  chat_surface: 'studio' }]; };
+// 反例（本批修的缺陷）：只是被额外授权的问数助手，不得被当成 Studio 授权
+const grantExtraQueryBot = () => { asBots = [{ as_bot_key: 'chatbi', name: 'chatbi', available: true,
+  grant_source: 'extra', chat_surface: 'chat' }]; };
 const grantOnlySales = () => { asBots = [{ as_bot_key: 'sales', name: 'sales', available: true }]; };
 
 // 入口与面板都用 Radix Tooltip（应用层由 TooltipProvider 供给），单测必须自备上下文
@@ -79,6 +83,13 @@ const renderUI = (ui: ReactElement) => render(<TooltipProvider>{ui}</TooltipProv
 describe('AsBotButton（顶部入口）', () => {
   it('未授权 Studio 的用户看不到入口', async () => {
     grantOnlySales();
+    const { container } = renderUI(<AsBotButton />);
+    await waitFor(() => expect(useAsBotStore.getState().studioAccess).toBe(false));
+    expect(container.querySelector('button')).toBeNull();
+  });
+
+  it('只是被额外授权的问数助手 → 不算 Studio 授权，入口仍不渲染', async () => {
+    grantExtraQueryBot();
     const { container } = renderUI(<AsBotButton />);
     await waitFor(() => expect(useAsBotStore.getState().studioAccess).toBe(false));
     expect(container.querySelector('button')).toBeNull();

@@ -236,6 +236,77 @@ export function collectScenes(messages: ChatMessage[]): SceneInsights {
   return { cards, rejected: [...rej.values()].sort((a, b) => a.idx - b.idx), turns, recorded };
 }
 
+export interface DelegationCard {
+  key: string;
+  title: string;
+  /** 首次命中的回合下标（跳转锚点） */
+  idx: number;
+  /** 协调次数与结局：同一助手一轮里可能被请两次，只列名字会看不出"到底跑了几次" */
+  runs: number;
+  failed: number;
+  /** 累计耗时（毫秒）：委派不是免费的，成本必须看得见 */
+  ms: number;
+}
+
+export interface DelegationRejectionCard {
+  key: string;
+  title: string;
+  reason: string;
+  idx: number;
+}
+
+export interface DelegationInsights {
+  cards: DelegationCard[];
+  rejected: DelegationRejectionCard[];
+  turns: number;
+  /** 回合里是否**带过**委派字段：区分"这功能上线前的会话"与"本轮真的没委派" */
+  recorded: boolean;
+}
+
+/** 从会话消息派生「本次协调过的智能体」：主 AS-BOT 是会话归属者，这里是它请过谁。
+ *
+ * 事实源同样是回合 meta（`delegations` / `agents_rejected`，由服务端 `secure_sdk` 写入），
+ * 不是模型自述 —— 委派记账在 hook 里落地，模型说没说无所谓。与场景/技能同一口径：
+ * 只读已加载的消息，不请求新接口、不另存一份事实源。
+ */
+export function collectDelegations(messages: ChatMessage[]): DelegationInsights {
+  const acc = new Map<string, DelegationCard>();
+  const rej = new Map<string, DelegationRejectionCard>();
+  let turns = 0;
+  let recorded = false;
+
+  (messages || []).forEach((m, idx) => {
+    if (!m || m.role !== 'assistant') return;
+    turns += 1;
+    if (Array.isArray(m.delegations) || Array.isArray(m.agents_rejected)) recorded = true;
+
+    (Array.isArray(m.delegations) ? m.delegations : []).forEach((d: any) => {
+      const key = String(d?.agent_key || '');
+      if (!key) return;
+      const card = acc.get(key) || { key, title: '', idx, runs: 0, failed: 0, ms: 0 };
+      if (d.display_name) card.title = String(d.display_name);
+      card.runs += 1;
+      if (String(d.status || '') && String(d.status) !== 'completed') card.failed += 1;
+      card.ms += Number(d.duration_ms) || 0;
+      acc.set(key, card);
+    });
+    (Array.isArray(m.agents_rejected) ? m.agents_rejected : []).forEach((r: any) => {
+      const key = String(r?.key || '');
+      if (!key) return;
+      const prev = rej.get(key);
+      if (!prev) {
+        rej.set(key, { key, title: String(r?.display_name || ''), reason: String(r?.reason || ''), idx });
+        return;
+      }
+      if (!prev.title && r?.display_name) prev.title = String(r.display_name);
+      if (!prev.reason && r?.reason) prev.reason = String(r.reason);
+    });
+  });
+
+  const cards = [...acc.values()].sort((a, b) => b.runs - a.runs || a.idx - b.idx);
+  return { cards, rejected: [...rej.values()].sort((a, b) => a.idx - b.idx), turns, recorded };
+}
+
 // ── 关键知识 ─────────────────────────────────────────────────────
 
 export interface ScopeCard {

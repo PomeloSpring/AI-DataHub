@@ -525,7 +525,7 @@ export default function DictTodoTab({ onChanged }: {
                                 <UserPlus className="h-3 w-3 mr-1" />{tr('k_ae9956c8b3')}
                               </Button>
                               <Button size="sm" variant="ghost" className="h-7 text-xs"
-                                onClick={() => navigate(`/data/metrics?search=${encodeURIComponent(x.title)}`)}>
+                                onClick={() => navigate(`/ontology/metrics?search=${encodeURIComponent(x.title)}`)}>
                                 <ExternalLink className="h-3 w-3 mr-1" />{tr('k_05b3227b46')}
                               </Button>
                               <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-muted-foreground hover:text-red-500"
@@ -536,7 +536,7 @@ export default function DictTodoTab({ onChanged }: {
                           )}
                           {x.queue === 'term' && (
                             <Button size="sm" variant="outline" className="h-7 text-xs"
-                              onClick={() => navigate('/data/glossary')}>
+                              onClick={() => navigate('/ontology/glossary')}>
                               <ExternalLink className="h-3 w-3 mr-1" />{tr('k_8f2d2537d8')}
                             </Button>
                           )}

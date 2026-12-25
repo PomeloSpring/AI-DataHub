@@ -2070,6 +2070,29 @@ def to_palantir_yaml(doc_hydrated: dict) -> str:
 # 模型 CRUD
 # ═══════════════════════════════════════════════════════════════════
 
+def _parse_kb_ids(raw) -> list[int]:
+    """模型级同步目标 kb_ids 归一（JSON 字符串/list/None → 正整数列表，去重保序）。
+
+    容错读用：坏值按空处理（= 未配置，走默认路由，不是静默降级）；写入口另行严格校验。
+    """
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else []
+        except (ValueError, TypeError):
+            raw = []
+    if not isinstance(raw, list):
+        return []
+    out: list[int] = []
+    for x in raw:
+        try:
+            v = int(x)
+        except (TypeError, ValueError):
+            continue
+        if v > 0 and v not in out:
+            out.append(v)
+    return out
+
+
 def _row_to_model(row: dict, include_content: bool = True) -> dict:
     model = {
         "id": row["id"],
@@ -2086,6 +2109,8 @@ def _row_to_model(row: dict, include_content: bool = True) -> dict:
         "has_draft": bool(row["has_draft"]) if "has_draft" in row
                      else bool(str(row.get("draft_json_content") or "").strip()),
         "kb_id": row.get("kb_id"),
+        # P5 模型级多选同步目标清单（NULL/空数组 = 沿用全局 sync_ontology 默认路由）
+        "kb_ids": _parse_kb_ids(row.get("kb_ids")),
         "created_by": row.get("created_by", ""),
         "created_at": row["created_at"].isoformat() if hasattr(row["created_at"], "isoformat") else row["created_at"],
         "updated_at": row["updated_at"].isoformat() if hasattr(row["updated_at"], "isoformat") else row["updated_at"],
@@ -2098,7 +2123,8 @@ def _row_to_model(row: dict, include_content: bool = True) -> dict:
 
 
 def list_models(datasource_id: int = None, include_archived: bool = False,
-                allowed_datasource_ids: Optional[set] = None) -> list:
+                allowed_datasource_ids: Optional[set] = None,
+                viewer_idents: Optional[set] = None) -> list:
     """模型列表（不含大字段）。
 
     默认排除 archived —— 归档的历史版本属于对应模型的「版本管理」，
@@ -2110,11 +2136,13 @@ def list_models(datasource_id: int = None, include_archived: bool = False,
     杜绝同站跨源泄漏）；system（平台元数据层）全员可见。
     allowed_datasource_ids 三态：None=内部调用不限制；set=按授权过滤（**空集=无任何
     非 system 本体可见，fail-closed**，不得当全量）。
+    viewer_idents：调用者身份标识集（user_id / 用户名），仅用于「无物理归属」模型的
+    fail-closed 归属裁决（仅创建者可见，见 can_view_model）。
 
     datasource_id 筛选：本源触达的本体（业务/源）+ 系统本体（跨源语义层常驻）。
     """
     sql = (
-        "SELECT id, datasource_id, name, kind, domain, status, object_count, kb_id, created_by, "
+        "SELECT id, datasource_id, name, kind, domain, status, object_count, kb_id, kb_ids, created_by, "
         "created_at, updated_at, deploy_sites, "
         "(draft_json_content IS NOT NULL AND draft_json_content <> '') AS has_draft "
         "FROM adh_ontology_models"
@@ -2142,9 +2170,13 @@ def list_models(datasource_id: int = None, include_archived: bool = False,
         ds_id = int(model.get("datasource_id") or 0)
         scope = _model_scope_ids_from_row(r, name_id_map)   # 主源 ∪ deploy_sites 路由源
         # 授权收口（与 can_view_model 同口径）：system 全员；具体触达源的业务本体按 scope∩授权；
-        # 无具体源归属的抽象业务本体（scope 空）跨源共享→不滤。
+        # 无具体源归属的抽象业务本体（scope 空）**不再全员可见**（fail-closed）：
+        # 仅创建者可见（见 can_view_model）。
         if allowed is not None and kind != "system":
-            if scope and not (scope & allowed):
+            if scope:
+                if not (scope & allowed):
+                    continue
+            elif not _creator_matches(model, viewer_idents):
                 continue
         # 数据源筛选：选了某源时，本源触达的本体 + 系统/抽象跨源本体常驻（不因选源被滤掉）
         if datasource_id:
@@ -2155,7 +2187,16 @@ def list_models(datasource_id: int = None, include_archived: bool = False,
     return out
 
 
-def list_external_objects(model_id: int, allowed_datasource_ids: Optional[set] = None) -> list:
+def _creator_matches(model: dict, viewer_idents: Optional[set]) -> bool:
+    """无物理归属模型的 fail-closed 归属裁决：创建者本人可见，其余一律不可见。"""
+    ident = str(model.get("created_by") or "").strip()
+    if not ident or not viewer_idents:
+        return False
+    return ident in {str(x) for x in viewer_idents if str(x).strip()}
+
+
+def list_external_objects(model_id: int, allowed_datasource_ids: Optional[set] = None,
+                          viewer_idents: Optional[set] = None) -> list:
     """其他**生效**模型的对象清单（跨模型关系的可选目标），只读。
 
     为什么需要它（2026-12-16）：跨系统关系只能把 `links[].target` 写成对侧对象 key，
@@ -2177,7 +2218,8 @@ def list_external_objects(model_id: int, allowed_datasource_ids: Optional[set] =
     own_kind = str(own.get("kind") or "")
 
     visible = [
-        m for m in (list_models(allowed_datasource_ids=allowed_datasource_ids) or [])
+        m for m in (list_models(allowed_datasource_ids=allowed_datasource_ids,
+                                viewer_idents=viewer_idents) or [])
         if int(m.get("id") or 0) != mid and str(m.get("status") or "") == "active"
         and ((str(m.get("kind") or "") == "system") if own_kind == "system"
              else (str(m.get("kind") or "") != "system"))
@@ -2240,12 +2282,19 @@ def _model_scope_ids_from_row(row: dict, name_id_map: dict) -> set:
     return ids
 
 
-def can_view_model(model: dict, allowed_datasource_ids: Optional[set]) -> bool:
+def can_view_model(model: dict, allowed_datasource_ids: Optional[set],
+                   viewer_idents: Optional[set] = None) -> bool:
     """单模型可见性裁决（与 list_models 同口径，供详情/版本等读端点复用）。
 
     源本体已退役：business/system 合并语义下不再区分对待 —— system 全员可见（平台
     元数据层）；business（含原 source 迁移而来）按模型触达数据源（主源∪deploy_sites
     路由源）与授权集求交，按 id 粒度收口（杜绝同站跨源泄漏）。None=内部调用不限制。
+
+    无物理归属（既无主源又无 deploy_sites）的抽象业务本体：旧口径「跨源共享语义、
+    全员可见」（2026-12-24 修正 **安全缺口**）——语料抽取产出的本体极可能正是这种形状，
+    含敏感业务口径时等于绕过数据源授权。改为 **fail-closed**：仅创建者可见
+    （viewer_idents 携带 user_id/用户名，与服务端真值 created_by 比对）；
+    他人可见需后续按语料库归属/模型级显式授权派生，不得默认全员。
     """
     if allowed_datasource_ids is None:
         return True   # 内部调用
@@ -2258,8 +2307,8 @@ def can_view_model(model: dict, allowed_datasource_ids: Optional[set]) -> bool:
     scope = model_source_scope_ids(int(model.get("id") or 0), ds_id)
     if scope:
         return bool(scope & allowed)
-    # 无具体数据源归属的抽象业务本体（既无主源又无 deploy_sites）：跨源共享语义，全员可见。
-    return True
+    # 无具体数据源归属的抽象业务本体：仅创建者可见（fail-closed，不再全员）
+    return _creator_matches(model, viewer_idents)
 
 
 def list_versions(model_id: int) -> list:
@@ -2305,7 +2354,7 @@ def get_model_meta(model_id: int) -> Optional[dict]:
     with get_metadata_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, datasource_id, name, kind, domain, status, updated_at "
+                "SELECT id, datasource_id, name, kind, domain, status, created_by, updated_at "
                 "FROM adh_ontology_models WHERE id = %s", (model_id,))
             row = cur.fetchone()
     return dict(row) if row else None
@@ -2452,6 +2501,40 @@ def _trigger_kb_sync(model_id: int) -> None:
         logger.warning("[ontology] model %s 知识库同步未能启动: %s", model_id, e)
 
 
+def _rename_model_family(cur, model: dict, model_id: int, name: str) -> str:
+    """版本家族改名的**唯一实现**（save_draft / save_draft_only / rename_model 同源）。
+
+    版本家族按 datasource_id + name 归组（``list_versions``），所以改名必须同时做两件事：
+    ① 撞名 fail-loud —— 另一家族已占用新名时拒绝，绝不静默合并家族；
+    ② 同名历史版本行同步改名 —— 否则改完「版本管理」视图就丢历史（家族被切碎）。
+
+    只改**其它家族行**（``id <> model_id``）；当前行由调用方主 UPDATE 一起带 name，
+    保证与正文写入同一事务。返回归一后的名字（未变则原样返回）。
+    """
+    new_name = str(name or "").strip()
+    if not new_name:
+        raise ValueError("模型名字不能为空")
+    old_name = str(model.get("name") or "")
+    if new_name == old_name:
+        return new_name
+    ds = model.get("datasource_id")
+    cur.execute(
+        "SELECT id FROM adh_ontology_models "
+        "WHERE COALESCE(datasource_id, 0) = COALESCE(%s, 0) "
+        "AND name = %s AND id <> %s LIMIT 1",
+        (ds, new_name, model_id),
+    )
+    if cur.fetchone():
+        raise ValueError(f"已存在同名模型（含历史版本）: {new_name}")
+    cur.execute(
+        "UPDATE adh_ontology_models SET name = %s "
+        "WHERE COALESCE(datasource_id, 0) = COALESCE(%s, 0) "
+        "AND name = %s AND id <> %s",
+        (new_name, ds, old_name, model_id),
+    )
+    return new_name
+
+
 def save_draft_only(model_id: int, json_content: str, name: str = None,
                     created_by: str = "", strict: bool = False) -> dict:
     """只存草案，**不碰生效内容、不级联**（两段式第一段）。
@@ -2497,14 +2580,21 @@ def save_draft_only(model_id: int, json_content: str, name: str = None,
               "未提交的字段/属性/关系一律保留）；新增对象请用 add_ontology_objects；"
               "确需删减请在提交里显式声明 _declared_removals / _declared_link_removals")
     now = _now()
+    renamed = ""
     with get_metadata_conn() as conn:
         with conn.cursor() as cur:
+            if name is not None:
+                # 草案改名与 save_draft 同源校验（撞名 fail-loud + 家族历史版本同步改名）：
+                # 裸 UPDATE name 会绕过撞名检查并切碎版本家族（历史缺陷）。
+                candidate = _rename_model_family(cur, model, model_id, name)
+                if candidate != str(model.get("name") or ""):
+                    renamed = candidate
             cur.execute(
                 "UPDATE adh_ontology_models SET draft_json_content=%s, draft_base_stamp=%s, "
-                "draft_updated_at=%s, draft_updated_by=%s" + (", name=%s" if name else "") +
+                "draft_updated_at=%s, draft_updated_by=%s" + (", name=%s" if renamed else "") +
                 " WHERE id=%s",
                 ((json.dumps(doc, ensure_ascii=False), _doc_fingerprint(base), now,
-                  str(created_by or "")) + ((name,) if name else ()) + (model_id,)))
+                  str(created_by or "")) + ((renamed,) if renamed else ()) + (model_id,)))
         conn.commit()
     out = get_model(model_id)
     out["draft_pending"] = True
@@ -3279,18 +3369,59 @@ def patch_object(model_id: int, object_key: str, patch: dict, *,
     }
 
 
-MODEL_PATCH_SCALARS = ("domain", "description", "sources")
+MODEL_PATCH_SCALARS = ("domain", "description", "sources", "name")
+
+
+def rename_model(model_id: int, name: str, *, created_by: str = "") -> dict:
+    """模型改名（只改模型行 ``name``，不碰正文/草案列）。
+
+    为什么单独一条：``name`` 是模型行上的元数据、不在 canonical doc 里，改名**立即生效**；
+    走 ``save_draft_only`` 会把「正文没有任何改动」的模型标成有待发布草案（假待发布）。
+    校验与家族同步复用 ``_rename_model_family``（撞名 fail-loud + 同名历史版本同步改名）。
+
+    生效模型改名会改变知识库文档标题（``title = f"{TITLE_PREFIX}{name}.md"``），
+    故改名后触发一次知识库同步（后台线程，结果落 ``adh_ontology_kb_sync_state`` 可查）。
+    """
+    model = get_model(model_id)
+    if not model:
+        raise ValueError("模型不存在")
+    if str(model.get("kind") or "") == "system":
+        raise ValueError("系统能力本体由声明目录维护（system_ontology_catalog.py + "
+                         "refresh_system_ontology.py），改名会被下次刷新覆盖；"
+                         "请改声明目录后重跑刷新脚本")
+    if str(model.get("status") or "") == "archived":
+        raise ValueError("已归档模型不可编辑；如需修改请先在版本管理中回滚激活")
+    old_name = str(model.get("name") or "")
+    with get_metadata_conn() as conn:
+        with conn.cursor() as cur:
+            new_name = _rename_model_family(cur, model, model_id, name)
+            if new_name != old_name:
+                cur.execute("UPDATE adh_ontology_models SET name = %s WHERE id = %s",
+                            (new_name, model_id))
+        conn.commit()
+    if new_name == old_name:
+        return {"mode": "unchanged", "model_id": int(model_id), "changed_fields": [],
+                "draft_pending": bool(get_draft(model_id).get("has_draft")),
+                "note": "提交的值与当前名称一致，未改动"}
+    if str(model.get("status") or "") == "active":
+        _trigger_kb_sync(model_id)
+    logger.info("[ontology] rename_model model=%s %s -> %s by=%s",
+                model_id, old_name, new_name, created_by)
+    return {"mode": "updated", "model_id": int(model_id), "changed_fields": ["name"],
+            "draft_pending": bool(get_draft(model_id).get("has_draft")),
+            "warnings": [], "destructive": False,
+            "note": ("模型名称已更新（名称立即生效，不依赖发布）；"
+                     "生效模型已触发知识库同步，结果可在同步徽章查看")}
 
 
 def patch_model_scalars(model_id: int, patch: dict, *, created_by: str = "") -> dict:
-    """doc **顶层**标量白名单（``domain`` / ``description`` / ``sources``）落草案。
+    """doc **顶层**标量白名单（``domain`` / ``description`` / ``sources``）与模型改名**落草案/立即**。
 
     与 ``patch_object``（对象级）分工：这里只改文档级元信息，不碰任何对象。
 
-    为什么**不支持** ``name``：``save_draft_only`` 改名是裸 ``UPDATE ... name=%s``，**没有**
-    ``save_draft`` 的「同名模型（含历史版本）fail-loud 拒绝」，而版本家族按
-    ``datasource_id + name`` 归组（``list_versions``）→ 走草案改名会绕过撞名检查造成家族错乱。
-    要支持须先在草案通道补同源撞名检查；在此之前**显式拒**（不静默忽略）。
+    ``name`` 是模型行元数据（不在 doc 里，立即生效）：草案通道已补与 ``save_draft``
+    同源的撞名检查 + 家族同步改名（``_rename_model_family``），故可放开；
+    仅改名不改正文时走 ``rename_model``（不凭空造待发布草案）。
     """
     model = get_model(model_id)
     if not model:
@@ -3303,10 +3434,6 @@ def patch_model_scalars(model_id: int, patch: dict, *, created_by: str = "") -> 
         raise ValueError("已归档模型不可编辑；如需修改请先在版本管理中回滚激活")
     if not isinstance(patch, dict):
         raise ValueError("patch 必须是对象")
-    if "name" in patch:
-        raise ValueError(
-            "顶层 name 不走草案通道：草案改名会绕过 save_draft 的「同名模型（含历史版本）」"
-            "撞名检查，造成版本家族错乱。请到版本管理里新建版本，或先补同源撞名检查")
     unknown = sorted(k for k in patch if k not in MODEL_PATCH_SCALARS)
     if unknown:
         raise ValueError(
@@ -3322,6 +3449,14 @@ def patch_model_scalars(model_id: int, patch: dict, *, created_by: str = "") -> 
         raise ValueError("模型正文必须是对象")
 
     changed: list[str] = []
+    new_name: str | None = None
+    if patch.get("name") is not None:
+        cand = str(patch.get("name") or "").strip()
+        if not cand:
+            raise ValueError("模型名字不能为空")
+        if cand != str(model.get("name") or ""):
+            new_name = cand
+            changed.append("name")
     for f in ("domain", "description"):
         if f not in patch or patch.get(f) is None:
             continue
@@ -3342,8 +3477,16 @@ def patch_model_scalars(model_id: int, patch: dict, *, created_by: str = "") -> 
                 "draft_pending": bool(get_draft(model_id).get("has_draft")),
                 "note": "提交的值与当前草案/生效版一致，未写草案"}
 
+    doc_changed = [f for f in changed if f != "name"]
+    if not doc_changed:
+        # 仅改名：名称立即生效、不动正文，不凭空造待发布草案
+        return rename_model(model_id, new_name or "", created_by=created_by)
+
     saved = save_draft_only(model_id, json.dumps(doc, ensure_ascii=False),
-                            created_by=created_by, strict=True)
+                            name=new_name, created_by=created_by, strict=True)
+    if new_name and str(model.get("status") or "") == "active":
+        # 正文改动生效仍需发布；但改名立即改变了知识库文档标题，故同 save_draft 一样触发同步
+        _trigger_kb_sync(model_id)
     logger.info("[ontology] patch_model_scalars model=%s fields=%s by=%s",
                 model_id, changed, created_by)
     return {
@@ -4306,24 +4449,7 @@ def save_draft(model_id: int, json_content: str, name: str = None,
             # 故同名归档历史版本须同步改名，否则 rename 后版本管理视图丢失历史；
             # 撞名（另一家族已占用新名）fail-loud 拒绝，不静默合并家族。
             if name is not None:
-                name = name.strip()
-                if not name:
-                    raise ValueError("模型名字不能为空")
-                if name != str(model.get("name") or ""):
-                    cur.execute(
-                        "SELECT id FROM adh_ontology_models "
-                        "WHERE COALESCE(datasource_id, 0) = COALESCE(%s, 0) "
-                        "AND name = %s AND id <> %s LIMIT 1",
-                        (model["datasource_id"], name, model_id),
-                    )
-                    if cur.fetchone():
-                        raise ValueError(f"已存在同名模型（含历史版本）: {name}")
-                    cur.execute(
-                        "UPDATE adh_ontology_models SET name = %s "
-                        "WHERE COALESCE(datasource_id, 0) = COALESCE(%s, 0) "
-                        "AND name = %s AND id <> %s",
-                        (name, model["datasource_id"], model["name"], model_id),
-                    )
+                name = _rename_model_family(cur, model, model_id, name)
             cur.execute(
                 "UPDATE adh_ontology_models SET json_content = %s, yaml_content = %s, "
                 "md_content = %s, object_count = %s, updated_at = %s"
@@ -4489,16 +4615,122 @@ def save_draft(model_id: int, json_content: str, name: str = None,
 
 
 def set_model_kb(model_id: int, kb_id: Optional[int]) -> dict:
-    """【已退役】为模型选定目标知识库。知识库归属已按裁决统一，不再按模型选库。
+    """【已退役】单值选库入口。请改用 ``set_model_kb_targets``（模型级多选同步目标）。
 
-    归属裁决（按 kind）：业务本体与 AS-BOT 系统本体**共用**全局 sync_ontology 知识库
-    （RAG 检索是两者共同用途）；源本体不做 RAG（只服务语义检索/取数）。
-    故 per-model 选库入口废除；传入任何 kb_id 一律显式拒绝，不静默忽略。
-    存量 kb_id 列冻结保留（审计追溯），不再参与路由。
+    历史：2026-11 曾以「业务本体与 AS-BOT 系统本体共用全局 sync_ontology 知识库」为理由
+    废除 per-model 选库；**2026-12-24 需求反馈推翻了该理由**：用户要求同步目标可配置多选
+    （发布后自动同步多个知识库，未来还要更细分）。因此能力已由新函数
+    ``set_model_kb_targets(model_id, kb_ids)`` 以「清单（空=默认路由）」的新口径恢复。
+    本函数保留为退役入口并显式 raise，防止旧调用方静默回退到单值语义；
+    存量 ``kb_id`` 列继续冻结，仅作审计追溯。
     """
     raise ValueError(
-        "知识库归属已统一：业务本体与 AS-BOT 系统本体共用全局知识库，"
-        "源本体不做 RAG（只服务语义检索），无需也不能按模型选择知识库")
+        "单值选库入口已退役：请改用 set_model_kb_targets 设置模型级多选同步目标"
+        "（kb_ids 为空表示沿用默认同步目标）")
+
+
+def set_model_kb_targets(model_id: int, kb_ids: Optional[list]) -> dict:
+    """设置模型级同步目标知识库清单（多选；空/None = 清空绑定，沿用全局默认路由）。
+
+    为什么新函数：单值 ``set_model_kb`` 的退役理由已被本需求推翻（2026-12-24），但旧入口
+    不复活（防止旧调用方静默回退到单值语义）；新口径「清单 + 空=默认」由本函数承担。
+
+    校验（宁缺勿错，不静默丢弃）：
+      · 每个 id 必须是可用目标：qmind + active + 有真实 notebook；
+      · 含不可用项 → 显式报错并回库名与原因（不静默筛掉，也不静默换库）。
+    级联：生效模型目标变更后异步重推到新目标，并从被移除的旧库下线同名文档
+    （失败落水位线/日志，不回滚配置）；同步失败由徽章/水位线可查。
+    """
+    import threading
+
+    model = get_model(model_id)
+    if not model:
+        raise ValueError("模型不存在")
+    raw = [] if kb_ids is None else kb_ids
+    if not isinstance(raw, list):
+        raise ValueError("kb_ids 需为数组（空数组表示清空绑定，沿用默认同步目标）")
+
+    from backend.modules.catalog.services.ontology_kb_sync import (
+        _resolve_kb_id_targets, resolve_kb_target,
+    )
+
+    new_ids: list[int] = []
+    invalid: list[str] = []
+    for x in raw:
+        try:
+            kid = int(x)
+        except (TypeError, ValueError):
+            raise ValueError(f"kb_ids 含非法项：{x!r}")
+        if kid <= 0:
+            raise ValueError(f"kb_ids 含非法项：{x!r}")
+        if kid in new_ids:
+            continue
+        if resolve_kb_target(kid):
+            new_ids.append(kid)
+            continue
+        _, unavailable = _resolve_kb_id_targets([kid])
+        u = unavailable[0] if unavailable else {
+            "name": f"知识库(id={kid})", "reason": "目标库不可用"}
+        invalid.append(f"{u['name']}（{u['reason']}）")
+    if invalid:
+        raise ValueError("同步目标知识库不可用：" + "、".join(invalid))
+
+    old_ids = _parse_kb_ids(model.get("kb_ids"))
+    removed_ids = [k for k in old_ids if k not in new_ids]
+    payload = json.dumps(new_ids, ensure_ascii=False) if new_ids else None
+    with get_metadata_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE adh_ontology_models SET kb_ids = %s, updated_at = %s WHERE id = %s",
+                (payload, _now(), model_id),
+            )
+        conn.commit()
+
+    updated = get_model(model_id) or {}
+    target_names: list[str] = []
+    if new_ids:
+        try:
+            from backend.modules.catalog.services.ontology_kb_sync import (
+                sync_targets_for_model,
+            )
+            target_names = [t.get("name") or str(t.get("id"))
+                            for t in sync_targets_for_model(updated)]
+        except Exception as e:  # noqa: BLE001 — 名称回显失败不影响已保存配置
+            logger.warning("[Ontology] model %s 同步目标名称回显失败: %s", model_id, e)
+
+    # 目标变更级联（异步，不阻塞保存）：从被移除的旧库下线文档 + 重推到当前目标。
+    # 仅生效模型有上云文档；失败不回滚配置，水位线/服务端日志可查（no-silent-degradation）。
+    if str(model.get("status") or "") == "active" and (removed_ids or new_ids):
+        name = str(model.get("name") or f"model-{model_id}")
+
+        def _cascade_targets() -> None:
+            try:
+                if removed_ids:
+                    from backend.modules.catalog.services.ontology_kb_sync import (
+                        _remove_from_targets,
+                    )
+                    old_targets = [kb for kb in (resolve_kb_target(k) for k in removed_ids) if kb]
+                    if old_targets:
+                        _remove_from_targets(name, old_targets)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("[Ontology] model %s 旧同步目标下线失败: %s", model_id, e)
+            try:
+                from backend.modules.catalog.services.ontology_kb_sync import sync_model_to_qmind
+                sync_model_to_qmind(model_id)
+            except Exception as e:  # noqa: BLE001
+                logger.error("[Ontology] model %s 改目标后重推失败: %s", model_id, e)
+
+        threading.Thread(target=_cascade_targets, daemon=True,
+                         name=f"onto-kb-retarget-{model_id}").start()
+
+    return {
+        "success": True,
+        "model_id": model_id,
+        "kb_ids": new_ids,
+        "mode": "explicit" if new_ids else "default",
+        "target_names": target_names,
+        "removed_kb_ids": removed_ids,
+    }
 
 
 def _expand_objects(doc: dict, model_id: int, datasource_id: int, kind: str = "") -> int:

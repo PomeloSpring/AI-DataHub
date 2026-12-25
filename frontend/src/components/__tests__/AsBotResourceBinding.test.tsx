@@ -12,6 +12,7 @@ vi.mock('@/api/client', () => ({ default: { get: vi.fn(), post: vi.fn(), put: vi
 vi.mock('@/api/scheduledTask', () => ({
   listNotificationChannels: vi.fn(),
   createScheduledTask: vi.fn(), updateScheduledTask: vi.fn(), regenerateWebhookToken: vi.fn(),
+  listSkillOptions: vi.fn(), listTaskAsBotOptions: vi.fn(),
 }));
 vi.mock('@/stores/workspaceStore', () => ({ useWorkspaceStore: () => ({ currentWorkspaceId: 99 }) }));
 vi.mock('@/components/CronInput', () => ({ default: () => null }));
@@ -33,6 +34,8 @@ beforeEach(() => {
     return { data: [] };
   });
   vi.mocked(api.listNotificationChannels).mockResolvedValue([]);
+  vi.mocked(api.listSkillOptions).mockResolvedValue({ items: [], bound: [], reason: '' });
+  vi.mocked(api.listTaskAsBotOptions).mockResolvedValue({ items: [], default_as_bot_key: '', reason: '' });
   // 报告模板候选现取字模库（useVisLibrary），scheduledTask 侧不再有该入口
   Element.prototype.hasPointerCapture = () => false;
   Element.prototype.setPointerCapture = () => {};

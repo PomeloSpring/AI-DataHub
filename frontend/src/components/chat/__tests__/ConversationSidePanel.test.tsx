@@ -204,20 +204,22 @@ describe('ConversationSidePanel', () => {
     await waitFor(() => expect(props.onJumpToMessage).toHaveBeenCalledWith(1));
   });
 
-  it('历史会话（整份缺装载字段）说「未记录」，不说「没加载」', () => {
+  it('技能小节无装载事实时不渲染，不出解释说明', () => {
     renderPanel({ messages: [{ role: 'assistant', content: '旧回答' } as ChatMessage] });
-    expect(screen.getByText(/早于「技能加载记录」上线/)).toBeInTheDocument();
+    expect(screen.queryByText('会话技能')).toBeNull();
+    expect(screen.queryByText(/早于「技能加载记录」上线/)).toBeNull();
     expect(screen.queryByText(/还没有加载过技能细则/)).toBeNull();
   });
 
-  it('有记录但一条技能都没加载 → 明确说没加载，不与历史会话混说', () => {
+  it('有记录但一条技能都没加载时同样不出解释说明', () => {
     renderPanel({
       messages: [{
         role: 'assistant', content: '答',
         skills_loaded: [], skills_attached: [], skills_fetched: [],
       } as ChatMessage],
     });
-    expect(screen.getByText(/还没有加载过技能细则/)).toBeInTheDocument();
+    expect(screen.queryByText('会话技能')).toBeNull();
+    expect(screen.queryByText(/还没有加载过技能细则/)).toBeNull();
   });
 
   it('场景卡：显示业务名与「点名/命中」两个回合数，跳转锚到首次生效那一轮', async () => {
@@ -256,9 +258,32 @@ describe('ConversationSidePanel', () => {
     expect(screen.queryByText(/本会话没有分析场景参与/)).toBeNull();
   });
 
-  it('场景：历史会话（整份缺字段）说「无法回看」，不说「没选场景」', () => {
+  it('委派：协调过与没请动的分别列出（点名了却没生效必须看得见）', () => {
+    renderPanel({
+      messages: [{
+        role: 'assistant', content: '答',
+        delegations: [{ agent_key: 'ops', display_name: '运维分析助手', status: 'completed', duration_ms: 1800 }],
+        agents_rejected: [{ key: 'fin', display_name: '财务分析助手', reason: '本轮未开放委派' }],
+      } as ChatMessage],
+    });
+    expect(screen.getByText('本次协调的智能体')).toBeInTheDocument();
+    expect(screen.getByText('运维分析助手')).toBeInTheDocument();
+    expect(screen.getByText('1 次 · 1800ms')).toBeInTheDocument();
+    expect(screen.getByText('点名了但没协调上')).toBeInTheDocument();
+    expect(screen.getByText('财务分析助手')).toBeInTheDocument();
+    expect(screen.getByText('本轮未开放委派')).toBeInTheDocument();
+  });
+
+  it('委派：没有记账也没有委派时不开区块（不给侧栏摆一个永空栏位）', () => {
+    renderPanel({ messages: [{ role: 'assistant', content: '答' } as ChatMessage] });
+    expect(screen.queryByText('本次协调的智能体')).toBeNull();
+    expect(screen.queryByText('点名了但没协调上')).toBeNull();
+  });
+
+  it('场景小节无使用事实时不渲染，不出解释说明', () => {
     renderPanel({ messages: [{ role: 'assistant', content: '旧回答' } as ChatMessage] });
-    expect(screen.getByText(/早于「场景使用记录」上线/)).toBeInTheDocument();
+    expect(screen.queryByText('本次使用的场景')).toBeNull();
+    expect(screen.queryByText(/早于「场景使用记录」上线/)).toBeNull();
     expect(screen.queryByText(/本会话没有分析场景参与/)).toBeNull();
   });
 
@@ -273,11 +298,13 @@ describe('ConversationSidePanel', () => {
     expect(screen.queryByText(/\b99\b/)).toBeNull();
   });
 
-  it('没有产物也没有知识时给引导文案，而不是空白块', () => {
+  it('空会话不出解释说明，只保留有内容的区块', () => {
     renderPanel({ messages: [{ role: 'user', content: '你好' } as ChatMessage] });
-    expect(screen.getByText(/还没有报告草稿/)).toBeInTheDocument();
-    expect(screen.getByText(/还没有可摘取的知识/)).toBeInTheDocument();
-    // 还没有回答回合（新会话）：技能小节给“发送后就会列出”，不报“未记录”
-    expect(screen.getByText(/发送消息后，这里会列出/)).toBeInTheDocument();
+    expect(screen.queryByText(/还没有报告草稿/)).toBeNull();
+    expect(screen.queryByText(/还没有文档/)).toBeNull();
+    expect(screen.queryByText(/还没有可摘取的知识/)).toBeNull();
+    expect(screen.queryByText(/发送消息后，这里会列出/)).toBeNull();
+    expect(screen.getByText('会话产物')).toBeInTheDocument();
+    expect(screen.getByText('会话工作区文件')).toBeInTheDocument();
   });
 });

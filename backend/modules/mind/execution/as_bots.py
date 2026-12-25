@@ -100,6 +100,12 @@ def _normalize(row: dict) -> dict:
         "max_tool_rounds": _optional_int(row.get("max_tool_rounds")),
         "chart_enabled": bool(row.get("chart_enabled", 1)),
         "permission_mode": row.get("permission_mode") or "inherit",
+        # 会话表面（chat=问数界面 / studio=Studio 界面）。**与 grant_source 正交**：
+        # 后者是“这个助手你能不能拿到”（可达性来源），本字段是“它长在哪个界面上”。
+        # 过去前端拿 grant_source==='extra' 当 Studio 判据，于是新建任何问数型域助手
+        # 都会错穿 Studio 外壳（暗色壳 / `@` 目标域 / 历史抽走）。缺列（未跑迁移）时
+        # 回 chat：宁可回到“没有 Studio 壳”这个可见现象，不拿可达性当表面猜。
+        "chat_surface": (str(row.get("chat_surface") or "").strip().lower() or "chat"),
         "workspace_id": row.get("workspace_id") or 0,
         "is_default": bool(row.get("is_default", 0)),
         "i18n": _parse_json(row.get("i18n"), {}),
@@ -284,39 +290,53 @@ def resolve_selectable_as_bots(workspace_id: int, user_role: str = "", user_id: 
             + _normalize_rows(extra, "extra", include_unavailable))
 
 
-def extra_only_keys(user_id: int, workspace_id: int) -> list[str]:
-    """只能靠**额外授权**用到的 AS-BOT key（授权表命中 − 角色绑定命中）。
+def resolve_delegatable_as_bots(workspace_id: int, user_role: str = "", user_id: int = 0,
+                                declared_keys=None, main_key: str = "") -> list[dict]:
+    """本轮**可协调**的子智能体行 = `tools.delegates` 声明 ∩ 角色可达集。
 
-    用途单一：问数侧会话历史用它把这些 key 的会话排除掉（问数与 Studio 各看各的）。
-    **不参与任何授权裁决** —— 会话本身仍按 user_id 归属过滤，这里只决定「问数历史
-    不列哪些会话」。
+    为什么必须再求一次可达交集：声明面（管理员在这个 AS-BOT 上写了哪些 key）与
+    可达面（当前用户角色能不能用那个 AS-BOT）是两个事实，只看得声明就等于把“被
+    授到其他助手”当授权依据 —— 那正是 `resolve_as_bots` 两路分离要防的权限放大。
+    交集外的 key 既不渲染进提示词（不承诺做不到的事），也不被 PreToolUse 接受（fail-closed）。
 
-    去重口径与 `resolve_selectable_as_bots` 必须一致：同一 key 既角色绑定又额外授权时
-    算角色绑定（问数侧本来就该看见它），不算额外授权 —— 否则问数历史会被自己也能
-    主动打开的那类会话挤掉。
+    自己不候选：主 AS-BOT 永远是会话归属与管理者（基线 2/9），把自己注册成子智能体
+    只会得到“用子线程重跑自己”的循环。
 
-    不走 config_cache：调用方是会话列表接口（自带 conversation_cache 档），再叠一层
-    只会让撤权后的可见性窗口变成两个 TTL 的较大者。
+    不走 config_cache：`resolve_selectable_as_bots` 已经定了同样的口径（调用方自带会话档
+    缓存），再叠一层只会把撤权后的可见性窗口撑成两个 TTL 的较大者。
     """
+    declared = [str(k or "").strip() for k in (declared_keys or []) if str(k or "").strip()]
+    if not declared:
+        return []
+    selectable = resolve_selectable_as_bots(workspace_id, user_role, user_id=user_id,
+                                           include_unavailable=False)
+    by_key = {str(r.get("as_bot_key") or ""): r for r in selectable}
+    # 按声明顺序返回（上限 3，不会漂成几十项）：提示词与 `Agent` 选择器都按这个顺序渲染，
+    # 换一个后台查询顺序就改模型候选顺序，排查时会误以为是提示词改动带来的。
+    return [by_key[k] for k in dict.fromkeys(declared)
+            if k != (main_key or "") and k in by_key]
+
+
+def surface_keys(user_id: int, workspace_id: int, surface: str = "studio") -> list[str]:
+    """按**会话表面**取该用户可达的 AS-BOT key（Studio 历史隔离与定时任务候选都靠它）。
+
+    取代的是旧 `extra_only_keys`（按“只能靠额外授权拿到”算）：那是**可达性**不是**表面**，
+    两者在只有一个 studio 行的今天等价，一旦授了第二个域助手就会把它的会话从问数历史里
+    抽走（用户视角=会话凭空消失），所以旧函数已随本批删除 —— Studio 判据只此一处。
+    """
+    wanted = str(surface or "studio").strip().lower()
     role_ids = _role_ids_of_user(user_id, workspace_id, False, False)
     if not role_ids:
         return []
     placeholders = ", ".join(["%s"] * len(role_ids))
-    role_bound = {
-        r["as_bot_key"] for r in _query(
-            f"SELECT as_bot_key FROM adh_as_bots WHERE role_id IN ({placeholders}) AND is_active = 1",
-            tuple(role_ids),
-        )
-    }
-    granted = _query(
-        f"SELECT b.as_bot_key FROM adh_as_bots b "
-        f"JOIN adh_role_as_bot_grants g ON g.as_bot_key = b.as_bot_key "
-        f"WHERE g.role_id IN ({placeholders}) AND b.is_active = 1 ORDER BY b.id",
-        tuple(role_ids),
+    rows = _query(
+        f"SELECT DISTINCT b.as_bot_key FROM adh_as_bots b "
+        f"LEFT JOIN adh_role_as_bot_grants g ON g.as_bot_key = b.as_bot_key "
+        f"WHERE b.is_active = 1 AND b.chat_surface = %s "
+        f"AND (b.role_id IN ({placeholders}) OR g.role_id IN ({placeholders}))",
+        (wanted, *tuple(role_ids), *tuple(role_ids)),
     )
-    return list(dict.fromkeys(
-        r["as_bot_key"] for r in granted if r["as_bot_key"] not in role_bound
-    ))
+    return list(dict.fromkeys(str(r["as_bot_key"]) for r in rows if r.get("as_bot_key")))
 
 
 def default_as_bot(as_bots: list[dict]) -> Optional[dict]:

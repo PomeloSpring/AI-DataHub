@@ -187,11 +187,7 @@ export default function SessionFilesPanel({ workspaceId, conversationId, refresh
         <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">
           {error}
         </p>
-      ) : files.length === 0 ? (
-        <p className="text-xs text-muted-foreground">
-          {t('sessionFiles.empty')}
-        </p>
-      ) : (
+      ) : files.length === 0 ? null : (
         <>
           <ul className="space-y-1">
             {files.map(f => {

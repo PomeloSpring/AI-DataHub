@@ -401,6 +401,23 @@ def _group_key(skill: dict) -> str:
     return str(skill.get("exclusive_group") or "").strip()
 
 
+def _filter_capable(skills: list, available: set, reasons: dict) -> list:
+    """能力门控（规则 1）：`requires_any` 声明的工具本会话一个都没注册 → 剔出候选并记原因。
+
+    唯一实现点：`_select_skill_bodies`（常驻正文）与 `select_native_skills`（原生装载可见集）
+    必须共用它，否则两条通道的"哪些技能可用"会漂移成两套口径。
+    """
+    capable: list = []
+    for s in skills:
+        key = s.get("name") or s.get("display_name") or ""
+        needs = [str(x).strip() for x in (s.get("requires_any") or []) if str(x).strip()]
+        if needs and not (set(needs) & available):
+            reasons[key] = "本会话未授权 " + "/".join(needs) + " 工具"
+            continue
+        capable.append(s)
+    return capable
+
+
 def _take_by_score(pool: list, q_norm: str, quota: int, chosen: list,
                    reasons: dict | None = None) -> list:
     """按触发词命中数从高到低补位，同一 exclusive_group 只取一个。
@@ -488,14 +505,7 @@ def _select_skill_bodies(skills: list, capabilities: dict | None,
         return [], {}, list(pinned_names)
     available = _session_tool_suffixes(capabilities)
     reasons: dict = {}
-    capable: list = []
-    for s in skills:
-        key = s.get("name") or s.get("display_name") or ""
-        needs = [str(x).strip() for x in (s.get("requires_any") or []) if str(x).strip()]
-        if needs and not (set(needs) & available):
-            reasons[key] = "本会话未授权 " + "/".join(needs) + " 工具"
-            continue
-        capable.append(s)
+    capable = _filter_capable(skills, available, reasons)
     matched = {n for n in pinned_names
                if any(n in (_skill_key(s), str(s.get("display_name") or ""), str(s.get("name") or ""))
                       for s in capable)}
@@ -595,7 +605,92 @@ def _select_skill_bodies(skills: list, capabilities: dict | None,
     return [], reasons, missing
 
 
-def _routing_lines(skills: list, capabilities: dict | None) -> list[str]:
+def select_native_skills(skills: list, capabilities: dict | None, question: str = "",
+                        force_all: bool = False, pinned: list | tuple = ()) -> tuple:
+    """本轮可**原生装载**的技能集 → ``(可见技能名, {技能名: 未入选原因})``。
+
+    这是 SDK 原生 `Skill` 通道的唯一口径（物化到会话目录 + `options.skills` + PreToolUse
+    接受集三处共用同一份，少共用一处就会出现"能选到但读不到"）。判据与 `_select_skill_bodies`
+    **同源同序**，不另造第二套：
+      1. 能力门控 `requires_any` ∩ 在册工具（共用 :func:`_filter_capable`）；
+      2. 互斥组 `exclusive_group` 择一（同时给两份可装载的剧本 = 让答案取决于模型先读哪份）；
+      3. 作用域 `attach_scope`：声明了它且本轮问题零命中 → 不入选（这是"问错域"的隔离闸，
+         与工具边界附带那侧同一个理由）；未声明作用域 / 问题为空 / 用户点名 / `force_all` 不拦；
+      4. 不靠触发词打分收窄：原生通道的本质是"模型自己认意图后取回"，服务端再用词表
+         替它预定就回到了已被推翻的服务端打分路由（判定权在模型）。
+
+    未入选的技能**不静默消失**：仍出现在「已绑定技能」清单里并带上原因（no-silent-degradation）。
+    """
+    skills = [s for s in (skills or []) if isinstance(s, dict)]
+    available = _session_tool_suffixes(capabilities)
+    reasons: dict = {}
+    capable = _filter_capable(skills, available, reasons)
+    pinned_names = {str(x).strip() for x in (pinned or []) if str(x).strip()}
+    q_norm = (question or "").strip().lower()
+    visible: list = []
+    group_owner: dict = {}
+    for s in capable:
+        key = _skill_key(s)
+        if key in reasons:
+            continue
+        group = _group_key(s)
+        if group and group in group_owner:
+            reasons[key] = f"与「{group_owner[group]}」同属互斥组 {group}，本轮只开放一份作业细则"
+            continue
+        scope = [str(x).strip() for x in (s.get("attach_scope") or []) if str(x).strip()]
+        hit_pinned = (key in pinned_names or str(s.get("name") or "") in pinned_names
+                      or str(s.get("display_name") or "") in pinned_names)
+        if scope and q_norm and not _scope_hits_for_prompt(s, q_norm) and not (hit_pinned or force_all):
+            reasons[key] = ("本轮问题未命中该技能的作用域（"
+                            + "、".join(scope[:8]) + " 等），本轮不开放装载它")
+            continue
+        visible.append(key)
+        if group:
+            group_owner[group] = key
+    return visible, reasons
+
+
+def _scope_hits_for_prompt(skill: dict, q_norm: str) -> bool:
+    """frontmatter `attach_scope` 在本轮问题里的命中（与 `skill_tools._scope_hits` 同机制）。"""
+    q = str(q_norm or "")
+    if not q:
+        return False
+    return any(str(w).strip().lower() in q for w in (skill.get("attach_scope") or []) if str(w).strip())
+
+
+def _delegate_lines(delegates: list | None) -> list[str]:
+    """「可协调的智能体」段：空集时**整段不渲染**（不向模型承诺它调不到的入口）。
+
+    口径与 `_progressive_disclosure` / `has_screen_tools` 一致：能力以服务端算出的生效集为准，
+    而生效集已经过 `delegates ∩ 角色可达` 求交 —— 所以这里渲染的每一行都真能被 `Agent` 接受。
+    委派定位必须写清"你是管家、子智能体只回结论"（基线 9），否则模型会把子 agent 的原文
+    直接拄给用户，或反过来根本不调。
+    """
+    rows: list[str] = []
+    for row in delegates or []:
+        if not isinstance(row, dict):
+            continue
+        key = str(row.get("as_bot_key") or "").strip()
+        if not key:
+            continue
+        display = str(row.get("display_name") or row.get("name") or key).strip()
+        desc = str(row.get("description") or "").strip().replace("\n", " ")
+        rows.append(f"- `{key}`（{display}）" + (f"：{desc}" if desc else ""))
+    if not rows:
+        return []
+    return ["## 可协调的智能体（委派，不是替换）\n"
+            "你是本会话的**主助手与最终负责人**：下面这些是外援子智能体，只在需要该领域的"
+            "专项口径与结论时**协调**它们，你自己仍然是答复用户、持有产物与负责交付的人。\n"
+            "- 调用方式：`Agent({subagent_type, description, prompt})`，`subagent_type` 只能取下面"
+            "反引号里的名字（不要换成展示名或自己编）。\n"
+            "- 把任务**完整重述**给它（子智能体看不到本轮上下文），并写清要回的结论形态。\n"
+            "- 它只回一份结论摘要：你要核对、合并后再答复用户，不得把摘要原文直接当成全部内容。\n"
+            "- 子智能体的可调用工具是你授权面的**子集**：委派不会给你更大的数据面或能力面，"
+            "也不会把写动作放宽；自己能做干净的常规问答不要委派（多一层延迟与成本）。\n"
+            "可协调的智能体：\n" + "\n".join(rows)]
+
+
+def _routing_lines(skills: list, capabilities: dict | None, native: bool = False) -> list[str]:
     """意图识别与技能分诊表：把每份技能自述的意图域渲染给模型，由**模型自己**认意图。
 
     为什么判定权在模型而不在服务端词表：真实问题常是混合句（「做个大屏看下上周转化」
@@ -620,7 +715,15 @@ def _routing_lines(skills: list, capabilities: dict | None) -> list[str]:
     head = ["## 意图识别与技能分诊（先认意图，再取该技能的作业细则）",
             "动手前先判断这轮的主任务属于下表哪一类；判不准就按最近的一类理解，"
             "不要为了分诊反问用户。"]
-    if _progressive_disclosure(capabilities):
+    if native:
+        # 原生通道（阶段 C 双轨）：正文由 CLI 的 `Skill` 工具送达，不再广告自建取回口。
+        tail = ["- 认到哪一类，动手前**先装载**该技能的作业细则：调 `Skill` 工具，参数 "
+                "`skill` = 上表反引号里的技能名（如 `data-analysis`，不要另起一个中文简称）；"
+                "再按细则决定参数与顺序。只凭「已绑定技能」里那行概述动手算违规，"
+                "装载之前也不得声称“已按该技能作业”。",
+                "- 一个问题跳多类时只按**主任务**取一份，其余在回答里说明；"
+                "纯解释、复述已有结果、闲聊确认不必装载。"]
+    elif _progressive_disclosure(capabilities):
         tail = ["- 认到哪一类，动手前**先调** `load_skill_guide(\"<该类的技能名>\")` 取回作业细则"
                 "（技能名 = 上表反引号里的那个，如 `data-analysis`；不要另起一个中文简称），"
                 "再按细则决定参数与顺序；只凭「已绑定技能」里那行概述动手算违规，"
@@ -634,6 +737,25 @@ def _routing_lines(skills: list, capabilities: dict | None) -> list[str]:
     return head + rows + tail + [
         "- 上表没有的意图 = 本助手未绑定该能力，不要假装会做；用户需要时如实说明"
         "需管理员在「AS-BOT 配置」里绑定对应技能。"]
+
+
+def agent_turn_directive(names: str) -> str:
+    """用户用 `/` 点名了子智能体 → 回合提示词作业行（空名单回空串，不拼空段）。
+
+    为什么不能只写进系统提示词：与场景作业行 / Studio 目标同一实测教训（会话
+    1783069459277）—— 中部命令式会被后面的通用模板压过。点名 = pinned 语义（本轮必须
+    协调该 agent），不得静默自己答完就算了。
+    """
+    text = str(names or "").strip()
+    if not text:
+        return ""
+    return ("## 本轮用户指定的智能体（收尾复述，必须协调）\n"
+            f"- 用户本轮指定由「{text}」协助：本轮**必须**用 `Agent` 工具委派给它，"
+            "不得自己直接作答后假装已经协调。\n"
+            "- 委派时把问题、已知条件与要回的结论形态写完整（它看不到本轮上下文）；"
+            "拿到结论后仍由你核对并答复用户。\n"
+            "- 确实无法委派（工具不可用、信息不够）必须第一句如实说明原因，"
+            "不得换个口径把用户的指定掩掉。")
 
 
 def _ref_advertise(skill: dict) -> str:
@@ -658,11 +780,14 @@ def _ref_advertise(skill: dict) -> str:
             "需要时用 `load_skill_guide(name=…, ref=key)` 取回")
 
 
-def _skill_lines(skills: list, loaded: list, reasons: dict) -> list[str]:
+def _skill_lines(skills: list, loaded: list, reasons: dict, native: bool = False) -> list[str]:
     """已绑定技能清单行: 名称 + description(定位行) + 参考剧本索引 + 未展开正文时的显式原因。
 
     description 只用于让模型知道“这份技能是干什么的”（定位）；作业口径一律在正文里，
     正文本轮未到时由原因行写明去处（先取回 / 随工具附带 / 未授权），不得让人只看概述就动手。
+
+    `native=True`（阶段 C 双轨）：定位行不再写“本轮未展开”，而是写明“本轮可装载”；
+    正文送达交给 CLI（`Skill` 工具），所以这里只给 display_name + 定位，不拿体积换口径。
     """
     loaded_names = {s.get("name") for s in loaded}
     lines = []
@@ -680,8 +805,10 @@ def _skill_lines(skills: list, loaded: list, reasons: dict) -> list[str]:
         line = f"- {label}" + (f"：{desc}" if desc else "")
         line += _ref_advertise(s)
         if key not in loaded_names:
-            line += (f"（本轮未展开作业细则，**不得只凭上面这一行动手产出**；"
-                     f"原因：{reasons.get(key, '本轮未命中')}）")
+            head = (f"（本轮可装载作业细则：调 `Skill(\"{key}\")`；**不得只凭上面这一行动手产出**"
+                    if native else
+                    "（本轮未展开作业细则，**不得只凭上面这一行动手产出**")
+            line += head + f"；原因：{reasons.get(key, '本轮未命中')}）"
         lines.append(line)
     return lines
 
@@ -1394,6 +1521,8 @@ def compose_system_prompt(
     skill_state: dict | None = None,
     ui_locale: str = "",
     studio_targets: list | None = None,
+    native_skills: dict | None = None,
+    delegates: list | None = None,
 ) -> str:
     """组合执行层系统提示词.
 
@@ -1486,23 +1615,31 @@ def compose_system_prompt(
         skill_state["loaded"] = [_skill_key(s) for s in skill_bodies]
         skill_state["progressive"] = _progressive_disclosure(capabilities)
     progressive_on = _progressive_disclosure(capabilities)
+    # 阶段 C 双轨：`native_skills` 由 secure_sdk 在轮次起点算好（与物化/授权同一份）才生效。
+    # 只看“本轮真有一份可装载”才换措辞：可见集为空时广告 `Skill` 就是空承诺。
+    native_on = bool((native_skills or {}).get("visible"))
     _loaded_keys = {_skill_key(s) for s in skill_bodies}
     unloaded_skill_names = [str(s.get("name") or "").strip() for s in (skills or [])
                             if isinstance(s, dict) and str(s.get("name") or "").strip()
                             and _skill_key(s) not in _loaded_keys]
-    skill_lines = _skill_lines(skills, skill_bodies, skill_reasons)
+    skill_lines = _skill_lines(skills, skill_bodies, skill_reasons, native=native_on)
     if skill_lines:
         sections.append("## 已绑定技能\n" + "\n".join(skill_lines))
         # 意图分诊表：只对多技能角色渲染（单技能角色正文本就按规则 2 常驻，多一张表只是噪声）。
         # 它是“意图识别”的提示词形态：把“这轮要干什么 → 取哪份技能”的对位关系统一在一个地方，
         # 与「已绑定技能」清单相邻，不与具体作业细则混写。
         if len([s for s in skills if isinstance(s, dict)]) > 1:
-            route_lines = _routing_lines(skills, capabilities)
+            route_lines = _routing_lines(skills, capabilities, native=native_on)
             if route_lines:
                 sections.append("\n".join(route_lines))
         skill_sections = _skill_sections(skill_bodies)
         if skill_sections:
             sections.append("## 技能详细指引\n\n" + "\n\n".join(skill_sections))
+    # 可协调的子智能体（阶段 D）：空集整段不渲染，不把“配了但调不到”写成能力。
+    delegate_lines = _delegate_lines(delegates)
+    if delegate_lines:
+        sections.append("\n".join(delegate_lines))
+
     if pinned_missing:
         # 用户点名了却没绑 → 必须让模型知道“本轮没按那个技能执行”并告知用户，
         # 不得默默换个剧本把答案交出去（no-silent-degradation）。
@@ -1785,7 +1922,17 @@ def compose_system_prompt(
 
     # 尾部复述（recency 最强的位置）之一：技能细则先取后用。中部那条会被后面的
     # 「当前会话实际工具权限」与各类契约段压过（与场景指令同一实测结论）。
-    if progressive_on and unloaded_skill_names:
+    if native_on and unloaded_skill_names:
+        # 原生通道下的尾部复述（与上面非 native 那段互斥）：措辞指向 CLI 的 `Skill`，
+        # 不得同时广告两个入口（模型会先读到哪个就调哪个，另一个变死配置）。
+        sections.append(
+            "## 技能作业细则（收尾复述，动手前生效）\n"
+            "- 本轮未常驻作业细则的技能：" + "、".join(f"`{n}`" for n in unloaded_skill_names) + "。\n"
+            "- **先装载后用**：凡本轮要按它们产出或执行（建板/改板/删板、写内容、出报告与文件、下取数），"
+            "**动手前**先调 `Skill({\"skill\": \"<技能名>\"})` 装载作业细则，再按细则决定参数与顺序。\n"
+            "- 只凭「已绑定技能」里那一行概述就动手算违规；装载之前不得声称\"已按该技能作业\"。\n"
+            "- 纯解释概念、复述已有结果不必装载；同一技能本轮装载过一次就够。")
+    elif progressive_on and unloaded_skill_names:
         sections.append(
             "## 技能作业细则（收尾复述，动手前生效）\n"
             "- 本轮未常驻作业细则的技能：" + "、".join(f"`{n}`" for n in unloaded_skill_names) + "。\n"

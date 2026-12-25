@@ -35,7 +35,7 @@ function renderData(path: string) {
             <Route path="tables" element={<div>页面：数据表</div>} />
             <Route path="datasets" element={<div>页面：数据集</div>} />
             <Route path="datasets/:id" element={<div>页面：数据集详情</div>} />
-            <Route path="metrics" element={<div>页面：指标与维度</div>} />
+            <Route path="decisions" element={<div>页面：决策建议</div>} />
             <Route path="profile" element={<div>页面：个人设置</div>} />
           </Route>
           <Route path="/home" element={<div>首页</div>} />
@@ -85,9 +85,9 @@ describe('数据中台：没有菜单权限时落到第一个可进项', () => {
   });
 
   it('直接访问无权限菜单页（手输 URL / 旧书签）也落到第一个可进项', async () => {
-    grant(['data:metrics']);
+    grant(['data:decisions']);
     renderData('/data/datasources');
-    await waitFor(() => expect(screen.getByTestId('path')).toHaveTextContent('/data/metrics'));
+    await waitFor(() => expect(screen.getByTestId('path')).toHaveTextContent('/data/decisions'));
     expect(screen.queryByText('页面：数据源')).not.toBeInTheDocument();
   });
 

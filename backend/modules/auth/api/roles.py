@@ -163,7 +163,7 @@ def list_perm_registry(user: dict = Depends(get_current_user)):
 
     # 模块排序口径跟一级模块清单（SectionSwitcher）一致：新模块登记进来就排到对应位置，
     # 未登记的落到最后但不丢（前端同样按返回的 module 全集渲染，不得再写死枚举）。
-    module_order = {"system": 0, "data": 1, "workspace": 2, "content": 3}
+    module_order = {"system": 0, "data": 1, "ontology": 2, "workspace": 3, "content": 4}
     menu_groups = sorted(
         by_menu.values(),
         key=lambda g: (module_order.get(g["module"], 99), g["sort"], g["label"]),

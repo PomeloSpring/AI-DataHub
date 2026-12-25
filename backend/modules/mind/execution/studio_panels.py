@@ -42,9 +42,11 @@ logger = logging.getLogger(__name__)
 #: 届时按 menu-permission-sync 收敛菜单码，本次不做。
 CAPABILITIES: dict[str, dict] = {
     # 「语义资产」= 本体 + 指标 + 维度（用户 2026-12-12 口径）：三类都是语义口径资产，
-    # 归到一项下、面板内按子类型切换。**键仍沿用既有菜单码 `data:ontology`** ——
-    # 不改 adh_menu_registry、不新增权限码、不动数据中台侧栏的「本体建模 / 指标与维度」；
-    # 侧栏那一项的显隐由前端按 `data:ontology` ∪ `data:metrics` 取并集（见 WorkspaceLayout）。
+    # 归到一项下、面板内按子类型切换。**键仍沿用既有标识 `data:ontology`** ——
+    # 它是 capability 标识（chatModeStore.capability 存量会话值），不是菜单真值：
+    # 2026-12-24 本体平台独立后菜单真值已迁 ontology:*（见
+    # docker/mysql/ontology_platform_menu_migration.sql），前端那一项改按
+    # prefixAllowed('ontology:') 显隐（见 WorkspaceLayout.studioMenuItems 的注释）。
     "data:ontology": {
         "label": "语义资产",
         "kind": "ontology_model",
@@ -68,9 +70,9 @@ SUB_KINDS: dict[str, dict] = {
     "dimension": {"label": "维度", "perm_code": "metrics:read"},
 }
 
-#: 字典面板口径说明（常驻）：只列**启用**的口径行，停用/草稿行在数据中台「指标与维度」维护。
+#: 字典面板口径说明（常驻）：只列**启用**的口径行，停用/草稿行在本体平台「指标与维度」维护。
 _DICT_SCOPE_NOTE = ("这里列的是已启用的口径行；停用或草稿状态的口径不在清单里，"
-                    "请到「数据中台 → 指标与维度」维护。")
+                    "请到「本体平台 → 指标与维度」维护。")
 
 DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 50

@@ -937,7 +937,11 @@ export function SyncBadges({ modelId, refreshKey, kind }: {
   const { t } = useTranslation('ui');
   const [st, setSt] = useState<{
     graph: { state: string; classes?: number; objects?: number; graph_datasource_id?: number };
-    kb: { state: string; error?: string; targets?: number; target_names?: string[]; synced_at?: string };
+    kb: {
+      state: string; error?: string; targets?: number; target_names?: string[]; synced_at?: string;
+      /** P0-3：逐目标库水位明细（多库扇出时部分失败必须可见） */
+      details?: { kb_id?: number; name: string; state: string; error?: string; synced_at?: string }[];
+    };
   } | null>(null);
 
   useEffect(() => {
@@ -976,12 +980,19 @@ export function SyncBadges({ modelId, refreshKey, kind }: {
   ].filter(Boolean).join(t('k_c4530db333'));
 
   const kTargets = k.target_names || [];
+  const kDetails = k.details || [];
+  // P5：已绑但不可用的目标库（已删/停用/非 qmind/无 notebook）与失败同权，不遮掩成已同步
+  const kFailed = kDetails.filter(d => d.state === 'failed' || d.state === 'unavailable');
   const kOk = k.state === 'success';
   // 源本体不参与 RAG 上云 = 按设计，不算缺口（旧口径会把它当“未开启同步”让人以为坏了）
   const kByDesign = (k.state === 'no_kb' || k.state === 'no_kb_bound') && kind === 'source';
-  const kWarn = k.state === 'failed' || k.state === 'no_kb_bound';
+  const kWarn = k.state === 'failed' || k.state === 'partial' || k.state === 'no_kb_bound';
   const kStateLabel = ({
     success: t('k_8bf97a5b00'),
+    // 多库部分失败：点名失败的库，不把“2 成 1 败”说成整行已同步
+    partial: t('ontologyKbSyncPartial', {
+      p0: kFailed.map(d => d.name).join(' / ') || t('k_3e3c8068bb'),
+    }),
     failed: k.error ? t('k_393a572a31', { p0: k.error.slice(0, 30) }) : t('k_3e3c8068bb'),
     pending: t('k_a0bf20e813'), removed: t('k_0a6667596a'),
     no_kb: kByDesign ? t('k_1e1bbcbf03') : t('k_809437f4f5'),
@@ -989,9 +1000,22 @@ export function SyncBadges({ modelId, refreshKey, kind }: {
   } as Record<string, string>)[k.state] || k.state;
   const kLabel = kStateLabel + (kTargets.length
     ? ` → ${kTargets[0]}${kTargets.length > 1 ? ' ' + t('k_674c56abd3', { p0: kTargets.length }) : ''}` : '');
+  const kDetailState = ({
+    success: t('k_8bf97a5b00'),
+    failed: t('k_3e3c8068bb'),
+    unavailable: t('ontologyKbTargetUnavailable'),
+    pending: t('k_a0bf20e813'),
+    removed: t('k_0a6667596a'),
+  } as Record<string, string>);
+  const kDetailLines = kDetails.map(d =>
+    t('ontologyKbSyncTargetLine', {
+      p0: d.name,
+      p1: (kDetailState[d.state] || d.state) + (d.error ? `（${d.error.slice(0, 40)}）` : ''),
+    }));
   const kTip = [
     kTargets.length ? t('k_c053f6447d', { p0: kTargets.join(' / ') })
       : (kByDesign ? t('k_855629ef9a') : t('k_ec91548961')),
+    ...kDetailLines,
     k.synced_at ? t('k_5b7c452524', { p0: k.synced_at }) : '',
     k.error ? t('k_3cbd8ca072', { p0: k.error }) : '',
   ].filter(Boolean).join(t('k_c4530db333'));

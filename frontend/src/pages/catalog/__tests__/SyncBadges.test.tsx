@@ -59,10 +59,42 @@ it('源本体不入知识库按设计呈现，不当成"未开启同步"告警',
   expect(screen.queryByText(/未开启同步/)).toBeNull();
 });
 
+it('多库部分失败必须可见：点名失败库，不报整行已同步', async () => {
+  await renderBadges({
+    graph: { state: 'synced', classes: 1, objects: 1, graph_datasource_id: 0 },
+    kb: {
+      state: 'partial', error: '库B: upload boom', targets: 3,
+      target_names: ['库A', '库B', '库C'],
+      details: [
+        { kb_id: 1, name: '库A', state: 'success' },
+        { kb_id: 2, name: '库B', state: 'failed', error: 'upload boom' },
+        { kb_id: 3, name: '库C', state: 'success' },
+      ],
+    },
+  }, 'business');
+  expect(screen.getByText(/部分失败（库B）/)).toBeTruthy();
+  expect(screen.queryByText(/知识库 已同步/)).toBeNull();
+});
+
 it('业务本体没有目标库时仍如实说未开启（不借源本体文案遮）', async () => {
   await renderBadges({
     graph: { state: 'synced', classes: 1, objects: 1, graph_datasource_id: 0 },
     kb: { state: 'no_kb', targets: 0, target_names: [] },
   }, 'business');
   expect(screen.getByText(/未开启同步/)).toBeTruthy();
+});
+
+it('P5：已绑但不可用的目标库与失败同权可见，不把部分失败说成已同步', async () => {
+  await renderBadges({
+    graph: { state: 'synced', classes: 1, objects: 1, graph_datasource_id: 0 },
+    kb: {
+      state: 'partial', error: '库B: 知识库未启用', targets: 1, target_names: ['库A'],
+      details: [
+        { kb_id: 1, name: '库A', state: 'success' },
+        { kb_id: 2, name: '库B', state: 'unavailable', error: '知识库未启用' },
+      ],
+    },
+  }, 'business');
+  expect(screen.getByText(/部分失败（库B）/)).toBeTruthy();
+  expect(screen.queryByText(/知识库 已同步/)).toBeNull();
 });

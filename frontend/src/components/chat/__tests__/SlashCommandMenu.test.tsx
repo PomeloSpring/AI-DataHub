@@ -86,6 +86,51 @@ describe('stripSlashToken — 摘掉检索片段（Esc 与选中后清理）', (
   });
 });
 
+/**
+ * 「智能体」栏 = 委派（子智能体协调）的 `/` 入口。
+ *
+ * 两条边界都要锁住：
+ * - 有可协调对象时才出栏（委派没开/交集为空时出空栏 = 空气承诺，与提示词同口径）；
+ * - 栏里显示业务名，选中拿到的是 key（上送 `selected_agents` 用的是 key，名字给模型看）。
+ */
+describe('buildSlashGroups — 智能体栏（委派入口）', () => {
+  const withAgents: SlashOptionsPayload = {
+    ...OPTIONS,
+    delegation_enabled: true,
+    agents: [
+      { key: 'ops-agent', display_name: '运维分析助手', description: '日志与流量域' },
+      { key: 'fin-agent', display_name: '财务分析助手', description: '成本与账单域' },
+    ],
+  };
+  const groups = (q: string) => buildSlashGroups(withAgents, q, loadSlashUsage());
+
+  it('有可协调对象时出「智能体」栏，位置在场景之后', () => {
+    expect(groups('').map(g => g.id)).toEqual(['scene', 'agent', 'skill', 'task', 'command']);
+  });
+
+  it('条目展示业务名、真标识取 key（chip 与上送不是一个东西）', () => {
+    const items = groups('').find(g => g.id === 'agent')?.items || [];
+    expect(items.map(i => i.label)).toEqual(['运维分析助手', '财务分析助手']);
+    expect((items[0] as Extract<SlashItem, { kind: 'agent' }>).agent).toBe('ops-agent');
+  });
+
+  it('中英别名都认：`/智能体 财务` 只列该类并在类内收窄', () => {
+    expect(groups('智能体').map(g => g.id)).toEqual(['agent']);
+    expect(groups('agent').map(g => g.id)).toEqual(['agent']);
+    expect(groups('智能体 财务').flatMap(g => g.items.map(i => i.id))).toEqual(['agent:fin-agent']);
+  });
+
+  it('没有可协调对象（未授权/未配置/开关关闭）→ 整栏不出，其余栏位不受影响', () => {
+    const none = buildSlashGroups({ ...OPTIONS, delegation_enabled: false, agents: [] }, '', {});
+    expect(none.map(g => g.id)).toEqual(['scene', 'skill', 'task', 'command']);
+  });
+
+  it('Studio 作用域同样给智能体栏（可协调性与界面无关）', () => {
+    const studio = buildSlashGroups({ ...withAgents, skills: OPTIONS.skills }, '', {}, 'studio');
+    expect(studio.map(g => g.id)).toEqual(['capability', 'agent', 'skill', 'command']);
+  });
+});
+
 describe('buildSlashGroups — 分栏与过滤', () => {
   it('空检索词出固定四栏（场景包空也在），没用过就不出「最近使用」', () => {
     expect(groupsOf('').map(g => g.id)).toEqual(['scene', 'skill', 'task', 'command']);

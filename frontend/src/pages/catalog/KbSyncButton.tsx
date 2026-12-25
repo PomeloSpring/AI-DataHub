@@ -8,7 +8,7 @@
  * 口径：
  *   · 治理动作按 kb:manage 裁决（无权限不渲染点了必 403 的按钮）；
  *   · 仅 active 模型可同步（draft/archived 服务端会 skip），按钮禁用并给原因；
- *   · 目标库默认按模型 kind 路由（业务/系统→全局库、源本体不同步），也可一次性定向推送到所选库；
+ *   · 目标库默认走模型级同步目标（未配置时按模型 kind 路由），也可一次性定向推送到所选库；
  *   · 成败必须把**库名**说给用户（只报“同步了 1 个”等于没说去了哪）。
  */
 import { useEffect, useMemo, useState } from 'react';
@@ -30,6 +30,8 @@ const KB_SKIP_LABEL: Record<string, string> = {
   no_kb_with_sync_ontology: i18nTr('k_3071c5e8db'),
   // 手动选库但目标库已被删/不可用（不静默换库，显式回错）
   specified_kb_unavailable: i18nTr('k_4d1ff7968b'),
+  // P5：模型级配置的同步目标库全部不可用（已删除/未启用/无 notebook）
+  configured_kb_unavailable: i18nTr('ontologyKbSkipConfiguredUnavailable'),
   status_draft: i18nTr('k_343a6fc70c'),
   status_archived: i18nTr('k_e2abed3ee1'),
   superseded_by_active_version: i18nTr('k_1e43830379'),

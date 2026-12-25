@@ -95,6 +95,8 @@ const TURN_TIMEOUT_MIN_S = 1;
 const TURN_TIMEOUT_MAX_S = 900;
 const MAX_TOOL_ROUNDS_MIN = 1;
 const MAX_TOOL_ROUNDS_MAX = 200;
+/** 可协调子智能体上限：与后端 agent_skills_compat.MAX_DELEGATES 同值（E2BIG 缓解：delegates ≤ 3）。 */
+const MAX_DELEGATES = 3;
 
 interface AsBot {
   id: number;
@@ -109,6 +111,11 @@ interface AsBot {
     groups: string[]; standard: string[]; mcp: Record<string, string[]>; external?: Record<string, string[]>;
     /** 功能能力的减法开关：只能关（disabled），开不了 —— 它们从角色权限码自动继承 */
     functions?: { disabled?: string[] };
+    /**
+     * 可协调的子智能体（as_bot_key 清单，上限 3）：主助手作为“管家”把领域问题委派给它们。
+     * 子智能体**只能收窄不能扩权**（工具面取自主助手），且必须当前角色也能用到那个助手才会生效。
+     */
+    delegates?: string[];
   };
   mcp_server_ids: number[];
   knowledge_base_ids: number[];
@@ -122,6 +129,12 @@ interface AsBot {
   max_tool_rounds: number | null;
   chart_enabled: boolean;
   permission_mode: string;
+  /**
+   * 会话表面：chat=问数界面 / studio=Studio（系统能力）界面。
+   * 这是**界面归属**，与"怎么授权到手"（角色绑定 / 额外授权）正交；前端外壳、`/` 面板
+   * 类别、`@` 目标域、历史作用域全按它判。写入口保证 studio 全局只有一个。
+   */
+  chat_surface: 'chat' | 'studio';
   is_active: boolean;
   is_builtin?: number;
   /** 1:1 绑定的角色 ID；NULL/缺省 = 模式型 AS-BOT（不绑角色，靠「额外授权」授予角色） */
@@ -145,11 +158,11 @@ interface FunctionAction {
 const emptyAsBot = (): AsBot => ({
   id: 0, as_bot_key: '', name: '', display_name: '', description: '', category: 'custom',
   system_prompt: '', persona: {},
-  tools: { groups: [], standard: [], mcp: {}, external: {}, functions: { disabled: [] } },
+  tools: { groups: [], standard: [], mcp: {}, external: {}, functions: { disabled: [] }, delegates: [] },
   mcp_server_ids: [], knowledge_base_ids: [], skills: [], models: [], chart_enabled: true,
   execution_layer_id: 0,
   turn_timeout_s: null, max_tool_rounds: null,
-  permission_mode: 'inherit', is_active: true,
+  permission_mode: 'inherit', chat_surface: 'chat', is_active: true,
 });
 
 export default function AsBotManager() {
@@ -340,6 +353,11 @@ export default function AsBotManager() {
       (w.knowledge_base_ids?.length || 0) +
       (w.skills || []).length;
     const granted = w.role_id == null ? grantedRoleLabels(w.as_bot_key) : [];
+    /** as_bot_key → 业务显示名（清单未加载/已删时不编造，给可读标注并把 key 放 title） */
+    const botLabel = (k: string) => {
+      const hit = asBots.find(b => String(b.as_bot_key) === String(k));
+      return hit ? (hit.display_name || hit.name || k) : tr('asBotDelegatesGone');
+    };
     return (
       <div key={w.id} className="p-3 hover:bg-muted/30">
         <div className="flex items-center justify-between">
@@ -397,6 +415,14 @@ export default function AsBotManager() {
             ))}
             {(w.skills || []).map((sk) => (
               <span key={`s${sk}`} className="text-xs bg-purple-50 text-purple-600 px-1.5 py-0.5 rounded">{t('k_60529dd5f9', { p0: sk })}</span>
+            ))}
+            {/* 可协调子智能体：显示业务名而不是裸 key（UI 规范：name 为主）；
+                助手已从清单里消失时才退回可读标注 + key 放 title 供排查。 */}
+            {(w.tools?.delegates || []).map((dk) => (
+              <span key={`d${dk}`} title={dk}
+                className="text-xs bg-amber-50 text-amber-700 px-1.5 py-0.5 rounded">
+                {tr('asBotDelegatesPrefix')}{botLabel(dk)}
+              </span>
             ))}
             {capabilityCount === 0 && (
               <span className="text-xs text-muted-foreground">{t("k_28fc8a5ff0")}</span>
@@ -503,6 +529,20 @@ export default function AsBotManager() {
 
             <Field label={t("k_412f54dc38")}>
               <Input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder={t("k_47822cc724")} />
+            </Field>
+
+            {/* 会话表面与授权来源是两件事：域助手哪怕靠额外授权拿到，也该留在问数界面。
+                历史上前端拿授权来源当表面判据，导致新域助手一授权就错穿 Studio 外壳。 */}
+            <Field label={t('chatSurface')}>
+              <Select value={form.chat_surface || 'chat'}
+                      onValueChange={(v) => setForm({ ...form, chat_surface: v as 'chat' | 'studio' })}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="chat">{t('chatSurfaceChat')}</SelectItem>
+                  <SelectItem value="studio">{t('chatSurfaceStudio')}</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">{t('chatSurfaceHint')}</p>
             </Field>
 
             <Field label={t('k_2d521f6d0a')}>
@@ -729,6 +769,42 @@ export default function AsBotManager() {
               </div>
             </Field>
 
+            {/* 可协调的子智能体（委派）：从助手清单里选，选项显示业务名、值用 as_bot_key
+                （UI 规范：不要求管理员手输内部 key）。上限 3 是 E2BIG 历史教训的硬约束
+                （N 份子 prompt 进 initialize 载荷是乘法），超限显式提示不静默截断。 */}
+            <Field label={tr('asBotDelegates')}>
+              <div className="flex flex-wrap gap-2">
+                {(() => {
+                  const selfKey = String(editing?.as_bot_key || form.as_bot_key || '').trim();
+                  const cur: string[] = form.tools?.delegates || [];
+                  const options = asBots.filter(b => b.is_active && String(b.as_bot_key) !== selfKey);
+                  return options.map((b) => {
+                    const active = cur.includes(b.as_bot_key);
+                    const full = !active && cur.length >= MAX_DELEGATES;
+                    return (
+                      <Badge key={b.as_bot_key}
+                        variant={active ? 'default' : 'outline'}
+                        className={full ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'}
+                        title={full ? tr('asBotDelegatesCap') : (b.description || b.as_bot_key)}
+                        onClick={() => {
+                          if (full) { toast.error(tr('asBotDelegatesCap')); return; }
+                          setForm({
+                            ...form,
+                            tools: { ...form.tools, delegates: toggleArr(cur, b.as_bot_key) as string[] },
+                          });
+                        }}>
+                        {b.display_name || b.name || b.as_bot_key}
+                        {b.chat_surface === 'studio' ? tr('asBotDelegatesStudioTag') : ''}
+                      </Badge>
+                    );
+                  });
+                })()}
+                {asBots.filter(b => b.is_active && String(b.as_bot_key) !== String(editing?.as_bot_key || form.as_bot_key || '')).length === 0
+                  && <span className="text-xs text-muted-foreground">{tr('asBotDelegatesNone')}</span>}
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">{tr('asBotDelegatesHint')}</p>
+            </Field>
+
             {/* 执行层：不选=跟随工作空间默认层；选了就用那条层。
                 选项显示业务可读名（display_name），value 用 id；已停用给可读标注而不是裸 id。 */}
             <Field label={t('k_15154b6ac9')}>
@@ -856,6 +932,8 @@ function normalizeAsBot(r: any, catalog = MCP_TOOL_GROUPS): AsBot {
       groups, standard, mcp,
       external: tools.external || {},
       functions: (Array.isArray(tools) ? {} : tools.functions) || { disabled: [] },
+      // delegates 必须随存随取：漏一行就是“配了看得见、保存一轮就没了”的空承诺
+      delegates: (Array.isArray(tools) ? [] : tools.delegates) || [],
     },
     mcp_server_ids: parseArr(r.mcp_server_ids),
     knowledge_base_ids: parseArr(r.knowledge_base_ids),

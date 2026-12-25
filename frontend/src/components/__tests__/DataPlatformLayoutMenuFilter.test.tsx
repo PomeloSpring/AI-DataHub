@@ -7,6 +7,8 @@
 //   「决策建议」在「数据资产」段内的位置（与 adh_menu_registry 的 sort=8 对齐），
 //   段名口径见 docker/mysql/data_assets_section_migration.sql，
 //   「关系图谱」下线口径见 docker/mysql/knowledge_graph_page_retire_migration.sql。
+// * 2026-12-24 本体平台独立成一级模块（docker/mysql/ontology_platform_menu_migration.sql）：
+//   「本体建模 / 关系图谱 / 指标与维度」已迁出数据中台侧栏，这里反向锁定不得再出现。
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
@@ -27,14 +29,14 @@ function Path() {
   return <output data-testid="path">{location.pathname}</output>;
 }
 
-function renderLayout(path = '/data/metrics') {
+function renderLayout(path = '/data/datasets') {
   return render(
     <TooltipProvider>
       <MemoryRouter initialEntries={[path]}>
         <Path />
         <Routes>
           <Route path="/data" element={<DataPlatformLayout />}>
-            <Route path="metrics" element={<div>页面：指标与维度</div>} />
+            <Route path="datasets" element={<div>页面：数据集</div>} />
             <Route path="decisions" element={<div>页面：决策树配置</div>} />
           </Route>
         </Routes>
@@ -55,15 +57,15 @@ beforeEach(() => {
 });
 afterEach(() => cleanup());
 
-const CATALOG = ['data:metrics', 'data:decisions'];
+const CATALOG = ['data:datasets', 'data:decisions'];
 
 describe('数据中台侧栏按菜单码显隐', () => {
   it('未授权 data:decisions 时不出现「决策建议」（菜单码就是唯一真值源）', () => {
     usePermissionStore.setState({
-      loaded: true, unrestricted: false, allowedMenus: ['data:metrics'], perms: [],
+      loaded: true, unrestricted: false, allowedMenus: ['data:datasets'], perms: [],
     });
     renderLayout();
-    expect(screen.getByText('指标与维度')).toBeInTheDocument();
+    expect(screen.getByText('数据集')).toBeInTheDocument();
     expect(screen.queryByText('决策建议')).not.toBeInTheDocument();
   });
 
@@ -72,7 +74,7 @@ describe('数据中台侧栏按菜单码显隐', () => {
     renderLayout();
     const nav = screen.getByRole('navigation', { name: '数据中台导航' });
     const labels = within(nav).getAllByRole('button').map(b => b.textContent?.trim()).filter(Boolean);
-    expect(labels).toEqual(['指标与维度', '决策建议']);
+    expect(labels).toEqual(['数据集', '决策建议']);
     fireEvent.click(within(nav).getByText('决策建议').closest('button')!);
     expect(screen.getByTestId('path')).toHaveTextContent('/data/decisions');
   });
@@ -82,7 +84,7 @@ describe('数据中台侧栏按菜单码显隐', () => {
     renderLayout();
     expect(screen.getByText('数据资产')).toBeInTheDocument();
     expect(screen.getByText('决策建议')).toBeInTheDocument();
-    expect(screen.queryByText('指标与维度')).not.toBeInTheDocument();
+    expect(screen.queryByText('数据集')).not.toBeInTheDocument();
   });
 
   it('权限未就绪时只渲染骨架，不先把无权限菜单画出来再抽走', () => {
@@ -97,26 +99,24 @@ describe('数据中台侧栏按菜单码显隐', () => {
     usePermissionStore.setState({ loaded: true, unrestricted: true, allowedMenus: null, perms: null });
     renderLayout();
     expect(screen.getByText('决策建议')).toBeInTheDocument();
-    // 关系图谱已并入「本体建模」的 graph 页签（2026-11-25，knowledge_graph_page_retire_migration.sql），
-    // 侧栏不得再出现这个入口（否则一处入口在侧栏、一处在页内，人要在两处找）
-    expect(screen.queryByText('关系图谱')).not.toBeInTheDocument();
-    // 进化中心已并入「本体建模」页内页签（2026-11-21，evolution_center_merge_migration.sql），
-    // 侧栏不得再出现这个入口（否则一处入口在侧栏、一处在页内，人要在两处找）
-    expect(screen.queryByText('进化中心')).not.toBeInTheDocument();
-    // 「建模待办」已并入「本体建模」页内页签（用户 2026-11-19），侧栏不得再出现这个入口
-    expect(screen.queryByText('建模待办')).not.toBeInTheDocument();
+    const nav = screen.getByRole('navigation', { name: '数据中台导航' });
+    // 2026-12-24 本体平台独立成一级模块（ontology_platform_menu_migration.sql），
+    // 「本体建模 / 指标与维度 / 关系图谱 / 进化中心」已迁到 /ontology/*，数据中台侧栏不得再出现
+    for (const label of ['本体建模', '指标与维度', '关系图谱', '进化中心', '建模待办']) {
+      expect(within(nav).queryByText(label)).not.toBeInTheDocument();
+    }
   });
 
-  it('进化中心不再是侧栏入口：只授 evolution:read 时侧栏不出现（入口在本体建模页内）', () => {
+  it('本体平台菜单码不会在数据中台侧栏出项（两个模块各管各的菜单）', () => {
     usePermissionStore.setState({
       loaded: true, unrestricted: false,
-      allowedMenus: ['data:datasets', 'data:ontology', 'data:metrics'],
+      allowedMenus: ['data:datasets', 'ontology:evolution'],
       perms: ['evolution:read'],
     });
     renderLayout();
     const nav = screen.getByRole('navigation', { name: '数据中台导航' });
     const labels = within(nav).getAllByRole('button').map(b => b.textContent?.trim()).filter(Boolean);
-    expect(labels).toEqual(['数据集', '本体建模', '指标与维度']);
+    expect(labels).toEqual(['数据集']);
     expect(within(nav).queryByText('进化中心')).not.toBeInTheDocument();
   });
 });
@@ -141,7 +141,7 @@ describe('跳进没有菜单权限的模块 → 落到有权限菜单清单里�
 
   it('无权限菜单页（手输 URL / 旧书签）同样落到清单第一个', () => {
     usePermissionStore.setState({ loaded: true, unrestricted: false, allowedMenus: ['content:drafts'], perms: [] });
-    renderLayout('/data/metrics');
+    renderLayout('/data/decisions');
     expect(screen.getByTestId('path')).toHaveTextContent('/content/drafts');
   });
 
@@ -171,9 +171,9 @@ describe('跳进没有菜单权限的模块 → 落到有权限菜单清单里�
   });
 
   it('模块内还有可进项时不走跨模块兜底', () => {
-    usePermissionStore.setState({ loaded: true, unrestricted: false, allowedMenus: ['data:metrics', 'content:drafts'], perms: [] });
+    usePermissionStore.setState({ loaded: true, unrestricted: false, allowedMenus: ['data:datasets', 'content:drafts'], perms: [] });
     renderLayout('/data');
-    expect(screen.getByTestId('path')).toHaveTextContent('/data/metrics');
+    expect(screen.getByTestId('path')).toHaveTextContent('/data/datasets');
   });
 
   it('一个菜单权限都没有 → 仍落首页（无人可落时不编造落点）', () => {

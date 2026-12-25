@@ -32,6 +32,11 @@ export interface ToolCall {
   step?: number;
   tool_call_id?: string;  // 执行层工具调用 ID(tool_result 回填匹配)
   tool: string;
+  /**
+   * 该步产出归属于哪个子智能体（服务端委派记账的展示名，不是 key）。
+   * 产物仍归属会话与主 AS-BOT，本字段只用于“这段是谁干的”的透明标记。
+   */
+  produced_by?: string;
   arguments?: Record<string, any>;
   result?: string;
   result_preview?: string;
@@ -411,6 +416,13 @@ export interface ChatMessage {
   /** 本轮由模型自己调 `load_skill_guide` 取回正文的技能名（主动取回那一层） */
   skills_fetched?: string[];
   scenes?: string[];
+  /** 本轮 `/` 点名的可协调智能体 key（= 告诉主 AS-BOT 必须协调它，不是换助手）。 */
+  agents?: string[];
+  /** 本轮实际发生的委派（服务端事实：主 as_bot_key + 子 agent + 耗时与结局）。 */
+  delegations?: { agent_key: string; display_name: string; status: string,
+                  duration_ms?: number, parent_as_bot_key?: string }[];
+  /** 点名了但本轮没能协调上的智能体与原因（no-silent-degradation）。 */
+  agents_rejected?: { key: string; display_name?: string; reason?: string }[];
   /** 本轮**实际生效**的分析场景（服务端注入决议：用户点名 + 触发词命中），只带 id 与业务名。
    *  与上面的 `scenes`（用户 `/` 点了哪几个）是两件事：点了可能因无权限/已停用/超上限而没生效，
    *  那些进 `scenes_rejected` —— 不记这一层，用户只能盯着 chip 却不知道方案根本没进提示词。 */
@@ -479,6 +491,10 @@ export interface WorkspaceExecutionLayer {
 }
 
 // Chat 端可选的 AS-BOT(按 工作空间+角色 解析,含各自可用模型)
+/** Studio 表面判据的唯一前端实现（外壳/面板/历史都复用它，不各写各的字符串比较）。 */
+export const isStudioSurface = (bot: { chat_surface?: string } | null | undefined): boolean =>
+  String(bot?.chat_surface || '').trim().toLowerCase() === 'studio';
+
 export interface ChatAsBot {
   id: number;
   as_bot_key: string;
@@ -495,6 +511,12 @@ export interface ChatAsBot {
    * 只有存在 extra 项时 Chat 顶部才渲染 Studio/Quest 切换器。
    */
   grant_source?: 'role' | 'extra';
+  /**
+   * 会话表面（后端显式字段）：chat=问数界面 / studio=Studio 界面。
+   * 外壳、`/` 面板类别、`@` 目标域、历史作用域一律按它判；**与 grant_source 正交**
+   * （后者只回答"这个助手你怎么拿到的"，默认选中的安全门仍要读它）。
+   */
+  chat_surface?: 'chat' | 'studio';
 }
 
 interface ChatState {
@@ -616,6 +638,8 @@ interface ChatState {
   renameConversation: (convId: number, title: string) => Promise<void>;
   sendMessage: (question: string, mcpTools?: string[], attachments?: PendingAttachment[],
                 opts?: { forceAgent?: boolean; skills?: string[]; scenes?: string[]; command?: string;
+                         /** `/` 点名的可协调智能体 key（服务端按生效集复验，越界 403） */
+                         agents?: string[];
                          cloudFiles?: CloudFileRef[];
                          /** Studio `@` 指定的目标资源；服务端按可见性复验并取权威 name */
                          studioTargets?: { kind: string; id: string | number; name: string }[];
@@ -748,15 +772,15 @@ export const CONV_PAGE_SIZE = 20;
  * 会话历史的作用域参数：问数与 Studio 的历史分开看（各自只列自己的）。
  *
  * - Studio（额外授权模式）：只列当前那个额外授权 AS-BOT 的会话（既有 `as_bot_key` 精确过滤）。
- * - 问数：排除「只能靠额外授权用到的」AS-BOT 的会话，key 清单由服务端解析
+ * - 问数：排除 Studio 表面（`chat_surface='studio'`）的 AS-BOT 会话，key 清单由服务端解析
  *   （前端不猜：asBots 清单与列表首屏是并发加载的，传 key 会先把 Studio 会话画进问数历史再抽走）。
  *   未绑定 as_bot_key 的老会话留在问数侧，不会因换过角色而凭空消失。
  *
  * 「现在是不是 Studio」只读 chatModeStore（Chat 页是唯一判定处），这里不重算。
  */
 function convScopeParams(): Record<string, unknown> {
-  const { extraMode, asBotKey } = useChatModeStore.getState();
-  return extraMode && asBotKey ? { as_bot_key: asBotKey } : { exclude_extra_granted: true };
+  const { studioMode, asBotKey } = useChatModeStore.getState();
+  return studioMode && asBotKey ? { as_bot_key: asBotKey } : { exclude_studio_surface: true };
 }
 
 /** 服务端分页信封（`GET /chat/conversations?limit=…`）；不传 limit 时服务端回裸数组。 */
@@ -997,9 +1021,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const { data } = await client.get('/chat/as-bots', { params: { workspace_id: workspaceId } });
       const list: ChatAsBot[] = Array.isArray(data) ? data : [];
       const usable = list.filter(w => w.available !== false);
-      // 默认选中**必须**只从角色绑定(role)里取：额外授权项(Studio)一旦参与默认选中，
-      // 用户不任何操作就落到系统能力面 = 权限放大（后端默认解析路径同样不读授权表）。
-      const roleBound = usable.filter(w => (w.grant_source || 'role') === 'role');
+      // 默认选中**必须**同时满足两条：来自角色绑定（不是额外授权）+ 不是 Studio 表面。
+      // 少第一条 = 用户什么都没做就拿到系统能力（权限放大，后端默认解析同样不读授权表）；
+      // 少第二条 = 历史缺陷：新域助手只要走额外授权就被当成 Studio，错穿暗色外壳。
+      const roleBound = usable.filter(w => (w.grant_source || 'role') === 'role'
+        && isStudioSurface(w) === false);
       const def = roleBound.find((w) => w.is_default) || roleBound[0] || null;
       // 默认选中 is_default(或首个);selectedModelRef 置空→发送时派生为该 AS-BOT 首个模型
       if (context !== chatContextVersion || get().selectedWorkspaceId !== workspaceId) return;
@@ -1235,9 +1261,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 全局会话(ws=0, 面板等全局入口所建)跨工作空间互见: 允许用当前工作空间清单兜底; 跨工作空间交由工作空间切换重载处理。
       const sameWs = !data.workspace_id || data.workspace_id === get().selectedWorkspaceId;
       const usable = sameWs ? (get().asBots || []).filter((w) => w.available !== false) : [];
-      // 兜底默认 bot **必须**只从角色绑定(role)里取（与 loadAsBots 同口径）：额外授权项
-      // (Studio) 一旦参与兜底，打开一个未绑定 AS-BOT 的历史会话就会落到系统能力面 = 权限放大。
-      const roleBound = usable.filter((w) => (w.grant_source || 'role') === 'role');
+      // 兜底默认 bot 与 loadAsBots 完全同口径（角色绑定 ∩ 非 Studio 表面）：两条路一旦
+      // 分叉，"刷新后是 A、点进历史会话变 B"就成了常态，用户以为权限会随界面漂移。
+      const roleBound = usable.filter((w) => (w.grant_source || 'role') === 'role'
+        && isStudioSurface(w) === false);
       const defaultAsBot = roleBound.find((w) => w.is_default)?.as_bot_key || roleBound[0]?.as_bot_key || null;
       set({
         currentConvId: convId,
@@ -1491,6 +1518,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           : {}),
         ...(opts?.skills?.length ? { skills: opts.skills } : {}),
         ...(opts?.scenes?.length ? { scenes: opts.scenes } : {}),
+        // 本轮 `/` 点名的可协调智能体同样随消息落库：不记下来，“我请了销售协助”在
+        // 发出后就看不见了（输入框 chip 发送即清空），也就无从核对模型有没有照做。
+        ...(opts?.agents?.length ? { agents: opts.agents } : {}),
         ...(opts?.command ? { command: opts.command } : {}),
         // Studio `@` 目标同口径随消息记下来：否则 chip 一清空就无从核对模型照做没有
         ...(opts?.studioTargets?.length ? { studioTargets: opts.studioTargets } : {}),
@@ -1552,6 +1582,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // `/` 选中的分析场景 id：服务端按“场景所绑主体”裁决后强制注入查询方案，
       // 无权/不存在的连同原因写进提示词告知用户（不静默丢弃）
       selected_scenes: opts?.scenes || [],
+      // `/` 点名的可协调智能体：语义是“本轮必须协调它”（pinned），不是替换主 AS-BOT；
+      // 服务端用与运行时同一个生效集复验，不在集内 403 显式拒（不静默忽略）。
+      selected_agents: opts?.agents || [],
       slash_command: opts?.command || '',
       // `@` 选中的文件引用：服务端在 send_payload 收口点展开成 attachments
       // （归档资产由对象存储取回落盘 uploads/，会话文件沿用工作区校验）

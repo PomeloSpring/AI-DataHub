@@ -180,6 +180,18 @@ def _inserted_doc(ops):
     raise AssertionError("未执行草案落库 INSERT")
 
 
+@pytest.fixture(autouse=True)
+def _studio_surface_reachable(monkeypatch):
+    """派发判据已按 `chat_surface` 解析（不再拿 as_bot_key 字面量 == "studio" 当判据）。
+
+    本文件不碰真库，所以把「该角色可达的 Studio 表面 bot」钉成 studio；要改判定的用例
+    在自己函数体里再 monkeypatch 一次即可（同一个 monkeypatch，后设的赢）。
+    """
+    from backend.modules.mind.execution import as_bots as as_bot_resolver
+    monkeypatch.setattr(as_bot_resolver, "surface_keys",
+                        lambda uid, ws, surface="studio": ["studio"])
+
+
 # ═══════════════════════════════════════════════════════════════════
 # 端点鉴权 fail-closed
 # ═══════════════════════════════════════════════════════════════════
@@ -322,6 +334,7 @@ class TestGenerateEndpointFailClosed:
 
         不传 key 的默认解析路径只读角色绑定（永不读授权表），拿到的是问数 bot；
         授权面与执行面必须是同一个 bot，否则任务会拿不到本体生成工具后空跑。
+        key 取值来自 `chat_surface` 解析（见 autouse 夹具），不是硬编码字面量。
         """
         from backend.modules.catalog.api import ontology as ontology_api
         from backend.modules.mind.execution import tool_policy
@@ -362,6 +375,38 @@ class TestGenerateEndpointFailClosed:
         detail = str(exc.value.detail)
         assert "Studio" in detail and "角色管理" in detail
         # 不得建会话、不得派发
+        assert not [s for s, _ in ops if "insert into adh_conversations" in s.lower()]
+
+    def test_no_studio_surface_bot_403_without_touching_policy(self, monkeypatch):
+        """Studio 表面解析不到 key 时直接 403：既不回落默认 bot，也不进 resolve_policy。
+
+        这是判据从「key == "studio" 硬编码」换成「按 chat_surface 解析」后新增的一条边：
+        角色只有一个问数 bot 时，派发注定跑空（拿不到本体生成工具），必须在派发前拒掉。
+        """
+        import backend.common.auth as auth_mod
+        import backend.core.role_service as rs
+        from backend.core import perm_link
+        from backend.modules.mind.execution import as_bots as as_bot_resolver
+        from backend.modules.mind.execution import service as exec_service
+        from backend.modules.mind.execution import tool_policy
+        monkeypatch.setattr(auth_mod, "resolve_user_default_workspace_id", lambda uid: 5)
+        monkeypatch.setattr(auth_mod, "authorize_workspace", lambda *a: 0)
+        monkeypatch.setattr(perm_link, "require_write_perm", lambda *a, **k: None)
+        monkeypatch.setattr(rs.role_service, "get_user_allowed_datasources", lambda *a: [DS_ID])
+        monkeypatch.setattr(exec_service, "get_workspace_layers",
+                            lambda ws: [{"status": "active", "is_default": True}])
+        monkeypatch.setattr(exec_service, "is_healthy_layer", lambda layer: True)
+        monkeypatch.setattr(as_bot_resolver, "surface_keys",
+                            lambda uid, ws, surface="studio": [])
+        called = []
+        monkeypatch.setattr(tool_policy, "resolve_policy",
+                            lambda ctx: called.append(ctx) or _policy())
+        ops = _patch_meta_db(monkeypatch)
+        with pytest.raises(HTTPException) as exc:
+            self._call({"datasource_id": DS_ID})
+        assert exc.value.status_code == 403
+        assert "Studio" in str(exc.value.detail)
+        assert not called, "解析不到 Studio 表面却仍去解析策略 = 可能已静默降级成问数 bot"
         assert not [s for s, _ in ops if "insert into adh_conversations" in s.lower()]
 
     def test_identity_is_server_injected(self, monkeypatch):

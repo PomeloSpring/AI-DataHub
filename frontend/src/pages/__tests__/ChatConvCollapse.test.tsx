@@ -36,6 +36,7 @@ const QUERY: ChatAsBot = {
 const STUDIO: ChatAsBot = {
   id: 99, as_bot_key: 'studio', name: 'studio', display_name: 'Studio 开发模式',
   description: '系统能力', models: [], is_default: false, available: true, grant_source: 'extra',
+  chat_surface: 'studio',
 }
 
 const conv = (id: number) => ({ id, title: `会话${id}`, datasource_id: 0, created_at: '', updated_at: '' })
@@ -57,6 +58,8 @@ const panel = () => screen.getByLabelText('会话列表')
 const isExpanded = () => panel().className.includes('md:flex')
 const collapseBtn = () => screen.getByRole('button', { name: '收起对话历史' })
 const expandBtn = () => screen.getByRole('button', { name: '展开对话历史' })
+/** Studio 会话表面入口（已从助手切换器摘出）：在问数与 Studio 之间来回切 */
+const studioToggle = () => screen.getByRole('button', { name: /Studio/ })
 
 describe('对话历史收起 / 展开', () => {
   beforeAll(() => { Element.prototype.scrollIntoView = vi.fn() })
@@ -104,10 +107,11 @@ describe('对话历史收起 / 展开', () => {
     expect(localStorage.getItem(KEY_STUDIO)).toBe('1')
     expect(localStorage.getItem(KEY_QUERY)).toBeNull()
 
-    fireEvent.click(screen.getByRole('tab', { name: /Query/ }))
+    // Studio 已从切换器摘出：同一个顶栏式入口在两面之间来回切
+    fireEvent.click(studioToggle())
     await waitFor(() => expect(isExpanded()).toBe(true))
 
-    fireEvent.click(screen.getByRole('tab', { name: /Studio/ }))
+    fireEvent.click(studioToggle())
     await waitFor(() => expect(isExpanded()).toBe(false))
     // 偏好没被另一模式覆盖
     expect(localStorage.getItem(KEY_STUDIO)).toBe('1')
@@ -134,7 +138,7 @@ describe('对话历史收起 / 展开', () => {
 
     // 切到 Studio：折叠偏好生效。切模式必须把抽屉态一起收掉，
     // 否则 absolute 浮层会直接盖在主区上。
-    fireEvent.click(screen.getByRole('tab', { name: /Studio/ }))
+    fireEvent.click(studioToggle())
     await waitFor(() => expect(isExpanded()).toBe(false))
 
     expect(panel().className).not.toContain('absolute')

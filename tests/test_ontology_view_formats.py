@@ -133,7 +133,7 @@ class TestViewEndpoint:
         model = {"id": 1, "datasource_id": 1, "json_content": json.dumps(_sample_canonical()),
                  "kind": "source", "status": "active"}
         monkeypatch.setattr(o, "get_model", lambda mid: model)
-        monkeypatch.setattr(o, "can_view_model", lambda m, a: True)
+        monkeypatch.setattr(o, "can_view_model", lambda m, a, v=None: True)
         monkeypatch.setattr(o, "_load_dict_by_object", lambda keys, table, cols: {})
         monkeypatch.setattr(ontology_api, "_allowed_source_ids", lambda user: {1})
 

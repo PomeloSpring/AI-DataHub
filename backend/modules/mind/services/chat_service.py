@@ -177,6 +177,7 @@ class ChatService:
         sql_approval: str = "",
         system_event: str = "",
         studio_targets: Optional[list] = None,
+        selected_agents: Optional[list] = None,
     ):
         """Stream a query through the qoder execution layer (agent dispatch).
 
@@ -249,6 +250,7 @@ class ChatService:
                 site_code=site_code,
                 selected_skills=selected_skills,
                 selected_scenes=selected_scenes,
+                selected_agents=selected_agents,
                 slash_command=slash_command,
                 chat_mode=chat_mode,
                 sql_approval=sql_approval,
@@ -303,6 +305,7 @@ class ChatService:
         sql_approval: str = "",
         system_event: str = "",
         studio_targets: Optional[list] = None,
+        selected_agents: Optional[list] = None,
     ):
         """Agent 模式执行层派发.
 
@@ -388,6 +391,9 @@ class ChatService:
                     # `/` 选中的分析场景 id（与场景候选同源下发）：服务端按主体权限裁决后
                     # 强制注入方案，无权/不存在的连同原因回传给用户（见 secure_sdk + prompt_composer）。
                     ("selected_scenes", [str(s).strip() for s in (selected_scenes or []) if str(s).strip()]),
+                    # `/` 点名的可协调智能体 key（= 告诉主 AS-BOT 本轮必须协调它）：API 入口已按
+                    # 同一个生效集 403 复验，这里只带到回合上下文供提示词与记账使用。
+                    ("selected_agents", [str(a).strip() for a in (selected_agents or []) if str(a).strip()]),
                     ("slash_directive", _slash_directive(slash_command)),
                     # 思考模式（严谨/探索/SOLO）：只带 key，由 secure_sdk 同源翻译为
                     # 作业要求、对应剧本名与「本轮模式与能力边界」段（避免两套措辞漂移）；
@@ -710,6 +716,15 @@ class ChatService:
                 # 的事实源。同样恒写两键、原样透传，不猜不补默认值。
                 "scenes_used": list(result.meta.get("scenes_used") or []),
                 "scenes_rejected": list(result.meta.get("scenes_rejected") or []),
+                # 本回合的委派事实（主 AS-BOT 协调了谁、耗时与结局）与智能体指定/拒因：
+                # 审计与答复徽标在历史回放里的唯一依据。同样恒写、原样透传。
+                "delegations": list(result.meta.get("delegations") or []),
+                "agents_pinned": list(result.meta.get("agents_pinned") or []),
+                "agents_rejected": list(result.meta.get("agents_rejected") or []),
+                # 阶段 C 双轨的可诊断面：原生装载可见集/跳过原因/第四通道实际装载记录。
+                # 没这三块就回答不了“模型到底读没读细则”（阶段门 C 的门禁数据源）。
+                "skills_native": dict(result.meta.get("skills_native") or {}),
+                "skills_native_loaded": list(result.meta.get("skills_native_loaded") or []),
             }
             # 回带落盘后的附件清单(工作区相对路径),前端据此持久化消息历史引用
             if result.meta.get("attachments"):

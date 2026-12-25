@@ -30,16 +30,16 @@ router = APIRouter()
 
 def _conv_list_key(user_id: int, workspace_id: int, as_bot_key: str,
                    limit: int = 0, offset: int = 0,
-                   exclude_extra_granted: bool = False) -> str:
+                   exclude_studio_surface: bool = False) -> str:
     """列表缓存键必须带分页口径：漏了会把「第一页 20 条」当整份缓存住，翻页永远读不到旧页。
 
-    也必须带历史作用域（`exclude_extra_granted`）：问数与 Studio 看到的不是同一份列表，
+    也必须带历史作用域（`exclude_studio_surface`）：问数与 Studio 看到的不是同一份列表，
     漏了会把问数的那份当成 Studio 的（反之亦然）。
 
     前缀 `list:{user_id}:` 是失效锚点（`_invalidate_conv_cache` 按前缀清），后缀只加不改前缀。
     """
     return (f"list:{user_id}:{workspace_id}:{as_bot_key}"
-            f"|{int(limit)}|{int(offset)}|{int(bool(exclude_extra_granted))}")
+            f"|{int(limit)}|{int(offset)}|{int(bool(exclude_studio_surface))}")
 
 
 def _conv_detail_key(conv_id: int, msg_limit: int = 0, before_seq: int = -1) -> str:
@@ -98,6 +98,9 @@ class SendMessageRequest(BaseModel):
     # 发送时服务端按可见性**重新查一遍**并取权威 name（前端递来的 name 不可信，
     # 它会进提示词，伪造名字等于让模型认错对象）；查不到即 400，不静默丢掉目标。
     studio_targets: Optional[list[dict]] = []
+    # `/` 选中的**可协调智能体** key（= 告诉主 AS-BOT 本轮必须协调它，不是替换主助手）。
+    # 与运行时同一个生效集（`tools.delegates` ∩ 角色可达）复验，不在集内 → 403 显式拒。
+    selected_agents: Optional[list[str]] = []
 
 
 def _assert_slash_command(key: str) -> None:
@@ -265,6 +268,7 @@ async def chat_send_stream(
     # preflight 已经解析过一次生效策略，直接透传给漏斗（不重复查权限/工具配置）
     policy = await run_in_threadpool(preflight_request, req, user)
     _assert_capability_allowed(req.slash_command or "", policy)
+    _assert_agents_allowed(req.selected_agents, policy, user, req.workspace_id or 0)
     # 模式准入与能力项同一位置（preflight 之后、开流之前）：403 要以 HTTP 错误回到用户，
     # 而不是变成“发出去了但模型拿不到 SQL 工具”。
     _assert_mode_capability(req.chat_mode or "", policy)
@@ -295,6 +299,7 @@ async def chat_send_stream(
             force_agent=bool(req.force_agent),
             selected_skills=list(req.selected_skills or []),
             selected_scenes=list(req.selected_scenes or []),
+            selected_agents=list(req.selected_agents or []),
             slash_command=req.slash_command or "",
             chat_mode=req.chat_mode or "",
             sql_approval=req.sql_approval or "",
@@ -356,6 +361,9 @@ def list_chat_as_bots(
             "available": w.get("available", True),
             "unavailable_reason": w.get("unavailable_reason", ""),
             "grant_source": w.get("grant_source") or "role",
+            # 会话表面（chat|studio）：前端的外壳 / `/` 面板类别 / `@` 目标域靠它判，
+            # **不再拿 grant_source 当 Studio 语义**（可达性≠表面；新域助手会错穿外壳）。
+            "chat_surface": w.get("chat_surface") or "chat",
         }
         for w in resolved
     ]
@@ -364,6 +372,37 @@ def list_chat_as_bots(
 
 
 # ── Chat 输入框「/」快捷检索候选 ─────────────────────────
+
+def _assert_agents_allowed(keys, policy, user: dict, workspace_id: int) -> None:
+    """`/` 点名的智能体复验（pinned 语义），不在**本轮生效集**内 → 403 显式拒。
+
+    为什么不静默忽略：用户看见的是“选了个智能体、答案跟它毫不相干”——那是把配置缺口
+    伪装成模型行为。生效集与运行时同源（`tools.delegates` ∩ 角色可达），不另造第二套判据；
+    委派开关未开时名单一定不生效，同样当场拒而不是“看起来选了但什也没发生”。
+    """
+    picked = [str(x).strip() for x in (keys or []) if str(x).strip()]
+    if not picked:
+        return
+    from backend.modules.mind.execution import agent_skills_compat as asc
+    from backend.modules.mind.execution import as_bots as as_bot_service
+
+    if not asc.delegation_enabled():
+        raise HTTPException(status_code=403,
+                            detail="当前未开启智能体委派（服务端开关），无法指定子智能体协助")
+    declared = list(getattr(policy, "delegates", ()) or ())
+    effective = as_bot_service.resolve_delegatable_as_bots(
+        int(workspace_id or 0), (user.get("role") or ""), user_id=int(user["user_id"]),
+        declared_keys=declared, main_key=str((getattr(policy, "as_bot", None) or {}).get("as_bot_key") or ""))
+    by_key = {str(r.get("as_bot_key")): r for r in effective}
+    bad = [k for k in picked if k not in by_key]
+    if bad:
+        candidates = "、".join(str(r.get("display_name") or r.get("name") or k)
+                              for k, r in by_key.items()) or "（本轮无可协调智能体）"
+        raise HTTPException(
+            status_code=403,
+            detail=f"「{'、'.join(bad)}」不在当前助手可协调的智能体清单里（未授权、已停用或未配置）。"
+                   f"可协调：{candidates}")
+
 
 @router.get("/slash-options")
 def list_chat_slash_options(
@@ -529,8 +568,34 @@ def list_chat_slash_options(
     else:
         modes = slash_commands.list_modes_for(slash_commands.tool_suffixes(_allowed))
 
+    # 可协调智能体候选（委派）：与运行时同一个生效集 —— `tools.delegates` 声明 ∩ 角色可达，
+    # 交集外的 key 不候选（选了必被 403，那才是真选项）。只给业务名与描述，不给内部标识。
+    agents: list[dict] = []
+    delegation_on = False
+    try:
+        from backend.modules.mind.execution import agent_skills_compat as asc
+        from backend.modules.mind.execution.tool_policy import compile_policy
+
+        delegation_on = asc.delegation_enabled()
+        if delegation_on:
+            _main_key = str((resolved[0] if resolved else {}).get("as_bot_key") or "")
+            _declared = list(compile_policy(resolved[0]).delegates) if resolved else []
+            for row in as_bot_service.resolve_delegatable_as_bots(
+                    workspace_id, user.get("role") or "", user_id=user["user_id"],
+                    declared_keys=_declared, main_key=_main_key):
+                _row, _missing = i18n.localize_row(
+                    {"display_name": row.get("display_name") or row.get("name"),
+                     "description": (row.get("description") or "").strip(),
+                     "i18n": row.get("i18n") or {}}, "", ("display_name", "description"))
+                agents.append({"key": row.get("as_bot_key"),
+                               "display_name": _row["display_name"],
+                               "description": _row["description"]})
+    except Exception as e:  # noqa: BLE001 — 候选不可用不得拖死整个面板，但必须可诊断
+        logger.warning("slash-options 智能体候选加载失败（技能与指令仍可用）: %s", e)
+
     return {"skills": skills, "tasks": tasks, "commands": slash_commands.list_commands(),
-            "modes": modes, "scenes": scenes,
+            "modes": modes, "scenes": scenes, "agents": agents,
+            "delegation_enabled": delegation_on,
             "scenes_hidden": scenes_hidden,
             "capabilities": capabilities, "capabilities_hidden": capabilities_hidden,
             "capabilities_error": capabilities_error}
@@ -1130,8 +1195,8 @@ def list_conversations(
     offset: Annotated[int, Query(ge=0, description="分页起点，仅在传了 limit 时生效")] = 0,
     # 默认值必须是普通 bool（不能写 `= Query(False, ...)`）：Query 实例恒为真，
     # 直接调用本函数时（测试/内部调用）会把「不传」当成「传了 True」。
-    exclude_extra_granted: Annotated[bool, Query(
-        description="问数侧历史：排除只能靠额外授权用到的 AS-BOT（Studio）的会话")] = False,
+    exclude_studio_surface: Annotated[bool, Query(
+        description="问数侧历史：排除 Studio 表面（chat_surface='studio'）的 AS-BOT 会话")] = False,
     user: UserInfo = Depends(get_current_user),
 ):
     """List user's conversations, optionally filtered by workspace and AS-BOT.
@@ -1145,7 +1210,9 @@ def list_conversations(
 
     历史作用域（Query 问数 / Studio 系统能力开发各看各的）：
     - ``as_bot_key``：精确过滤某个 AS-BOT 的会话（Studio 侧用它）。
-    - ``exclude_extra_granted=True``：排除「只能靠额外授权用到的」AS-BOT 的会话。
+    - ``exclude_studio_surface=True``：排除 **Studio 表面**的 AS-BOT 的会话（判据是
+      ``adh_as_bots.chat_surface`` 这个显式字段，不是「只能靠额外授权拿到」—— 后者是可达性，
+      授了第二个域助手就会把它的会话从问数历史里抽走）。
       **未绑定 as_bot_key 的老会话（NULL/空串）必须留在问数侧** —— 它们本来就不是
       Studio 的会话，按 key 精确过滤会让人换过角色后的历史凭空消失。
       默认 False：既有调用方（AS-BOT 面板等）的 SQL 与结果零变化。
@@ -1156,7 +1223,7 @@ def list_conversations(
     paged = limit > 0
     cache_key = _conv_list_key(user["user_id"], workspace_id, as_bot_key,
                                limit if paged else 0, offset if paged else 0,
-                               exclude_extra_granted)
+                               exclude_studio_surface)
     cached = conversation_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -1175,17 +1242,17 @@ def list_conversations(
             if as_bot_key:
                 where.append("as_bot_key = %s")
                 params.append(as_bot_key)
-            elif exclude_extra_granted:
-                # 问数侧历史：只把「只能靠额外授权用到的」AS-BOT 的会话排除掉。
-                # key 清单由服务端解析（授权表命中 − 角色绑定命中），不让前端传 ——
+            elif exclude_studio_surface:
+                # 问数侧历史：只把 Studio 表面的 AS-BOT 的会话排除掉。
+                # key 清单由服务端解析（按 chat_surface），不让前端传 ——
                 # 前端清单与列表首屏并发加载，传 key 会出现「先把 Studio 会话画进问数
                 # 历史再抽走」的闪现。解析失败直接抛（fail-loud），不静默列全部。
                 from backend.modules.mind.execution import as_bots as as_bot_resolver
-                extra_keys = as_bot_resolver.extra_only_keys(user["user_id"], workspace_id)
-                if extra_keys:
-                    placeholders = ", ".join(["%s"] * len(extra_keys))
+                studio_keys = as_bot_resolver.surface_keys(user["user_id"], workspace_id, "studio")
+                if studio_keys:
+                    placeholders = ", ".join(["%s"] * len(studio_keys))
                     where.append(f"(as_bot_key IS NULL OR as_bot_key NOT IN ({placeholders}))")
-                    params.extend(extra_keys)
+                    params.extend(studio_keys)
             where_sql = " AND ".join(where)
             total = 0
             if paged:

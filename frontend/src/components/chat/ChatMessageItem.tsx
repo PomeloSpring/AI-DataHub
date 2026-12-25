@@ -19,7 +19,7 @@ import { useTranslation } from 'react-i18next';
 import {
   User, FileText, Box, Boxes, Workflow, Sparkles, Terminal, Trash,
   X, RefreshCw, BarChart3, Table, ClipboardList, Code,
-  Download, Save, Lightbulb, TrendingUp, Clock, Zap, CheckCircle, Play, ChevronDown,
+  Download, Save, Lightbulb, TrendingUp, Clock, Zap, CheckCircle, Play, ChevronDown, Users,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -47,7 +47,7 @@ import DocCard from './DocCard';
 import { IntentGateBadge } from './IntentGateBadge';
 import { kindLabelOf } from './StudioTargetMenu';
 import type { SlashOptionsPayload } from './SlashCommandMenu';
-import { hasModelStats } from '../../stores/chatStore';
+import { hasModelStats, useChatStore } from '../../stores/chatStore';
 import type { AttachmentInfo, ChatMessage } from '../../stores/chatStore';
 
 // 附件 URL:待发/刚发送的本轮附件用本地 blob 预览;
@@ -310,6 +310,9 @@ export default function ChatMessageItem({
   savingResult = false, onSaveResult, onAnalyze, onPredict, onOpenDoc, renderActions,
 }: ChatMessageItemProps) {
   const { t } = useTranslation(['chat', 'common']);
+  // 点名智能体的业务名回显源：slash-options 只在开过 `/` 面板后才有，历史消息回放时
+  // 靠 AS-BOT 清单解析名字（必须订阅而不是 getState，否则清单晚于首帧到达不会重渲染）。
+  const asBots = useChatStore(s => s.asBots);
   // 旧类型别名 → 历史文案 key；column/table 归一到看板同名类型，其余走 chartTypeLabel
   const chartLabelOf = (type: string): string => {
     const legacyKey = LEGACY_CHART_LABEL_KEYS[type];
@@ -432,12 +435,25 @@ export default function ChatMessageItem({
             )}
             {/* 本轮用 `/` 显式选中的场景/技能/指令：回放时仍能看到“这题是按哪个场景/技能答的”，
                 否则“选了场景”在服务端注入了方案却从答案里看不出来，用户只能猜生效没有 */}
-            {((msg.scenes?.length || 0) > 0 || (msg.skills?.length || 0) > 0 || !!msg.command) && (
+            {((msg.scenes?.length || 0) > 0 || (msg.skills?.length || 0) > 0
+              || (msg.agents?.length || 0) > 0 || !!msg.command) && (
               <div className="flex flex-wrap gap-1.5 mb-1.5">
                 {(msg.scenes || []).map(id => (
                   <span key={id} className="inline-flex items-center gap-1 rounded bg-white/20 px-1.5 py-0.5 text-[11px]">
                     <Workflow className="h-3 w-3" />
                     {slashOptions?.scenes?.find(s => s.key === id)?.name || t('page.sceneFallback')}
+                  </span>
+                ))}
+                {/* 本轮 `/` 点名的可协调智能体：用户要说的是“我请了谁协助”，发送后必须在
+                    这轮对话里看得见（输入框 chip 发送即清空）。名字只从 slash-options /
+                    AS-BOT 清单解析，拿不到就给可读标注而不是裸 key */}
+                {(msg.agents || []).map(key => (
+                  <span key={key} title={key}
+                        className="inline-flex items-center gap-1 rounded bg-white/20 px-1.5 py-0.5 text-[11px]">
+                    <Users className="h-3 w-3" />
+                    {slashOptions?.agents?.find(a => a.key === key)?.display_name
+                      || asBots.find(b => String(b.as_bot_key) === String(key))?.display_name
+                      || t('page.agentChipUnknown')}
                   </span>
                 ))}
                 {(msg.skills || []).map(s => (

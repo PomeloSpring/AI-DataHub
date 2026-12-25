@@ -609,3 +609,71 @@ def test_delegating_helpers_actually_invalidate():
         "绕过唯一写入口自己改绑定行 = 失效钩子失效")
     assert "invalidate" in _func_source(role_service_module, "duplicate_role"), (
         "_duplicate_as_bot 的配置写必须由调用方 duplicate_role 在提交后失效")
+
+
+def test_delegate_config_writes_invalidate_in_the_same_batch():
+    """`tools.delegates` 住在 tools JSON 里：改它必须与改工具面同批失效。
+
+    否则面板上加了个可协调智能体，运行时仍拿旧 tools 快照（digest 也会因缓存陈旧而
+    报"权限已变化"而不是"新配置没生效"），表现成"配了不生效"的静默掉档。
+    本用例把这条依赖显式锁住：AS-BOT 的两个 tools 写入口都必须直接调 invalidate。
+    """
+    api_path = BACKEND / "modules" / "platform" / "api" / "as_bots.py"
+    text = api_path.read_text(encoding="utf-8")
+    tree = ast.parse(text)
+    wanted = {"create_as_bot", "update_as_bot", "create_role_as_bot_grant",
+              "delete_role_as_bot_grant"}
+    seen = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in wanted:
+            seen.add(node.name)
+            src = ast.get_source_segment(text, node) or ""
+            assert ("invalidate" in src or "_invalidate" in src), f"{node.name} 未接配置失效"
+    assert {"create_as_bot", "update_as_bot"} <= seen, "AS-BOT tools 写入口改名了，本守卫需同步"
+
+
+def test_delegates_survive_the_tools_round_trip():
+    """delegates 必须是 tools 归一化结果的一部分（进 digest、进面板回读）。
+
+    它靠 JSON 内声明实现零迁移，但"零迁移"不等于"可丢"：normalize_tools 漏掉它，
+    配置面就会在每次保存后被静默清空（与 scenarios 同一手法，这里一并锁）。
+    """
+    from backend.modules.mind.execution.tool_policy import compile_policy, normalize_tools
+
+    tools = normalize_tools({"groups": [], "delegates": ["chatbi", "data-agent"]})
+    assert tools["delegates"] == ["chatbi", "data-agent"]
+    # 去重且保序（顺序会进提示词与 `Agent` 候选清单）
+    assert normalize_tools({"delegates": ["a", "b", "a"]})["delegates"] == ["a", "b"]
+    assert normalize_tools({})["delegates"] == []
+    policy = compile_policy({"as_bot_key": "quest", "tools": {"delegates": ["chatbi"]}})
+    assert policy.delegates == ("chatbi",)
+    assert policy.manifest()["declared_delegates"] == ["chatbi"]
+
+
+def test_digest_is_independent_of_request_language():
+    """策略 digest 必须与请求语言无关（同一回合两次重算不得自相矛盾）。
+
+    实测缺陷：`as_bots._normalize` 会按请求语言覆写 display_name/description（无英文时
+    还加 i18n_fallback_fields），而 `check_tool` 是在 `run_in_executor` 线程里重算策略的；
+    语言上下文与轮次起点不一致时，**什么都没改**也会算出两个 digest，用户看到“AS-BOT
+    权限已变化，请重新发送消息”，去翻面板又找不到任何配置项（ask_user 属机制组，面板不渲染）。
+    展示投影对裁决没有信息量，不得进 digest；但真正的授权变化必须仍反映到 digest。
+    """
+    from backend.modules.mind.execution.tool_policy import LANG_PROJECTION_KEYS, compile_policy
+
+    base = {"as_bot_key": "admin", "name": "admin", "tools": {"groups": ["semantic"]},
+            "display_name": "运营管理员", "description": "负责平台运营"}
+    zh = compile_policy(dict(base))
+    en = compile_policy({**base,
+                         "display_name": "Operations Admin",
+                         "description": "Platform operations",
+                         "i18n": {"en-US": {"display_name": "Operations Admin"}},
+                         "i18n_fallback_fields": ["description"]})
+    assert zh.digest == en.digest, "展示投影字段变化不得改 digest"
+    assert zh.allowed == en.allowed
+    # 声明面本身也要一致：新加一个语言相字段忘了剔除，这里会先红
+    assert {"display_name", "description", "i18n", "i18n_fallback_fields"} == set(LANG_PROJECTION_KEYS)
+
+    # 而授权事实变化必须改 digest（否则反过来变成「真撤权也看不出来」）
+    shrunk = compile_policy({**base, "tools": {"groups": []}})
+    assert shrunk.digest != zh.digest, "工具面变化必须反映到 digest"

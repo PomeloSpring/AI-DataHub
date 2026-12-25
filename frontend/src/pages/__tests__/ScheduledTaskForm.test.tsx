@@ -14,8 +14,9 @@ import * as api from '@/api/scheduledTask';
 vi.mock('@/api/scheduledTask', () => ({
   listNotificationChannels: vi.fn(), createScheduledTask: vi.fn(),
   updateScheduledTask: vi.fn(), regenerateWebhookToken: vi.fn(),
-  // 编辑态会拉技能候选（任务不持有 AS-BOT，按当前角色实时解析）
+  // 编辑态会拉技能候选（按当前角色实时解析）与执行智能体候选（角色可达集，已排除 Studio 表面）
   listSkillOptions: vi.fn(),
+  listTaskAsBotOptions: vi.fn(),
 }));
 vi.mock('@/stores/workspaceStore', () => ({ useWorkspaceStore: () => ({ currentWorkspaceId: 3 }) }));
 vi.mock('@/hooks/useVisLibrary', () => ({ useVisLibrary: () => ({ items: [] }) }));
@@ -27,6 +28,10 @@ vi.mock('@/lib/toast', () => ({
 beforeEach(() => {
   vi.mocked(api.listNotificationChannels).mockResolvedValue([]);
   vi.mocked(api.listSkillOptions).mockResolvedValue({ items: [], bound: [], reason: '' });
+  vi.mocked(api.listTaskAsBotOptions).mockResolvedValue({
+    items: [{ as_bot_key: 'analyst', display_name: '数据分析师', is_default: true, available: true }],
+    default_as_bot_key: 'analyst', reason: '', studio_skipped: 1,
+  });
   vi.mocked(api.createScheduledTask).mockResolvedValue({ id: 1 });
   Element.prototype.hasPointerCapture = () => false;
   Element.prototype.setPointerCapture = () => {};
@@ -40,11 +45,13 @@ function openForm(task: api.ScheduledTask | null = null) {
   );
 }
 
-describe('定时任务表单：零选择（能力与范围按角色继承）', () => {
-  it('只剩交付相关的三个选择器，没有任务类型/AS-BOT/数据源', () => {
+describe('定时任务表单：只选"谁来跑 + 怎么交付"，不选数据源', () => {
+  it('四个选择器（执行智能体 / 触发方式 / 通知渠道 / 报告模板），没有任务类型与数据源', () => {
     openForm();
-    // 触发方式 / 通知渠道 / 报告模板 —— 都是"怎么交付"，不是"用谁的身份查什么库"
-    expect(screen.getAllByRole('combobox')).toHaveLength(3);
+    // 触发方式 / 通知渠道 / 报告模板 —— 都是"怎么交付"；执行智能体是"谁来跑"。
+    // 数据源仍然不给选：可查范围由角色授权唯一裁决，让用户挑内部标识等于推卸平台职责。
+    expect(screen.getAllByRole('combobox')).toHaveLength(4);
+    expect(screen.getByText('执行智能体')).toBeInTheDocument();
     expect(screen.queryByText('任务类型')).not.toBeInTheDocument();
     expect(screen.queryByText('数据源')).not.toBeInTheDocument();
     expect(screen.queryByText('SQL')).not.toBeInTheDocument();
@@ -52,12 +59,25 @@ describe('定时任务表单：零选择（能力与范围按角色继承）', (
     expect(screen.getByText(/按你的角色与权限执行/)).toBeInTheDocument();
   });
 
-  it('字段清单：名称、分析问题、上下文、周期、通知、模板、高级项', () => {
+  it('字段清单：名称、分析问题、上下文、智能体、周期、通知、模板、高级项', () => {
     openForm();
-    ['任务名称', '分析问题', '上下文（可选）', '触发方式', '通知渠道', '报告模板',
+    ['任务名称', '分析问题', '上下文（可选）', '执行智能体', '触发方式', '通知渠道', '报告模板',
      '超时（秒）', '失败重试次数'].forEach(label => {
       expect(screen.getByText(new RegExp(label))).toBeInTheDocument();
     });
+  });
+
+  it('不选智能体时提交体带 null（= 沿用属主角色默认），选了就把 key 带上去', async () => {
+    openForm();
+    await userEvent.type(screen.getByPlaceholderText('如：每日销售日报'), '默认任务');
+    await userEvent.type(screen.getByPlaceholderText('标题'), '销售趋势');
+    await userEvent.type(screen.getByPlaceholderText('分析本月销售趋势，找出异常波动'), '统计本月销售额');
+    await userEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() => expect(api.createScheduledTask).toHaveBeenCalled());
+    const [req] = vi.mocked(api.createScheduledTask).mock.calls[0];
+    expect(req.as_bot_key).toBeNull();
+    // 候选只来自服务端（已按角色可达性 + 排除 Studio），界面不再自己拼一份名单
+    await waitFor(() => expect(api.listTaskAsBotOptions).toHaveBeenCalled());
   });
 
   it('新建提交体只带问题与上下文，不含任何内部标识', async () => {
@@ -99,5 +119,22 @@ describe('定时任务表单：零选择（能力与范围按角色继承）', (
     await waitFor(() => expect(api.updateScheduledTask).toHaveBeenCalled());
     const [, payload] = vi.mocked(api.updateScheduledTask).mock.calls[0];
     expect(payload.task_config).toEqual({ questions: [{ title: '数量', question: '统计订单' }] });
+    // 行级列（新）与配置里的旧键是两件事：残留的 task_config.as_bot_key 依然不回填
+    expect(payload.as_bot_key).toBeNull();
+  });
+
+  it('已选执行智能体的任务回填并原样上送（PUT 是整体覆盖，不带就等于静默清掉）', async () => {
+    const task = {
+      id: 13, name: '周报', workspace_id: 3, owner_id: 7, task_type: 'agent', as_bot_key: 'analyst',
+      task_config: { questions: [{ title: '数量', question: '统计订单' }] },
+      cron_expression: '0 9 * * *', trigger_type: 'cron', is_active: true,
+      timeout_seconds: 300, max_retries: 0, notify_on_success: true, notify_on_failure: true,
+    } as unknown as api.ScheduledTask;
+    openForm(task);
+    await screen.findByDisplayValue('周报');
+    await userEvent.click(screen.getByRole('button', { name: '更新' }));
+    await waitFor(() => expect(api.updateScheduledTask).toHaveBeenCalled());
+    const [, payload] = vi.mocked(api.updateScheduledTask).mock.calls[0];
+    expect(payload.as_bot_key).toBe('analyst');
   });
 });

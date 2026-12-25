@@ -327,7 +327,8 @@ def finish_run(run_id: int, *, total: int, passed: int, accuracy: float,
                baseline_ok: bool = True, regression: dict | None = None,
                floor_ok: bool = True, gate_verdict: str = "",
                active_count: int = 0, known_defect_count: int = 0,
-               retired_count: int = 0, error: str = "") -> None:
+               retired_count: int = 0, error: str = "",
+               live_metrics: dict | None = None) -> None:
     """落一条运行的最终结果。
 
     error 非空表示运行级失败（如适配器异常）——照样落库并置 status='failed'，
@@ -336,6 +337,11 @@ def finish_run(run_id: int, *, total: int, passed: int, accuracy: float,
     ``baseline_ok``（相对回退）与 ``floor_ok``（绝对下限）是两个正交口径，
     各存各列不得顶替：只存相对会造成“长期坏掉却报绿”（已发生的真实事故）。
     ``retired_count`` 一并落库，使“退役了多少”在历史运行里也可审计。
+
+    ``live_metrics``：`runner --live` 真机回合产出的阶段门度量（正文装载率 / 自发调用 /
+    委派耗时）。**没跑真机档一律留 NULL，不写空 dict** —— “本次没有真机回合”与
+    “跑了但零观测”是两件事，混写会让下一个人把没跑读成跑过（阶段门 C 的装载率判据
+    就靠这一列被复核）。迁移：docker/mysql/eval_live_metrics_migration.sql。
     """
     status = "failed" if error else "done"
     _exec(
@@ -352,6 +358,16 @@ def finish_run(run_id: int, *, total: int, passed: int, accuracy: float,
          1 if floor_ok else 0, gate_verdict or "", int(active_count),
          int(known_defect_count), int(retired_count),
          (error or "")[:1024], int(run_id)))
+    if live_metrics is None:
+        return
+    # 单独一条 UPDATE 而不并进上面那句：迁移未应用（列不存在）时运行结论照常落库，
+    # 只是度量缺失 —— 但必须 WARNING 把事实暴露出去，不得静默丢掉门禁数据。
+    try:
+        _exec("UPDATE adh_eval_runs SET live_metrics=%s WHERE id=%s",
+              (json.dumps(live_metrics, ensure_ascii=False, default=str), int(run_id)))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("真机度量落库失败（运行结论已落库，仅 live_metrics 缺失；"
+                       "请确认已应用 docker/mysql/eval_live_metrics_migration.sql）: %s", e)
 
 
 def save_results(run_id: int, results: list) -> None:

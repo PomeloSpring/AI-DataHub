@@ -6,7 +6,7 @@
  * 第一个」，让人落在自己真正能用的页面上。
  *
  * 顺序口径与模块内守卫一致：**侧栏渲染顺序**（= adh_menu_registry.sort），模块之间按
- * 模块切换器的顺序（工作空间 → 数据中台 → 内容中心 → 系统配置）。
+ * 模块切换器的顺序（工作空间 → 数据中台 → 本体平台 → 内容中心 → 系统配置）。
  * **不得**用后端 `/roles/current/permissions` 的 menus 数组顺序 —— 它是 `sorted()` 的字母序
  * （content:* 永远排在 data:* 前），拿它当「第一个」等于随机落点。
  *
@@ -42,8 +42,6 @@ export const DATA_MENU_ENTRIES: readonly GlobalMenuEntry[] = [
   { menuKey: 'data:tables', path: '/data/tables' },
   { menuKey: 'data:playground', path: '/data/playground' },
   { menuKey: 'data:datasets', path: '/data/datasets' },
-  { menuKey: 'data:ontology', path: '/data/ontology' },
-  { menuKey: 'data:metrics', path: '/data/metrics' },
   { menuKey: 'data:scenario', path: '/data/scenario' },
   { menuKey: 'data:decisions', path: '/data/decisions' },
   { menuKey: 'data:sensitive', path: '/data/sensitive' },
@@ -55,6 +53,21 @@ export const DATA_MENU_ENTRIES: readonly GlobalMenuEntry[] = [
   { menuKey: 'data:sync', path: '/data/sync' },
   { menuKey: 'data:sync/logs', path: '/data/sync/logs' },
   { menuKey: 'data:udfs', path: '/data/udfs' },
+];
+
+/**
+ * 本体平台侧栏顺序（与 pages/catalog/OntologyLayout 的 ONTOLOGY_MENU_ITEMS 逐项一致）。
+ * 菜单/权限真值见 docker/mysql/ontology_platform_menu_migration.sql：
+ * 本体建模段 modeling→graph；语义层段 metrics→glossary→tags；治理段 health→evolution。
+ */
+export const ONTOLOGY_MENU_ENTRIES: readonly GlobalMenuEntry[] = [
+  { menuKey: 'ontology:modeling', path: '/ontology/modeling' },
+  { menuKey: 'ontology:graph', path: '/ontology/graph' },
+  { menuKey: 'ontology:metrics', path: '/ontology/metrics' },
+  { menuKey: 'ontology:glossary', path: '/ontology/glossary' },
+  { menuKey: 'ontology:tags', path: '/ontology/tags' },
+  { menuKey: 'ontology:health', path: '/ontology/health' },
+  { menuKey: 'ontology:evolution', path: '/ontology/evolution' },
 ];
 
 /** 内容中心侧栏顺序（menu_key 逐字登记，不从路由派生，见 ContentLayout 的注释） */
@@ -90,10 +103,11 @@ export const SYSTEM_MENU_ENTRIES: readonly GlobalMenuEntry[] = [
   { menuKey: 'system:settings', path: '/system/settings' },
 ];
 
-/** 跨模块的完整顺序：工作空间 → 数据中台 → 内容中心 → 系统配置 */
+/** 跨模块的完整顺序：工作空间 → 数据中台 → 本体平台 → 内容中心 → 系统配置 */
 export const GLOBAL_MENU_ENTRIES: readonly GlobalMenuEntry[] = [
   ...WORKSPACE_MENU_ENTRIES,
   ...DATA_MENU_ENTRIES,
+  ...ONTOLOGY_MENU_ENTRIES,
   ...CONTENT_MENU_ENTRIES,
   ...SYSTEM_MENU_ENTRIES,
 ];

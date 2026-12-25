@@ -126,11 +126,12 @@ export default function ChangePointDialog({
   const [objResult, setObjResult] = useState<ObjectPatchResult | null>(null);
 
   // ── 文档信息页签 ──
+  const [modelName, setModelName] = useState('');
   const [domain, setDomain] = useState('');
   const [docDescription, setDocDescription] = useState('');
   const [sourcesText, setSourcesText] = useState('');
-  const [docBase, setDocBase] = useState<{ domain: string; description: string; sources: string[] }>(
-    { domain: '', description: '', sources: [] });
+  const [docBase, setDocBase] = useState<{ name: string; domain: string; description: string; sources: string[] }>(
+    { name: '', domain: '', description: '', sources: [] });
   const [docLoading, setDocLoading] = useState(false);
   const [docResult, setDocResult] = useState<ModelScalarsPatchResult | null>(null);
 
@@ -240,10 +241,17 @@ export default function ChangePointDialog({
         let doc: Record<string, unknown> = {};
         try { doc = JSON.parse(raw) || {}; } catch { doc = {}; }
         const src = Array.isArray(doc.sources) ? doc.sources.map((s) => String(s)) : [];
+        // 模型名是模型行元数据（不在 doc 里）：基线取服务端回的名称，不拿父层旧缓存
+        setModelName(String(data.name || ''));
         setDomain(String(doc.domain || ''));
         setDocDescription(String(doc.description || ''));
         setSourcesText(src.join('\n'));
-        setDocBase({ domain: String(doc.domain || ''), description: String(doc.description || ''), sources: src });
+        setDocBase({
+          name: String(data.name || ''),
+          domain: String(doc.domain || ''),
+          description: String(doc.description || ''),
+          sources: src,
+        });
       })
       .catch((e) => { if (!cancelled) toast.error(detailText(e, t('k_866b795eae'))); })
       .finally(() => { if (!cancelled) setDocLoading(false); });
@@ -365,7 +373,9 @@ export default function ChangePointDialog({
   const submitDoc = async () => {
     if (submitting) return;
     const sources = sourcesText.split('\n').map((s) => s.trim()).filter(Boolean);
-    const patch: { domain?: string; description?: string; sources?: string[] } = {};
+    const patch: { name?: string; domain?: string; description?: string; sources?: string[] } = {};
+    const nextName = modelName.trim();
+    if (nextName !== docBase.name) patch.name = nextName;
     if (domain.trim() !== docBase.domain) patch.domain = domain;
     if (docDescription.trim() !== docBase.description) patch.description = docDescription;
     if (JSON.stringify(sources) !== JSON.stringify(docBase.sources)) patch.sources = sources;
@@ -381,7 +391,10 @@ export default function ChangePointDialog({
       toast.success(data.mode === 'unchanged' ? t('k_2c322aed9b') : t('k_06973ee557'));
       await onSubmitted();
       if (data.mode !== 'unchanged') {
-        setDocBase({ domain: domain.trim(), description: docDescription.trim(), sources });
+        setDocBase({
+          name: nextName,
+          domain: domain.trim(), description: docDescription.trim(), sources,
+        });
       }
     } catch (e) {
       toast.error(detailText(e, t('k_f5742fb4fa')));
@@ -674,6 +687,12 @@ export default function ChangePointDialog({
             <TabsContent value="doc" className="flex-1 min-h-0">
               <ScrollArea className="h-[58vh] pr-2">
                 <div className="space-y-3 text-sm">
+                  <div>
+                    <label className="text-xs font-medium block mb-1">{t('ontologyModelName')}</label>
+                    <Input className="h-8 text-xs" value={modelName} aria-label={t('ontologyModelName')}
+                      onChange={(e) => setModelName(e.target.value)} />
+                    <p className="mt-1 text-[11px] text-muted-foreground">{t('ontologyModelNameHint')}</p>
+                  </div>
                   <div>
                     <label className="text-xs font-medium block mb-1">{t('k_8ee886ba9d')}</label>
                     <Input className="h-8 text-xs" value={domain} aria-label={t('k_8ee886ba9d')}

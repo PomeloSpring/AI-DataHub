@@ -99,8 +99,8 @@ export const GUIDES: Record<string, GuideDef> = {
     module: 'data',
     steps: [
       step('data', 'datasources', { target: navTour('dp', 'datasources') }),
-      step('data', 'ontology', { target: navTour('dp', 'ontology') }),
-      step('data', 'metrics', { target: navTour('dp', 'metrics') }),
+      // 本体建模与指标/维度已迁入独立一级模块「本体平台」（/ontology/*）：
+      // 侧栏已无这两个 data 锚点，步骤同批移出（否则引导点在数据中台页点不到元素）。
       step('data', 'datasets', { target: navTour('dp', 'datasets') }),
       step('data', 'sensitive', { target: navTour('dp', 'sensitive') }),
     ],

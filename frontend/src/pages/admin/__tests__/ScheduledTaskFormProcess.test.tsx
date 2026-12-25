@@ -23,6 +23,7 @@ vi.mock('@/api/scheduledTask', () => ({
   listNotificationChannels: vi.fn(), createScheduledTask: vi.fn(),
   updateScheduledTask: vi.fn(), regenerateWebhookToken: vi.fn(),
   listSkillOptions: vi.fn(),
+  listTaskAsBotOptions: vi.fn(),
 }));
 vi.mock('@/stores/workspaceStore', () => ({ useWorkspaceStore: () => ({ currentWorkspaceId: 3 }) }));
 vi.mock('@/hooks/useVisLibrary', () => ({ useVisLibrary: () => ({ items: [] }) }));
@@ -66,6 +67,8 @@ const BASE_DRAFT: StepDraft = {
 beforeEach(() => {
   vi.mocked(api.listNotificationChannels).mockResolvedValue([]);
   vi.mocked(api.listSkillOptions).mockResolvedValue(SKILL_OPTIONS);
+  // 执行智能体候选（表单挂载即拉）：本文件只测固化过程区块，给一个空清单即可
+  vi.mocked(api.listTaskAsBotOptions).mockResolvedValue({ items: [], default_as_bot_key: '', reason: '' });
   vi.mocked(api.updateScheduledTask).mockResolvedValue({ id: 12 } as never);
   Element.prototype.hasPointerCapture = () => false;
   Element.prototype.setPointerCapture = () => {};
