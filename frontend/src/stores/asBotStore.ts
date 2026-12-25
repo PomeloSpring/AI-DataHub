@@ -115,7 +115,7 @@ interface AsBotState {
   cancelMessage: () => void;
   waitForExecutionRelease: (conversationId: number) => Promise<void>;
   /** ask_user 交互卡：作答经 `/chat/ask/{id}/respond` 交回**仍在挂起的那次工具调用**（与 Chat 同源）。 */
-  respondToAsk: (requestId: string, response: string) => Promise<void>;
+  respondToAsk: (requestId: string, response: string, answers?: string[]) => Promise<void>;
   /** 放弃本次提问：告知服务端“用户取消了”，再清卡（不改正文、不发新消息）。 */
   cancelAsk: (requestId: string) => Promise<void>;
   /** 结果卡视图切换（图表/明细/画像/SQL）。 */
@@ -591,7 +591,7 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
     }
   },
 
-  respondToAsk: async (requestId, response) => {
+  respondToAsk: async (requestId, response, answers) => {
     const text = (response || '').trim();
     if (!text) return;
     // 与 chatStore 同一套状态机（withAskPatch / submitAskResponse 都是共用的）：
@@ -601,7 +601,9 @@ export const useAsBotStore = create<AsBotState>((set, get) => ({
       requestId, answer: text, conversationId: get().conversationId, action: 'answer' });
     if (res.outcome === 'delivered') {
       set(state => ({ messages: withAskPatch(state.messages, requestId, {
-        status: 'answered', answer: text }) }));
+        status: 'answered', answer: text,
+        ...(answers && answers.length ? { answers } : {}),
+      }) }));
       return;
     }
     if (res.outcome === 'gone') {

@@ -367,14 +367,19 @@ export interface ChatMessage {
   };
   pendingAsk?: {                     // Agent ask_user interactive state（同流挂起）
     request_id: string;
+    /** 单项提问（旧消息/兼容字段；多项时由 questions 承载） */
     question: string;
     options: string[];
+    /** 多问题结构化载荷：每项自带 question/options，前端逐项选择或自定义后一并提交 */
+    questions?: { question: string; options: string[] }[];
     /** 服务端给的等待上限（秒），卡片据此显示“还能等多久” */
     waitSeconds?: number;
     /** waiting/submitting/answered/expired/cancelled（不写 = waiting） */
     status?: AskStatus;
     /** 已提交的作答（answered 时回显，让用户看见模型拿到的是哪句话） */
     answer?: string;
+    /** 多问题逐项作答（与 questions 顺序一致；单项不写） */
+    answers?: string[];
   };
   /**
    * SOLO档 SQL 审批卡（`sql_approval=ask` 档下 execute_sql **同流挂起**）。
@@ -681,7 +686,7 @@ interface ChatState {
   dismissTurnError: (idx: number) => void;
   waitForExecutionRelease: (conversationId: number) => Promise<void>;
   /** ask_user 选项卡作答：经 `/chat/ask/{id}/respond` 把作答交回**仍在挂起的那次工具调用**（本轮不中断）。 */
-  respondToAsk: (requestId: string, response: string) => Promise<void>;
+  respondToAsk: (requestId: string, response: string, answers?: string[]) => Promise<void>;
   /** 放弃本次提问：告知服务端“用户取消了”（卡片不会停在“等人作答”），并清卡。 */
   cancelAsk: (requestId: string) => Promise<void>;
   /**
@@ -2027,7 +2032,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  respondToAsk: async (requestId, response) => {
+  respondToAsk: async (requestId, response, answers) => {
     const text = (response || '').trim();
     if (!text) return;
     // 同流挂起：作答不是这条回答的内容，也不是用户的新提问 —— 先置 submitting，
@@ -2037,7 +2042,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       requestId, answer: text, conversationId: get().currentConvId, action: 'answer' });
     if (res.outcome === 'delivered') {
       set(state => ({ messages: withAskPatch(state.messages, requestId, {
-        status: 'answered', answer: text }) }));
+        status: 'answered', answer: text,
+        ...(answers && answers.length ? { answers } : {}),
+      }) }));
       return;
     }
     if (res.outcome === 'gone') {

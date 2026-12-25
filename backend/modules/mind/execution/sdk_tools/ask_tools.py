@@ -61,9 +61,12 @@ MAX_QUESTION_CHARS = 200
 MAX_OPTION_CHARS = 60
 MIN_OPTIONS = 2
 MAX_OPTIONS = 4
-#: 用户作答文本上限：选项本身 ≤60 字，自由输入给到 500 字足够说清口径，
-#: 再长就该另起一轮提问（超长显式拒，不截断——截断等于改了用户说的话）。
-MAX_ANSWER_CHARS = 500
+#: 一次提问最多几个互相独立的确认项（前端逐项作答、一并发送）。
+MAX_QUESTIONS = 5
+#: 用户作答文本上限：多问题逐项作答时前端会按「1) 问题\n答：答案」拼接整段提交
+#: （最多 MAX_QUESTIONS 项），整体上限放宽到 3000 字；仍然超长显式拒，不截断
+#: ——截断等于改了用户说的话。
+MAX_ANSWER_CHARS = 3000
 
 # 作答到达后回给模型的正文：把答案交回去，并明确下一步是"继续本轮"，
 # 不是"停下等回复"。
@@ -106,6 +109,98 @@ def _reject(message: str) -> dict:
     return _text({"error": message}, is_error=True)
 
 
+def _parse_options(raw, label: str = "options") -> tuple[list[str] | None, str | None]:
+    """校验并归一候选选项（0 个 = 开放式；否则必须 2~4 个互不相同的非空串）。"""
+    if isinstance(raw, str):
+        # 模型偶尔把数组写成 JSON 字符串：能解析就按数组收，不能解析就如实拒（不猜）。
+        text = raw.strip()
+        if not text:
+            raw = []
+        else:
+            try:
+                raw = json.loads(text)
+            except ValueError:
+                return None, (f"{label} 必须是字符串数组（2~4 个真实候选）；"
+                              "没有候选时不要传 options，改为开放式提问。")
+    if raw is None:
+        raw = []
+    if not isinstance(raw, list):
+        return None, f"{label} 必须是字符串数组；没有候选时不要传 options，改为开放式提问。"
+
+    options: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            return None, f"{label} 的每一项都必须是非空字符串（候选的业务名/口径说明），不要放空串或数字。"
+        text = item.strip()
+        if len(text) > MAX_OPTION_CHARS:
+            return None, (f"{label} 单项超过 {MAX_OPTION_CHARS} 字（当前 {len(text)} 字）："
+                          "候选只写业务名，差别说明放 question。")
+        if text in options:
+            # 重复候选不静默去重：去重可能把 2 个候选变成 1 个，等于悄悄改变了"能选几个"。
+            return None, f"{label} 里出现重复候选「{text}」：请给互不相同的真实候选。"
+        options.append(text)
+    if options and not (MIN_OPTIONS <= len(options) <= MAX_OPTIONS):
+        return None, (f"{label} 只能给 {MIN_OPTIONS}~{MAX_OPTIONS} 个候选（当前 {len(options)} 个）；"
+                      "只给 1 个不叫选择，候选不足 2 个时请改用开放式提问（不传 options）。")
+    return options, None
+
+
+def _parse_questions(args) -> tuple[list[dict] | None, str | None]:
+    """解析单项（question+options）或多项（questions:[{question, options?}]）提问。
+
+    多项是「互相独立的确认项」：每项自带候选（或开放式），前端逐项确认/自定义后一并提交。
+    模型过去把多个问题塞进同一个 question、把不同问题的候选混在一个 options 列表里，
+    前端只能整段单选/整段手输，等于逼用户复述全部口径——所以这里明确拒绝混写。
+    """
+    raw_q = args.get("questions")
+    question = str(args.get("question") or "").strip()
+    # 只有缺省 / 空串才算"没传 questions"；显式 [] 也要按非法多项如实拒。
+    has_multi = raw_q is not None and not (isinstance(raw_q, str) and not raw_q.strip())
+
+    if has_multi:
+        if question:
+            return None, ("question 与 questions 只能给其中一个：多个独立问题请全部放进 questions 逐项给"
+                          "（每项自带 question 与可选 options），单项才用 question。")
+        if isinstance(raw_q, str):
+            raw_q = raw_q.strip()
+            try:
+                raw_q = json.loads(raw_q)
+            except ValueError:
+                return None, 'questions 必须是对象数组（每项 {"question": …}）；不能解析为 JSON。'
+        if not isinstance(raw_q, list) or not raw_q:
+            return None, "questions 必须是非空的对象数组（每项 {question, options?}）。"
+        if len(raw_q) > MAX_QUESTIONS:
+            return None, (f"questions 最多 {MAX_QUESTIONS} 项（当前 {len(raw_q)} 项）："
+                          "请合并无关项，或把次要项拆到下一轮再问。")
+
+        questions: list[dict] = []
+        for i, item in enumerate(raw_q, start=1):
+            if not isinstance(item, dict):
+                return None, f"questions 第 {i} 项必须是对象 {{question, options?}}。"
+            q_text = str(item.get("question") or "").strip()
+            if not q_text:
+                return None, f"questions 第 {i} 项的 question 不能为空：每项只写一个要确认的点。"
+            if len(q_text) > MAX_QUESTION_CHARS:
+                return None, (f"questions 第 {i} 项的 question 超过 {MAX_QUESTION_CHARS} 字"
+                              f"（当前 {len(q_text)} 字）：只问最关键的那一项，把背景与候选差别放到 options 里。")
+            opts, err = _parse_options(item.get("options"), f"questions 第 {i} 项 options")
+            if err:
+                return None, err
+            questions.append({"question": q_text, "options": opts})
+        return questions, None
+
+    if not question:
+        return None, ("question 不能为空（多问题请用 questions 逐项给出）：请写清要用户确认的那一项"
+                      "（对象/指标口径、时间窗、站点、分组维度等）。")
+    if len(question) > MAX_QUESTION_CHARS:
+        return None, (f"question 超过 {MAX_QUESTION_CHARS} 字（当前 {len(question)} 字）："
+                      "请只问最关键的那一项，把背景与候选差别放到 options 里。")
+    opts, err = _parse_options(args.get("options"), "options")
+    if err:
+        return None, err
+    return [{"question": question, "options": opts}], None
+
+
 async def ask_user(args):
     """向用户提问并给候选选项；作答作为本次调用的返回值直接回到本轮推理。"""
     from backend.modules.mind.execution import pending_interactions as interactions
@@ -115,45 +210,13 @@ async def ask_user(args):
     if not isinstance(extra, dict):
         return _reject("当前回合没有可用的执行上下文，提问未能下发；请把问题与候选写进正文并停下等回复。")
 
-    question = str(args.get("question") or "").strip()
-    if not question:
-        return _reject("question 不能为空：请写清要用户确认的那一项（对象/指标口径、时间窗、站点、分组维度等）。")
-    if len(question) > MAX_QUESTION_CHARS:
-        return _reject(f"question 超过 {MAX_QUESTION_CHARS} 字（当前 {len(question)} 字）："
-                       "请只问最关键的那一项，把背景与候选差别放到 options 里。")
-
-    raw_options = args.get("options")
-    if isinstance(raw_options, str):
-        # 模型偶尔把数组写成 JSON 字符串：能解析就按数组收，不能解析就如实拒（不猜）。
-        text = raw_options.strip()
-        if not text:
-            raw_options = []
-        else:
-            try:
-                raw_options = json.loads(text)
-            except ValueError:
-                return _reject("options 必须是字符串数组（2~4 个真实候选）；"
-                               "没有候选时不要传 options，改为开放式提问。")
-    if raw_options is None:
-        raw_options = []
-    if not isinstance(raw_options, list):
-        return _reject("options 必须是字符串数组；没有候选时不要传 options，改为开放式提问。")
-
-    options: list[str] = []
-    for item in raw_options:
-        if not isinstance(item, str) or not item.strip():
-            return _reject("options 的每一项都必须是非空字符串（候选的业务名/口径说明），不要放空串或数字。")
-        text = item.strip()
-        if len(text) > MAX_OPTION_CHARS:
-            return _reject(f"options 单项超过 {MAX_OPTION_CHARS} 字（当前 {len(text)} 字）："
-                           "候选只写业务名，差别说明放 question。")
-        if text in options:
-            # 重复候选不静默去重：去重可能把 2 个候选变成 1 个，等于悄悄改变了"能选几个"。
-            return _reject(f"options 里出现重复候选「{text}」：请给互不相同的真实候选。")
-        options.append(text)
-    if options and not (MIN_OPTIONS <= len(options) <= MAX_OPTIONS):
-        return _reject(f"options 只能给 {MIN_OPTIONS}~{MAX_OPTIONS} 个候选（当前 {len(options)} 个）；"
-                       "只给 1 个不叫选择，候选不足 2 个时请改用开放式提问（不传 options）。")
+    questions, err = _parse_questions(args)
+    if err:
+        return _reject(err)
+    single = len(questions) == 1
+    # 单项兼容旧字段（question/options）；多项顶层留空，前端按 questions 逐项渲染。
+    event_question = questions[0]["question"] if single else ""
+    event_options = list(questions[0]["options"]) if single else []
 
     request_id = uuid4().hex
     wait_s = interactions.ask_wait_timeout_s()
@@ -162,27 +225,29 @@ async def ask_user(args):
         pending = interactions.register(
             "ask_user", request_id, user_id=int(getattr(ctx, "user_id", 0) or 0),
             conversation_id=conversation_id,
-            payload={"question": question, "options": options})
+            payload={"question": event_question, "options": event_options, "questions": questions})
     except ValueError as exc:
         return _reject(f"提问未能登记，选项卡未下发：{exc}")
 
     inline = await interactions.emit_event(ctx, {
-        "type": "ask_user", "request_id": request_id, "question": question,
-        "options": options, "wait_seconds": wait_s, "status": "waiting"})
+        "type": "ask_user", "request_id": request_id, "question": event_question,
+        "options": event_options, "questions": questions,
+        "wait_seconds": wait_s, "status": "waiting"})
     if not inline:
         interactions.discard("ask_user", request_id)
         logger.warning("[ask_user] 本链路无可挂起的用户界面，提问未送达: conversation=%s", conversation_id)
         return _text({"deferred": True, "message": ASK_DEFERRED_TEXT}, is_error=True)
 
     extra[ASK_COUNT_KEY] = ask_count(ctx) + 1
-    logger.info("[ask_user] 同流等待用户作答: request_id=%s options=%s wait=%ss question_chars=%s",
-                request_id, len(options), wait_s, len(question))
+    logger.info("[ask_user] 同流等待用户作答: request_id=%s questions=%s options=%s wait=%ss",
+                request_id, len(questions), len(event_options), wait_s)
     outcome = await interactions.await_interaction(ctx, pending, wait_s)
 
     if outcome is None:
         await interactions.emit_event(ctx, {"type": "ask_user", "request_id": request_id,
-                                           "status": "expired", "question": question,
-                                           "options": options, "wait_seconds": wait_s})
+                                           "status": "expired", "question": event_question,
+                                           "options": event_options, "questions": questions,
+                                           "wait_seconds": wait_s})
         logger.info("[ask_user] 等待作答超时(%ss): request_id=%s", wait_s, request_id)
         return _text({"status": "expired", "wait_seconds": wait_s,
                       "message": ASK_TIMEOUT_TEMPLATE.format(wait_s=wait_s)})
@@ -214,15 +279,25 @@ TOOL_SPECS = [
          "返回值直接回到本轮推理 —— 拿到答案后请继续本轮分析，不要把它当成用户的新提问。"
          "等待有上限（默认 120 秒），超时会把 expired 事实回给你：那时不要臆测口径，"
          "基于已确认信息收尾并说明缺哪一项。"
-         "question 只问最关键的那一项（对象/指标口径、时间窗/粒度、站点/范围、分组维度、模板参数），"
-         "一次问清、不连环反问；options 传 2~4 个**真实候选**（来自目录/字典/知识库，写业务名，"
+         "单个问题用 question（只问最关键的那一项：对象/指标口径、时间窗/粒度、站点/范围、"
+         "分组维度、模板参数）；**一次要确认多个互相独立的项**（如通道、筛选口径、时间区间）"
+         "必须用 questions 逐项给出（每项 {question, options?}，各自 2~4 个候选或开放式），"
+         "前端会逐项让用户选择/自定义后再一并提交 —— 禁止把几个问题塞进同一个 question 文本，"
+         "也禁止把不同问题的候选混进同一个 options 列表。"
+         "options 传 2~4 个**真实候选**（来自目录/字典/知识库，写业务名，"
          "互不相同），候选不足 2 个时不要传 options，改为开放式提问。"
          "边界：本工具不取数、不写任何数据；问题与候选不会回给你，你拿到的是用户的作答。"),
      "schema": {
-         "question": Annotated[str, "要用户确认的那一项（业务语言，一句话说清，不超过 200 字）"],
+         "question": Annotated[str | None,
+                             "单个问题（业务语言，一句话说清，不超过 200 字）；"
+                             "多问题请改用 questions，二者只给其一"],
          "options": Annotated[list[str] | None,
-                             "2~4 个真实候选的业务名（每项不超过 60 字，互不相同）；"
+                             "question 的 2~4 个真实候选的业务名（每项不超过 60 字，互不相同）；"
                              "没有候选时不传，改为开放式提问"],
+         "questions": Annotated[list[dict] | None,
+                               "多个互相独立的确认项，逐项给出（最多 5 项）：每项 {question: 字符串, "
+                               "options: 可选的 2~4 个互不相同真实候选（开放式项不传）}；"
+                               "只传 questions 时不得同时传 question/options"],
      },
      "handler": ask_user},
 ]

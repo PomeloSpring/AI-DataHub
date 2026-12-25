@@ -320,7 +320,7 @@ export default function AsBotPanel({ fullscreen = false }: { fullscreen?: boolea
                   || '';
                 if (q) void sendMessage(q, { forceAgent: true });
               }}
-              onAskRespond={(requestId, response) => { void respondToAsk(requestId, response); }}
+              onAskRespond={(requestId, response, answers) => { void respondToAsk(requestId, response, answers); }}
               onAskCancel={requestId => { void cancelAsk(requestId); }}
               onRetryTurn={() => { void retryLastTurn(); }}
               onContinueTurn={() => { void continueLastTurn(); }}

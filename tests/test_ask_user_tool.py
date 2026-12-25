@@ -122,6 +122,21 @@ def _run(ctx, args, *, answer=None, action=None):
     ({"question": "按哪个口径？", "options": ["同一口径", "同一口径"]}, "重复候选"),
     ({"question": "按哪个口径？", "options": {"甲": 1}}, "字符串数组"),
     ({"question": "按哪个口径？", "options": "不是 JSON"}, "字符串数组"),
+    # 多问题（questions）：混传 / 空 / 坏形状 / 逐项校验一律显式拒（不静默降级成单问题）
+    ({"question": "按哪个口径？", "questions": [{"question": "第二问？"}]}, "只能给其中一个"),
+    ({"questions": []}, "非空的对象数组"),
+    ({"questions": '{"question": "写成对象"}'}, "非空的对象数组"),
+    ({"questions": "不是 JSON"}, "不能解析为 JSON"),
+    ({"questions": ["不是对象"]}, "第 1 项必须是对象"),
+    ({"questions": [{"question": "   "}]}, "第 1 项的 question 不能为空"),
+    ({"questions": [{"question": "问" * (ask.MAX_QUESTION_CHARS + 1)}]},
+     f"超过 {ask.MAX_QUESTION_CHARS} 字"),
+    ({"questions": [{"question": "按哪个口径？", "options": ["只有一个候选"]}]},
+     "只能给 2~4 个候选"),
+    ({"questions": [{"question": "按哪个口径？", "options": ["同一口径", "同一口径"]}]},
+     "重复候选"),
+    ({"questions": [{"question": f"第{i}问？"} for i in range(ask.MAX_QUESTIONS + 1)]},
+     f"最多 {ask.MAX_QUESTIONS} 项"),
 ])
 def test_invalid_args_rejected_loudly(ctx, args, hint):
     """不合规必须带错因回给模型，且不得下发事件或留下挂起项（否则模型以为问出去了）。"""
@@ -173,6 +188,70 @@ def test_options_accepts_json_string(ctx):
     assert "isError" not in result, result
     assert _events(ctx)[0]["options"] == ["订单量", "订单金额"]
 
+
+# ── 多问题：逐项确认/自定义，一并提交 ──────────────────────────────────
+
+MULTI_QUESTIONS = [
+    {"question": "按哪个通道统计？", "options": ["全部渠道", "仅官网"]},
+    {"question": "时间区间怎么取？", "options": ["近 7 天", "近 30 天"]},
+    {"question": "要按天还是按周？"},
+]
+
+
+def test_multi_questions_emit_one_card_with_per_item_payload(ctx):
+    """多问题必须逐项下发 questions（各自候选/开放式），顶层 question/options 留空，
+    前端据此逐项渲染；逐项作答整段回到本轮（仍含「继续本轮」指令）。"""
+    answer = "1) 按哪个通道统计？\n答：仅官网\n2) 时间区间怎么取？\n答：近 30 天\n3) 要按天还是按周？\n答：按天"
+    result = _run(ctx, {"questions": MULTI_QUESTIONS}, answer=answer)
+    assert "isError" not in result, result
+
+    ev = _events(ctx)[0]
+    assert ev["type"] == "ask_user"
+    # 顶层单项字段留空：否则前端会按单问题渲染（就是本次要修的缺陷形态）
+    assert ev["question"] == "" and ev["options"] == []
+    assert ev["questions"] == [
+        {"question": "按哪个通道统计？", "options": ["全部渠道", "仅官网"]},
+        {"question": "时间区间怎么取？", "options": ["近 7 天", "近 30 天"]},
+        {"question": "要按天还是按周？", "options": []},
+    ]
+    # 状态事件（answered）不重建卡片：前端按 request_id 合并，不丢已渲染的逐项问题
+    assert [e.get("status") for e in _events(ctx)] == ["waiting", "answered"], _events(ctx)
+
+    text = _text_of(result)
+    for piece in ("仅官网", "近 30 天", "按天", "继续本轮"):
+        assert piece in text, text
+
+
+def test_questions_accepts_json_string(ctx):
+    """模型把 questions 写成 JSON 字符串：能解析就按数组收（解析不了如实拒，见参数边界）。"""
+    raw = '[{"question": "按哪个通道？", "options": ["官网", "APP"]}, {"question": "时间区间？"}]'
+    result = _run(ctx, {"questions": raw}, answer="1) 按哪个通道？\n答：官网\n2) 时间区间？\n答：近 7 天")
+    assert "isError" not in result, result
+    ev = _events(ctx)[0]
+    assert ev["questions"] == [
+        {"question": "按哪个通道？", "options": ["官网", "APP"]},
+        {"question": "时间区间？", "options": []},
+    ]
+
+
+def test_single_item_in_questions_keeps_legacy_top_level_fields(ctx):
+    """questions 只含一项时等价于单问题：顶层 question/options 仍填上（旧消息/旧前端兼容）。"""
+    result = _run(ctx, {"questions": [{"question": "按哪个口径？", "options": ["甲", "乙"]}]},
+                  answer="甲")
+    assert "isError" not in result, result
+    ev = _events(ctx)[0]
+    assert ev["question"] == "按哪个口径？" and ev["options"] == ["甲", "乙"]
+    assert ev["questions"] == [{"question": "按哪个口径？", "options": ["甲", "乙"]}]
+
+
+def test_tool_spec_documents_multi_questions():
+    """工具描述与 schema 必须把「多问题走 questions」讲给模型（否则它继续把多问题塞进单个 question）。"""
+    spec = next(s for s in ask.TOOL_SPECS if s["name"] == ask.ASK_TOOL)
+    assert "questions" in spec["schema"]
+    desc = spec["description"]
+    assert "questions" in desc
+    assert "禁止把几个问题塞进同一个 question" in desc
+    assert "混进同一个 options" in desc
 
 def test_cancel_is_reported_as_fact(ctx):
     """取消 ≠ 同意：回 cancelled，并明确"不要按默认值跑数"。"""
@@ -311,6 +390,8 @@ def test_chat_service_forwards_ask_user_sse():
     assert 'ev.get("type") == "ask_user"' in src and '_sse_event("ask_user"' in src
     # 前端要拿等待上限做倒计时、拿 status 切卡片状态：漏一个就是"卡片停在假状态"
     assert '"wait_seconds"' in src and '"status"' in src
+    # 多问题结构化载荷必须透传（漏了前端只能看到空 question/options，卡片变空白）
+    assert '"questions"' in src
 
 
 def test_respond_endpoint_is_wired():
@@ -329,7 +410,9 @@ def test_prompt_tells_model_to_use_options_not_body_text():
     assert "提问走 `ask_user`" in src
     assert "该工具未注册时才写正文" in src
     assert "直接回到本轮" in src, "提示词必须告诉模型作答会接回本轮，否则它问完就收尾"
-
+    # 多问题口径：必须用 questions 逐项给，禁止塞进单个 question / 混排 options（否则前端只能整段单选）
+    assert "必须用 `questions` 逐项给" in src
+    assert "不得**把几个问题塞进同一个 `question` 文本" in src
 
 # ── 无人值守：没有可回答的用户，就不给提问工具 ───────────────────────────
 

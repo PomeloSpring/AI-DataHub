@@ -83,6 +83,26 @@ describe('chatStore.respondToAsk — 同流挂起', () => {
     expect(toast.error).toHaveBeenCalledWith('服务异常', expect.anything());
   });
 
+  it('多问题作答：整组一并提交（POST 契约不变），并记录逐项答案用于回显', async () => {
+    const questions = [
+      { question: '按哪个通道？', options: ['全部渠道', '仅官网'] },
+      { question: '时间区间？', options: [] },
+    ];
+    seedAsk({ request_id: 'r-multi', question: '', options: [], questions });
+    mockClient.post.mockResolvedValue({ data: { status: 'delivered' } });
+    const composed = '1) 按哪个通道？\n答：仅官网\n2) 时间区间？\n答：近 7 天';
+
+    await useChatStore.getState().respondToAsk('r-multi', composed, ['仅官网', '近 7 天']);
+
+    expect(mockClient.post).toHaveBeenCalledWith('/chat/ask/r-multi/respond', {
+      answer: composed, action: 'answer', conversation_id: 42,
+    });
+    expect(askOf()?.status).toBe('answered');
+    expect(askOf()?.answer).toBe(composed);
+    expect(askOf()?.questions).toEqual(questions);
+    expect(askOf()?.answers).toEqual(['仅官网', '近 7 天']);
+  });
+
   it('取消也告知服务端（否则本轮会挂到超时）', async () => {
     mockClient.post.mockResolvedValue({ data: { status: 'delivered' } });
     mockClient.put.mockResolvedValue({ data: {} });
@@ -108,6 +128,29 @@ describe('chatStream — ask_user 事件与定稿', () => {
     const merged = (patch.message as ChatMessage).pendingAsk;
     expect(merged?.question).toBe(ASK.question);
     expect(merged?.options).toEqual(ASK.options);
+    expect(merged?.status).toBe('answered');
+  });
+
+  it('多问题的 status 更新不丢 questions 与本地已记的回显答案', () => {
+    const acc = createStreamAccumulator();
+    const questions = [
+      { question: '按哪个通道？', options: ['全部渠道', '仅官网'] },
+      { question: '时间区间？', options: [] },
+    ];
+    const existing: ChatMessage = {
+      role: 'assistant', content: '好的',
+      pendingAsk: {
+        request_id: 'r-multi', question: '', options: [], questions,
+        status: 'answered', answer: '1) 按哪个通道？\n答：仅官网', answers: ['仅官网', '近 7 天'],
+      },
+    };
+    const patch = applyStreamEvent('ask_user',
+      { request_id: 'r-multi', status: 'answered', question: '', options: [], questions: [], wait_seconds: 120 },
+      existing, acc);
+    const merged = (patch.message as ChatMessage).pendingAsk;
+    expect(merged?.questions).toEqual(questions);
+    expect(merged?.answer).toBe('1) 按哪个通道？\n答：仅官网');
+    expect(merged?.answers).toEqual(['仅官网', '近 7 天']);
     expect(merged?.status).toBe('answered');
   });
 

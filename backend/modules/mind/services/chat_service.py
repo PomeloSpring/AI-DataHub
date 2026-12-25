@@ -633,10 +633,13 @@ class ChatService:
                         # **同流挂起**：工具调用不返回，用户作答后作为该次调用的结果直接回到本轮推理；
                         # wait_seconds 给前端做倒计时，status(answered/expired/cancelled) 是后续同一
                         # request_id 的状态更新（超时时卡片要显式退化，不得静默）。
+                        # questions 是多问题结构化载荷（每项自带 question/options）：前端逐项确认/自定义
+                        # 后一并提交；单项时仍填 question/options 兼容旧消息。
                         yield _sse_event("ask_user", {
                             "request_id": ev.get("request_id", ""),
                             "question": ev.get("question", ""),
                             "options": ev.get("options") or [],
+                            "questions": ev.get("questions") or [],
                             "wait_seconds": int(ev.get("wait_seconds") or 0),
                             "status": str(ev.get("status") or "waiting"),
                         })

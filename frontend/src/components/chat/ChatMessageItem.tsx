@@ -88,11 +88,16 @@ const ERROR_KIND_HINT_KEYS: Record<string, ErrorKindKey> = {
 };
 
 /**
- * ask_user 交互卡（**同流挂起**）：点选 → 确认发送，作答送回本轮推理。
+ * ask_user 交互卡（**同流挂起**）：逐项确认/自定义 → 一并确认发送，作答送回本轮推理。
  *
  * 为什么仍是两段式：过去点一下选项就立刻把答案发出去，手滑没有任何反悔机会。
  * 现在点选只切换选中态（可改选、可再点一下取消、也可继续手输覆盖），按「确认发送」
  * 才上送；上送走 `/chat/ask/{id}/respond`，**不新开一轮**（本轮 SSE 还开着，时间线接着跑）。
+ *
+ * 多问题（questions 逐项带候选）：模型一次要确认多个互相独立的项时（通道/筛选口径/区间），
+ * 每一项各自渲染候选与自定义输入，**逐项确认或自定义**，全部答完后点一次「确认发送」
+ * 把整组答案一并送出（仍属于同一次 ask_user 调用的返回值）。单项旧消息（只有
+ * question/options）按「一项」归一，渲染与提交口径与多问题同源。
  *
  * 状态机（与服务端 pending_interactions 同源）：waiting 可编辑 / submitting 已点确认在送达 /
  * answered 已交回本轮（回显作答）/ cancelled 用户取消 / expired 本轮不再等（再点一次会
@@ -107,31 +112,59 @@ function AskUserCard({
 }: {
   ask: NonNullable<ChatMessage['pendingAsk']>;
   enterClass: string;
-  onSubmit: (requestId: string, response: string) => void;
+  onSubmit: (requestId: string, response: string, answers?: string[]) => void;
   onCancel: (requestId: string) => void;
 }) {
   const { t } = useTranslation(['chat', 'common']);
-  const [draft, setDraft] = useState('');
+  const questions = (ask.questions && ask.questions.length)
+    ? ask.questions
+    : [{ question: ask.question, options: ask.options || [] }];
+  const multi = questions.length > 1;
+  // 每项各自的作答草稿：选项点选与手输共享同一槽位（手输覆盖选项，再点选项覆盖手输）
+  const [drafts, setDrafts] = useState<string[]>(() => questions.map(() => ''));
   // 答完后的展开态（默认收起）：用户口径「问题打完就不用再显示了」——
   // 选项卡是过程物，不是结论；但必须留展开入口，否则事后无法核对
   // “模型拿到的是哪句话、当初给了哪些候选”。
   const [open, setOpen] = useState(false);
-  const value = draft.trim();
   const status = ask.status || 'waiting';
   // 已送达/已取消的卡不得再改（本轮正在按这个口径跑）；expired 保留可提交，
   // 因为 store 会把它退化为新一轮消息 —— 不让用户的答案无处可去。
   const locked = status === 'submitting' || status === 'answered' || status === 'cancelled';
   const settled = status === 'answered' || status === 'cancelled';
+  const trimmed = questions.map((_, i) => (drafts[i] || '').trim());
+  // 多问题必须**逐项**都有答案（全选完/自定义完）才能一并发送，不允许拿空项冒充「确认过」
+  const allAnswered = trimmed.length > 0 && trimmed.every(Boolean);
   const notice = status === 'submitting' ? t('page.askSubmitting')
     : status === 'answered' ? t('page.askAnswered')
       : status === 'cancelled' ? t('page.askCancelled')
         : status === 'expired' ? t('page.askExpired')
           : ask.waitSeconds ? t('page.askWaiting', { seconds: ask.waitSeconds }) : '';
-  const submit = () => {
-    if (!value || locked) return;
-    onSubmit(ask.request_id, value);
-    setDraft('');
+  // answered 时回写各题选中态：多问题用 store 记下的逐项答案，单项兼容旧消息的 answer
+  const submitted = (Array.isArray(ask.answers) && ask.answers.length)
+    ? ask.answers
+    : (multi ? [] : [ask.answer || '']);
+  const selectedOf = (i: number, opt: string) => (status === 'answered'
+    ? (submitted[i] || '') === opt
+    : trimmed[i] === opt);
+  const setDraftAt = (i: number, value: string) => {
+    setDrafts(prev => questions.map((_, idx) => (idx === i ? value : (prev[idx] || ''))));
   };
+  const clearDrafts = () => setDrafts(questions.map(() => ''));
+  const submit = () => {
+    if (!allAnswered || locked) return;
+    if (multi) {
+      // 整组答案一并送出：每项带上自己的问题文本与作答（顺序与 questions 一致）
+      const response = questions
+        .map((q, i) => `${i + 1}) ${q.question}\n答：${trimmed[i]}`)
+        .join('\n');
+      onSubmit(ask.request_id, response, trimmed);
+    } else {
+      onSubmit(ask.request_id, trimmed[0]);
+    }
+    clearDrafts();
+  };
+  // 折叠条里的作答是单行摘要：多问题的换行拼成「；」，完整原文展开可看
+  const answerForChip = (ask.answer || '').replace(/\s*\n\s*/g, '；');
   if (settled && !open) {
     return (
       <div className={`mt-3 rounded-xl border bg-card shadow-sm ${enterClass}`}>
@@ -149,7 +182,7 @@ function AskUserCard({
           <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
             {status === 'cancelled'
               ? t('page.askCancelled')
-              : `${t('page.askAnsweredChip')}${ask.answer ? `：${ask.answer}` : ''}`}
+              : `${t('page.askAnsweredChip')}${answerForChip ? `：${answerForChip}` : ''}`}
           </span>
           <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         </button>
@@ -160,50 +193,64 @@ function AskUserCard({
     <div className={`mt-3 p-3 rounded-xl border bg-card shadow-sm space-y-2 ${enterClass}`}>
       <div className="flex items-start gap-2">
         <span className="text-sm">🤔</span>
-        <p className="text-sm">{ask.question}</p>
+        {multi
+          ? <p className="text-sm">{t('page.askMultiTitle', { count: questions.length })}</p>
+          : <p className="text-sm">{questions[0].question}</p>}
       </div>
-      {ask.options.length > 0 && (
-        <>
-          <div className="flex flex-wrap gap-2 pl-6">
-            {ask.options.map((opt, i) => {
-              const selected = (status === 'answered' ? ask.answer : value) === opt;
-              return (
-                <Button
-                  key={i}
-                  variant={selected ? 'default' : 'outline'}
-                  size="sm"
-                  disabled={locked}
-                  aria-pressed={selected}
-                  // 只切换选中，不发送：再点一次取消选中
-                  onClick={() => setDraft(selected ? '' : opt)}
-                >
-                  {opt}
-                </Button>
-              );
-            })}
+      <div className="space-y-2 pl-6">
+        {questions.map((q, i) => (
+          <div key={i} className="space-y-1.5" data-ask-question={i}>
+            {multi && <p className="text-sm">{`${i + 1}. ${q.question}`}</p>}
+            {q.options.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {q.options.map((opt, oi) => {
+                  const selected = selectedOf(i, opt);
+                  return (
+                    <Button
+                      key={oi}
+                      variant={selected ? 'default' : 'outline'}
+                      size="sm"
+                      disabled={locked}
+                      aria-pressed={selected}
+                      // 只切换选中，不发送：再点一次取消选中
+                      onClick={() => setDraftAt(i, selected ? '' : opt)}
+                    >
+                      {opt}
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
+            {!locked && (
+              <Input
+                placeholder={multi
+                  ? t('page.askMultiPlaceholder', { index: i + 1 })
+                  : t('page.askPlaceholder')}
+                data-ask-reply={multi ? undefined : true}
+                data-ask-reply-index={multi ? i : undefined}
+                className="text-sm"
+                value={drafts[i] || ''}
+                onChange={(e) => setDraftAt(i, e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') submit(); }}
+              />
+            )}
           </div>
-          {!locked && status !== 'expired' && (
-            <p className="pl-6 text-xs text-muted-foreground">{t('page.askSelectHint')}</p>
-          )}
-        </>
+        ))}
+      </div>
+      {!locked && questions.some(q => q.options.length > 0) && (
+        <p className="pl-6 text-xs text-muted-foreground">
+          {multi ? t('page.askMultiSelectHint') : t('page.askSelectHint')}
+        </p>
       )}
       {!locked && (
         <div className="flex gap-2 pl-6">
-          <Input
-            placeholder={t('page.askPlaceholder')}
-            data-ask-reply
-            className="text-sm"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') submit(); }}
-          />
-          <Button variant="default" size="sm" disabled={!value} onClick={submit}>
+          <Button variant="default" size="sm" disabled={!allAnswered} onClick={submit}>
             {t('page.askConfirm')}
           </Button>
           <Button
             variant="destructive"
             size="sm"
-            onClick={() => { setDraft(''); onCancel(ask.request_id); }}
+            onClick={() => { clearDrafts(); onCancel(ask.request_id); }}
           >
             {t('common:action.cancel')}
           </Button>
@@ -213,7 +260,7 @@ function AskUserCard({
         <p role="status" className="pl-6 text-xs text-muted-foreground">{notice}</p>
       )}
       {status === 'answered' && ask.answer && (
-        <p className="pl-6 text-xs">{ask.answer}</p>
+        <p className="pl-6 text-xs whitespace-pre-line">{ask.answer}</p>
       )}
       {settled && (
         <button
@@ -267,7 +314,7 @@ export interface ChatMessageItemProps {
   /** 前置意图漏斗本地直答的「转深度分析」逃生门；不传 = 不渲染徽标 */
   onDeepAnalysis?: (idx: number, msg: ChatMessage) => void;
   /** ask_user 交互卡：作答 / 取消（不传 = 不渲染交互卡） */
-  onAskRespond?: (requestId: string, response: string) => void;
+  onAskRespond?: (requestId: string, response: string, answers?: string[]) => void;
   onAskCancel?: (requestId: string) => void;
   /**
    * SOLO档 SQL 审批卡：执行 / 拒绝（不传 = 不渲染审批卡）。

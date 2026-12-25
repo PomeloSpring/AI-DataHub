@@ -346,6 +346,11 @@ export function applyStreamEvent(
       // **不能在这里把 loading 置 false**：本轮还在等作答，提前解锁会让用户发新消息并撞 409。
       if (!isAssistant) return {};
       const prev = last!.pendingAsk;
+      const incomingQuestions = Array.isArray(data.questions) && data.questions.length
+        ? data.questions.map((q: any) => ({
+          question: String(q?.question || ''),
+          options: Array.isArray(q?.options) ? q.options.map((o: any) => String(o)) : [],
+        })) : null;
       return {
         message: {
           ...last!,
@@ -356,8 +361,12 @@ export function applyStreamEvent(
             question: data.question || prev?.question || '',
             options: (Array.isArray(data.options) && data.options.length)
               ? data.options : (prev?.options ?? []),
+            questions: incomingQuestions || prev?.questions,
             waitSeconds: data.wait_seconds ?? prev?.waitSeconds,
             status: (data.status || 'waiting') as AskStatus,
+            // 服务端状态事件不带已提交答案：保留本地已记的回显（模型拿到的是哪句话）
+            answer: data.answer || prev?.answer,
+            answers: data.answers || prev?.answers,
           },
         },
       };
