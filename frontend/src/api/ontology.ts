@@ -287,11 +287,34 @@ export interface SnapshotRollbackResult {
 
 export const GENERATE_TASK_DONE_STATUSES = ['done', 'error', 'cancelled', 'interrupted'];
 
+export interface StartOntologyGenerateOptions {
+  /** 目标数据源（可选）：0/省略 = 无数据源模式（纯业务描述本体，不绑定物理表与数据集） */
+  datasourceId?: number;
+  /** 辅助生成的知识库（服务端校验后按名参与检索，id 不进 LLM 视野） */
+  kbIds?: number[];
+  /** 业务物料（需求文档/表结构说明/样例表格/图片等）；有文件时走 multipart，提交后作为会话附件透传给 Agent */
+  files?: File[];
+  /** 补充说明（业务域/命名偏好等；服务端仅作背景参考，不得覆写归纳规范） */
+  instructions?: string;
+}
+
 /** 派发『生成本体模型』后台任务（立即返回，不随页面/面板关闭而中止）。
- * kbIds 为辅助生成的知识库（服务端校验后按名参与检索，id 不进 LLM 视野）。 */
-export async function startOntologyGenerate(datasourceId: number, kbIds: number[] = []): Promise<GenerateTask> {
-  const { data } = await client.post<GenerateTask>('/catalog/ontology/generate',
-    { datasource_id: datasourceId, kb_ids: kbIds });
+ * 有业务物料时以 multipart（payload + files）上传，无物料保持 JSON；服务端同一入口处理。
+ * 未选数据源（datasourceId=0/省略）时不传 datasource_id（服务端按无数据源模式处理）。 */
+export async function startOntologyGenerate(options: StartOntologyGenerateOptions): Promise<GenerateTask> {
+  const { datasourceId = 0, kbIds = [], files = [], instructions = '' } = options;
+  const body: Record<string, unknown> = { kb_ids: kbIds };
+  if (datasourceId > 0) body.datasource_id = datasourceId;
+  const note = instructions.trim();
+  if (note) body.instructions = note;
+  if (files.length) {
+    const form = new FormData();
+    form.append('payload', JSON.stringify(body));
+    files.forEach((f) => form.append('files', f));
+    const { data } = await client.post<GenerateTask>('/catalog/ontology/generate', form);
+    return data;
+  }
+  const { data } = await client.post<GenerateTask>('/catalog/ontology/generate', body);
   return data;
 }
 

@@ -45,15 +45,21 @@ def bind_resources(ctx, policy):
     from backend.core.role_service import role_service
     # fail-closed(护城河 RBAC): 空角色授权不解释为全量; admin 不 bypass, 同样纯角色裁决。
     allowed = set(role_service.get_user_allowed_datasources(ctx.user_id, ctx.workspace_id))
+    # 无数据源本体生成任务（目标数据源可选，如桌面端软件业务本体）：绑定里 no_datasource=True，
+    # 会话源必须保持 0（无业务源的纯业务描述本体），不得被“唯一授权源自动选定”或站点重算改写：
+    # 否则工具侧会拿被改写的源去办同绑定 datasource_id=0 不符而拒，草案也会错挂到某个业务源。
+    task_binding = (ctx.extra or {}).get("task_binding") or {}
+    no_source_task = (task_binding.get("kind") == "ontology_generate"
+                      and bool(task_binding.get("no_datasource")))
     if ctx.datasource_id and ctx.datasource_id not in allowed:
         raise ResourceScopeError("当前用户无权使用该数据源，请选择已授权数据源")
-    if not ctx.datasource_id and len(allowed) == 1:
+    if not no_source_task and not ctx.datasource_id and len(allowed) == 1:
         ctx.datasource_id = next(iter(allowed))
     # 会话站点是作用域的**权威**（与 chat_service._apply_session_site 同口径）：选定站点后
     # 重算生效源，陈旧/默认的 datasource_id 不得静默胜出（历史缺陷：选英国站点却因前端
     # 带着自动选中的 prd-cn 而查了中国库，提示词又说“会话站点=英国”，中数据被答成英国）。
     # 候选仍局限 allowed 内，不新增越权可能；站点内多源/聚合态时归 0，由工具侧参数逐查询解析。
-    if ctx.extra.get("site_code"):
+    if not no_source_task and ctx.extra.get("site_code"):
         try:
             from backend.core.site_service import session_source_for_site
             ctx.datasource_id = int(session_source_for_site(

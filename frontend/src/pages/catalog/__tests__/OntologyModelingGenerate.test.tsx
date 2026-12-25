@@ -18,7 +18,8 @@ vi.mock('@/api/metrics', () => ({
  *
  * 锁住四条行为：
  * 1. 选数据源只决定“给哪个源生成”，模型列表不得随之过滤（旧实现会把源本体藏起来）；
- * 2. 点生成 = 派发后台任务（POST 带 kb_ids）并直接打开 AS-BOT 侧边会话，页面不再持有流；
+ * 2. 点「生成本体模型」打开操作窗口（数据源/物料/知识库/补充说明），点「发送给 Agent 生成本体」
+ *    才派发后台任务（无物料走 JSON，带 kb_ids）并直接打开 AS-BOT 侧边会话，页面不再持有流；
  * 3. 参考知识库从清单选择（显示 name），不是手输 id；
  * 4. 「重置」只清空本栏两项选择（给哪个源生成 + 参考哪些知识库），不动模型列表与后台任务。
  */
@@ -98,6 +99,8 @@ describe('本体建模 · 生成入口', () => {
     await userEvent.click(screen.getByText('业务知识库'));
 
     await userEvent.click(screen.getByRole('button', { name: /生成本体模型/ }));
+    // 操作窗口打开后才真正派发；未附物料时仍走 JSON 旧体
+    await userEvent.click(await screen.findByRole('button', { name: /发送给 Agent 生成本体/ }));
 
     await waitFor(() => expect(vi.mocked(client.post)).toHaveBeenCalledWith(
       '/catalog/ontology/generate', { datasource_id: 5, kb_ids: [11] }));
@@ -105,6 +108,31 @@ describe('本体建模 · 生成入口', () => {
     await waitFor(() => expect(useAsBotStore.getState().panelOpen).toBe(true));
     await waitFor(() => expect(useAsBotStore.getState().conversationId).toBe(777));
     expect(screen.queryByText('生成进度')).toBeNull();
+  });
+
+  it('上传业务物料与补充说明：走 multipart（payload + files）派发任务', async () => {
+    renderPage();
+    await screen.findByText('联耀业务本体');
+
+    await userEvent.click(screen.getByRole('combobox'));
+    await userEvent.click(await screen.findByText('prd-sls-cn（sls）'));
+
+    await userEvent.click(screen.getByRole('button', { name: /生成本体模型/ }));
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    await userEvent.upload(fileInput, new File(['需求说明'], '需求说明.md', { type: 'text/markdown' }));
+    expect(await screen.findByText('需求说明.md')).toBeTruthy();
+    await userEvent.type(screen.getByPlaceholderText(/业务域/), '业务域为慢病管理');
+    await userEvent.click(screen.getByRole('button', { name: /发送给 Agent 生成本体/ }));
+
+    await waitFor(() => expect(vi.mocked(client.post)).toHaveBeenCalled());
+    const [url, body] = vi.mocked(client.post).mock.calls[0];
+    expect(url).toBe('/catalog/ontology/generate');
+    expect(body).toBeInstanceOf(FormData);
+    const form = body as FormData;
+    expect(JSON.parse(String(form.get('payload')))).toEqual({
+      datasource_id: 5, kb_ids: [], instructions: '业务域为慢病管理',
+    });
+    expect(form.getAll('files').length).toBe(1);
   });
 
   it('重置：清空「给哪个源生成 + 参考哪些知识库」，不动模型列表也不派发任务', async () => {
@@ -127,12 +155,66 @@ describe('本体建模 · 生成入口', () => {
     // 两项选择都回到未选
     await waitFor(() => expect(screen.getByRole('combobox').textContent).toContain('选择数据源'));
     expect(screen.getByRole('button', { name: /参考知识库/ }).textContent).toContain('未选');
-    // 没有目标源 → 生成重新不可点；重置自身也回到禁用
-    expect(screen.getByRole('button', { name: /生成本体模型/ })).toBeDisabled();
+    // 没有目标源时入口仍可打开窗口（在窗口内选源与上传物料），不会误派发任务
+    expect(screen.getByRole('button', { name: /生成本体模型/ })).toBeEnabled();
     expect(reset).toBeDisabled();
     // 模型列表与请求都不受影响：清选择不是筛选器，也不是重新拉列表
     expect(screen.getByText('联耀业务本体')).toBeTruthy();
     expect(listCalls().length).toBe(before);
     expect(vi.mocked(client.post).mock.calls.some(([url]) => url === '/catalog/ontology/generate')).toBe(false);
+  });
+
+  it('不选数据源：仅填补充说明即可派发纯业务描述本体任务（body 不含 datasource_id）', async () => {
+    renderPage();
+    await screen.findByText('联耀业务本体');
+
+    await userEvent.click(screen.getByRole('button', { name: /生成本体模型/ }));
+    // 未选数据源不阻塞提交：说明「纯业务描述本体」的适用范围，而不是强制选源
+    expect(await screen.findByText(/不绑定数据源（纯业务描述本体）/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /发送给 Agent 生成本体/ })).toBeEnabled();
+    await userEvent.type(screen.getByPlaceholderText(/业务域/), 'ASCONNECT 本地端软件业务本体');
+    await userEvent.click(screen.getByRole('button', { name: /发送给 Agent 生成本体/ }));
+
+    await waitFor(() => expect(vi.mocked(client.post)).toHaveBeenCalledWith(
+      '/catalog/ontology/generate',
+      { kb_ids: [], instructions: 'ASCONNECT 本地端软件业务本体' }));
+    const [, body] = vi.mocked(client.post).mock.calls[0];
+    expect((body as any).datasource_id).toBeUndefined();
+    await waitFor(() => expect(useAsBotStore.getState().panelOpen).toBe(true));
+  });
+
+  it('不选数据源：上传业务物料走 multipart，payload 不含 datasource_id', async () => {
+    renderPage();
+    await screen.findByText('联耀业务本体');
+
+    await userEvent.click(screen.getByRole('button', { name: /生成本体模型/ }));
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    await userEvent.upload(fileInput, new File(['接口说明'], '接口说明.md', { type: 'text/markdown' }));
+    expect(await screen.findByText('接口说明.md')).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: /发送给 Agent 生成本体/ }));
+
+    await waitFor(() => expect(vi.mocked(client.post)).toHaveBeenCalled());
+    const [url, body] = vi.mocked(client.post).mock.calls[0];
+    expect(url).toBe('/catalog/ontology/generate');
+    const form = body as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    const payload = JSON.parse(String(form.get('payload')));
+    expect(payload).toEqual({ kb_ids: [] });
+    expect(payload.datasource_id).toBeUndefined();
+    expect(form.getAll('files').length).toBe(1);
+  });
+
+  it('不选数据源且没有任何业务依据：不派发空任务（显式提示）', async () => {
+    renderPage();
+    await screen.findByText('联耀业务本体');
+
+    await userEvent.click(screen.getByRole('button', { name: /生成本体模型/ }));
+    await userEvent.click(await screen.findByRole('button', { name: /发送给 Agent 生成本体/ }));
+
+    // 空依据不静默派发：无 POST、窗口不关闭、不打开会话面板
+    await new Promise((r) => setTimeout(r, 50));
+    expect(vi.mocked(client.post)).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: /发送给 Agent 生成本体/ })).toBeTruthy();
+    expect(useAsBotStore.getState().panelOpen).toBe(false);
   });
 });

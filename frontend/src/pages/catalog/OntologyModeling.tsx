@@ -44,6 +44,7 @@ import {
 } from 'lucide-react';
 import CapabilityFlowsTab from './CapabilityFlowsTab';
 import OntologyImportDialog from './OntologyImportDialog';
+import OntologyGenerateDialog from './OntologyGenerateDialog';
 import ChangePointDialog from './ChangePointDialog';
 import ModelSnapshotsPanel from './ModelSnapshotsPanel';
 import OntologyWorkbench, { type WbRailSection, type WbTray } from './OntologyWorkbench';
@@ -142,6 +143,9 @@ export default function OntologyModeling() {
 
   // ── 导入 YAML（三入口 + 预览两段式，默认只落草案） ──
   const [yamlOpen, setYamlOpen] = useState(false);
+
+  // ── 智能生成本体操作窗口（数据源 + 业务物料 + 参考知识库 + 补充说明）──
+  const [generateOpen, setGenerateOpen] = useState(false);
 
   // ── 变更点（对象级/文档级局部合并，只落草案；带对象级乐观锁）──
   const [changePointOpen, setChangePointOpen] = useState(false);
@@ -351,26 +355,35 @@ export default function OntologyModeling() {
     toast.error(reason, { description: t('k_9f44625085'), action: viewAction, duration: 12000 });
   }, [loadModels, loadModel, openTaskConversation]);
 
-  const handleGenerate = async () => {
-    if (model?.kind === 'system') return;
-    if (!datasourceId) {
-      toast.warning(t('k_192dc9f17f'));
-      return;
-    }
+  const handleGenerate = async (options?: { files?: File[]; instructions?: string }): Promise<boolean> => {
+    if (model?.kind === 'system') return false;
+    const files = options?.files || [];
+    const instructions = (options?.instructions || '').trim();
     try {
-      const task = await startOntologyGenerate(datasourceId, kbIds);
+      const task = await startOntologyGenerate({
+        datasourceId,
+        kbIds,
+        files: files.length ? files : undefined,
+        instructions: instructions || undefined,
+      });
       setGenTask(task);
       // 直接打开 AS-BOT 侧边窗口看任务（关面板/离开页面都不影响执行）
       openTaskConversation(task.conversation_id);
-      toast.success(t('k_9afeb6ad06'), {
-        description: kbIds.length
-          ? t('k_a6252502e9', { p0: kbIds.length })
-          : t('k_e3da8453bd'),
-        duration: 6000,
-      });
+      const materialCount = files.length;
+      const kbCount = kbIds.length;
+      const description = materialCount && kbCount
+        ? t('k_bf8a530966', { p0: materialCount, p1: kbCount })
+        : materialCount
+          ? t('k_5acec76f6a', { p0: materialCount })
+          : kbCount
+            ? t('k_a6252502e9', { p0: kbCount })
+            : t('k_e3da8453bd');
+      toast.success(t('k_9afeb6ad06'), { description, duration: 6000 });
+      return true;
     } catch (e: any) {
       // 错误显式展示服务端 detail（执行层不可用/无权限/数据源未授权/已有任务在跑）
       toast.error(e?.response?.data?.detail || e?.message || t('k_3429036a3d'));
+      return false;
     }
   };
 
@@ -972,7 +985,7 @@ export default function OntologyModeling() {
             {/* 生成/进度/取消都按 ontology:generate 裁决（无码不渲染点了必 403 的按钮） */}
             {!systemReadOnly && hasPerm('ontology:generate') && (
               <>
-                <Button size="sm" className="h-8" onClick={handleGenerate} disabled={running || !datasourceId}>
+                <Button size="sm" className="h-8" onClick={() => setGenerateOpen(true)}>
                   {running ? <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> : <Sparkles className="h-3.5 w-3.5 mr-1" />}
                   {running ? t('k_5e59fed789') : t('k_2113dcf9f2')}
                 </Button>
@@ -1122,6 +1135,22 @@ export default function OntologyModeling() {
           await loadModels();
           loadModel(modelId);
         }}
+      />
+
+      {/* 智能生成本体操作窗口：数据源 + 业务物料 + 参考知识库 + 补充说明 → 后台 Agent 归纳草案 */}
+      <OntologyGenerateDialog
+        open={generateOpen}
+        onOpenChange={setGenerateOpen}
+        datasources={datasources}
+        datasourceId={datasourceId}
+        onDatasourceChange={setDatasourceId}
+        knowledgeBases={knowledgeBases}
+        kbIds={kbIds}
+        onKbIdsChange={setKbIds}
+        running={!!running}
+        onViewTask={() => { if (genTask) openTaskConversation(genTask.conversation_id); }}
+        onCancelTask={handleCancelGenerate}
+        onSubmit={handleGenerate}
       />
 
       {/* 变更点提交：对象级 / 文档级局部合并，只落草案；提交后必须重拉草案状态（服务端事实） */}

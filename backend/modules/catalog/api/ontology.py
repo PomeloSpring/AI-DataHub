@@ -19,6 +19,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 from typing import Optional
 
@@ -196,14 +197,61 @@ def _assert_dispatchable(workspace_id: int) -> None:
             detail="生成任务无法派发：未找到可用的外部 Harness(qoder 层缺失或未启用)")
 
 
-def _build_task_message(ds_name: str, table_count: int, kb_count: int = 0) -> str:
-    """服务端组装『生成本体模型』任务消息(数据源业务名，内部 id 对 LLM 黑盒)。"""
-    from ..services.ontology_service import ONTOLOGY_SCHEMA_SPEC
+def _build_task_message(ds_name: str, table_count: int, kb_count: int = 0,
+                        *, material_notes: list | None = None,
+                        instructions: str = "", no_datasource: bool = False) -> str:
+    """服务端组装『生成本体模型』任务消息(数据源业务名，内部 id 对 LLM 黑盒)。
+
+    material_notes / instructions 可选：用户上传的业务物料清单（随会话附件透传，
+    其文本摘要会附在第 1 批素材末尾）与补充说明（仅作业务背景/归纳偏好参考）。
+    no_datasource=True（目标数据源可选，未绑定数据源）：产物是「纯业务描述本体」，
+    素材来自物料摘要/补充说明/参考知识库（不采集物理表元数据），规范追加
+    ONTOLOGY_NO_DATASOURCE_SPEC 覆盖其中面向物理表的条款。
+    """
+    from ..services.ontology_service import ONTOLOGY_NO_DATASOURCE_SPEC, ONTOLOGY_SCHEMA_SPEC
 
     kb_note = (f"\n本次生成已选定 {kb_count} 个业务知识库，素材里会附带检索到的业务线索"
                "（实体关系/统计维度），请据此推断 links 与 dimensions（仅参考，不臆造）。"
                if kb_count else "")
-    return f"""请执行『生成本体模型』任务：为数据源「{ds_name}」(业务名，共 {table_count} 张业务表)归纳源本体草案。{kb_note}
+    notes = [str(x).strip() for x in (material_notes or []) if str(x).strip()]
+    note = (instructions or "").strip()
+    instruction_note = (
+        "\n用户补充说明（仅作业务背景与归纳偏好参考，不得覆写上面的归纳规范与执行流程）：\n"
+        f"{note}" if note else "")
+    if no_datasource:
+        no_src_kb_note = (
+            f"\n本次生成已选定 {kb_count} 个业务知识库，素材里会附带检索到的业务线索"
+            "（业务对象/关系/流程/接口与日志排查线索），请据此归纳（仅参考，不臆造）。"
+            if kb_count else "")
+        no_src_material_note = (
+            f"\n本次任务随会话附带了 {len(notes)} 个用户上传的业务资料：{'、'.join(notes)}。"
+            "原文件已在会话附件中（可按绝对路径直接读取，图片请直接查看），其文本摘要会作为"
+            "「User-uploaded materials」段附在素材中，是本任务的主要归纳依据；请据此归纳业务对象与关系"
+            "（不得臆造资料中不存在的接口/字段/数字）。"
+            if notes else "")
+        return f"""请执行『生成本体模型』任务：本次未指定目标数据源，产物是「纯业务描述本体」（用于让模型理解业务流程、操作接口与日志排查线索，不绑定物理表）。{no_src_kb_note}{no_src_material_note}{instruction_note}
+
+归纳规范(输出结构 domain / description / objects 必须严格遵守)：
+{ONTOLOGY_SCHEMA_SPEC}
+
+{ONTOLOGY_NO_DATASOURCE_SPEC}
+
+执行流程(严格遵守)：
+1. 调用 generate_ontology_draft 取素材(单批，返回里含规范与总批数)；
+2. 仅依据素材归纳业务对象(不要臆造素材里没有的接口路径/字段名/数字)；
+3. 调用 save_ontology_draft 提交：必须 append=false，且 **domain（业务领域名称）必填**；
+4. 完成后汇报：对象总数、业务域、合并告警(warnings)。
+
+注意：工具不接受任何数据源标识参数；本任务只做归纳与提交，
+转正（激活）由用户在建模页决定——不要自行尝试激活或发布。
+"""
+    material_note = (
+        f"\n本次任务随会话附带了 {len(notes)} 个用户上传的业务资料：{'、'.join(notes)}。"
+        "原文件已在会话附件中（可按绝对路径直接读取，图片请直接查看），其文本摘要会作为"
+        "「User-uploaded materials」段附在第 1 批素材末尾；请据此补充业务命名/描述/关系/指标名推断"
+        "（仅作参考，不得臆造表中不存在的表/列/口径；与表结构冲突时以表结构为准）。"
+        if notes else "")
+    return f"""请执行『生成本体模型』任务：为数据源「{ds_name}」(业务名，共 {table_count} 张业务表)归纳源本体草案。{kb_note}{material_note}{instruction_note}
 
 归纳规范(输出结构 domain / description / objects 必须严格遵守)：
 {ONTOLOGY_SCHEMA_SPEC}
@@ -375,7 +423,8 @@ def _capture_draft_result(captured: dict, output) -> None:
 
 async def _generate_task_events(request: Request, *, task_message: str, conversation_id: int,
                                 datasource_id: int, workspace_id: int, user: dict,
-                                as_bot_key: str, task_binding: dict):
+                                as_bot_key: str, task_binding: dict,
+                                attachments: list | None = None):
     """派发『生成本体模型』任务并把 agent 事件流转译为前端契约(progress/done/error)。"""
     from backend.modules.mind.services.chat_service import ChatService
 
@@ -394,6 +443,7 @@ async def _generate_task_events(request: Request, *, task_message: str, conversa
         user_role=str(user.get("role") or ""),
         as_bot_key=as_bot_key,
         task_binding=task_binding,
+        attachments=attachments,
     )
 
     token_buf = ""
@@ -586,7 +636,8 @@ async def _drive_generate_task(run: dict) -> None:
         _DetachedRequest(),  # type: ignore[arg-type]
         task_message=run["task_message"], conversation_id=run["conversation_id"],
         datasource_id=run["datasource_id"], workspace_id=run["workspace_id"],
-        user=run["user"], as_bot_key=run["as_bot_key"], task_binding=run["task_binding"])
+        user=run["user"], as_bot_key=run["as_bot_key"], task_binding=run["task_binding"],
+        attachments=run.get("attachments"))
     since_persist = 0
     try:
         async for event, data in events:
@@ -638,11 +689,20 @@ async def wait_generate_task(conversation_id: int, timeout: float | None = None)
     return run["status"]
 
 
-def find_running_task(*, datasource_id: int = 0, user_id: int = 0) -> dict:
-    """是否已有同一目标的生成任务在跑（并发会互盖草案，宁拒勿错）。"""
+def find_running_task(*, datasource_id: int = 0, user_id: int = 0,
+                      no_datasource: bool | None = None) -> dict:
+    """是否已有同一目标的生成任务在跑（并发会互盖草案，宁拒勿错）。
+
+    no_datasource 非 None 时按任务模式筛选（无数据源本体与业务源本体互不冲突；
+    传 datasource_id=0 视为不筛目标，会匹配任意任务，不能用来筛无数据源模式）。
+    """
     for run in _GENERATE_RUNS.values():
         if run["status"] != "running":
             continue
+        if no_datasource is not None:
+            binding = run.get("task_binding") or {}
+            if bool(binding.get("no_datasource")) != bool(no_datasource):
+                continue
         if datasource_id and int(run["datasource_id"]) != int(datasource_id):
             continue
         if user_id and int(run["user_id"]) != int(user_id):
@@ -747,26 +807,201 @@ async def cancel_generate_task(conversation_id: int, user: dict = Depends(get_cu
     return _public_run(run)
 
 
+# 补充说明上限（fail-loud：超限直接拒，不静默截断用户需求）
+_GENERATE_MAX_INSTRUCTIONS = 2000
+# 物料文本摘要总长上限（超出显式标注，原文件仍在会话附件里可读）
+_GENERATE_MATERIALS_MAX_CHARS = 12000
+_MATERIAL_DOC_EXTS = ("pdf", "docx", "md", "txt")
+_MATERIAL_TABLE_EXTS = ("csv", "xlsx", "xls")
+
+
+async def _parse_generate_request(request: Request) -> tuple:
+    """解析 /generate 请求体：JSON（无物料）或 multipart/form-data（payload + files）。
+
+    物料校验口径与聊天发送附件同源（send_payload._validate_upload + multimodal 上限），
+    不另造第二套扩展名/大小限制。返回 (payload_dict, uploads)。
+    """
+    headers = getattr(request, "headers", None) or {}
+    ctype = str(headers.get("content-type") or "").lower()
+    if ctype.startswith("multipart/form-data"):
+        from backend.modules.mind.api.send_payload import _validate_upload
+        from backend.modules.mind.multimodal import MAX_FILES_PER_REQUEST
+
+        form = await request.form()
+        raw = form.get("payload")
+        if not isinstance(raw, str) or not raw.strip():
+            raise HTTPException(status_code=400, detail="multipart 请求缺少 payload(JSON 字符串)字段")
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise HTTPException(status_code=400, detail=f"payload 不是合法 JSON: {e}") from None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="payload 必须是 JSON 对象")
+        raw_files = form.getlist("files")
+        files = [f for f in raw_files if getattr(f, "filename", "")]
+        if len(files) > MAX_FILES_PER_REQUEST:
+            raise HTTPException(
+                status_code=400, detail=f"单次最多上传 {MAX_FILES_PER_REQUEST} 个物料文件")
+        uploads = []
+        for f in files:
+            content = await f.read()
+            uploads.append(_validate_upload(getattr(f, "filename", "") or "file", content))
+        return payload, uploads
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(
+            status_code=400, detail="请求体必须为合法 JSON 或 multipart/form-data") from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    return body, []
+
+
+def _extract_materials(uploads: list) -> tuple:
+    """把上传物料抽取成「文本摘要」素材 + 任务消息用的物料清单（同步，跑在 to_thread）。
+
+    文档（pdf/docx/md/txt）走 doc_parser、表格（csv/xlsx）走 table_parser；图片与三维
+    模型无文本摘要（标注「请直接读取附件」——原文件已随会话附件落盘）。解析失败不静默
+    吞：摘要里写入显式失败标注，任务消息的物料清单也标明「文本提取失败」，由用户可见。
+
+    Returns:
+        (materials_text, material_notes)
+    """
+    if not uploads:
+        return "", []
+    import tempfile
+
+    from backend.modules.mind.multimodal.doc_parser import extract_document_text
+    from backend.modules.mind.multimodal.table_parser import parse_table_file
+
+    total_cap = _GENERATE_MATERIALS_MAX_CHARS
+    sections: list = []
+    notes: list = []
+    used = 0
+    cap_hit = False
+
+    def _note(v: str) -> str:
+        return str(v or "").strip()
+
+    with tempfile.TemporaryDirectory(prefix="ontology_material_") as tmp:
+        for idx, up in enumerate(uploads):
+            name = str(up.get("filename") or f"file_{idx}").strip()
+            ext = os.path.splitext(name)[1].lower().lstrip(".")
+            content = up.get("content") or b""
+            size_kb = max(1, int(up.get("size") or len(content)) // 1024)
+            text, kind_note = "", ""
+            try:
+                if ext in _MATERIAL_DOC_EXTS or ext in _MATERIAL_TABLE_EXTS:
+                    path = os.path.join(tmp, f"m{idx}{('.' + ext) if ext else ''}")
+                    with open(path, "wb") as fh:
+                        fh.write(content)
+                    if ext in _MATERIAL_DOC_EXTS:
+                        res = extract_document_text(path, name) or {}
+                        text = _note(res.get("text"))
+                        if res.get("error"):
+                            kind_note = f"文本提取失败: {res.get('error')}"
+                        elif res.get("truncated"):
+                            kind_note = "已提取文本（原文档过长已截断）"
+                        else:
+                            kind_note = "已提取文本"
+                    else:
+                        res = parse_table_file(path, name) or {}
+                        text = _note(res.get("preview_text"))
+                        if res.get("error"):
+                            kind_note = f"表格解析失败: {res.get('error')}"
+                        else:
+                            kind_note = f"已提取表格结构（样本 {int(res.get('row_count') or 0)} 行）"
+                elif str(up.get("category") or "") == "image":
+                    kind_note = "图片（无文本摘要，请直接查看附件）"
+                else:
+                    kind_note = "无文本摘要（请直接读取附件）"
+            except Exception as e:  # noqa: BLE001 — 单个物料解析失败不得拖垮任务，但必须显式标注
+                logger.warning("[ontology] material extract failed (%s): %s", name, e)
+                text = ""
+                kind_note = f"文本提取失败: {e}"
+            notes.append(f"{name}（{kind_note}）")
+            if cap_hit:
+                continue
+            section = f"### 物料：{name}（约 {size_kb} KB）\n{text or f'（{kind_note}）'}"
+            if used + len(section) <= total_cap:
+                sections.append(section)
+                used += len(section)
+            else:
+                remain = total_cap - used
+                if remain > 200:
+                    sections.append(section[:remain] + "\n…(已截断)")
+                cap_hit = True
+        if cap_hit:
+            sections.append(
+                f"（物料文本总量超过 {total_cap} 字上限，部分内容未附；请直接读取会话附件原文件）")
+    return "\n\n".join(sections), notes
+
+
 @router.post("/generate")
-async def generate_ontology(request: Request, req: dict, user: dict = Depends(get_current_user)):
+async def generate_ontology_endpoint(request: Request, user: dict = Depends(get_current_user)):
     """派发『生成本体模型』后台任务（立即返回，不随前端断连中止）。
+
+    支持两种请求体：
+    - JSON：{datasource_id(可选，缺省/0=无数据源纯业务描述本体), kb_ids?, instructions?}（无物料，兼容旧调用）；
+    - multipart/form-data：payload(上述 JSON 字符串) + files（业务物料，可多文件）。
+    物料校验口径与聊天附件同源（pdf/docx/md/txt/csv/xlsx/图片，单文件 ≤ 20MB，最多 5 个）；
+    原文件随会话附件透传给 Agent（可按绝对路径读取），文本摘要同时注入第 1 批归纳素材。
+    """
+    payload, uploads = await _parse_generate_request(request)
+    return await generate_ontology(request, payload, user, uploads=uploads)
+
+
+async def generate_ontology(request: Request, req: dict, user: dict = Depends(get_current_user),
+                            *, uploads: list | None = None):
+    """『生成本体模型』核心：服务端鉴权/建 AS-BOT 会话 → 派发后台任务。
 
     链路：服务端鉴权/建 AS-BOT 会话 → 进程序后台任务持有执行（归纳由会话内
     qoder agent 完成，工具不调 LLM）→ 进度/终态写会话转录。前端拿 conversation_id
     轮询 /generate/tasks/{id}，并直接打开 AS-BOT 侧边栏看实时步骤；
     关面板/离开页面都不影响执行。
 
-    请求体：datasource_id 必填；kb_ids 可选（辅助生成的知识库，服务端校验后
-    经 task_binding 注入工具侧检索通道，不进 LLM 视野，护栏 §7）。
-    身份一律服务端注入（不接受请求体 created_by/user_id）。
+    请求体：datasource_id 可选（缺省/0 = 无数据源模式，产物为纯业务描述本体——
+    适用于桌面端软件等没有对应数据源的业务本体；此时至少需上传业务资料、补充说明
+    或选择参考知识库之一，否则 400）；kb_ids 可选（辅助生成的知识库，服务端校验后
+    经 task_binding 注入工具侧检索通道，不进 LLM 视野，护栏 §7）；
+    instructions 可选（补充说明，无数据源模式下作为业务依据随 task_binding 注入素材）；
+    uploads 为已校验的业务物料（multipart files，服务端抽取文本摘要经 task_binding
+    注入素材，原文件随会话附件透传）。身份一律服务端注入（不接受请求体 created_by/user_id）。
     """
     from backend.core.role_service import role_service
     from backend.core.perm_link import require_write_perm
     from backend.common.auth import authorize_workspace, resolve_user_default_workspace_id
 
-    datasource_id = int(req.get("datasource_id") or 0)
-    if not datasource_id:
-        raise HTTPException(status_code=400, detail="datasource_id 必填")
+    raw_ds = req.get("datasource_id")
+    if raw_ds in (None, ""):
+        datasource_id = 0
+    elif isinstance(raw_ds, bool):
+        raise HTTPException(status_code=400, detail="datasource_id 需为数据源 id")
+    else:
+        try:
+            datasource_id = int(raw_ds)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="datasource_id 需为数据源 id")
+        if datasource_id < 0:
+            raise HTTPException(status_code=400, detail="datasource_id 需为数据源 id")
+    no_datasource = datasource_id == 0
+    if req.get("attachments"):
+        raise HTTPException(
+            status_code=400,
+            detail="业务物料请改用 multipart/form-data 的 files 字段随请求上传")
+    if no_datasource:
+        # 无数据源模式没有表元数据可采集：至少一项业务依据，否则 agent 无从归纳
+        # （fail-loud，不静默产出空本体/凭臆造生成）。类型非法值按「已提供」交由后续校验拒。
+        raw_ins = req.get("instructions")
+        raw_kb = req.get("kb_ids")
+        has_ins = (bool(raw_ins.strip()) if isinstance(raw_ins, str)
+                   else raw_ins is not None)
+        has_kb = raw_kb not in (None, [], "")
+        if not uploads and not has_ins and not has_kb:
+            raise HTTPException(
+                status_code=400,
+                detail="未选择数据源时，至少需要上传业务资料、填写补充说明或选择参考知识库之一")
 
     user_id = int(user.get("user_id") or 0)
     workspace_id = resolve_user_default_workspace_id(user_id) or 0
@@ -780,18 +1015,29 @@ async def generate_ontology(request: Request, req: dict, user: dict = Depends(ge
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
 
-    # 目标数据源必须 ∈ 用户角色授权集(fail-closed：空授权集不放行)
-    allowed = set(role_service.get_user_allowed_datasources(user_id, workspace_id))
-    if datasource_id not in allowed:
-        raise HTTPException(status_code=403, detail="当前用户无权使用该数据源，请选择已授权数据源")
+    # 目标数据源必须 ∈ 用户角色授权集(fail-closed：空授权集不放行)。
+    # 无数据源模式不涉及业务数据源，不做数据源授权校验（权限仍由 ontology:generate 把关）。
+    if not no_datasource:
+        allowed = set(role_service.get_user_allowed_datasources(user_id, workspace_id))
+        if datasource_id not in allowed:
+            raise HTTPException(status_code=403, detail="当前用户无权使用该数据源，请选择已授权数据源")
 
-    # 同一数据源已有生成任务在跑 → 显式拒绝（两批 append 互盖会把草案弄脏，宁阻断勿重复）
-    clash = find_running_task(datasource_id=datasource_id)
-    if clash:
-        raise HTTPException(
-            status_code=409,
-            detail=(f"数据源「{clash.get('datasource_name') or datasource_id}」已有生成任务正在执行中"
-                    f"（会话 {clash['conversation_id']}），请在 AS-BOT 侧边栏查看或先取消"))
+    # 同一目标已有生成任务在跑 → 显式拒绝（两批 append 互盖会把草案弄脏，宁阻断勿重复）。
+    # 无数据源模式不能传 datasource_id=0 去筛（0 视为不筛，会匹配任意任务），按用户+模式筛。
+    if no_datasource:
+        clash = find_running_task(user_id=user_id, no_datasource=True)
+        if clash:
+            raise HTTPException(
+                status_code=409,
+                detail=(f"已有无数据源本体生成任务正在执行中（会话 {clash['conversation_id']}），"
+                        "请在 AS-BOT 侧边栏查看或先取消"))
+    else:
+        clash = find_running_task(datasource_id=datasource_id)
+        if clash:
+            raise HTTPException(
+                status_code=409,
+                detail=(f"数据源「{clash.get('datasource_name') or datasource_id}」已有生成任务正在执行中"
+                        f"（会话 {clash['conversation_id']}），请在 AS-BOT 侧边栏查看或先取消"))
 
     # 辅助生成知识库（可选）：服务端校验归属/启用（fail-closed，越界拒），
     # kb_ids 经任务绑定注入工具侧检索通道，不进 LLM 视野（护栏 §7）。
@@ -811,7 +1057,28 @@ async def generate_ontology(request: Request, req: dict, user: dict = Depends(ge
         except PermissionError as e:
             raise HTTPException(status_code=400, detail=f"知识库校验失败: {e}")
 
-    ds_name, table_count = _datasource_brief(datasource_id)
+    # 用户补充说明（可选）：只进任务消息（业务背景/归纳偏好参考），上限显式校验
+    raw_instructions = req.get("instructions")
+    instructions = ""
+    if raw_instructions is not None:
+        if not isinstance(raw_instructions, str):
+            raise HTTPException(status_code=400, detail="instructions 需为字符串")
+        instructions = raw_instructions.strip()
+        if len(instructions) > _GENERATE_MAX_INSTRUCTIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"补充说明过长（上限 {_GENERATE_MAX_INSTRUCTIONS} 字），请精简后重试")
+
+    # 业务物料（可选）：服务端抽取文本摘要注入第 1 批素材；原文件随会话附件透传给 Agent
+    material_uploads = list(uploads or [])
+    materials_text, material_notes = "", []
+    if material_uploads:
+        materials_text, material_notes = await asyncio.to_thread(_extract_materials, material_uploads)
+
+    if no_datasource:
+        ds_name, table_count = "未绑定数据源", 0
+    else:
+        ds_name, table_count = _datasource_brief(datasource_id)
     _assert_dispatchable(workspace_id)
     policy = _resolve_task_policy(user, workspace_id)
     # 生成工具未授权即拒：不派发注定跑不成的任务(缺 generate/save_ontology_draft 时
@@ -819,19 +1086,28 @@ async def generate_ontology(request: Request, req: dict, user: dict = Depends(ge
     _assert_generate_tools_authorized(policy)
     as_bot_key = str(policy.as_bot["as_bot_key"])
 
-    task_message = _build_task_message(ds_name, table_count, len(kb_ids))
+    task_message = _build_task_message(
+        ds_name, table_count, len(kb_ids),
+        material_notes=material_notes, instructions=instructions,
+        no_datasource=no_datasource)
     conversation_id = _create_task_conversation(
         user, workspace_id, datasource_id, as_bot_key, ds_name, task_message)
-    # 任务绑定标记：仅作任务派发溯源 + kb_ids 服务端传递（角色权限模型下不作工具把关条件，
-    # 把关见 resource_guard：目标源 ∈ 角色授权集 + 权限码）
+    # 任务绑定标记：仅作任务派发溯源 + kb_ids / 物料摘要 服务端传递（角色权限模型下不作工具
+    # 把关条件，把关见 resource_guard：目标源 ∈ 角色授权集 + 权限码）
     task_binding = {"kind": "ontology_generate", "datasource_id": datasource_id, "kb_ids": kb_ids}
+    if materials_text:
+        task_binding["materials_text"] = materials_text
+    if no_datasource:
+        task_binding["no_datasource"] = True
+        if instructions:
+            task_binding["instructions"] = instructions
 
     run = {
         "conversation_id": int(conversation_id), "user_id": user_id,
         "workspace_id": int(workspace_id), "datasource_id": int(datasource_id),
         "datasource_name": ds_name, "status": "running", "progress": [],
         "task_message": task_message, "as_bot_key": as_bot_key,
-        "task_binding": task_binding, "user": dict(user),
+        "task_binding": task_binding, "attachments": material_uploads, "user": dict(user),
         "reply": "", "tool_calls": [], "model_id": None, "object_count": 0,
         "warnings": [], "error": "", "started_at": "", "finished_at": "", "task": None,
     }

@@ -419,13 +419,24 @@ async def generate_ontology_draft(args):
     except (ValueError, PermissionError) as e:
         return _text({"error": str(e)}, is_error=True)
 
-    # 辅助生成的知识库：服务端建任务时已校验并写入 task_binding，这里只负责透传检索范围。
-    # kb_ids 不进 LLM 视野（护栏 §7），也不接受工具入参覆盖。
+    # 辅助生成的知识库与业务物料摘要：服务端建任务时已校验并写入 task_binding，
+    # 这里只负责透传（kb_ids 检索范围 + 物料文本附第 1 批素材）。
+    # 二者不进 LLM 视野（护栏 §7），也不接受工具入参覆盖。
     binding = (getattr(ctx, "extra", None) or {}).get("task_binding") or {}
     kb_ids = [int(x) for x in (binding.get("kb_ids") or []) if str(x).strip().isdigit()]
+    materials_text = str(binding.get("materials_text") or "")
+    # 目标数据源可选：任务建会话时若未选数据源，task_binding 标记 no_datasource=True，
+    # 素材改为纯业务描述（物料摘要 / 补充说明 / 参考知识库），不采集任何物理表元数据。
+    no_datasource = bool(binding.get("no_datasource"))
+    instructions = str(binding.get("instructions") or "")
 
     def _run():
         from backend.modules.catalog.services import ontology_service
+        if no_datasource:
+            return ontology_service.build_generation_batches(
+                0, kb_ids, materials_text, instructions=instructions, no_datasource=True)
+        if materials_text:
+            return ontology_service.build_generation_batches(target, kb_ids, materials_text)
         return ontology_service.build_generation_batches(target, kb_ids)
 
     try:
@@ -437,7 +448,19 @@ async def generate_ontology_draft(args):
     if batch < 0 or batch >= len(batches):
         return _text({"error": f"batch 越界：有效范围 0..{len(batches) - 1}"}, is_error=True)
 
-    from backend.modules.catalog.services.ontology_service import ONTOLOGY_SCHEMA_SPEC
+    from backend.modules.catalog.services.ontology_service import (
+        ONTOLOGY_NO_DATASOURCE_SPEC, ONTOLOGY_SCHEMA_SPEC)
+    if no_datasource:
+        return _text({
+            "batch": batch,
+            "total_batches": len(batches),
+            "material": batches[batch],
+            "spec": ONTOLOGY_SCHEMA_SPEC + "\n\n" + ONTOLOGY_NO_DATASOURCE_SPEC,
+            "note": ("本次是无数据源模式（纯业务描述本体，单批素材）：按 spec 的无数据源约定归纳后，"
+                     "调用一次 save_ontology_draft 提交（append=false）；`domain`（业务领域名称）必填；"
+                     "对象不写 primary_table/execution_dataset，属性不写 column，"
+                     "links 不写 join/join_on/join_type。"),
+        })
     return _text({
         "batch": batch,
         "total_batches": len(batches),
@@ -476,15 +499,21 @@ async def save_ontology_draft(args):
     except (ValueError, PermissionError) as e:
         return _text({"error": str(e)}, is_error=True)
 
+    binding = (getattr(ctx, "extra", None) or {}).get("task_binding") or {}
+    no_datasource = bool(binding.get("no_datasource"))
+
     def _run():
         from backend.modules.catalog.services import ontology_service
-        return ontology_service.save_generated_draft(
-            target, objects,
+        common = dict(
             domain=str(args.get("domain") or ""),
             description=str(args.get("description") or ""),
             append=bool(args.get("append")),
             created_by=ctx.username if ctx else "",
         )
+        if no_datasource:
+            return ontology_service.save_generated_draft(
+                target, objects, no_datasource=True, **common)
+        return ontology_service.save_generated_draft(target, objects, **common)
 
     try:
         model = await asyncio.to_thread(_run)
@@ -504,6 +533,14 @@ async def save_ontology_draft(args):
             f"有 {len(nameless)} 个属性缺业务中文名（{', '.join(nameless[:5])}"
             f"{' 等' if len(nameless) > 5 else ''}）：缺业务名的属性不上云、不进用户提示，"
             "等于把物理列名泄露出去；请补 name 后重提交")
+    note = (("纯业务描述本体草案已落库（无数据源模式，status='draft' 未生效）。"
+             "转正请调用 activate_ontology_model；本模式对象不绑定物理表/数据集，无需登记数据产品。")
+            if no_datasource else
+            ("草案已落库（独立草案模型，未生效）。转正请调用 activate_ontology_model——"
+             "本工具落的是 status='draft' 的独立模型行，publish_ontology_model 只作用于"
+             "已有生效模型上的草案列，对它无效。注意：激活前对象绑定的物理表必须已登记为"
+             "数据产品，否则激活会被门禁硬阻断（先在数据产品页登记）。"
+             "系统本体不由本链路生成，不得对系统本体调用激活。"))
     return _text({
         "success": True,
         "model_id": model["id"],
@@ -511,11 +548,7 @@ async def save_ontology_draft(args):
         "merged": len(warnings),
         "links_join_derived": join_derived,
         "warnings": issues,
-        "note": ("草案已落库（独立草案模型，未生效）。转正请调用 activate_ontology_model——"
-                 "本工具落的是 status='draft' 的独立模型行，publish_ontology_model 只作用于"
-                 "已有生效模型上的草案列，对它无效。注意：激活前对象绑定的物理表必须已登记为"
-                 "数据产品，否则激活会被门禁硬阻断（先在数据产品页登记）。"
-                 "系统本体不由本链路生成，不得对系统本体调用激活。"),
+        "note": note,
     })
 
 

@@ -335,6 +335,29 @@ ONTOLOGY_SCHEMA_SPEC = """你是数据架构师，负责从物理表结构中归
    或 AS-BOT 功能动作 `ontology.update_section`，只落草案、发布独立把关）"""
 
 
+# 无数据源模式（目标数据源可选）：本体并非都对应数据源——如桌面端软件业务本体只需描述
+# 模块/操作接口/日志来源/错误类型，让 LLM 在用户反馈报错时能定位接口与日志检索线索。
+# 本段覆盖 ONTOLOGY_SCHEMA_SPEC 里面向物理表的条款（优先于前文冲突约定）。
+ONTOLOGY_NO_DATASOURCE_SPEC = """【无数据源模式】本次任务没有目标数据源：产物是**纯业务描述本体**（面向业务流程/软件操作/
+调用接口/日志来源/错误类型等业务概念），不绑定任何物理表与数据集。以下约定优先于前文的冲突条款：
+
+1. **不要写物理归属**：每个对象一律不写 `primary_table` 与 `execution_dataset`（无物理表可绑，
+   写了会被服务端剔除并显式告警）；属性 `properties[].column` 同样省略或留空。
+2. 属性按业务概念建模：`name`（业务中文名，必填）+ `type` + `description` + 低基数状态/类型的
+   `enum`（如 {"0": "成功", "1": "失败"}）；`is_key` 只标业务主键概念。
+3. **links 是概念关系**：只写 `target` / `type` / `cardinality` / `description`，
+   **不要写 `join` / `join_on` / `join_type`**（无物理表可推导，写了会被剔除并显式告警）。
+4. 对象可描述**软件模块、功能操作、调用接口、日志来源、错误类型/错误码、配置项**等业务概念，
+   让读者能据此判断"用户反馈的某个操作问题会经过哪些接口、应去哪类日志按什么关键字检索排查"；
+   描述/属性写清业务语义与定位线索（接口名、日志关键字、错误码含义等），但**不得编造**素材里
+   没有的接口路径、表名、字段名或数字；素材未提及的细节留空或写"未知/待确认"。
+5. `metrics` 可为空数组（无指标字典可引用时不写指标名）；`aliases` 仍只写确有业务叫法的别名。
+6. **`domain` 必填**：它是草案归属与同名覆盖范围的区分键（多个无数据源本体按 domain 区分），
+   请取简洁的业务域名称（如「ASCONNECT 本地端软件」），不得留空。
+7. **仍只产结构层**：对象级 `actions[]`/`state_machines[]`/`edge_cases[]` 与模型级 `rules[]`/
+   `scenarios[]` 一律不写（结构层落地后再经段级变更点通道维护）"""
+
+
 # ═══════════════════════════════════════════════════════════════════
 # 对象 key 规范与重复检测
 # ═══════════════════════════════════════════════════════════════════
@@ -849,7 +872,9 @@ def merge_object_pair(a: dict, b: dict) -> tuple:
                     "gained_metrics": sorted(gained)}
 
 
-def build_generation_batches(datasource_id: int, kb_ids: list | None = None) -> list[str]:
+def build_generation_batches(datasource_id: int, kb_ids: list | None = None,
+                             materials_text: str = "", instructions: str = "",
+                             no_datasource: bool = False) -> list[str]:
     """采集数据源元数据并按批产出归纳素材文本（确定性，无 LLM 调用）。
 
     每批不超过 BATCH_MAX_TABLES 张表（按 domain_tag 分组后切批），批序确定，
@@ -858,10 +883,49 @@ def build_generation_batches(datasource_id: int, kb_ids: list | None = None) -> 
     kb_ids 非空时（会话选定了辅助知识库），按批以表名为线索检索业务知识，
     拼成「Business knowledge」段附于素材末尾，引导 agent 推断 links/dimensions。
     检索沿用现有 qmind/rag 通道；无命中时显式标注（不静默伪装成已补充）。
+    materials_text 非空时（用户在生成任务里上传了业务物料），作为「User-uploaded
+    materials」段附在第 1 批素材末尾（仅作业务背景/关系线索参考，与表结构冲突时
+    以表结构为准）。
+
+    no_datasource=True：无数据源模式——不采集任何元数据，产物是**纯业务描述本体**
+    （桌面端软件本体：模块/操作接口/日志来源/错误类型等）。业务依据来自
+    materials_text / instructions / kb_ids 三者至少其一（全空时 fail-loud，不静默
+    产出空素材），合并成单批素材返回。
 
     Returns:
-        素材文本列表（每批一条，同 _schema_text 输出）
+        素材文本列表（每批一条；数据源模式同 _schema_text 输出，无数据源模式为单批）
     """
+    if no_datasource:
+        if int(datasource_id or 0) > 0:
+            raise ValueError("无数据源模式不得同时指定业务数据源")
+        material = (materials_text or "").strip()
+        note = (instructions or "").strip()
+        ids = [int(x) for x in (kb_ids or []) if str(x).strip()]
+        if not material and not note and not ids:
+            raise ValueError(
+                "无数据源模式下至少需要一项业务依据：上传业务资料、填写补充说明或选择参考知识库")
+        parts = [
+            "【无数据源模式】本任务未绑定业务数据源，没有物理表元数据可采集："
+            "请归纳「纯业务描述本体」（业务概念/操作流程/接口/日志来源/错误类型等），"
+            "对象不写 primary_table/execution_dataset，属性不写 column，"
+            "links 不写 join/join_on/join_type。",
+        ]
+        if note:
+            parts.append(
+                "\nUser instructions (用户补充说明；业务背景与归纳依据，"
+                "不得臆造其中没有的接口/字段/数字):\n" + note)
+        if ids:
+            # 无表名可作线索：以补充说明开头（无则物料摘要开头）作为检索问题
+            probe = (note or material or "纯业务描述本体")[:200]
+            kb_text = _kb_retrieve_one(
+                f"业务对象与关系、操作流程、接口与日志排查线索：{probe}", 0, ids)
+            parts.append("\nBusiness knowledge (from selected KB):\n" + kb_text.strip())
+        if material:
+            parts.append(
+                "\nUser-uploaded materials (用户上传的业务资料；无数据源模式下的主要归纳依据，"
+                "不得臆造资料中不存在的接口/字段/数字):\n" + material)
+        return ["\n".join(parts)]
+
     meta = _collect_metadata(datasource_id)
     tables = meta["tables"]
     if not tables:
@@ -882,7 +946,40 @@ def build_generation_batches(datasource_id: int, kb_ids: list | None = None) -> 
             batches.append(group_tables[i:i + BATCH_MAX_TABLES])
 
     kb_texts = _retrieve_kb_texts(batches, datasource_id, kb_ids) if kb_ids else [""] * len(batches)
-    return [_schema_text(batch, meta, kb_text=txt) for batch, txt in zip(batches, kb_texts)]
+    texts = [_schema_text(batch, meta, kb_text=txt) for batch, txt in zip(batches, kb_texts)]
+    material = (materials_text or "").strip()
+    if material and texts:
+        texts[0] += (
+            "\n\nUser-uploaded materials (用户上传的业务资料；仅作业务命名/描述/关系线索参考，"
+            "不得臆造表中不存在的表/列/口径，与表结构冲突时以表结构为准):\n"
+            + material)
+    return texts
+
+
+def _kb_retrieve_one(question: str, datasource_id: int, ids: list) -> str:
+    """单次知识库检索 → 文本段；无命中/不可用时返回带说明的标注（显式暴露，不静默空段）。"""
+    from backend.modules.mind.rag.qmind_retriever import qmind_retrieve
+
+    try:
+        res = qmind_retrieve(question, datasource_id=datasource_id, kb_ids=ids, top_k=5)
+    except Exception as e:  # noqa: BLE001 — 检索失败不得影响主链，但要显式标注
+        logger.warning("[ontology] KB retrieve failed (ds=%s): %s", datasource_id, e)
+        return f"（知识库检索不可用: {e}）"
+    chunks = (res or {}).get("chunks") or []
+    if not chunks:
+        rag_src = (res or {}).get("rag_source") or ""
+        note = "（所选知识库未命中相关片段"
+        if (res or {}).get("degraded"):
+            note += f"，当前降级: {rag_src}"
+        return note + "）"
+    segs = []
+    for c in chunks:
+        title = str((c or {}).get("title") or "").strip()
+        body = str((c or {}).get("content") or "").strip()
+        if not body:
+            continue
+        segs.append(f"### {title}\n{body}" if title else body)
+    return "\n\n".join(segs)
 
 
 def _retrieve_kb_texts(batches: list[list], datasource_id: int, kb_ids: list) -> list[str]:
@@ -891,52 +988,35 @@ def _retrieve_kb_texts(batches: list[list], datasource_id: int, kb_ids: list) ->
     返回与 batches 对齐的文本列表；无命中/检索不可用时返回带说明的标注（显式暴露，
     不回退成静默空段）。本函数在 to_thread 内同步执行，qmind CLI 子进程自带超时/熔断。
     """
-    from backend.modules.mind.rag.qmind_retriever import qmind_retrieve
-
     ids = [int(x) for x in (kb_ids or []) if str(x).strip()]
     texts: list[str] = []
     for batch in batches:
         names = [t["table_name"] for t in batch][:8]
         question = "业务对象与关系、统计维度、指标口径：" + "、".join(names)
-        try:
-            res = qmind_retrieve(question, datasource_id=datasource_id, kb_ids=ids, top_k=5)
-        except Exception as e:  # noqa: BLE001 — 检索失败不得影响主链，但要显式标注
-            logger.warning("[ontology] KB retrieve failed (ds=%s): %s", datasource_id, e)
-            texts.append(f"（知识库检索不可用: {e}）")
-            continue
-        chunks = (res or {}).get("chunks") or []
-        if not chunks:
-            rag_src = (res or {}).get("rag_source") or ""
-            note = "（所选知识库未命中相关片段"
-            if (res or {}).get("degraded"):
-                note += f"，当前降级: {rag_src}"
-            texts.append(note + "）")
-            continue
-        segs = []
-        for c in chunks:
-            title = str((c or {}).get("title") or "").strip()
-            body = str((c or {}).get("content") or "").strip()
-            if not body:
-                continue
-            segs.append(f"### {title}\n{body}" if title else body)
-        texts.append("\n\n".join(segs))
+        texts.append(_kb_retrieve_one(question, datasource_id, ids))
     return texts
 
 
-def _load_draft_objects(datasource_id: int) -> tuple[list, str, str]:
+def _load_draft_objects(datasource_id: int, kind: Optional[str] = None,
+                        *, domain_key: str = "") -> tuple[list, str, str]:
     """读取该源当前草案的 (objects, domain, description)；无草案返回空。
 
     按 (datasource_id, kind) 定位，避免误读同 datasource_id 下其他域的草案。
+    无数据源业务本体（datasource_id=0, kind='business'）另按 domain_key 限定，
+    避免多个无数据源业务域草案与系统本体草案互相覆盖。
     现有草案内容损坏时 fail-loud（不得静默丢弃旧对象再覆盖，会丢用户数据）。
     """
-    kind = "business" if datasource_id > 0 else "system"
+    kind = str(kind or ("business" if datasource_id > 0 else "system"))
+    sql = ("SELECT json_content FROM adh_ontology_models "
+           "WHERE datasource_id = %s AND kind = %s AND status = 'draft' ")
+    params: list = [datasource_id, kind]
+    if domain_key:
+        sql += "AND domain = %s "
+        params.append(domain_key)
+    sql += "ORDER BY updated_at DESC LIMIT 1"
     with get_metadata_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT json_content FROM adh_ontology_models "
-                "WHERE datasource_id = %s AND kind = %s AND status = 'draft' "
-                "ORDER BY updated_at DESC LIMIT 1",
-                (datasource_id, kind))
+            cur.execute(sql, tuple(params))
             row = cur.fetchone()
     if not row:
         return [], "", ""
@@ -951,7 +1031,7 @@ def _load_draft_objects(datasource_id: int) -> tuple[list, str, str]:
 
 def save_generated_draft(datasource_id: int, objects: list, domain: str = "",
                          description: str = "", append: bool = False,
-                         created_by: str = "") -> dict:
+                         created_by: str = "", *, no_datasource: bool = False) -> dict:
     """把归纳出的业务对象落成草案（确定性校验/合并 + 三格式派生，无 LLM 调用）。
 
     Args:
@@ -961,6 +1041,10 @@ def save_generated_draft(datasource_id: int, objects: list, domain: str = "",
         domain/description: 业务领域与概述（留空时并入模式下沿用现有草案的值）
         append: False=替换该源已有草案（全新归纳）；True=并入现有草案（分批归纳的后续批次）
         created_by: 创建人（服务端注入，不来自 LLM/请求体）
+        no_datasource: 无数据源模式（纯业务描述本体）。此时 kind 固定 business、
+            datasource_id 必须为 0、domain 必填（多个无数据源本体按 domain 区分归属）；
+            对象携带的物理归属字段（primary_table/execution_dataset/properties[].column/
+            links 的 join/join_on/join_type）会被剔除并显式告警，不做 join 推导。
 
     同身份对象合并/并入指标等合并事实随 generation_warnings 显式带回，不静默；
     同身份不同主表是真冲突，直接中止（宁缺勿错，需人工裁决）。
@@ -970,12 +1054,22 @@ def save_generated_draft(datasource_id: int, objects: list, domain: str = "",
     """
     if not isinstance(objects, list) or not objects:
         raise ValueError("objects 必须是非空对象列表")
+    if no_datasource and int(datasource_id or 0) > 0:
+        raise ValueError("无数据源模式不得同时指定业务数据源")
+    domain = (domain or "").strip()
+    if no_datasource and not domain:
+        raise ValueError(
+            "无数据源模式必须提供 domain（业务领域名称），否则多个无数据源本体无法区分归属")
 
     merged_objects: dict = {}          # 对象身份键 -> obj（按 object_identity_key 判重）
     merge_warnings: list = []          # 合并事实必须对外可见，不得静默
     base_domain, base_description = "", ""
     if append:
-        existing_objects, base_domain, base_description = _load_draft_objects(datasource_id)
+        if no_datasource:
+            existing_objects, base_domain, base_description = _load_draft_objects(
+                0, "business", domain_key=domain)
+        else:
+            existing_objects, base_domain, base_description = _load_draft_objects(datasource_id)
         if existing_objects:
             for obj in existing_objects:
                 ik = object_identity_key(obj.get("key"))
@@ -984,11 +1078,34 @@ def save_generated_draft(datasource_id: int, objects: list, domain: str = "",
         else:
             merge_warnings.append("未找到可并入的已有草案，本批按全新草案落库")
 
+    removed_physical: list = []
     for obj in objects:
         if not isinstance(obj, dict):
             raise ValueError("objects 元素必须是对象")
+        if no_datasource:
+            # 无数据源模式没有物理表可绑：物理归属字段一律剔除并显式告警（不静默保留脏字段）
+            for f in ("primary_table", "execution_dataset"):
+                if str(obj.get(f) or "").strip():
+                    removed_physical.append(
+                        f"{obj.get('key') or obj.get('display_name') or '?'}.{f}")
+                    obj.pop(f, None)
+            for p in (obj.get("properties") or []):
+                if isinstance(p, dict) and str(p.get("column") or "").strip():
+                    removed_physical.append(
+                        f"{obj.get('key') or '?'}.properties.{p.get('column')}")
+                    p.pop("column", None)
+            for lk in (obj.get("links") or []):
+                if not isinstance(lk, dict):
+                    continue
+                for f in ("join", "join_on", "join_type"):
+                    if str(lk.get(f) or "").strip():
+                        removed_physical.append(
+                            f"{obj.get('key') or '?'}→{lk.get('target')}.links.{f}")
+                    lk.pop(f, None)
         key = normalize_object_key(obj.get("key")) or str(obj.get("primary_table") or "")
         if not key:
+            merge_warnings.append(
+                f"对象缺少 key，已跳过：{obj.get('display_name') or '?'}")
             continue
         obj["key"] = key
         ik = object_identity_key(key)
@@ -1010,8 +1127,12 @@ def save_generated_draft(datasource_id: int, objects: list, domain: str = "",
 
     if not merged_objects:
         raise ValueError("未归纳出任何业务对象")
+    if removed_physical:
+        sample = "、".join(removed_physical[:50])
+        more = f" 等共 {len(removed_physical)} 处" if len(removed_physical) > 50 else ""
+        merge_warnings.append(f"无数据源本体不接受物理归属字段，已剔除：{sample}{more}")
 
-    domain = (domain or "").strip() or base_domain
+    domain = domain or base_domain
     description = (description or "").strip() or base_description
     doc = {
         "datasource_id": datasource_id,
@@ -1028,25 +1149,27 @@ def save_generated_draft(datasource_id: int, objects: list, domain: str = "",
     # 或写错，关系就不进 SQL（planner 只把两表单跳 join 编进 SQL），跨对象取数永远走不通。
     # 这里按 update_ontology_object 的同一口径补推导；推导不出必须显式告警，
     # 不静默留半截关系（no-silent-degradation）。
+    # 无数据源模式无物理表，links 都是概念关系，不做 join 推导（已剔除 join 字段）。
     model_stub = {"id": model_id, "datasource_id": datasource_id}
     join_derived: list = []
     join_missing: list = []
-    for obj in doc["objects"]:
-        for link in (obj.get("links") or []):
-            if not isinstance(link, dict):
-                continue
-            # join_on 是**输入提示**（业务属性名），不落库——与 patch_object 一致
-            hint = link.pop("join_on", None)
-            if str(link.get("join") or "").strip():
-                continue
-            join_sql, why = derive_link_join(
-                doc, model_stub, obj, {**link, "join_on": hint} if hint else link)
-            ident = f"{obj.get('key')}→{link.get('target')}"
-            if join_sql:
-                link["join"] = join_sql
-                join_derived.append(ident)
-            else:
-                join_missing.append((ident, why or "无从推导关联键"))
+    if not no_datasource:
+        for obj in doc["objects"]:
+            for link in (obj.get("links") or []):
+                if not isinstance(link, dict):
+                    continue
+                # join_on 是**输入提示**（业务属性名），不落库——与 patch_object 一致
+                hint = link.pop("join_on", None)
+                if str(link.get("join") or "").strip():
+                    continue
+                join_sql, why = derive_link_join(
+                    doc, model_stub, obj, {**link, "join_on": hint} if hint else link)
+                ident = f"{obj.get('key')}→{link.get('target')}"
+                if join_sql:
+                    link["join"] = join_sql
+                    join_derived.append(ident)
+                else:
+                    join_missing.append((ident, why or "无从推导关联键"))
 
     # ── 属性缺业务中文名（建模规范 §2）──
     # 缺 name 的属性在上云文档与用户提示里不渲染，等于把物理列名直接泄露出去。
@@ -1054,23 +1177,32 @@ def save_generated_draft(datasource_id: int, objects: list, domain: str = "",
     # 由 agent 下一批修正或用户在建模页补齐。
     nameless_props: list = []
     for obj in doc["objects"]:
-        for p in (obj.get("properties") or []):
+        for idx, p in enumerate(obj.get("properties") or []):
             if isinstance(p, dict) and not str(p.get("name") or "").strip():
-                nameless_props.append(f"{obj.get('key')}.{p.get('column') or '?'}")
+                nameless_props.append(
+                    f"{obj.get('key')}.{p.get('column') or p.get('name') or f'properties[{idx}]'}")
 
     json_content = json.dumps(doc, ensure_ascii=False, indent=2)
     yaml_content = to_yaml(doc)
     md_content = to_md(doc)
-    kind = "business" if datasource_id > 0 else "system"
+    kind = "business" if (datasource_id > 0 or no_datasource) else "system"
     now = _now()
 
     with get_metadata_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                "DELETE FROM adh_ontology_models WHERE datasource_id = %s AND kind = %s "
-                "AND status = 'draft'",
-                (datasource_id, kind),
-            )
+            if no_datasource:
+                # 按 domain 限定替换范围：不碰其他无数据源业务域草案与系统本体草案
+                cur.execute(
+                    "DELETE FROM adh_ontology_models WHERE datasource_id = 0 AND kind = 'business' "
+                    "AND domain = %s AND status = 'draft'",
+                    (domain,),
+                )
+            else:
+                cur.execute(
+                    "DELETE FROM adh_ontology_models WHERE datasource_id = %s AND kind = %s "
+                    "AND status = 'draft'",
+                    (datasource_id, kind),
+                )
             cur.execute(
                 "INSERT INTO adh_ontology_models "
                 "(id, datasource_id, kind, domain, name, status, json_content, yaml_content, md_content, "
@@ -1170,15 +1302,22 @@ def _object_md(obj: dict) -> str:
         lines.append("")
         lines.append("### 属性")
         for p in props:
-            seg = f"- {p.get('column', '')}"
+            col = str(p.get("column") or "").strip()
+            pname = str(p.get("name") or "").strip()
+            pdesc = str(p.get("description") or "").strip()
+            # 无数据源业务本体的属性没有物理列名（column 为空），以业务名兜底渲染
+            seg = f"- {col or pname or pdesc or '未命名属性'}"
             if p.get("type"):
                 seg += f" ({p['type']}"
                 seg += ", 主键" if p.get("is_key") else ""
                 seg += ")"
-            if p.get("name") or p.get("description"):
-                seg += f": {p.get('name', '')}"
-                if p.get("description") and p["description"] != p.get("name"):
-                    seg += f"，{p['description']}"
+            if col:
+                if pname or pdesc:
+                    seg += f": {pname}"
+                    if pdesc and pdesc != pname:
+                        seg += f"，{pdesc}"
+            elif pname and pdesc and pdesc != pname:
+                seg += f"：{pdesc}"
             enum = p.get("enum") or {}
             if enum:
                 seg += f"；枚举: {'; '.join(f'{c}={l}' for c, l in enum_pairs(enum))}"
