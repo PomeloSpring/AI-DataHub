@@ -187,26 +187,30 @@ export function DashboardRuntimeParams({ dashboard, onParamsChange, container = 
   if (!preview) {
     if (!filterBar.visible && container !== 'dropdown') return null;
     if (!editableParamRows(rows).length || !editableParamRows(barRows).length) return null;
-  } else if (!filterBar.visible || !editableParamRows(rows).length || !editableParamRows(barRows).length) {
-    const reason = !filterBar.visible
-      ? '顶部筛选栏已设为「隐藏」（查看页/嵌入页不显示）'
-      : !editableParamRows(rows).length
-        ? '暂无可编辑参数（参数未添加、已由画布控件驱动或全部为只读常数）'
-        : '可编辑参数已全部隐藏（查看页/嵌入页不显示筛选栏）';
-    const clickable = !!preview.onSelect;
-    return (
-      <div data-testid="dashboard-filter-bar-placeholder"
-        role={clickable ? 'button' : undefined} tabIndex={clickable ? 0 : undefined}
-        data-selected={preview.selected || undefined}
-        onClick={() => preview.onSelect?.()}
-        onKeyDown={clickable ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); preview.onSelect?.(); } } : undefined}
-        className={`flex items-center gap-2 border-b border-dashed bg-muted/30 px-4 py-2.5 text-xs text-muted-foreground ${clickable ? 'cursor-pointer hover:bg-muted/50' : ''} ${preview.selected ? 'ring-2 ring-inset ring-primary' : ''}`}>
-        <span className="font-medium text-foreground">顶部筛选栏</span>
-        <span>{reason}{clickable ? ' · 点击此处到右侧属性面板恢复显示或调整' : ''}</span>
-        {clickable && <span className="ml-auto text-[11px] text-primary">点击编辑</span>}
-      </div>
-    );
   }
+  // 编辑器 preview：隐藏或参数全被画布控件驱动时，也必须照常渲染真实筛选栏（背景/字号/圆角/说明文字/按钮等全部样式实时可见），
+  // 同时在栏上方给出编辑态规则提示（说明查看页为何不显示），不能用一条不吃样式的裸占位条替代预览。
+  const previewNotice = !preview ? null
+    : !filterBar.visible
+      ? '已设为「隐藏」：查看页/嵌入页不显示筛选栏（下方为样式预览）'
+      : !editableParamRows(rows).length
+        ? '暂无可编辑参数（参数未添加、已由画布控件驱动或全部为只读常数）：查看页不显示此栏，可在「参数管理」添加顶部参数'
+        : !editableParamRows(barRows).length
+          ? '可编辑参数已全部隐藏：查看页/嵌入页不显示筛选栏'
+          : null;
+  const noticeClickable = !!preview?.onSelect;
+  const noticeEl = previewNotice ? (
+    <div data-testid="dashboard-filter-bar-placeholder"
+      role={noticeClickable ? 'button' : undefined} tabIndex={noticeClickable ? 0 : undefined}
+      data-selected={preview?.selected || undefined}
+      onClick={e => { e.stopPropagation(); preview?.onSelect?.(); }}
+      onKeyDown={noticeClickable ? e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); preview?.onSelect?.(); } } : undefined}
+      className={`flex items-center gap-2 border-b border-dashed bg-muted/60 px-4 py-1.5 text-xs text-muted-foreground ${noticeClickable ? 'cursor-pointer hover:bg-muted' : ''} ${preview?.selected ? 'ring-2 ring-inset ring-primary' : ''}`}>
+      <span className="font-medium text-foreground">编辑态提示</span>
+      <span>{previewNotice}</span>
+      {noticeClickable && <span className="ml-auto text-[11px] text-primary">点击调整</span>}
+    </div>
+  ) : null;
 
   const valueOf = (param: AnyParam, via: 'param' | 'page') => {
     if (preview) return preview.values[param.name] !== undefined ? preview.values[param.name] : (param.default ?? '');
@@ -288,6 +292,8 @@ export function DashboardRuntimeParams({ dashboard, onParamsChange, container = 
     };
     const sticky = filterBar.sticky && container !== 'dropdown';
     return (
+      <>
+      {noticeEl}
       <div data-testid="dashboard-filter-bar" style={barStyle}
         data-selected={preview?.selected || undefined} onClick={onBarClick}
         className={`flex ${wrapClass} items-center border-b bg-card ${sticky ? 'sticky top-0 z-20 shadow-sm' : ''} ${selectedClass} ${clickableClass}`}>
@@ -320,10 +326,13 @@ export function DashboardRuntimeParams({ dashboard, onParamsChange, container = 
           )}
         </span>
       </div>
+      </>
     );
   }
 
   return (
+    <>
+    {noticeEl}
     <div data-testid="dashboard-param-bar" style={barStyle}
       data-selected={preview?.selected || undefined} onClick={onBarClick}
       className={`flex ${wrapClass} items-center border-b bg-muted/20 ${selectedClass} ${clickableClass}`}>
@@ -354,5 +363,6 @@ export function DashboardRuntimeParams({ dashboard, onParamsChange, container = 
         )}
       </span>
     </div>
+    </>
   );
 }

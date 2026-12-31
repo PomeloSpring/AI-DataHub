@@ -68,8 +68,8 @@ describe('SearchSelect', () => {
   });
 });
 
-describe('图表配置面板的数据集入口接线', () => {
-  const src = readFileSync(resolve(process.cwd(), 'src/components/ChartConfigPanel.tsx'), 'utf8');
+describe('侧边栏图表属性的数据集入口接线', () => {
+  const src = readFileSync(resolve(process.cwd(), 'src/components/editor/ChartDataSections.tsx'), 'utf8');
 
   it('用可搜索选择框，且关键词覆盖描述/字段业务名（清单 20+ 条时盲选不可用）', () => {
     expect(src).toContain('<SearchSelect');

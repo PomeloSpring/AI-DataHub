@@ -1,10 +1,11 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { toast } from '@/lib/toast';
 import DashboardChart from '../DashboardChart';
 import PropertyPanel from '../editor/PropertyPanel';
-import ChartConfigPanel from '../ChartConfigPanel';
 import { useDashboardStore, type Dashboard, type DashboardChart as ChartModel } from '@/stores/dashboardStore';
 import { useEditorCharts } from '@/hooks/useEditorCharts';
 import client from '@/api/client';
@@ -24,7 +25,7 @@ function panelProps(selectedChart: any) {
     canvasSize: { width: 1920, height: 1080 }, setCanvasSize: () => {}, canvasBgColor: '', setCanvasBgColor: () => {},
     gridSize: 20, setGridSize: () => {}, scale: 1, setScale: () => {}, allCharts: [bar, selectedChart],
     isNewChart: (id: number) => id < 0, onPropertyChange: () => {}, onPositionChange: () => {},
-    onWidgetConfigChange: () => {}, onDelete: () => {}, onChartConfig: () => {}, tab: 'data', onTab: () => {},
+    onWidgetConfigChange: () => {}, onDelete: () => {}, tab: 'data', onTab: () => {},
   };
 }
 
@@ -114,13 +115,11 @@ describe('控件配置唯一入口', () => {
     expect(screen.getByRole('alert').textContent).toMatch(/已不在当前看板/);
   });
 
-  it('ChartConfigPanel 不再接收控件（控件配置单入口）', () => {
-    // 配置面板内的「在数据集页查看口径」需要 Router 上下文（跳数据集详情）
-    const { container } = render(
-      <MemoryRouter>
-        <ChartConfigPanel open chart={widget('widget_select')} onClose={() => {}} onSave={() => {}} />
-      </MemoryRouter>);
-    expect(container).toBeEmptyDOMElement();
+  it('高级配置弹窗已退休：配置唯一入口为右侧属性面板（无高级配置按钮、编辑器不挂载弹窗）', () => {
+    render(<MemoryRouter><PropertyPanel {...panelProps(bar)} /></MemoryRouter>);
+    expect(screen.queryByRole('button', { name: '高级配置' })).toBeNull();
+    const editorSrc = readFileSync(resolve(process.cwd(), 'src/pages/DashboardEditor.tsx'), 'utf8');
+    expect(editorSrc).not.toContain('ChartConfigPanel');
   });
 });
 

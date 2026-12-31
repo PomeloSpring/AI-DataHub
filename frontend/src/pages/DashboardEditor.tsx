@@ -8,7 +8,6 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { useDashboardStore } from '@/stores/dashboardStore';
 import type { DashboardParam, PageParam } from '@/stores/dashboardStore';
 import type { ParamShape } from '@/lib/dashboardParamAssembly';
-import ChartConfigPanel from '@/components/ChartConfigPanel';
 import DashboardTemplates from '@/components/DashboardTemplates';
 import ComponentLibrary from '@/components/editor/ComponentLibrary';
 import PropertyPanel from '@/components/editor/PropertyPanel';
@@ -352,15 +351,12 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
     // 键盘拖拽没有坐标，才回落到 dnd-kit 的 over 判定
     if (e.over?.id === LIBRARY_DROP_ZONE) addItem(data, dropGhost);
   };
-  // 控件的唯一配置入口是右侧属性面板：双击/齿轮不再弹出一个只配一半字段的对话框
+  // 图表与控件的唯一配置入口都是右侧「图表属性」：双击/齿轮/工具栏统一打开侧边栏，高级配置弹窗已退休
   const openConfig = (chart: any) => {
     charts.setSelectedChart(chart);
-    if (String(chart?.chart_type || '').startsWith('widget_')) {
-      setPropertyTab('data'); setRightOpen(true);
-      if (window.innerWidth < 1100) setLeftOpen(false);
-      return;
-    }
-    charts.setConfigPanelOpen(true);
+    if (String(chart?.chart_type || '').startsWith('widget_')) setPropertyTab('data');
+    setRightOpen(true);
+    if (window.innerWidth < 1100) setLeftOpen(false);
   };
   const returnTo = typeof location.state?.from === 'string' && /^\/(?!\/)/.test(location.state.from) && !location.state.from.includes('\\')
     ? location.state.from : '/system/dashboards';
@@ -628,7 +624,11 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
           if (item && Number.isFinite(value)) charts.updatePageLayout(breakpoint, movePageItem(pageLayout.items, id, { ...item.rect, [axis]: value }, breakpoint, pageLayout.gaps));
         }} onWidgetConfigChange={charts.handleWidgetConfigChange} onWidgetI18nChange={charts.handleWidgetI18nChange}
         onNameI18nChange={charts.handleChartNameI18nChange}
-        onDelete={charts.handleDeleteSelected} onChartConfig={openConfig} tab={propertyTab} onTab={setPropertyTab}
+        onDelete={charts.handleDeleteSelected}
+        onSourceChange={(chartId, datasetId) => charts.updateLocalChart(chartId, datasetId
+          ? { source_type: 'dataset', source_id: datasetId, data_cache: null }
+          : { source_type: 'empty', source_id: null, data_cache: null })}
+        tab={propertyTab} onTab={setPropertyTab}
         pageParams={draftDashboard.page_params || []}
         widgetStyleBase={selectedWidgetBase} widgetVisName={selectedWidgetVisName}
         onCreatePageParam={param => charts.updateMetadata({
@@ -646,7 +646,6 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
     {/* dropAnimation={null}：这是「松手即新建」而不是「换位」，留着默认落点动画会看起来像弹回库里 */}
     <DragOverlay dropAnimation={null}>{libraryDrag && <div className="rounded-md border bg-background px-2 py-1 text-xs shadow-lg">{libraryDrag.item.label}</div>}</DragOverlay>
     </DndContext>
-    <ChartConfigPanel open={charts.configPanelOpen} chart={selectedChart} onClose={() => charts.setConfigPanelOpen(false)} onSave={charts.handleSaveChartConfig} />
     <DashboardSourceSwitchDialog open={sourceSwitchOpen} charts={allCharts}
       onCancel={() => setSourceSwitchOpen(false)} onApply={applySourceSwitch} />
     <DatasetParamAssemblyDialog open={!!paramAssembly} plan={paramAssembly?.plan || EMPTY_PLAN}

@@ -23,7 +23,7 @@ function panelProps(chart: any, extra: Record<string, any> = {}) {
     canvasSize: { width: 1920, height: 1080 }, setCanvasSize: () => {}, canvasBgColor: '', setCanvasBgColor: () => {},
     gridSize: 20, setGridSize: () => {}, scale: 1, setScale: () => {}, allCharts: [chart],
     isNewChart: () => false, onPropertyChange: () => {}, onPositionChange: () => {},
-    onWidgetConfigChange: () => {}, onWidgetI18nChange: () => {}, onDelete: () => {}, onChartConfig: () => {},
+    onWidgetConfigChange: () => {}, onWidgetI18nChange: () => {}, onDelete: () => {},
     tab: 'data', onTab: () => {}, ...extra,
   };
 }

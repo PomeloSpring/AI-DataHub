@@ -3067,7 +3067,9 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
   if (kpiViewActive && kpiDisplay) {
     const model = kpiCardModel(renderRows, kpiDisplay, cfg.yCol || cfg.valCol || '');
     const valueColor = cfg.valueColor || visual?.textColor || 'inherit';
-    const subColor = cfg.kpiCaptionColor || visual?.subTextColor || 'hsl(var(--muted-foreground))';
+    const subColor = cfg.kpiCaptionColor || cfg.labelColor || visual?.subTextColor || 'hsl(var(--muted-foreground))';
+    const kpiAlign = cfg.kpiAlign === 'center' || cfg.kpiAlign === 'flex-end' ? cfg.kpiAlign : 'flex-start';
+    const kpiTextAlign = kpiAlign === 'center' ? 'center' : kpiAlign === 'flex-end' ? 'right' : 'left';
     const deltaColor = cfg.kpiDeltaColor !== undefined
       ? (cfg.kpiDeltaColor === 'muted' ? subColor : cfg.kpiDeltaColor)
       : (model.deltaUp === null ? subColor : model.deltaUp ? 'hsl(var(--chart-2))' : 'hsl(var(--destructive))');
@@ -3076,6 +3078,9 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
     const baseSize = Number(cfg.valueFontSize) > 0 ? Number(cfg.valueFontSize) : (model.hasCaption || model.hasDelta ? 32 : 38);
     const subMarginTop = cfg.kpiSubMarginTop !== undefined ? Number(cfg.kpiSubMarginTop)
       : (cfg.kpiGap !== undefined ? Number(cfg.kpiGap) : 6);
+    const labelFontSize = Number(cfg.kpiLabelFontSize) > 0 ? Number(cfg.kpiLabelFontSize) : 12;
+    const subFontSize = Number(cfg.kpiSubFontSize) > 0 ? Number(cfg.kpiSubFontSize) : 12;
+    const subLineHeight = `${Math.round(subFontSize * 4 / 3)}px`;
     // valueLineHeight 支持 px 数值（如 36 / 60 → '36px' / '60px'，避免数字被 CSS 当成行高倍数）与无单位倍数（如 1 / 1.2）
     const valueLineHeight = (() => {
       const raw = cfg.valueLineHeight;
@@ -3087,9 +3092,9 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
     return (
       <div className="chart-cell" data-testid="kpi-card" style={{
         position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
-        justifyContent: cfg.kpiJustify || 'center', alignItems: 'flex-start',
+        justifyContent: cfg.kpiJustify || 'center', alignItems: kpiAlign,
         gap: 0,
-        padding: cfg.cardPadding !== undefined ? 0 : '12px 16px', overflow: 'hidden', color: valueColor, ...style,
+        padding: cfg.cardPadding !== undefined && cfg.cardPadding !== '' ? 0 : '12px 16px', overflow: 'hidden', color: valueColor, ...style,
       }}>
         {isLoading && (
           <div style={{
@@ -3105,14 +3110,15 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
         )}
         {cfg.kpiShowLabel === true && (
           <div data-testid="kpi-label" style={{
-            fontSize: Number(cfg.kpiLabelFontSize) || 12, fontWeight: 500,
-            lineHeight: Number(cfg.kpiLabelFontSize) === 14 ? '20px' : '16px',
-            color: cfg.kpiLabelColor || subColor,
+            fontSize: labelFontSize, fontWeight: 500,
+            lineHeight: labelFontSize === 14 ? '20px' : `${Math.round(labelFontSize * 4 / 3)}px`,
+            color: cfg.kpiLabelColor || cfg.labelColor || subColor,
+            textAlign: kpiTextAlign,
             maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
           }}>{cfg.kpiLabel || chartName || ''}</div>
         )}
         <div style={{
-          width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'flex-start',
+          width: '100%', display: 'flex', flexDirection: 'column', alignItems: kpiAlign, textAlign: kpiTextAlign,
           marginTop: cfg.kpiValueOffset !== undefined ? Number(cfg.kpiValueOffset) : (cfg.kpiShowLabel === true ? subMarginTop : 0),
         }}>
           <div style={{
@@ -3128,9 +3134,9 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
           {model.hasDelta && (arrowDelta ? (
             <div data-testid="kpi-delta" style={{
               marginTop: subMarginTop,
-              fontSize: 12, lineHeight: (() => {
+              fontSize: subFontSize, lineHeight: (() => {
                 const raw = cfg.kpiDeltaLineHeight;
-                if (raw === undefined || raw === null || raw === '') return '16px';
+                if (raw === undefined || raw === null || raw === '') return subLineHeight;
                 const n = Number(raw);
                 return Number.isFinite(n) && n > 0 ? `${n}px` : String(raw);
               })(), color: deltaColor,
@@ -3145,7 +3151,7 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
           ) : (
             <div data-testid="kpi-delta" style={{
               marginTop: subMarginTop,
-              fontSize: 12, color: deltaColor, lineHeight: cfg.kpiSubMarginTop !== undefined ? '16px' : 1.4,
+              fontSize: subFontSize, color: deltaColor, lineHeight: (cfg.kpiSubMarginTop !== undefined || cfg.kpiSubFontSize !== undefined) ? subLineHeight : 1.4,
               whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis',
             }}>
               {model.deltaUp === true ? '↑ ' : model.deltaUp === false ? '↓ ' : ''}{model.deltaText}
@@ -3154,14 +3160,14 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
           {!model.hasDelta && cfg.noDeltaText && (
             <div data-testid="kpi-delta" style={{
               marginTop: subMarginTop,
-              fontSize: 12, lineHeight: '16px', color: valueColor, opacity: 0.7,
+              fontSize: subFontSize, lineHeight: subLineHeight, color: valueColor, opacity: 0.7,
               whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis',
             }}>{cfg.noDeltaText}</div>
           )}
           {model.hasCaption && (
             <div data-testid="kpi-caption" style={{
               marginTop: subMarginTop,
-              fontSize: 12, color: subColor, lineHeight: '16px',
+              fontSize: subFontSize, color: subColor, lineHeight: subLineHeight,
               whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis',
             }}>
               {model.captionText}

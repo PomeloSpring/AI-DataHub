@@ -87,7 +87,7 @@ describe('FilterBarSettings 顶部筛选栏属性面板', () => {
       canvasSize={{ width: 1920, height: 1080 }} setCanvasSize={() => {}} canvasBgColor="" setCanvasBgColor={() => {}}
       gridSize={20} setGridSize={() => {}} scale={1} setScale={() => {}} allCharts={[]}
       isNewChart={() => false} onPropertyChange={() => {}} onPositionChange={() => {}}
-      onWidgetConfigChange={() => {}} onDelete={() => {}} onChartConfig={() => {}}
+      onWidgetConfigChange={() => {}} onDelete={() => {}}
       tab="appearance" onTab={() => {}}
       filters={p.filters} onFiltersChange={p.onFiltersChange}
       dashboardParams={p.dashboardParams} pageParams={p.pageParams} />);

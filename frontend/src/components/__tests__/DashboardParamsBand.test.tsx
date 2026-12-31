@@ -351,4 +351,40 @@ describe('顶部参数带', () => {
     fireEvent.click(bar);
     expect(onSelect).toHaveBeenCalledTimes(2);
   });
+
+  it('参数全被画布控件驱动时：编辑器预览仍实时应用样式与说明文字，查看页运行态不渲染', () => {
+    const onSelect = vi.fn();
+    const base = dashboard({
+      filters: { filterBar: { enabled: false, subtitle: '初始说明', backgroundColor: '#112233', borderRadius: 8 } },
+      params: [{ name: 'device_no', label: '设备号', type: 'string', default: '' }],
+      charts: [{ id: 1, chart_type: 'widget_input', config: { paramKey: 'device_no' } }],
+    } as any);
+    useDashboardStore.setState({ currentId: base.id, dashboards: [base] as any, paramValues: {}, pageParamValues: {} });
+
+    // 查看页运行态：参数全由画布控件驱动 → 不渲染顶部参数条（行为零变化）
+    const { unmount } = render(<DashboardRuntimeParams dashboard={base} />);
+    expect(screen.queryByTestId('dashboard-param-bar')).toBeNull();
+    unmount();
+
+    // 编辑器预览：有编辑态提示，同时真实筛选栏照常渲染并应用样式与说明文字
+    const { rerender } = render(<DashboardRuntimeParams dashboard={base} container="dropdown"
+      preview={{ values: {}, onChange: () => {}, selected: true, onSelect }} />);
+    const notice = screen.getByTestId('dashboard-filter-bar-placeholder');
+    expect(notice.textContent).toContain('暂无可编辑参数');
+    const bar = screen.getByTestId('dashboard-param-bar');
+    expect(bar.style.background).toContain('rgb(17, 34, 51)');
+    expect(bar.style.borderRadius).toBe('8px');
+    expect(screen.getByText('初始说明')).toBeTruthy();
+
+    // 修改说明文字、背景色与紧凑开关后 rerender 立即反映
+    const next = { ...base, filters: { filterBar: { enabled: true, subtitle: '新说明文字', backgroundColor: '#445566' } } };
+    fireEvent.click(notice);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    rerender(<DashboardRuntimeParams dashboard={next} container="dropdown"
+      preview={{ values: {}, onChange: () => {} }} />);
+    expect(screen.queryByTestId('dashboard-param-bar')).toBeNull();
+    const compactBar = screen.getByTestId('dashboard-filter-bar');
+    expect(compactBar.style.background).toContain('rgb(68, 85, 102)');
+    expect(screen.getByText('新说明文字')).toBeTruthy();
+  });
 });

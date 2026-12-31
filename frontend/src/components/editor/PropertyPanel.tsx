@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { DEFAULT_PAGE_GAP, PAGE_COLUMNS, PAGE_GAP_MAX, PAGE_GAP_MIN, PAGE_LABELS, PAGE_ROW, pageColumnPx, pageGap, pageMinHeight, pagePixelRect, pageRows, type PageBreakpoint, type PageGaps } from '@/lib/dashboardPageLayout';
-import { minReadableWidth, naturalSizeOf, type Rect } from '@/lib/dashboardDesign';
+import { minReadableWidth, naturalSizeOf, kpiConfigOf, type Rect } from '@/lib/dashboardDesign';
 import { TEMPLATE_DEMO_KEY } from '@/lib/dashboardDemo';
 import { t } from '@/i18n/runtime';
 import {
@@ -21,6 +21,7 @@ import { configTextEn, enValue, mergeI18n, zhValue } from '@/lib/i18nValue';
 import DecisionWidgetConfig from '../decision/DecisionWidgetConfig';
 import BoardMotionSection from './BoardMotionSection';
 import FilterBarSettings from './FilterBarSettings';
+import ChartDataConfigBody from './ChartDataSections';
 import { ParamNameSelect, WidgetOptionsEditor } from './ParamSelect';
 import { CUSTOM_PRESET, DEFAULT_TIME_PRESET_KEYS, TIME_PRESETS, needsTime, presetLabel } from '@/lib/timePresets';
 import type { DashboardParam, PageParam } from '@/stores/dashboardStore';
@@ -58,7 +59,8 @@ interface Props {
   /** 双语：写 chart.i18n.name['en-US']（画布卡片标题渲染 chart.name） */
   onNameI18nChange?: (chartId: number, enValue: string) => void;
   onDelete: (chart: any) => void;
-  onChartConfig: (chart: any) => void;
+  /** 切换图表绑定的数据集（原子更新 source_type/source_id 并清空旧缓存）；不传时回退单字段写 source_id */
+  onSourceChange?: (chartId: number, datasetId: number) => void;
   tab: string;
   onTab: (tab: string) => void;
   /** 看板页面参数清单：控件参数名从这儿选，不手填 */
@@ -86,7 +88,7 @@ export default function PropertyPanel({
   canvasSize, setCanvasSize, canvasBgColor, setCanvasBgColor,
   gridSize, setGridSize, scale, setScale, allCharts,
   isNewChart, onPropertyChange, onPositionChange, onWidgetConfigChange, onWidgetI18nChange, onNameI18nChange,
-  onDelete, onChartConfig, pageBreakpoint, pageRect, pageGaps, onPageGapChange, onResetPage, tab, onTab, pageParams, onCreatePageParam,
+  onDelete, onSourceChange, pageBreakpoint, pageRect, pageGaps, onPageGapChange, onResetPage, tab, onTab, pageParams, onCreatePageParam,
   widgetStyleBase, widgetVisName, filters, onFiltersChange, onReplayMotion,
   dashboardParams, onDashboardParamsChange, onOpenParamsManager, onSelectFilterBar,
 }: Props) {
@@ -265,13 +267,20 @@ export default function PropertyPanel({
               chart={selectedChart} onWidgetConfigChange={onWidgetConfigChange}
             />)}
 
-            {/* Chart-specific: SQL info */}
+            {/* 非控件图表数据配置：唯一入口收在侧边栏「数据」页（高级配置弹窗已退休） */}
             {tab === 'data' && !selectedChart.chart_type?.startsWith('widget_') && <div className="space-y-3 text-xs">
               {selectedChart.config?.[TEMPLATE_DEMO_KEY] === true && <p role="note" className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-amber-700">
-                图表样式示例数据（模板内置）：当前展示的是预设演示数值，不跑取数查询。写 SQL 或语义查询后保存，示例数据与标记自动清除。
+                图表样式示例数据（模板内置）：当前展示的是预设演示数值。绑定真实数据集并保存后自动替换示例数据。
               </p>}
-              <p>{selectedChart.query_source === 'semantic' || selectedChart.semantic_query ? '语义图表：声明式查询保持不变，不展示生成 SQL。' : '通过人工数据配置入口绑定数据。'}</p>
-              <Button size="sm" variant="outline" onClick={() => onChartConfig(selectedChart)}>{t("k_f55f763f56")}</Button>
+              <ChartDataConfigBody
+                chart={selectedChart}
+                onSourceChange={onSourceChange || ((id, dsId) => {
+                  onPropertyChange(id, 'source_type', dsId ? 'dataset' : 'empty');
+                  onPropertyChange(id, 'source_id', dsId || null);
+                })}
+                onWidgetConfigChange={onWidgetConfigChange}
+                onWidgetI18nChange={onWidgetI18nChange}
+              />
             </div>}
 
             <div className="h-2" />
@@ -333,11 +342,6 @@ export default function PropertyPanel({
       {/* Fixed footer */}
       {selectedChart && selectedElementType !== 'canvas' && selectedElementType !== 'filterBar' && (
         <div className="flex-shrink-0 border-t p-3 space-y-2 bg-background">
-          {!selectedChart.chart_type?.startsWith('widget_') && (
-            <Button className="w-full" size="sm" variant="outline" onClick={() => onChartConfig(selectedChart)}>
-              <Settings className="h-4 w-4 mr-2" />高级配置
-            </Button>
-          )}
           <Button className="w-full" size="sm" variant="destructive" onClick={() => onDelete(selectedChart)}>
             <Settings className="h-4 w-4 mr-2" />
             删除{selectedElementType === 'control' ? '控件' : '图表'}
@@ -597,6 +601,14 @@ const CARD_BG_SOLID_PRESETS = [
   { label: '淡绿', value: '#ecfdf5' }, { label: '淡琥珀', value: '#fffbeb' },
   { label: '淡紫', value: '#f5f3ff' }, { label: '暖粉', value: '#fdf2f8' },
 ];
+const CARD_CHART_COLORS = [
+  '#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de', '#3ba272', '#fc8452',
+  '#9a60b4', '#ea7ccc', '#48b8d0', '#f7c5a0', '#d4a4eb', '#a3d4f7', '#b8e6b8',
+];
+const AXISLESS_CHART_TYPES = new Set([
+  'table_value', 'big_number', 'big_number_trend', 'text_display', 'donut', 'progress_rank',
+  'china_map', 'world_map', 'kpi_card', 'gauge',
+]);
 const CARD_BG_DARK_PRESETS = [
   { label: '深海蓝白字', cardBg: 'linear-gradient(135deg, #2563eb 0%, #1e3a8a 100%)', titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#dbeafe' },
   { label: '晴空蓝白字', cardBg: 'linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%)', titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#dbeafe' },
@@ -618,9 +630,17 @@ function ChartCardAppearance({ chart, onWidgetConfigChange }: {
   chart: any; onWidgetConfigChange: (id: number, key: string | Record<string, any>, value?: any) => void;
 }) {
   const cfg = chart.config || {};
-  const setOne = (key: string, value: string) => onWidgetConfigChange(chart.id, key, value);
+  const setOne = (key: string, value: unknown) => onWidgetConfigChange(chart.id, key, value);
   const patch = (values: Record<string, string>) => onWidgetConfigChange(chart.id, values);
-  const textFields: Array<[string, string]> = [['titleColor', '标题颜色'], ['valueColor', '指标颜色'], ['labelColor', '标签颜色']];
+  const isTrendKpi = chart.chart_type === 'big_number_trend' || chart.chart_type === 'text_display';
+  const isKpiCard = isTrendKpi && !!kpiConfigOf(cfg);
+  // KPI 卡片 HTML 分支的标签/副行色读 kpiLabelColor/kpiCaptionColor：直接暴露这两个键，避免被主题包同名值遮蔽
+  const textFields: Array<[string, string]> = isKpiCard
+    ? [['titleColor', '标题颜色'], ['valueColor', '指标颜色'], ['kpiLabelColor', '标签颜色'], ['kpiCaptionColor', '副行颜色']]
+    : [['titleColor', '标题颜色'], ['valueColor', '指标颜色'], ['labelColor', '标签颜色']];
+  const kpiLabelDefaults: Record<string, string> = isKpiCard ? { kpiLabelColor: '#dbeafe', kpiCaptionColor: '#dbeafe' } : {};
+  const kpiWhiteDefaults: Record<string, string> = isKpiCard ? { kpiLabelColor: '#e2e8f0', kpiCaptionColor: '#e2e8f0' } : {};
+  const kpiClearDefaults: Record<string, string> = isKpiCard ? { kpiLabelColor: '', kpiCaptionColor: '' } : {};
   return (
     <div className="space-y-4">
       <p className="text-xs text-muted-foreground">{t("k_b4c2d88ecc")}</p>
@@ -632,7 +652,9 @@ function ChartCardAppearance({ chart, onWidgetConfigChange }: {
             disabled={!cfg.cardBg} onClick={() => setOne('cardBg', '')}>恢复默认背景</Button>
         </div>
         <div className="flex items-center gap-2">
-          <input type="color" aria-label="卡片背景取色器" className="h-8 w-8 shrink-0 cursor-pointer rounded border"
+          {/* 色条预览真实背景（含渐变），避免渐变值被回退成白色色块误导用户 */}
+          <div aria-label="卡片背景预览条" className="h-8 w-8 shrink-0 rounded border" style={{ background: cfg.cardBg || '#ffffff' }} />
+          <input type="color" aria-label="卡片背景取色器" title="选择纯色背景" className="h-8 w-8 shrink-0 cursor-pointer rounded border"
             value={hexColorOf(cfg.cardBg, '#ffffff')} onChange={e => setOne('cardBg', e.target.value)} />
           <Input aria-label="卡片背景色值" className="h-8 flex-1 font-mono text-xs"
             value={cfg.cardBg || ''} placeholder={t("k_40bb65de1c")}
@@ -654,7 +676,7 @@ function ChartCardAppearance({ chart, onWidgetConfigChange }: {
           <div className="grid grid-cols-3 gap-1.5">
             {CARD_BG_DARK_PRESETS.map(p => (
               <button key={p.label} type="button" aria-label={`背景预设 ${p.label}`}
-                onClick={() => patch({ cardBg: p.cardBg, titleColor: p.titleColor, valueColor: p.valueColor, labelColor: p.labelColor })}
+                onClick={() => patch({ cardBg: p.cardBg, titleColor: p.titleColor, valueColor: p.valueColor, labelColor: p.labelColor, ...(isKpiCard ? { kpiLabelColor: p.labelColor, kpiCaptionColor: p.labelColor } : kpiLabelDefaults) })}
                 className={`overflow-hidden rounded-md border text-center ${cfg.cardBg === p.cardBg ? 'ring-2 ring-primary ring-offset-1' : ''}`}>
                 <span className="block h-7 w-full" style={{ background: p.cardBg }} />
                 <span className="block bg-background py-0.5 text-[10px] leading-4 text-foreground">{p.label}</span>
@@ -664,14 +686,88 @@ function ChartCardAppearance({ chart, onWidgetConfigChange }: {
         </div>
       </div>
 
+      {isKpiCard && (
+        <div className="space-y-3 border-t pt-3">
+          <Label className="text-xs font-medium">文字与数据位置（卡片内）</Label>
+          <div className="grid grid-cols-2 gap-2">
+            <div className="space-y-1">
+              <Label className="text-[11px] font-normal">垂直位置</Label>
+              <Select value={cfg.kpiJustify || '__follow__'} onValueChange={v => setOne('kpiJustify', v === '__follow__' ? '' : v)}>
+                <SelectTrigger aria-label="KPI垂直位置" className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__follow__">跟随字模默认</SelectItem>
+                  <SelectItem value="flex-start">顶部对齐</SelectItem>
+                  <SelectItem value="center">垂直居中</SelectItem>
+                  <SelectItem value="flex-end">底部对齐</SelectItem>
+                  <SelectItem value="space-between">上下分布</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label className="text-[11px] font-normal">水平对齐</Label>
+              <Select value={cfg.kpiAlign || 'flex-start'} onValueChange={v => setOne('kpiAlign', v)}>
+                <SelectTrigger aria-label="KPI水平对齐" className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="flex-start">左对齐</SelectItem>
+                  <SelectItem value="center">居中</SelectItem>
+                  <SelectItem value="flex-end">右对齐</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <div className="space-y-1">
+            <Label className="text-[11px] font-normal">卡片内边距</Label>
+            <Input aria-label="KPI卡片内边距" className="h-8 text-xs" placeholder="如 24 或 16px 24px，留空跟随字模"
+              value={cfg.cardPadding ?? ''}
+              onChange={e => {
+                const raw = e.target.value.trim();
+                setOne('cardPadding', raw === '' ? '' : (/^\d+$/.test(raw) ? Number(raw) : raw));
+              }} />
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <Label className="text-[11px] font-normal">显示卡片内标签</Label>
+            <Switch aria-label="KPI显示标签" checked={cfg.kpiShowLabel === true} onCheckedChange={v => setOne('kpiShowLabel', v)} />
+          </div>
+          <Separator />
+          <Label className="text-xs font-medium">字体大小（卡片内）</Label>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <Label className="text-[11px] font-normal">主值字号</Label>
+              <span className="text-[11px] text-muted-foreground">{Number(cfg.valueFontSize) > 0 ? Number(cfg.valueFontSize) : 32}px</span>
+            </div>
+            <Slider aria-label="主值字号滑块" min={14} max={96} step={1}
+              value={[Number(cfg.valueFontSize) > 0 ? Number(cfg.valueFontSize) : 32]}
+              onValueChange={([v]) => setOne('valueFontSize', v)} />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <Label className="text-[11px] font-normal">标签字号</Label>
+              <span className="text-[11px] text-muted-foreground">{Number(cfg.kpiLabelFontSize) > 0 ? Number(cfg.kpiLabelFontSize) : 12}px</span>
+            </div>
+            <Slider aria-label="标签字号滑块" min={10} max={32} step={1}
+              value={[Number(cfg.kpiLabelFontSize) > 0 ? Number(cfg.kpiLabelFontSize) : 12]}
+              onValueChange={([v]) => setOne('kpiLabelFontSize', v)} />
+          </div>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <Label className="text-[11px] font-normal">副行字号（环比/说明）</Label>
+              <span className="text-[11px] text-muted-foreground">{Number(cfg.kpiSubFontSize) > 0 ? Number(cfg.kpiSubFontSize) : 12}px</span>
+            </div>
+            <Slider aria-label="副行字号滑块" min={10} max={32} step={1}
+              value={[Number(cfg.kpiSubFontSize) > 0 ? Number(cfg.kpiSubFontSize) : 12]}
+              onValueChange={([v]) => setOne('kpiSubFontSize', v)} />
+          </div>
+        </div>
+      )}
+
       <div className="space-y-2 border-t pt-3">
         <div className="flex flex-wrap items-center justify-between gap-1">
           <Label className="text-xs">文字配色（本图覆盖）</Label>
           <div className="flex items-center gap-2">
             <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-[11px]"
-              onClick={() => patch({ titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#e2e8f0' })}>深底一键白字</Button>
+              onClick={() => patch({ titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#e2e8f0', ...kpiWhiteDefaults })}>深底一键白字</Button>
             <Button type="button" variant="link" size="sm" className="h-auto p-0 text-[11px]"
-              onClick={() => patch({ titleColor: '', valueColor: '', labelColor: '' })}>全部沿用字模</Button>
+              onClick={() => patch({ titleColor: '', valueColor: '', labelColor: '', ...kpiClearDefaults })}>全部沿用字模</Button>
           </div>
         </div>
         {textFields.map(([key, label]) => (
@@ -691,6 +787,84 @@ function ChartCardAppearance({ chart, onWidgetConfigChange }: {
           </div>
         ))}
       </div>
+
+      {isTrendKpi && !isKpiCard && (
+        <div className="space-y-2 border-t pt-3 rounded-md bg-muted/40 p-2.5">
+          <p className="text-[11px] text-muted-foreground">当前为趋势大数字自动排版；开启 KPI 主副行卡片后，可精确调整文字与数据的位置、字号和副行文案。</p>
+          <Button type="button" size="sm" variant="outline" className="h-7 text-xs w-full"
+            onClick={() => setOne('kpi', { valueField: cfg.yCol || undefined, deltaLabel: 'vs previous period' })}>
+            开启 KPI 主副行卡片以配置位置与字号
+          </Button>
+        </div>
+      )}
+
+      {/* 通用样式：只露出当前图型真实消费的旋钮（KPI 卡不吃色板、表格不吃色板，不再露无用色块） */}
+      <div className="space-y-3 border-t pt-3">
+        <Label className="text-xs font-medium">图表样式</Label>
+        {!isKpiCard && chart.chart_type !== 'table_value' && (
+          <div className="space-y-1.5">
+            <Label className="text-[11px] font-normal">颜色方案（系列色板）</Label>
+            <div className="flex flex-wrap gap-1.5">
+              {CARD_CHART_COLORS.map(color => (
+                <button key={color} type="button" aria-label={`色板色 ${color}`}
+                  onClick={() => {
+                    const current: string[] = cfg.colorScheme || [];
+                    const next = current.includes(color) ? current.filter(c => c !== color) : [...current, color];
+                    setOne('colorScheme', next);
+                  }}
+                  className={`h-6 w-6 rounded border-2 ${(cfg.colorScheme || []).includes(color) ? 'border-primary' : 'border-transparent'}`}
+                  style={{ background: color }} />
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="space-y-1">
+          <div className="flex items-center justify-between">
+            <Label className="text-[11px] font-normal">边框圆角</Label>
+            <span className="text-[11px] text-muted-foreground">{Number(cfg.borderRadius) || 10}px</span>
+          </div>
+          <Slider aria-label="卡片圆角滑块" min={0} max={24} step={1} value={[Number(cfg.borderRadius) || 10]}
+            onValueChange={([v]) => setOne('borderRadius', v)} />
+        </div>
+        {!isKpiCard && (
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <Label className="text-[11px] font-normal">图表区内边距（cardPadding）</Label>
+              <span className="text-[11px] text-muted-foreground">{Number(cfg.cardPadding) || 0}px</span>
+            </div>
+            <Slider aria-label="图表区内边距滑块" min={0} max={48} step={1} value={[Number(cfg.cardPadding) || 0]}
+              onValueChange={([v]) => setOne('cardPadding', v)} />
+          </div>
+        )}
+      </div>
+
+      {!AXISLESS_CHART_TYPES.has(chart.chart_type) && (
+        <div className="space-y-3 border-t pt-3">
+          <Label className="text-xs font-medium">坐标轴</Label>
+          <div className="flex items-center justify-between">
+            <Label className="text-xs font-normal">显示 X 轴</Label>
+            <Switch aria-label="显示X轴" checked={cfg.showXAxis !== false} onCheckedChange={v => setOne('showXAxis', v)} />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-[11px] font-normal">X 轴标签旋转：{cfg.xAxisLabelRotate ? `${cfg.xAxisLabelRotate}°` : '自动'}</Label>
+            <Slider aria-label="X轴标签旋转滑块" min={0} max={90} step={5} value={[Number(cfg.xAxisLabelRotate) || 0]}
+              onValueChange={([v]) => setOne('xAxisLabelRotate', v)} />
+          </div>
+          <div className="flex items-center justify-between">
+            <Label className="text-xs font-normal">显示 Y 轴</Label>
+            <Switch aria-label="显示Y轴" checked={cfg.showYAxis !== false} onCheckedChange={v => setOne('showYAxis', v)} />
+          </div>
+          <div className="space-y-1">
+            <Label className="text-[11px] font-normal">Y 轴名称</Label>
+            <Input aria-label="Y轴名称" className="h-8 text-xs" value={cfg.yAxisName || ''} placeholder="可选轴标题"
+              onChange={e => setOne('yAxisName', e.target.value)} />
+          </div>
+          <div className="flex items-center justify-between">
+            <Label className="text-xs font-normal">显示网格线</Label>
+            <Switch aria-label="显示网格线" checked={cfg.showGrid !== false} onCheckedChange={v => setOne('showGrid', v)} />
+          </div>
+        </div>
+      )}
 
       <label className="block space-y-1 text-xs">{t("k_27e056d686")}<Input value={(cfg.colorScheme || []).join(', ')} placeholder={t("k_40bb65de1c")} onChange={e => onWidgetConfigChange(chart.id, 'colorScheme', e.target.value.split(',').map(s => s.trim()).filter(Boolean))} /></label>
     </div>

@@ -20,7 +20,6 @@ import client from '@/api/client';
 
 const editorLibrary = vi.hoisted(() => ({ items: [], error: null, refresh: vi.fn() }));
 vi.mock('@/hooks/useVisLibrary', () => ({ useVisLibrary: () => editorLibrary }));
-vi.mock('@/components/ChartConfigPanel', () => ({ default: () => null }));
 // 模板弹窗/左侧库换成探针：空画布引导用例要分辨“弹模板”还是“切到数据集页签”
 vi.mock('@/components/DashboardTemplates', () => ({ default: ({ open }: { open: boolean }) => (open ? <div data-testid="dashboard-templates" /> : null) }));
 vi.mock('@/components/editor/ComponentLibrary', () => ({ default: ({ tab }: { tab: string }) => <div data-testid="component-library" data-tab={tab} /> }));

@@ -26,8 +26,8 @@ const VISUAL_KEYS = ['colorScheme', 'gradient', 'barFade', 'barCap', 'axisLabelS
   'headerColor', 'tableFontSize',
   // 主题包承载的整套视觉语言旋钮（KPI 排版 / 坐标轴 / 卡片标题与内距 / 进度排行 / 圆环 / 表格与药丸徽标 / 柱线组合）
   'valueFontSize', 'valueFontWeight', 'valueFontFamily', 'valueLineHeight',
-  'kpiShowLabel', 'kpiLabel', 'kpiLabelColor', 'kpiLabelFontSize', 'kpiCaptionColor', 'kpiDeltaColor', 'kpiSubMarginTop',
-  'kpiGap', 'kpiValueOffset', 'kpiJustify', 'kpiBareCard',
+  'kpiShowLabel', 'kpiLabel', 'kpiLabelColor', 'kpiLabelFontSize', 'kpiSubFontSize', 'kpiCaptionColor', 'kpiDeltaColor', 'kpiSubMarginTop',
+  'kpiGap', 'kpiValueOffset', 'kpiJustify', 'kpiAlign', 'kpiBareCard',
   'showGrid', 'xGrid', 'axisLine', 'axisTick', 'axisLabelWeight', 'barMaxWidth',
   'cardPadding', 'headerPadding', 'headerMarginBottom', 'showDescription', 'titleFontFamily',
   'barHeight', 'barGap', 'barTrackColor', 'barFill', 'barValueFontSize', 'barLabelFontSize',

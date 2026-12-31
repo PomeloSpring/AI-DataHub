@@ -179,7 +179,7 @@ describe('渲染面真的消费了格式（防"下发了但没人读"）', () =>
   it('数据集预览、图表配置面板、数据网格三处同源消费', () => {
     for (const file of [
       'pages/datasets/DatasetDetail.tsx',
-      'components/ChartConfigPanel.tsx',
+      'components/editor/ChartDataSections.tsx',
       'components/DataGrid.tsx',
     ]) expect(src(file), file).toContain('applyFieldFormats');
   });

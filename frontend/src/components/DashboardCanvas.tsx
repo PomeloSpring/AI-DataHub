@@ -147,7 +147,7 @@ export const DashboardChartCard = memo(function DashboardChartCard({ chart, desi
           <div className="h-3 w-1/2 rounded bg-muted/60" />
         </div>
       ) : (
-        <div style={widget && !isEmbed ? { position: 'relative', width: '100%', height: '100%' } : { position: 'absolute', inset: isEmbed ? 0 : (cfg.cardPadding !== undefined ? cfg.cardPadding : 0) }}>
+        <div style={widget && !isEmbed ? { position: 'relative', width: '100%', height: '100%' } : { position: 'absolute', inset: isEmbed ? 0 : (cfg.cardPadding !== undefined && cfg.cardPadding !== '' ? cfg.cardPadding : 0) }}>
           <DashboardRenderModeContext.Provider value={isEmbed ? 'embed' : 'default'}>
             <DashboardChart chartType={chart.chart_type} data={chartData(liveCache ? { ...chart, data_cache: liveCache } : chart)} config={resolved.config}
               visual={{ ...resolved.visual, viewBg: chartCanvasBackground(cfg.cardBg, resolved.visual.viewBg) }} chartId={draft ? undefined : chart.id}

@@ -641,7 +641,7 @@ describe('表值图分页档位', () => {
   // 就是在给用户返一个改了不会改变任何行为的空承诺（ui-vis-library-style §2 同源防线）。
   it('已退役的分页旋钮不得再出现在渲染/配置/取数链路里', () => {
     const retired = ['enableServerPagination', 'pageLimit', 'maxRows'];
-    for (const f of ['components/ChartConfigPanel.tsx', 'components/DashboardChart.tsx', 'stores/dashboardStore.ts']) {
+    for (const f of ['components/editor/ChartDataSections.tsx', 'components/DashboardChart.tsx', 'stores/dashboardStore.ts']) {
       const src = fs.readFileSync(path.resolve(__dirname, '..', '..', f), 'utf8');
       for (const key of retired) expect(src, `${f} 仍引用已退役旋钮 ${key}`).not.toContain(key);
     }

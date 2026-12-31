@@ -39,7 +39,7 @@ function panel(filters: any, onFiltersChange = vi.fn()) {
     canvasSize={{ width: 1920, height: 1080 }} setCanvasSize={() => {}} canvasBgColor="" setCanvasBgColor={() => {}}
     gridSize={20} setGridSize={() => {}} scale={1} setScale={() => {}} allCharts={[]}
     isNewChart={() => false} onPropertyChange={() => {}} onPositionChange={() => {}} onWidgetConfigChange={() => {}}
-    onDelete={() => {}} onChartConfig={() => {}} tab="appearance" onTab={() => {}}
+    onDelete={() => {}} tab="appearance" onTab={() => {}}
     filters={filters} onFiltersChange={onFiltersChange} />);
   return onFiltersChange;
 }

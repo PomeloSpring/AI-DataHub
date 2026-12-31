@@ -84,7 +84,6 @@ export function useEditorCharts(dashboardId: number | undefined) {
     ...d, selectedIds: d.selectedIds.includes(id) ? d.selectedIds.filter(v => v !== id) : [...d.selectedIds, id],
   })), [mutate]);
   const setSelectedChart = useCallback((chart: DashboardChart | null) => mutate(d => ({ ...d, selectedIds: chart ? [chart.id] : [] })), [mutate]);
-  const [configPanelOpen, setConfigPanelOpen] = useState(false);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   // 编辑态交互模式：select=控件 inert（可正常选中/拖动），interact=试运行（控件真实联动）。
   // 默认 select：编辑器惯例是「素材优先」，避免点控件既不改参数也不选中的静默死区。
@@ -364,7 +363,7 @@ export function useEditorCharts(dashboardId: number | undefined) {
   };
   return { current, draftDashboard, allCharts, selectedChart, selectedCharts, selectedIds: draft.selectedIds,
     setSelectedChart, setSelection, toggleSelection, handleSelectElement, selectedElementType,
-    configPanelOpen, setConfigPanelOpen, templatesOpen, setTemplatesOpen, saving, interactionMode, setInteractionMode,
+    templatesOpen, setTemplatesOpen, saving, interactionMode, setInteractionMode,
     undo, redo, transaction, canUndo: !saving && !!histories.current[id]?.past.length, canRedo: !saving && !!histories.current[id]?.future.length,
     hasUnsavedChanges: pendingCount > 0, pendingCount, pendingChangeCount, pendingDeleteCount: draft.deleted.length,
     pendingNewCount: draft.added.length, draftMetadataKeys: Object.keys(draft.metadata),
