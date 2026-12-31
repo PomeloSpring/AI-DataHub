@@ -710,40 +710,74 @@ def extract_object_keys(chunks: list[dict], limit: int = 8) -> list[str]:
     return out
 
 
-def _extract_doc_stamp(chunks: list[dict]) -> dict | None:
-    """从 chunk 正文解析同步写入的版本戳注释(任一 chunk 命中即可)。
+def _extract_doc_stamps(chunks: list[dict]) -> list[dict]:
+    """从 chunks 收集全部去重版本戳（HTML 注释戳 + 可见纯文本版本行）。
 
-    形如: <!-- model-version-stamp model_id=123 model_version=2026-... synced_at=... -->
+    QMind 分块后 HTML 注释常被剥掉或只留在首 chunk，因此同时匹配：
+    - `<!-- model-version-stamp model_id=... model_version=... synced_at=... -->`
+    - `本体版本 model_id=<id> model_version=<ver>`（可见纯文本行）
     """
     import re
-    pat = re.compile(
+    html_pat = re.compile(
         r"model-version-stamp\s+model_id=(\S+)\s+model_version=(\S+)\s+synced_at=(\S+)")
+    vis_pat = re.compile(r"本体版本\s+model_id=(\S+)\s+model_version=(\S+)")
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
     for c in chunks or []:
-        m = pat.search(str(c.get("content") or ""))
-        if m:
-            return {"model_id": m.group(1), "model_version": m.group(2),
-                    "synced_at": m.group(3)}
-    return None
+        text = str(c.get("content") or "")
+        for m in html_pat.finditer(text):
+            key = (m.group(1), m.group(2))
+            if key not in seen:
+                seen.add(key)
+                out.append({"model_id": key[0], "model_version": key[1], "synced_at": m.group(3)})
+        for m in vis_pat.finditer(text):
+            key = (m.group(1), m.group(2))
+            if key not in seen:
+                seen.add(key)
+                out.append({"model_id": key[0], "model_version": key[1], "synced_at": ""})
+    return out
+
+
+def _extract_doc_stamp(chunks: list[dict]) -> dict | None:
+    """返回首个版本戳（兼容单戳旧调用方）；支持 HTML 注释戳与纯文本版本行。"""
+    stamps = _extract_doc_stamps(chunks)
+    return stamps[0] if stamps else None
 
 
 def _evaluate_doc_freshness(datasource_id: int, chunks: list[dict]) -> dict:
-    """比对知识库文档版本戳与本地当前 active 本体, 返回 {doc_stale, doc_version}。
+    """按 model_id 比对知识库文档版本戳与本地 active 本体，返回 {doc_stale, doc_version, stale_model_ids?}。
 
-    doc_stale=True 仅当能确认文档版本落后于 active 版本; 无版本戳/无 active 模型 → None(不下结论)。
+    - 无版本戳 → doc_stale=None（外部 FAQ 或手工文档不下结论）；
+    - datasource_id=0（聚合态会话）同样正常判定，不提前 return None；
+    - 任一 stamp 对应模型非 active/不存在或版本不等 → doc_stale=True 并附 stale_model_ids；
+    - 查询异常 → doc_stale=None（显式降级不阻断检索）。
     """
-    stamp = _extract_doc_stamp(chunks)
-    if not stamp:
+    stamps = _extract_doc_stamps(chunks)
+    if not stamps:
         return {"doc_stale": None, "doc_version": None}
+    doc_ver = stamps[0].get("model_version")
+    model_ids = []
+    for s in stamps:
+        try:
+            model_ids.append(int(s.get("model_id") or 0))
+        except (TypeError, ValueError):
+            continue
     try:
-        from backend.modules.catalog.services.ontology_kb_sync import current_active_version
-        active = current_active_version(datasource_id)
+        from backend.modules.catalog.services.ontology_kb_sync import active_version_by_model
+        active_map = active_version_by_model(model_ids)
     except Exception as e:  # noqa: BLE001
         logger.debug("[qmind] freshness check skipped: %s", e)
-        return {"doc_stale": None, "doc_version": stamp.get("model_version")}
-    if not active:
-        return {"doc_stale": None, "doc_version": stamp.get("model_version")}
-    stale = str(stamp.get("model_version")) != str(active.get("model_version"))
-    return {"doc_stale": stale, "doc_version": stamp.get("model_version")}
+        return {"doc_stale": None, "doc_version": doc_ver}
+    stale_mids: list[str] = []
+    for s in stamps:
+        mid = str(s.get("model_id"))
+        cur_ver = active_map.get(mid)
+        if cur_ver is None or str(s.get("model_version")) != str(cur_ver):
+            if mid not in stale_mids:
+                stale_mids.append(mid)
+    if stale_mids:
+        return {"doc_stale": True, "doc_version": doc_ver, "stale_model_ids": stale_mids}
+    return {"doc_stale": False, "doc_version": doc_ver}
 
 
 def qmind_retrieve(

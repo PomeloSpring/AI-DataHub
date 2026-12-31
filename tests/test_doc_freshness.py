@@ -32,22 +32,31 @@ class TestFreshness:
 
     def test_stale_when_version_differs(self, monkeypatch):
         monkeypatch.setattr(
-            "backend.modules.catalog.services.ontology_kb_sync.current_active_version",
-            lambda ds: {"model_id": 1, "model_version": "v2"})
+            "backend.modules.catalog.services.ontology_kb_sync.active_version_by_model",
+            lambda mids: {"1": "v2"})
         out = qr._evaluate_doc_freshness(1, self._chunks("v1"))
         assert out["doc_stale"] is True
 
     def test_fresh_when_version_matches(self, monkeypatch):
         monkeypatch.setattr(
-            "backend.modules.catalog.services.ontology_kb_sync.current_active_version",
-            lambda ds: {"model_id": 1, "model_version": "v2"})
+            "backend.modules.catalog.services.ontology_kb_sync.active_version_by_model",
+            lambda mids: {"1": "v2"})
         out = qr._evaluate_doc_freshness(1, self._chunks("v2"))
         assert out["doc_stale"] is False
 
-    def test_unknown_when_no_active(self, monkeypatch):
+    def test_stale_when_model_not_active(self, monkeypatch):
         monkeypatch.setattr(
-            "backend.modules.catalog.services.ontology_kb_sync.current_active_version",
-            lambda ds: None)
+            "backend.modules.catalog.services.ontology_kb_sync.active_version_by_model",
+            lambda mids: {})
+        out = qr._evaluate_doc_freshness(1, self._chunks("v1"))
+        assert out["doc_stale"] is True and out["stale_model_ids"] == ["1"]
+
+    def test_unknown_when_version_query_fails(self, monkeypatch):
+        def _boom(mids):
+            raise RuntimeError("db down")
+        monkeypatch.setattr(
+            "backend.modules.catalog.services.ontology_kb_sync.active_version_by_model",
+            _boom)
         out = qr._evaluate_doc_freshness(1, self._chunks("v1"))
         assert out["doc_stale"] is None
 

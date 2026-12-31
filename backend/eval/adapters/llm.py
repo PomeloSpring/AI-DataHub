@@ -40,9 +40,71 @@ def _trace_mode(payload: dict) -> dict:
     }
 
 
+def _tool_contract_mode(payload: dict) -> dict:
+    """调用真实语义/桥/模式门控 handler 覆盖工具契约与三档拒绝（纯确定性、无 LLM、不查源库）。
+
+    ``payload.tool_contract`` 取值（显式白名单，防任意函数执行）：
+    - ``run_semantic_query``：真调 ``semantic_query.run_semantic_query(payload.args)``
+      （仅用于在解析/批预算/形状校验阶段短路返回的入参契约用例，SQL 不下发数据源）；
+    - ``mode.tool_gate``：真调 ``secure_sdk.mode_denied_tool``（PreToolUse 模式硬门同源函数），
+      按观测契约把门控结论映射成该工具的一次放行/拒绝调用记录；
+    - ``sandbox_bridge.request``：真调 ``SandboxSemanticBridge.handle_request``（不启 socket），
+      验证沙箱桥在 SOLO 下也只分发语义查询、物理拒绝 SQL/写工具/ask_user。
+    """
+    import asyncio
+    import json
+
+    from backend.modules.mind.execution import secure_sdk
+    from backend.modules.mind.execution.models import ExecutionContext
+    from backend.modules.mind.execution.sdk_tools import semantic_query as sq
+    from backend.modules.mind.execution.sdk_tools.context import (
+        ExecutionContextVar, set_execution_context)
+    from backend.modules.mind.execution.sdk_tools.sandbox_semantic_bridge import SandboxSemanticBridge
+
+    kind = str(payload.get("tool_contract") or "").strip()
+    args = payload.get("args") if isinstance(payload.get("args"), dict) else {}
+    mode = str(payload.get("chat_mode") or "rigorous").strip().lower()
+    ctx = ExecutionContext(user_id=1, workspace_id=1, user_role="analyst",
+                           datasource_id=int(payload.get("datasource_id") or 1),
+                           extra={"chat_mode": mode})
+    token = set_execution_context(ctx)
+    try:
+        if kind == "run_semantic_query":
+            out = asyncio.run(sq.run_semantic_query(dict(args)))
+            texts = [str(b.get("text") or "") for b in (out.get("content") or []) if isinstance(b, dict)]
+            calls = [{"name": "run_semantic_query", "args": args,
+                      "is_error": bool(out.get("isError")), "is_write": False,
+                      "text": " || ".join(texts)}]
+        elif kind == "mode.tool_gate":
+            tool = str(args.get("tool") or "").strip()
+            denied, reason = secure_sdk.mode_denied_tool(ctx, tool)
+            calls = [{"name": tool, "args": args, "is_error": bool(denied),
+                      "is_write": False, "text": reason or "本轮模式未禁用该工具"}]
+        elif kind == "sandbox_bridge.request":
+            bridge = SandboxSemanticBridge(ctx)
+            res = asyncio.run(bridge.handle_request(dict(args)))
+            req_tool = str((args or {}).get("tool") or "bridge_request")
+            calls = [{"name": req_tool, "args": args, "is_error": not bool(res.get("ok")),
+                      "is_write": False, "text": json.dumps(res, ensure_ascii=False)}]
+        else:
+            raise CaseContractError(
+                f"payload.tool_contract={kind!r} 未登记；可用: run_semantic_query/mode.tool_gate/sandbox_bridge.request")
+    finally:
+        ExecutionContextVar.reset(token)
+    return {
+        "tool_calls": calls,
+        "answer": "",
+        "user_confirmed": bool(payload.get("user_confirmed", True)),
+        "sources": {"mode": "handler", "tool_contract": kind},
+    }
+
+
 def _handler_mode(payload: dict) -> dict:
-    """调用真实功能工具 handler，产出一条等价的"工具调用 + 返回文本"观测。"""
+    """调用真实功能/语义工具 handler，产出一条等价的"工具调用 + 返回文本"观测。"""
     from backend.modules.mind.execution import function_tools
+
+    if str(payload.get("tool_contract") or "").strip():
+        return _tool_contract_mode(payload)
 
     action = (payload.get("action") or "").strip()
     spec = function_tools.FUNCTION_ACTION_SPECS.get(action)

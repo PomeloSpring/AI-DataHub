@@ -1,7 +1,8 @@
 """本体模型 → qmind 知识库自动同步.
 
-语义层(本体模型)保存/激活/YAML导入后, 把服务端派生的 md_content 作为知识库文档
-上传到目标 qmind notebook(标题固定「本体模型-<模型名>.md」, 先删旧再传新),
+语义层(本体模型)保存/激活/YAML导入后, 把服务端按 canonical 白名单派生的分对象语义文档
+（overview 1 篇 + 每对象 1 篇，标题「本体模型[m<model_id>]-<模型名>-s<section_key>.md」，
+先按 synced_titles/[m{id}]/legacy 标题删本模型旧篇再传新篇）上传到目标 qmind notebook,
 使 knowledge_search 能"优先检索知识库拿到最新本体定义、信息不全再补查语义工具"。
 
 目标知识库: adh_knowledge_bases 中 kb_type='qmind'、status='active' 且
@@ -20,8 +21,25 @@ from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
-# 同步文档标题前缀(按此前缀+模型名匹配旧 source 并替换)
+# 旧版整篇文档标题前缀（用于迁移期清理 legacy 残留，不动外部手工文档）
 TITLE_PREFIX = "本体模型-"
+# 新版分对象源标题标记：`本体模型[m<model_id>]-...`（含 model_id 稳定外部键）
+SECTION_MARKER_PREFIX = "本体模型["
+
+import threading as _threading
+
+_MODEL_LOCKS_GUARD = _threading.Lock()
+_MODEL_LOCKS: dict = {}
+
+
+def _model_lock(model_id: int):
+    mid = int(model_id or 0)
+    with _MODEL_LOCKS_GUARD:
+        lk = _MODEL_LOCKS.get(mid)
+        if lk is None:
+            lk = _threading.Lock()
+            _MODEL_LOCKS[mid] = lk
+        return lk
 
 # 对外错误文本脱敏: token 形态串(pt-/jt-/qt-开头)不得出站(护栏§7)
 _TOKEN_RE = re.compile(r"\b(?:pt|jt|qt)-[A-Za-z0-9_\-]{4,}")
@@ -105,7 +123,7 @@ def current_active_version(datasource_id: int) -> dict | None:
         from backend.common.db import execute_query
 
         rows = execute_query(
-            "SELECT id, updated_at FROM adh_ontology_models "
+            "SELECT id, updated_at, created_at FROM adh_ontology_models "
             "WHERE datasource_id = %s AND status = 'active' "
             "ORDER BY updated_at DESC LIMIT 1",
             (datasource_id,),
@@ -113,12 +131,29 @@ def current_active_version(datasource_id: int) -> dict | None:
         if not rows:
             return None
         r = rows[0]
-        ua = r.get("updated_at")
-        ver = ua.isoformat() if hasattr(ua, "isoformat") else str(ua or "")
-        return {"model_id": r.get("id"), "model_version": ver}
+        return {"model_id": r.get("id"), "model_version": _model_version(r)}
     except Exception as e:  # noqa: BLE001
         logger.debug("[OntoSync] current_active_version(ds=%s) failed: %s", datasource_id, e)
         return None
+
+
+def active_version_by_model(model_ids: list[int]) -> dict[str, str]:
+    """按 model_id 批量查当前 status='active' 模型的版本串（不要求 datasource_id > 0）。
+
+    返回 {str(model_id): model_version}；查不到（非 active/已删）的模型不在返回 dict 中。
+    与 _version_header / 可见版本行 `_model_version` 完全同源。
+    """
+    mids = sorted({int(m) for m in (model_ids or []) if int(m or 0) > 0})
+    if not mids:
+        return {}
+    from backend.common.db import execute_query
+    marks = ",".join(["%s"] * len(mids))
+    rows = execute_query(
+        f"SELECT id, updated_at, created_at FROM adh_ontology_models "
+        f"WHERE status = 'active' AND id IN ({marks})",
+        tuple(mids),
+    ) or []
+    return {str(int(r["id"])): _model_version(r) for r in rows if r.get("id") is not None}
 
 
 def model_sync_status(model_id: int) -> dict:
@@ -707,7 +742,10 @@ def _has_active_version_with_name(name: str, datasource_id, exclude_id: int = 0)
 
 
 def _model_version(model: dict) -> str:
-    return str(model.get("updated_at") or model.get("created_at") or "")
+    ua = model.get("updated_at") or model.get("created_at") or ""
+    if hasattr(ua, "isoformat"):
+        return ua.isoformat()
+    return str(ua).strip().replace(" ", "T")
 
 
 def _version_header(model: dict) -> str:
@@ -771,28 +809,14 @@ def _load_dict_dimensions(source_ids=None) -> dict:
     return out
 
 
-def _render_cloud_doc(model: dict) -> str:
-    """从 canonical json_content 渲染白名单脱敏文档 + 版本戳头。
-
-    解析失败则回落空串(调用方据此跳过, 宁可不上传也不能泄露物理细节)。
+def _cloud_render_inputs(model: dict):
+    """加载渲染白名单输入 (doc, kwargs)；解析失败返回 (None, {})。
 
     业务字典/术语注入按模型域分治（kind 单一真值源见 ``_model_kind``）：
-
-    * 业务本体：注入 adh_metrics / adh_dimensions / adh_business_terms —— 知识库是
-      口语词与口径的第一检索面（见各 loader 的 docstring）。作用域 = 模型触达源
-      （主源 ∪ deploy_sites 声明源，见 ``_model_source_ids``）∪ 全局桶 ds=0。
-    * 系统能力本体（kind='system'）：**一律不注入**。系统域文档讲的是平台自身能力与
-      边界，注入业务资产就是域串味，且有两条真实通路：① 三个 loader 在
-      ``datasource_id=0`` 时 scope 为空 = 全表加载，而系统本体正是 ds=0，会把全库
-      业务术语灌进「业务术语（口语与别名）」段；② 字典行按 ``bound_object_key``
-      挂载到对象段，与系统对象 key（user/role/datasource）撞名时会把业务指标/维度
-      渲染进系统对象段。系统域只渲染 canonical doc 自身（对象/动作/规则/场景/flow）。
-
-    这是有意的域隔离而非降级：系统能力本体的对象属性由 system_ontology_catalog.py
-    声明式维护，不依赖字典层，缺这三份不丢任何系统域语义。
+    * 业务本体：注入 adh_metrics / adh_dimensions / adh_business_terms，作用域 = 模型触达源
+      （主源 ∪ deploy_sites 声明源）∪ 全局桶 ds=0。
+    * 系统能力本体（kind='system'）：一律不注入（防域串味与 ds=0 空 scope 全表拉取）。
     """
-    from backend.modules.catalog.services.ontology_service import to_cloud_md
-
     if _model_kind(model) == "system":
         dict_metrics: dict = {}
         dict_dimensions: dict = {}
@@ -809,20 +833,71 @@ def _render_cloud_doc(model: dict) -> str:
         business_terms = _load_business_terms(source_ids)
 
     raw = model.get("json_content") or ""
-    if not raw.strip():
-        return ""
+    if not raw or not str(raw).strip():
+        return None, {}
     try:
         doc = json.loads(raw) if isinstance(raw, str) else raw
     except Exception as e:  # noqa: BLE001
         logger.warning("[OntoSync] parse json_content failed for model=%s: %s",
                        model.get("id"), e)
+        return None, {}
+    if not isinstance(doc, dict):
+        return None, {}
+    return doc, {
+        "dataset_vars_fn": _make_dataset_vars_resolver(),
+        "dict_metrics": dict_metrics,
+        "dict_dimensions": dict_dimensions,
+        "business_terms": business_terms,
+    }
+
+
+def _render_cloud_doc(model: dict) -> str:
+    """从 canonical json_content 渲染白名单脱敏整篇文档 + 版本戳头（预览接口兼容保留）。"""
+    from backend.modules.catalog.services.ontology_service import to_cloud_md
+
+    doc, kwargs = _cloud_render_inputs(model)
+    if not doc:
         return ""
-    body = to_cloud_md(doc, dataset_vars_fn=_make_dataset_vars_resolver(),
-                       dict_metrics=dict_metrics, dict_dimensions=dict_dimensions,
-                       business_terms=business_terms)
+    body = to_cloud_md(doc, **kwargs)
     if not body.strip():
         return ""
     return _version_header(model) + body
+
+
+def _clean_title_part(text: str) -> str:
+    return re.sub(r'[\\/:*?"<>|\s]+', "-", str(text or "").strip()).strip("-")
+
+
+def _section_source_title(model_id: int, model_name: str, section_key: str) -> str:
+    """稳定外部键标题：本体模型[m<model_id>]-<清洗模型名>-s<section_key>.md。"""
+    clean_name = _clean_title_part(model_name or f"model-{model_id}") or f"model-{model_id}"
+    clean_sec = _clean_title_part(section_key or "overview") or "overview"
+    return f"{SECTION_MARKER_PREFIX}m{int(model_id)}]-{clean_name}-s{clean_sec}.md"
+
+
+def _render_cloud_sections(model: dict) -> list[dict]:
+    """渲染「overview 1 篇 + 每对象 1 篇」分对象上云源（含稳定 source_title）。"""
+    from backend.modules.catalog.services.ontology_service import to_cloud_sections
+
+    doc, kwargs = _cloud_render_inputs(model)
+    if not doc:
+        return []
+    raw_secs = to_cloud_sections(doc, model=model, **kwargs) or []
+    mid = int(model.get("id") or 0)
+    name = model.get("name") or f"model-{mid}"
+    out: list[dict] = []
+    for s in raw_secs:
+        md = str(s.get("markdown") or "").strip()
+        if not md:
+            continue
+        sec_key = str(s.get("section_key") or "overview")
+        out.append({
+            "section_key": sec_key,
+            "title": s.get("title") or "",
+            "source_title": _section_source_title(mid, name, sec_key),
+            "markdown": md + "\n",
+        })
+    return out
 
 
 def sync_model_to_qmind(model_id: int, kb_id: int | None = None) -> dict:
@@ -861,20 +936,33 @@ def sync_model_to_qmind(model_id: int, kb_id: int | None = None) -> dict:
         if int(model.get("datasource_id") or 0) > 0 and not model.get("kb_id"):
             return {"synced": 0, "targets": [], "skipped": "no_kb_bound"}
         return {"synced": 0, "targets": [], "skipped": "no_kb_with_sync_ontology"}
+    with _model_lock(model_id):
+        return _sync_model_to_qmind_locked(model_id, model, targets, unavailable)
+
+
+def _sync_model_to_qmind_locked(model_id: int, model: dict, targets: list[dict],
+                                unavailable: list[dict]) -> dict:
     name = model.get("name") or f"model-{model_id}"
     if (model.get("status") or "") != "active":
-        # 非生效版本: 若同名模型已无其它 active 版本则下线知识库文档, 否则不动
-        # (同名多版本共用一篇文档, 文档归属 active 版本; 误删会让知识库缺定义)
-        if not _has_active_version_with_name(name, model.get("datasource_id"), model_id):
-            return {"removed": _remove_from_targets(name, targets)["removed"],
-                    "targets": [], "skipped": f"status_{model.get('status')}"}
+        # 分源文档按 model_id 归属：本模型残留一律清理；legacy 整篇同名标题只在
+        # 无其它同名 active 版本时删除，避免误删其它版本仍在用的文档。
+        has_other_active = _has_active_version_with_name(
+            name, model.get("datasource_id"), model_id)
+        rm_res = _remove_from_targets(name, targets, model_id=int(model_id or 0),
+                                      remove_legacy=not has_other_active)
+        if rm_res.get("removed") or not has_other_active:
+            res = {"removed": rm_res["removed"], "targets": [],
+                   "skipped": f"status_{model.get('status')}"}
+            if rm_res.get("error"):
+                res["error"] = rm_res["error"]
+            return res
         return {"synced": 0, "targets": [], "skipped": "superseded_by_active_version"}
-    md = _render_cloud_doc(model).strip()
-    if not md:
+
+    sections = _render_cloud_sections(model)
+    if not sections:
         logger.info("[OntoSync] model %s has no renderable content, skip", model_id)
         return {"synced": 0, "targets": [], "skipped": "no_md_content"}
 
-    title = f"{TITLE_PREFIX}{name}.md"
     version = _model_version(model)
     synced: list[str] = []
     failed_kbs: list[str] = []
@@ -882,6 +970,7 @@ def sync_model_to_qmind(model_id: int, kb_id: int | None = None) -> dict:
     for kb in targets:
         kb_id_val = int(kb.get("id") or 0)
         kb_label = kb.get("name") or str(kb.get("id"))
+        nb = ""
         try:
             nb, nb_err = ensure_notebook(kb)
             if not nb:
@@ -893,26 +982,34 @@ def sync_model_to_qmind(model_id: int, kb_id: int | None = None) -> dict:
                 failed_kbs.append(kb_label)
                 continue
             kb["notebook_id"] = nb  # 重建后水位线与后续引用使用新 id
-            _delete_old_sources(nb, title)
-            ok, up_err = _upload_markdown(nb, title, md)
-            if ok:
-                synced.append(kb_label)
-                _write_state(model_id, model.get("datasource_id") or 0, nb,
-                             version, "success", "", kb_id=kb_id_val)
-            else:
-                last_err = up_err or f"upload to kb={kb['id']} failed(返回空)"
-                logger.error("[OntoSync] %s", last_err)
+            old_titles = _read_synced_titles(model_id, kb_id_val)
+            _delete_model_sources(nb, model_id, name, extra_titles=old_titles,
+                                  remove_legacy=True)
+            # 有界并发（默认 ≤3）独立上传互不重叠标题的新分源
+            results = _upload_sections_bounded(nb, sections, max_workers=3)
+            bad = [(t, e) for (t, ok, e) in results if not ok]
+            if bad:
+                last_err = "; ".join(f"{t}: {e or '返回空'}" for t, e in bad)[:400]
+                logger.error("[OntoSync] partial section upload failed model=%s kb=%s: %s",
+                             model_id, kb_id_val, last_err)
+                # 失败不更新 synced_titles（保留旧记录供下次重试先删后传自动收敛）
                 _write_state(model_id, model.get("datasource_id") or 0, nb,
                              version, "failed", last_err, kb_id=kb_id_val)
                 failed_kbs.append(kb_label)
+                continue
+            new_titles = [s["source_title"] for s in sections]
+            synced.append(kb_label)
+            _write_state(model_id, model.get("datasource_id") or 0, nb,
+                         version, "success", "", kb_id=kb_id_val,
+                         synced_titles=json.dumps(new_titles, ensure_ascii=False))
         except Exception as e:  # noqa: BLE001
             last_err = str(e)[:400]
-            logger.error("[OntoSync] sync to kb=%s error: %s", kb["id"], e)
+            logger.error("[OntoSync] sync to kb=%s error: %s", kb.get("id"), e)
             _write_state(model_id, model.get("datasource_id") or 0,
-                         str(kb.get("notebook_id") or ""), version, "failed",
+                         nb or str(kb.get("notebook_id") or ""), version, "failed",
                          last_err, kb_id=kb_id_val)
             failed_kbs.append(kb_label)
-    logger.info("[OntoSync] model=%s title=%s synced=%s", model_id, title, synced)
+    logger.info("[OntoSync] model=%s sections=%d synced=%s", model_id, len(sections), synced)
     # 水位线逐目标各落一行（P0-3）：键=(model_id, kb_id)，一库失败不会被另一库的成功覆盖。
     result = {"synced": len(synced), "targets": synced}
     if failed_kbs:
@@ -932,16 +1029,116 @@ def sync_model_to_qmind(model_id: int, kb_id: int | None = None) -> dict:
     return result
 
 
-def _remove_from_targets(model_name: str, targets: list[dict]) -> dict:
-    """从给定目标库集合删除同名文档。"""
-    title = f"{TITLE_PREFIX}{(model_name or '').strip()}.md"
+def _list_notebook_sources(notebook_id: str) -> list[dict]:
+    """列出 notebook 下 source（失败返回空 list，删除阶段不会因列表失败误删外部文档）。"""
+    data = _run_cli(["source", "list", "--nb", notebook_id, "--format", "json"])
+    if not isinstance(data, dict):
+        return []
+    return [s for s in (data.get("sources") or []) if isinstance(s, dict)]
+
+
+def _read_synced_titles(model_id: int, kb_id: int) -> list[str]:
+    try:
+        from backend.common.db import execute_query
+        rows = execute_query(
+            "SELECT synced_titles FROM adh_ontology_kb_sync_state "
+            "WHERE model_id=%s AND kb_id=%s LIMIT 1",
+            (int(model_id or 0), int(kb_id or 0)),
+        ) or []
+        if not rows or not rows[0].get("synced_titles"):
+            return []
+        val = rows[0]["synced_titles"]
+        parsed = json.loads(val) if isinstance(val, str) else val
+        return [str(t) for t in parsed if str(t).strip()] if isinstance(parsed, list) else []
+    except Exception as e:  # noqa: BLE001 — 迁移前无列/查询失败按无记录处理
+        logger.debug("[OntoSync] read synced_titles failed model=%s kb=%s: %s", model_id, kb_id, e)
+        return []
+
+
+def _owned_source_ids(sources: list[dict], model_id: int, model_name: str = "",
+                      extra_titles=None, remove_legacy: bool = True) -> list[str]:
+    """筛出属于本平台本模型的 source id（绝不匹配外部手工文档）。"""
+    owned_titles = set()
+    for t in (extra_titles or []):
+        t = str(t or "")
+        # 防御：只删平台同步标题前缀，外部同名标题也不会写进 synced_titles
+        if t.startswith(SECTION_MARKER_PREFIX) or (model_id and t == f"{TITLE_PREFIX}{(model_name or '').strip()}.md"):
+            owned_titles.add(t)
+    marker = f"[m{int(model_id)}]" if model_id else ""
+    legacy_title = f"{TITLE_PREFIX}{(model_name or '').strip()}.md" if (model_name or "").strip() else ""
+    ids: list[str] = []
+    seen: set[str] = set()
+    for s in sources or []:
+        title = str(s.get("title") or "")
+        sid = str(s.get("id") or "")
+        if not sid or sid in seen:
+            continue
+        hit = False
+        if title in owned_titles and title.startswith((SECTION_MARKER_PREFIX, TITLE_PREFIX)):
+            hit = True
+        elif marker and title.startswith(SECTION_MARKER_PREFIX) and marker in title and title.endswith(".md"):
+            hit = True
+        elif remove_legacy and legacy_title and title == legacy_title:
+            hit = True
+        if hit:
+            seen.add(sid)
+            ids.append(sid)
+    return ids
+
+
+def _delete_model_sources(notebook_id: str, model_id: int, model_name: str = "",
+                          extra_titles=None, remove_legacy: bool = True) -> int:
+    sources = _list_notebook_sources(notebook_id)
+    target_ids = _owned_source_ids(sources, model_id, model_name, extra_titles, remove_legacy)
     removed = 0
+    for sid in target_ids:
+        res = _run_cli(["source", "delete", "--nb", notebook_id, "--force", sid])
+        if res is not None:
+            removed += 1
+    return removed
+
+
+def _upload_sections_bounded(notebook_id: str, sections: list[dict],
+                             max_workers: int = 3) -> list[tuple[str, bool, str]]:
+    """有界并发上传互不重叠的 section 标题，按 sections 顺序返回 (title, ok, err)。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _one(sec: dict):
+        ok, err = _upload_markdown(notebook_id, sec["source_title"], sec["markdown"])
+        return (sec["source_title"], bool(ok), err or "")
+
+    workers = max(1, min(int(max_workers or 3), len(sections)))
+    if workers == 1:
+        return [_one(s) for s in sections]
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="onto-kb-upload") as pool:
+        return list(pool.map(_one, sections))
+
+
+def _remove_from_targets(model_name: str, targets: list[dict], model_id: int = 0,
+                         remove_legacy: bool = True) -> dict:
+    """从给定目标库集合删除本模型全部分源文档（含 synced_titles / [m{id}] / legacy 标题）并落 removed 水位线。"""
+    removed = 0
+    last_err = ""
     for kb in targets:
         try:
-            removed += _delete_old_sources(kb["notebook_id"], title)
+            nb = str(kb.get("notebook_id") or "")
+            if not nb:
+                continue
+            kb_id_val = int(kb.get("id") or 0)
+            old_titles = _read_synced_titles(model_id, kb_id_val) if model_id else []
+            removed += _delete_model_sources(nb, model_id, model_name,
+                                             extra_titles=old_titles,
+                                             remove_legacy=remove_legacy)
+            if model_id:
+                _write_state(model_id, kb.get("datasource_id") or 0, nb,
+                             "", "removed", "", kb_id=kb_id_val, synced_titles="[]")
         except Exception as e:  # noqa: BLE001
+            last_err = str(e)[:200]
             logger.warning("[OntoSync] remove from kb=%s error: %s", kb.get("id"), e)
-    return {"removed": removed}
+    res = {"removed": removed}
+    if last_err:
+        res["error"] = _safe_err(last_err)
+    return res
 
 
 def remove_model_from_qmind(model_name: str, model: dict | None = None) -> dict:
@@ -950,7 +1147,8 @@ def remove_model_from_qmind(model_name: str, model: dict | None = None) -> dict:
     传入 model 时按模型解析目标(业务本体只清自己绑定的库); 未传时沿用全局 sync_targets(系统库/旧调用兼容)。
     """
     targets = sync_targets_for_model(model) if model is not None else sync_targets()
-    return _remove_from_targets(model_name, targets)
+    mid = int((model or {}).get("id") or 0)
+    return _remove_from_targets(model_name, targets, model_id=mid)
 
 
 def retire_model_doc(name: str, datasource_id) -> dict:
@@ -973,77 +1171,144 @@ def trigger_sync_async(model_id: int):
     threading.Thread(target=_run, daemon=True, name=f"onto-kb-sync-{model_id}").start()
 
 
-# 字典层变更→重推的节流（同一进程 60s 内只排一次）：字典页批量改/全量导入会
-# 逐行调写入口，不节流就是几百次串行 CLI 上传。
-_DICT_SYNC_LOCK = None
+# 字典层变更→重推的 trailing 合并调度（默认窗口 60s）：
+# 窗口内新请求进入 _DICT_SYNC_PENDING，绝不像旧实现那样直接 return 丢弃尾部变更；
+# 同时按 bound_object_key/model_ids 精确解析受影响模型，不再 ds=0 就推全部模型。
+_DICT_SYNC_LOCK = _threading.Lock()
 _DICT_SYNC_LAST: dict = {}
 _DICT_SYNC_GAP_SEC = 60
+_DICT_SYNC_PENDING: set[int] = set()
+_DICT_SYNC_TIMER = None
 
 
-def trigger_sync_for_dict_change(datasource_id: int = 0):
-    """字典层（指标/维度/别名/枚举）变更后重推受影响模型（异步、串行、去重、节流）。
+def _resolve_dict_dirty_models(datasource_id: int = 0, model_ids=None,
+                               bound_object_key=None) -> set[int]:
+    from backend.common.db import execute_query
 
-    为什么需要：知识库是检索主路（不建向量索引），字典行就是它的内容来源。
-    此前只有本体发布/手动端点会推，字典页改完口径云端文档不动——
-    knowledge_search 仍按旧别名/旧描述命中，用户拿到过期口径。
-
-    datasource_id=0（当前全部字典行都是 0 = 跨源共用）时推全部 active 模型；
-    非 0 时只推该源的 active 模型。节流窗口内的后续变更合并进下一次推送。
-    """
-    import threading
-    global _DICT_SYNC_LOCK
-    if _DICT_SYNC_LOCK is None:
-        _DICT_SYNC_LOCK = threading.Lock()
+    out: set[int] = set()
+    for m in (model_ids or []):
+        if int(m or 0) > 0:
+            out.add(int(m))
+    bok = str(bound_object_key or "").strip()
+    if bok:
+        rows = execute_query(
+            "SELECT DISTINCT o.model_id FROM adh_ontology_objects o "
+            "JOIN adh_ontology_models m ON m.id = o.model_id AND m.status = 'active' "
+            "WHERE o.object_key = %s",
+            (bok,),
+        ) or []
+        out.update(int(r["model_id"]) for r in rows if r.get("model_id"))
+        # 已查到归属模型（含非 active 映射为空）时不再退化成全量重推
+        return out
+    if out:
+        return out
     ds = int(datasource_id or 0)
+    if ds > 0:
+        rows = execute_query(
+            "SELECT id FROM adh_ontology_models WHERE status='active' AND datasource_id=%s",
+            (ds,)) or []
+    else:
+        rows = execute_query(
+            "SELECT id FROM adh_ontology_models WHERE status='active'") or []
+    return {int(r["id"]) for r in rows if r.get("id")}
+
+
+def _schedule_dict_sync_timer_locked(delay_sec: float) -> None:
+    global _DICT_SYNC_TIMER
+    if _DICT_SYNC_TIMER is not None:
+        return
+    timer = _threading.Timer(max(0.0, float(delay_sec)), _flush_dict_sync)
+    timer.daemon = True
+    _DICT_SYNC_TIMER = timer
+    timer.start()
+
+
+def _flush_dict_sync() -> None:
+    """到期冲刷 pending 模型集（各模型经自身 per-model 锁串行/互斥重推），随后补排窗口内新到任务。"""
+    global _DICT_SYNC_TIMER
+    with _DICT_SYNC_LOCK:
+        batch = sorted(_DICT_SYNC_PENDING)
+        _DICT_SYNC_PENDING.clear()
+        _DICT_SYNC_TIMER = None
+        now = time.time()
+        _DICT_SYNC_LAST["global"] = now
+    for mid in batch:
+        try:
+            sync_model_to_qmind(int(mid))
+        except Exception as e:  # noqa: BLE001 — 单个模型失败不影响其余
+            logger.error("[OntoSync] dict-change resync model=%s failed: %s", mid, e)
+    with _DICT_SYNC_LOCK:
+        if _DICT_SYNC_PENDING:
+            _schedule_dict_sync_timer_locked(float(_DICT_SYNC_GAP_SEC))
+
+
+def trigger_sync_for_dict_change(datasource_id: int = 0, model_ids=None,
+                                 bound_object_key=None):
+    """字典层变更后重推受影响模型（异步、串行、去重、trailing 不丢尾部变更）。
+
+    - `model_ids` 或 `bound_object_key` 优先精确解析受影响 active 模型，不再全库盲推；
+    - 无参兜底才按 datasource_id（ds>0 该源 active，ds=0 全部 active）解析；
+    - 首次立即调度，窗口内后续请求合并为窗口到期后的一次 trailing 补推。
+    """
+    global _DICT_SYNC_TIMER
+    try:
+        dirty = _resolve_dict_dirty_models(datasource_id, model_ids, bound_object_key)
+    except Exception as e:  # noqa: BLE001
+        logger.error("[OntoSync] resolve dict dirty models failed: %s", e)
+        return
+    if not dirty:
+        return
     now = time.time()
     with _DICT_SYNC_LOCK:
-        last = _DICT_SYNC_LAST.get(ds, 0)
-        if now - last < _DICT_SYNC_GAP_SEC:
-            return   # 已在窗口内，合并到已排的那一轮
-        _DICT_SYNC_LAST[ds] = now
-
-    def _run():
-        try:
-            from backend.common.db import execute_query
-            if ds > 0:
-                rows = execute_query(
-                    "SELECT id FROM adh_ontology_models WHERE status='active' AND datasource_id=%s",
-                    (ds,)) or []
-            else:
-                rows = execute_query(
-                    "SELECT id FROM adh_ontology_models WHERE status='active'") or []
-            for r in rows:
-                try:
-                    sync_model_to_qmind(int(r["id"]))
-                except Exception as e:  # noqa: BLE001 — 单个模型失败不影响其余
-                    logger.error("[OntoSync] dict-change resync model=%s failed: %s", r.get("id"), e)
-        except Exception as e:  # noqa: BLE001
-            logger.error("[OntoSync] dict-change resync failed: %s", e)
-
-    threading.Thread(target=_run, daemon=True, name="onto-kb-sync-dict").start()
+        _DICT_SYNC_PENDING.update(dirty)
+        if _DICT_SYNC_TIMER is not None:
+            return
+        last = float(_DICT_SYNC_LAST.get("global") or 0)
+        gap = max(0.0, float(_DICT_SYNC_GAP_SEC))
+        if last and now - last < gap:
+            _schedule_dict_sync_timer_locked(gap - (now - last))
+        else:
+            _schedule_dict_sync_timer_locked(0.0)
 
 
 # ── 同步水位线与定时对账 (T9) ─────────────────────────────────────
 
-def _write_state(model_id, datasource_id, notebook_id, version, status, error="", kb_id=0):
+def _write_state(model_id, datasource_id, notebook_id, version, status, error="", kb_id=0,
+                 synced_titles=None):
     """写同步水位线(upsert, 键=(model_id, kb_id))。状态表未迁移时仅记 debug, 不影响同步主链路。
 
-    P0-3：水位线按目标库各落一行（复合主键 model_id+kb_id）。`kb_id=0` 仅用于未知目标的
-    兼容写入；多库扇出必须带真实 kb_id，否则一个库的成功会覆盖另一个库的失败。
+    P0-3：水位线按目标库各落一行（复合主键 model_id+kb_id）。
+    `synced_titles` 传入时一并落库（分对象篇目标题清单，供下次先删后传与下线清理）；
+    未传（如失败分支）不覆盖旧 `synced_titles`。迁移未执行时降级不带该列重试。
     """
     from backend.common.db import execute_query
 
-    try:
-        execute_query(
+    base_sql = (
+        "INSERT INTO adh_ontology_kb_sync_state "
+        "(model_id, kb_id, datasource_id, notebook_id, synced_version, status, error) "
+        "VALUES (%s,%s,%s,%s,%s,%s,%s) "
+        "ON DUPLICATE KEY UPDATE datasource_id=VALUES(datasource_id), "
+        "notebook_id=VALUES(notebook_id), synced_version=VALUES(synced_version), "
+        "status=VALUES(status), error=VALUES(error)"
+    )
+    base_params = (int(model_id or 0), int(kb_id or 0), int(datasource_id or 0),
+                   str(notebook_id or ""), str(version or ""), status, str(error or "")[:512])
+    if synced_titles is not None:
+        sql_st = (
             "INSERT INTO adh_ontology_kb_sync_state "
-            "(model_id, kb_id, datasource_id, notebook_id, synced_version, status, error) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s) "
+            "(model_id, kb_id, datasource_id, notebook_id, synced_version, status, error, synced_titles) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
             "ON DUPLICATE KEY UPDATE datasource_id=VALUES(datasource_id), "
             "notebook_id=VALUES(notebook_id), synced_version=VALUES(synced_version), "
-            "status=VALUES(status), error=VALUES(error)",
-            (int(model_id or 0), int(kb_id or 0), int(datasource_id or 0),
-             str(notebook_id or ""), str(version or ""), status, str(error or "")[:512]),
+            "status=VALUES(status), error=VALUES(error), synced_titles=VALUES(synced_titles)"
         )
+        try:
+            execute_query(sql_st, base_params + (str(synced_titles),))
+            return
+        except Exception as e:  # noqa: BLE001 — 列未迁移时降级旧 SQL
+            logger.debug("[OntoSync] write synced_titles failed, fallback base: %s", e)
+    try:
+        execute_query(base_sql, base_params)
     except Exception as e:  # noqa: BLE001
         logger.debug("[OntoSync] write sync state failed (未迁移?): %s", e)
 
@@ -1076,8 +1341,7 @@ def reconcile() -> dict:
     resynced = 0
     for r in models:
         mid = int(r.get("id") or 0)
-        ver = r["updated_at"].isoformat() if hasattr(r.get("updated_at"), "isoformat") \
-            else str(r.get("updated_at") or "")
+        ver = _model_version(r)
         try:
             targets = sync_targets_for_model(r)
         except Exception as e:  # noqa: BLE001 — 单个模型解析失败不影响其余

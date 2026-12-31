@@ -42,9 +42,12 @@ class TestPerTargetStateWrite:
             "backend.modules.catalog.services.ontology_service.get_model",
             lambda mid: dict(MODEL))
         monkeypatch.setattr(ks, "sync_targets_for_model", lambda m: [dict(t) for t in TARGETS])
-        monkeypatch.setattr(ks, "_render_cloud_doc", lambda m: "# doc\n正文")
+        monkeypatch.setattr(ks, "_render_cloud_sections",
+                            lambda m: [{"section_key": "overview", "source_title": "本体模型[m101]-doc-soverview.md", "markdown": "# doc\n正文"}])
         monkeypatch.setattr(ks, "ensure_notebook", lambda kb: (kb["notebook_id"], ""))
+        monkeypatch.setattr(ks, "_list_notebook_sources", lambda nb: [])
         monkeypatch.setattr(ks, "_delete_old_sources", lambda nb, title: 0)
+        monkeypatch.setattr(ks, "_read_synced_titles", lambda mid, kid: [])
 
         def fake_upload(nb, title, md):
             if nb == "nb-b":
@@ -55,7 +58,7 @@ class TestPerTargetStateWrite:
         written = []
 
         def fake_write(model_id, datasource_id, notebook_id, version, status,
-                       error="", kb_id=0):
+                       error="", kb_id=0, synced_titles=None):
             written.append({
                 "model_id": model_id, "kb_id": kb_id, "notebook_id": notebook_id,
                 "version": version, "status": status, "error": error,

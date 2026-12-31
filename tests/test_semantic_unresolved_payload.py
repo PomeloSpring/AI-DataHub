@@ -9,7 +9,7 @@ Chat 只能说"尚未建模"，说不出"哪个词 / 哪类缺口 / 有哪些相
 本组用例锁四件事：
 1. `safe_unresolved` 只放业务名、白名单取值、越界即丢（护栏 §7）；
 2. 三种失败**分开**：`unbound` / `forbidden` / `no_source` 不得互相冒用（D4）；
-3. 部分成功也要带缺口（否则 Chat 把一份"看起来完整"的结果当全量交付）；
+3. 默认宁缺勿错：`unresolved` 硬失败且 `row_count=None`（不冒充 0 人/空结果）；仅显式 `allow_partial=True` 才部分成功并带缺口；
 4. 失败分支同样带缺口（护栏拒绝 / 执行期拒绝），不是只在成功时给。
 """
 import asyncio
@@ -196,8 +196,33 @@ def test_guardrail_reject_carries_unresolved(monkeypatch):
     assert payload["unresolved"][0]["reason"] == "not_found"
 
 
-def test_partial_success_carries_unresolved(monkeypatch):
-    """取数跑通了但有词没认出来：结果照常回，缺口一并回（不得当全量交付）。"""
+def test_unresolved_refuses_by_default_with_candidates(monkeypatch):
+    """默认宁缺勿错：显式元素 unresolved 时拒绝执行，row_count=None（绝不冒充 0 人）并回候选。"""
+    from backend.modules.mind.execution import resource_guard
+    from backend.modules.mind.execution.sdk_tools import semantic_query as sq
+    from backend.semantics import binding_resolver, execute, planner
+
+    called = []
+    monkeypatch.setattr(binding_resolver, "resolve_binding",
+                        lambda *a, **k: (_binding("case"), []))
+    monkeypatch.setattr(resource_guard, "validate_binding", lambda *a, **k: None)
+    monkeypatch.setattr(planner, "plan", lambda q, b: _plan(
+        provenance={"unresolved_terms": [
+            {"term": "首响时长", "type": "metric", "reason": "fuzzy_rejected",
+             "candidates": ["首次响应时长"]}]}))
+    monkeypatch.setattr(execute, "execute_plan",
+                        lambda *a, **k: called.append(1))
+    payload, is_error = asyncio.run(sq._execute_single(
+        {"object": "case", "metrics": ["case_count"], "datasource_id": 1}, None))
+    assert is_error is True and payload["ok"] is False and not called
+    assert payload["error_code"] == "UNRESOLVED_FIELD_NAME"
+    assert payload["row_count"] is None and payload["rows"] is None and payload["columns"] is None
+    assert payload["unresolved"][0]["term"] == "首响时长"
+    assert payload["unresolved"][0]["candidates"] == ["首次响应时长"]
+
+
+def test_partial_success_only_when_explicitly_allowed(monkeypatch):
+    """仅显式 allow_partial=True 的内部调用方才允许部分成功，且缺口一并回。"""
     from backend.modules.mind.execution import resource_guard
     from backend.modules.mind.execution.sdk_tools import context as sdk_context
     from backend.modules.mind.execution.sdk_tools import semantic_query as sq
@@ -210,15 +235,15 @@ def test_partial_success_carries_unresolved(monkeypatch):
         provenance={"unresolved_terms": [
             {"term": "首响时长", "type": "metric", "reason": "fuzzy_rejected",
              "candidates": ["首次响应时长"]}]}))
-    # 首次 import 时会解析 CASES；用 §1 数值字面量构造 result 之外的字段均可
     monkeypatch.setattr(execute, "execute_plan", lambda *a, **k: SimpleNamespace(
         columns=[SimpleNamespace(name="case_count")], rows=[(3,)],
         row_count=1, elapsed_ms=5, applied_rls=[], masked_columns=[]))
     monkeypatch.setattr(sdk_context, "record_unattended_query",
                         lambda *a, **k: None)
-    payload, is_error = asyncio.run(sq._execute_single(
-        {"object": "case", "metrics": ["case_count"], "datasource_id": 1}, None))
-    assert is_error is False, payload
+    payload, is_error = asyncio.run(sq.execute_semantic_core(
+        {"object": "case", "metrics": ["case_count"], "datasource_id": 1}, None,
+        row_limit=None, allow_partial=True))
+    assert is_error is False and payload["ok"] is True, payload
     assert payload["rows"] == [{"case_count": 3}]
     assert payload["unresolved"][0]["term"] == "首响时长"
     assert payload["unresolved"][0]["candidates"] == ["首次响应时长"]
@@ -244,9 +269,11 @@ def test_exec_error_carries_unresolved(monkeypatch):
     monkeypatch.setattr(execute, "execute_plan", _boom)
     monkeypatch.setattr(sq, "_effective_db_type", lambda ds: "")
     monkeypatch.setattr(sq, "record_execute_error", lambda *a, **k: None)
-    payload, is_error = asyncio.run(sq._execute_single(
-        {"object": "case", "metrics": ["case_count"], "datasource_id": 1}, None))
+    payload, is_error = asyncio.run(sq.execute_semantic_core(
+        {"object": "case", "metrics": ["case_count"], "datasource_id": 1}, None,
+        row_limit=None, allow_partial=True))
     assert is_error is True
+    assert payload["row_count"] is None and payload["rows"] is None
     assert payload["unresolved"][0]["term"] == "客户等级"
     assert payload["unresolved"][0]["reason"] == "unresolved"
 

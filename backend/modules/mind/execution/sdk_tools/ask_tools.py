@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Annotated
 from uuid import uuid4
 
@@ -91,6 +92,48 @@ ASK_CANCELLED_TEXT = (
 ASK_DEFERRED_TEXT = (
     "当前链路没有可挂起等待的用户界面，问题未能送达（deferred=true）。"
     "请把需要确认的口径写进正文并停下等用户回复，不要自行假定。")
+
+
+TECH_ROUTE_ERROR_CODE = "TECH_ROUTE_ASK_FORBIDDEN"
+TECH_ROUTE_MESSAGE = (
+    "技术通道/模式选路不应交给用户决定：请根据当前会话已授权工具清单与本轮模式能力自行决定并执行"
+    "（多页数据用封装分页 SDK 或导出自动分页自行拉全，不要问是否继续分页；需要 SQL 但当前模式禁用时"
+    "按当前模式用 run_semantic_query/沙箱语义桥完成，或在结论如实说明限制，由用户自行决定是否切模式）。"
+    "只有用户才知道的纯业务口径（如指标口径、企业类型含义、统计区间、业务关联键）才可使用 ask_user；"
+    "如问题里混有纯业务口径，请去掉技术选路项后单独提问。"
+)
+
+_MODE_SWITCH_RE = re.compile(r"(?:切(?:到|换到|成)?|换(?:成|为|到)?|改用)\s*solo", re.IGNORECASE)
+
+
+def _tech_route_hit(text: str) -> str:
+    """返回命中的技术选路类别（'' 表示非技术选路）。
+
+    只匹配明确的工程通道/模式/分页机制词组；纯业务提问（如「选哪种企业类型口径」、
+    「按哪个关联键合并」）一律返回空串，不误伤。
+    """
+    t = re.sub(r"\s+", "", str(text or ""))
+    tl = t.lower()
+    if ("切换模式" in t or "换模式" in t or "切换思考模式" in t or "改变模式" in t
+            or _MODE_SWITCH_RE.search(t)):
+        return "mode_switch"
+    for phrase in ("选哪条通道", "哪条取数通道", "选哪种通道", "选哪个通道", "选哪条链路",
+                   "换数据源通道", "更换取数通道", "换查询通道", "选哪个工具", "用哪个工具查",
+                   "选哪种查询方式", "选哪种取数方式", "选哪条取数路径", "选哪种执行通道",
+                   "用哪条通道", "走哪条通道"):
+        if phrase in t:
+            return "channel_choice"
+    if "sql" in tl and any(p in tl for p in (
+            "还是语义", "或语义", "语义还是", "用sql还是", "是否用sql", "要不要用sql",
+            "改用sql", "换用sql", "用sql关联", "跨引擎一条sql", "一条sql跨", "直接一条sql",
+            "sql还是脚本", "还是脚本", "直接写sql", "绕过语义层")):
+        return "sql_vs_semantic_route"
+    for phrase in ("继续分页拉取", "是否继续分页", "要不要分页", "继续分页查询", "调整分页参数",
+                   "修改limit", "调大limit", "增大limit", "是否继续拉取剩余", "要不要继续导出剩余",
+                   "是否继续导出剩余", "是否继续查询剩余页", "继续拉下一页"):
+        if phrase in tl:
+            return "pagination_mechanics"
+    return ""
 
 
 def _ctx():
@@ -213,6 +256,18 @@ async def ask_user(args):
     questions, err = _parse_questions(args)
     if err:
         return _reject(err)
+    # 技术选路拦截必须在 register/emit_event/await_interaction 之前：不阻塞、不弹选项卡。
+    for q in questions:
+        haystacks = [q.get("question") or "", *(q.get("options") or [])]
+        for h in haystacks:
+            kind = _tech_route_hit(h)
+            if kind:
+                logger.info("[ask_user] 拦截技术选路提问(kind=%s)，不进入挂起等待", kind)
+                return _text({"error_code": TECH_ROUTE_ERROR_CODE,
+                              "status": "forbidden_tech_route",
+                              "retryable": True,
+                              "route_kind": kind,
+                              "error": TECH_ROUTE_MESSAGE}, is_error=True)
     single = len(questions) == 1
     # 单项兼容旧字段（question/options）；多项顶层留空，前端按 questions 逐项渲染。
     event_question = questions[0]["question"] if single else ""
@@ -286,6 +341,9 @@ TOOL_SPECS = [
          "也禁止把不同问题的候选混进同一个 options 列表。"
          "options 传 2~4 个**真实候选**（来自目录/字典/知识库，写业务名，"
          "互不相同），候选不足 2 个时不要传 options，改为开放式提问。"
+         "只问**纯业务口径**（指标/维度/枚举含义/统计区间/业务关联键等只有用户知道的口径）；"
+         "**禁止问技术选路**（切模式、选 SQL/语义/导出通道、跨引擎一条 SQL、是否继续分页拉取），"
+         "命中会被服务端以 TECH_ROUTE_ASK_FORBIDDEN 立即拒回且不阻塞——技术选路按当前授权与模式自行决定执行。"
          "边界：本工具不取数、不写任何数据；问题与候选不会回给你，你拿到的是用户的作答。"),
      "schema": {
          "question": Annotated[str | None,

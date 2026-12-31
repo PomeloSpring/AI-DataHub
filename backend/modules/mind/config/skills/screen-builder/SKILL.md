@@ -121,7 +121,7 @@ description_en: "Build and edit dashboard/screen layouts: charts are materialize
 
 | 工具 | 用途 |
 |------|------|
-| `knowledge_search` / `get_metrics` | 发现可用的本体对象、指标、维度(建模取数对象前先查；`get_metrics` keyword 必填、多词一次传齐) |
+| `knowledge_search` / `get_metrics` | 发现可用的本体对象、指标、维度(建模取数对象前先查；`get_metrics` 传 keyword 或 object 其一) |
 | `get_table_schema` / `list_datasources` | 了解数据结构(元数据,不取数据行) |
 | `run_semantic_query` | **创建前自验**:用与 widget 完全相同的 `query` 意图跑一次,看到真实行数 |
 | `list_vis_components(category?)` / `get_vis_component(id\|code)` | 浏览/取用字模库(图表样式/背景/KPI卡/布局/配色/装饰) |
@@ -149,7 +149,7 @@ description_en: "Build and edit dashboard/screen layouts: charts are materialize
 
 不要直接生成。先摸清平台有哪些数据,再给方向选项:
 
-1. 名称先看知识库语义层文档（`knowledge_search` 返回的 `dict_candidates`），没命中或 `doc_stale` 时才用 `get_metrics`（keyword 必填）补实时目录；必要时 `list_datasources` 看数据源。
+1. 名称先看知识库语义层文档（`knowledge_search` 返回的 `dict_candidates`），没命中或 `doc_stale` 时才用 `get_metrics`（keyword 或 object 至少其一）补实时目录；必要时 `list_datasources` 看数据源。
 2. 基于可用数据,在正文用编号给用户 3~5 个方向,例如:
    1) 经营驾驶舱 — 收入/订单/利润等核心 KPI 总览 2) 用户增长 — DAU/MAU/留存/转化 3) 销售看板 — 区域/产品/客户 4) 生产运营 — 产能/良率/OEE。
 3. 停下等待用户选择,进入场景 B。

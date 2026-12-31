@@ -107,7 +107,7 @@ NL2SQL_QUERY_RULES = """## 数据查询规范（语义层主路 + 受治理 SQL 
   按提示补 `site`（站点业务名）或 `datasource`（源业务名）重试语义层；**不得**据此判定对象未建模/未绑定，
   更不得转去手写 SQL 绕开本体（历史缺陷：一个误写的「未绑定」文案让模型弃语义层去写 SQL，最终三重失败）。
 - SQL 的 FROM 只能是**物理表名**（先用 `get_table_schema`/`search_metadata` 确认），不是本体对象 key；
-  错因类别与处置方向见末尾「平台硬约束」段（确定性缺陷不得说成抖动）。
+  错因类别 `failure_category`（或 `error_code`）与处置方向见末尾「平台硬约束」段（确定性缺陷不得说成抖动，不得盲目重试）。
 - `execute_sql` 规范：业务背景/指标口径/字段含义先用 `knowledge_search` 了解，不靠直接翻表结构猜业务语义；
   只有要把口径落到具体物理表/列时才 `get_table_schema`/`search_metadata`。查询形状（时间/过滤/聚合/JOIN）
   在语义确认后自主组织（时间谓词按已确定区间用目标方言函数写，不找 `time_window` SQL 参数），但不包含自行补用户未给的时间、维度或过滤范围；写 SQL 前必须先 `check_sql` 预检；
@@ -1472,8 +1472,20 @@ def _mode_boundary_lines(mode: str, capabilities: dict | None, sql_approval: str
     if sandbox_write_ok:
         lines.append("- 沙箱自定义任务已放开：可用 write/edit/bash 自由写脚本、跑自定义计算、生成中间文件与交付产物，"
                      "不必为省磁盘克制落盘（每轮收尾平台会把 /workspace 产物自动增量同步到 OSS，受用户自动上云开关与单文件上限约束、"
-                     "非每次写入实时上云）。**取数必须走系统治理工具**：沙箱脚本只加工本地已落盘/已生成文件，"
-                     "严禁连库、发网络请求取数或读写 /workspace 外路径；下载文件优先用系统注入的「文件产物交付约定」（若有）交付。")
+                     "非每次写入实时上云）。**取数必须走系统治理通道**：沙箱 IP 断网、严禁连库/发 HTTP 取数或读写 /workspace 外路径；"
+                     "下载文件优先用系统注入的「文件产物交付约定」（若有）交付。")
+    from backend.semantics.batch_limits import (
+        SEMANTIC_BATCH_CONCURRENCY, SEMANTIC_BATCH_DEFAULT_ROWS, SEMANTIC_BATCH_MAX_ROWS,
+        SEMANTIC_IN_FILTER_MAX_KEYS, SEMANTIC_INTENTS_MAX_ITEMS, SEMANTIC_PREVIEW_MAX_ROWS,
+    )
+    lines.append(
+        f"- 语义批预算（SQL 下发前硬校验）：直调 `run_semantic_query` 预览 `limit`≤{SEMANTIC_PREVIEW_MAX_ROWS}；"
+        f"批量/脚本循环单批 `limit`≤{SEMANTIC_BATCH_MAX_ROWS}（默认 {SEMANTIC_BATCH_DEFAULT_ROWS}）；"
+        f"`in`/`nin` 单批≤{SEMANTIC_IN_FILTER_MAX_KEYS} 键（脚本按 `keys[i:i+200]` 切批本地合并）；"
+        f"`intents_json`≤{SEMANTIC_INTENTS_MAX_ITEMS} 条且并发≤{SEMANTIC_BATCH_CONCURRENCY}（多站每项带 `site`/`datasource` 业务名）。"
+        "超限报 `BATCH_LIMIT_EXCEEDED`/`IN_FILTER_TOO_MANY_KEYS`；未解析显式字段报 `UNRESOLVED_FIELD_NAME` 且 `row_count=null`"
+        "（报错绝不等于 0 行）；时间窗未生效报 `TIME_FILTER_UNRESOLVED`（快照对象未指 `time_column` 不套默认窗）。"
+        "多页拉取走封装分页（SDK `iter_semantic_pages`/`fetch_all` 或导出自动分页），**不手拼游标/offset/分页参数**。")
     if missing:
         # 准入本应由 API 入口 403 拦掉；这里是纵深：真走到这里必须让模型如实说明，
         # 不得假装已按该模式执行（no-silent-degradation）。
@@ -1488,12 +1500,24 @@ def _mode_boundary_lines(mode: str, capabilities: dict | None, sql_approval: str
     else:
         if export_ok:
             lines.append("- 本轮取数通道：语义层治理链——`run_semantic_query` 直接查询优先；跨源/跨对象或语义层算不了时，"
-                         "可用已授权的语义明细导出（intent_json 方式，勿传 sql）落盘后写沙箱脚本计算，手法见技能正文。")
+                         f"可用已授权的 `{_qfe.TOOL_NAME}`（intent_json 方式自动分页，勿传 sql）落盘或沙箱脚本循环语义查询后本地计算，手法见技能正文/ref。")
         else:
-            lines.append("- 本轮取数通道：**只有语义层** `run_semantic_query`。")
+            lines.append("- 本轮取数通道：**只有语义层** `run_semantic_query`（含沙箱脚本内经桥循环调它），"
+                         f"严禁 `check_sql`/`execute_sql` 与导出工具的 `sql` 参数。")
+    sem_bridge_ok = ("run_semantic_query" in available and "run_semantic_query" not in deny
+                     and "bash" in available and "bash" not in deny)
+    if sem_bridge_ok:
+        lines.append("- 沙箱脚本内循环语义查询已就绪：已授权 `run_semantic_query` 且沙箱 `bash` 可用时，预置客户端模块在 "
+                     "`/workspace/.adh_sdk/adh_semantic.py`（脚本内 `sys.path.insert(0, '/workspace/.adh_sdk')` 后 "
+                     "`from adh_semantic import semantic_query, iter_semantic_pages, fetch_all, SemanticQueryError`）。"
+                     "脚本循环内语义查询拿到完整页（单批≤2,000）**不进模型上下文**，stdout 只打聚合摘要/进度；"
+                     "默认 `strict=True` 遇报错/`unresolved` 抛 `SemanticQueryError`（严谨档严禁拿猜测字段/枚举在脚本里试错挑非空）。"
+                     "桥只分发 `run_semantic_query`，无 SQL 通道；SOLO 的 SQL 仍经工具调用预检/审批后交脚本本地加工。")
+    lines.append("- `ask_user` 只问只有用户才知道的纯业务口径（指标/维度/时间窗/枚举/业务键含义等），"
+                 "不得问切模式、选 SQL/语义通道或是否继续分页拉取等技术选路（服务端硬拒 `TECH_ROUTE_ASK_FORBIDDEN`）。")
     if denied:
         lines.append(f"- 本轮禁用工具（在册但本模式不可用）：{'、'.join(denied)}。")
-        lines.append(f"  - 原因：本模式禁用自由 SQL 工具；需要自由 SQL 时请用户把模式切到「{slash_commands.sql_mode_label()}」。")
+        lines.append(f"  - 原因：本模式禁用自由 SQL 工具；需要自由 SQL 时如实说明限制，由用户自行决定是否把模式切到「{slash_commands.sql_mode_label()}」（不用 ask_user 问技术选路）。")
         if export_ok:
             lines.append("  - 替代路径：`run_semantic_query` 或语义明细导出（intent_json）落盘后沙箱脚本计算；"
                          "关联键/口径与用户协作确认，不得冒充原口径或冒充已取数。")
@@ -1795,7 +1819,7 @@ def compose_system_prompt(
             + "\n- 语义层（对象/指标/维度/别名/枚举）随本体发布同步进这里的平台语料，**它本身就是名称来源**："
             "  `knowledge_search` 返回 `dict_candidates`/`hit_object_keys` 且未标 `doc_stale` 时，直接作为候选名称组装 intent；"
             "  名称由服务端解析裁决（精确名→别名→模糊回抛候选）。拿不准名称或要确认有没有该指标/维度时，"
-            "可用本会话已授权的 `get_metrics`（keyword 必填）只读核对目录；`get_glossary`/`query_by_tags` 是系统工具，取数链不调用。"
+            "可用本会话已授权的 `get_metrics`（keyword 与 object 至少其一）只读核对目录；`get_glossary`/`query_by_tags` 是系统工具，取数链不调用。"
             "  业务实体的身份/归属（哪家的域名/落地页、什么渠道参数、活动黑话）只用 `knowledge_search` 查。"
             "  `dict_candidates`/`hit_object_keys` 之外的名称一律不得据知识库文档发明（如跨数据源/跨方言的幽灵对象）。")
 

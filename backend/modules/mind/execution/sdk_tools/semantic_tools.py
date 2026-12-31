@@ -135,7 +135,7 @@ async def get_metrics(args):
     """对象级语义目录：L1 按 keyword 做条目级检索（topK + 每对象计数），L2 按 object 下钻取全量。
 
     只暴露字典层信息(name/aliases/unit/枚举标签), 不回显 target_table 等物理细节。
-    `keyword` **必填**（空关键词=整层字典会被运行时截断，见 KEYWORD_REQUIRED_HINT）。
+    `keyword` 与 `object` 至少传其一：已知对象 `object` 一次拿全该对象字典指标/维度。
     """
     from backend.modules.mind.execution.sdk_tools.context import get_execution_context
 
@@ -328,11 +328,12 @@ def _dedupe(items: list[str]) -> list[str]:
 # 的反面：不是静默空结果，是静默残缺结果）。发现层因此改为必须先由知识检索 / 技能细则
 # 定出业务词，再带词检索；拒绝文案是唯一口径，两条实现（字典层 / 业务投影）共用。
 KEYWORD_REQUIRED_HINT = (
-    "get_metrics 必须带 keyword，不提供空关键词全量列举（整层字典会被运行时判「输出过大」截断，"
-    "目录反而看不全）。关键词直接取自问题里的业务对象/指标/维度词——问题说清楚了就带上直接查，不必先绕知识库；"
+    "get_metrics 必须带 keyword 或 object（两者至少其一），不提供全量列举（整层字典会被运行时判「输出过大」截断，"
+    "目录反而看不全）。已知对象用 object=\"<object_key>\" 一次拿全该对象字典指标/维度；按业务词检索用 keyword "
+    "直接取自问题里的业务对象/指标/维度词——问题说清楚了就带上直接查，不必先绕知识库；"
     "只有不知道该用什么词时，才先用 `knowledge_search`（业务知识库）或技能细则定词。"
     "多个概念一次带齐（逗号分隔或 JSON 数组，如 \"页面浏览量,渠道\"），不要拆成多轮。"
-    "命中对象会回该对象的**全量**口径；结果里没有某对象=它的名称/别名/枚举业务名不含这些词，"
+    "结果里没有某对象=它的名称/别名/枚举业务名不含这些词，"
     "**不代表平台没有该口径**，可换更贴近业务的词再查一次，或 ask_user 让用户点名要看什么。")
 
 
@@ -636,6 +637,15 @@ def build_object_hits(keywords: list[str], objects: list[dict], dict_rows: list[
     return out
 
 
+GLOSSARY_PUBLIC_FIELDS = ("id", "term_cn", "term_en", "term_aliases", "term_type",
+                          "description", "matched_keywords")
+
+
+def _glossary_public(item: dict) -> dict:
+    """术语输出白名单：剥离 target_table/target_column/calculation 等物理表达式（护栏 §7）。"""
+    return {k: item.get(k) for k in GLOSSARY_PUBLIC_FIELDS if k in item}
+
+
 async def get_glossary(args):
     """业务术语查询; 支持 keywords 一次传多个(逗号分隔/JSON数组), 合并去重返回。
 
@@ -649,8 +659,9 @@ async def get_glossary(args):
 
         words = _dedupe(_split_multi(args.get("keywords")) or _split_multi(args.get("keyword")))
         if not words:
-            result = await asyncio.to_thread(TermService.list_terms, 1, 50, "")
-            return _text(result)
+            raw = await asyncio.to_thread(TermService.list_terms, 1, 50, "")
+            rows = [_glossary_public(r) for r in (raw.get("items") or [])]
+            return _text({"items": rows, "total": raw.get("total", len(rows))})
         words = words[:10]
         result = await asyncio.to_thread(TermService.search_terms, words)
         items = result.get("items") or []
@@ -661,7 +672,7 @@ async def get_glossary(args):
             if key in seen:
                 continue
             seen.add(key)
-            merged.append(item)
+            merged.append(_glossary_public(item))
         matched = sorted({w for it in merged for w in (it.get("matched_keywords") or [])})
         return _text({"items": merged, "total": len(merged),
                       "queried_keywords": words,
@@ -978,7 +989,8 @@ def fit_knowledge_result(result: dict, question: str,
     # 最后只保留回答必需的出处、对象/字典候选与逐源状态；增强关系明确省略。
     keep = ("count", "retrieval_top_k", "rag_source", "retrieval_source", "retrieval_ms", "knowledge_bases",
             "sources", "citations", "hit_object_keys", "dict_candidates", "dict_verify",
-            "doc_stale", "degraded", "degraded_reason", "question")
+            "doc_stale", "degraded", "degraded_reason", "question",
+            "scope_applied", "filtered_external_count", "details_omitted", "scope_note", "details_note")
     minimal = {k: out[k] for k in keep if k in out}
     minimal["chunks"] = [_knowledge_chunk_view(chunks_all[0], question, 300)] if chunks_all else []
     minimal.update({
@@ -992,7 +1004,27 @@ def fit_knowledge_result(result: dict, question: str,
     return enforce_payload_budget(minimal, budget, "knowledge_search")
 
 
-def _retrieve_and_enrich(question: str, ds_id: int, bound_kb_ids, system_scope_flag: bool) -> dict:
+def _filter_platform_synced_chunks(result: dict) -> tuple[dict, int]:
+    """scope=semantic：只保留平台同步语义语料命中，返回 (新结果, 被过滤的外部语料片段数)。"""
+    out = dict(result)
+    chunks = list(out.get("chunks") or [])
+    kept = [c for c in chunks if str(c.get("corpus_origin") or "") == "platform_synced"]
+    removed = len(chunks) - len(kept)
+    out["chunks"] = kept
+    out["count"] = len(kept)
+    kept_refs = {(str(c.get("title") or ""), str(c.get("knowledge_base") or "")) for c in kept}
+    cits = out.get("citations")
+    if isinstance(cits, list):
+        out["citations"] = [
+            c for c in cits
+            if (str(c.get("title") or ""), str(c.get("knowledge_base") or "")) in kept_refs]
+    from backend.modules.mind.rag.qmind_retriever import extract_object_keys
+    out["hit_object_keys"] = extract_object_keys(kept)
+    return out, removed
+
+
+def _retrieve_and_enrich(question: str, ds_id: int, bound_kb_ids, system_scope_flag: bool,
+                        scope: str = "all") -> dict:
     """单问题：多源知识检索 + 增强链（业务本体路由 / 图关系 / 行为路径）整体**同步**执行。
 
     必须是同步函数并由调用方丢进线程：增强链里有 DB/图查询，留在事件循环上会
@@ -1011,15 +1043,77 @@ def _retrieve_and_enrich(question: str, ds_id: int, bound_kb_ids, system_scope_f
     result = knowledge_retrieve(question, ds_id, bound_kb_ids, system_scope=system_scope_flag)
     retrieval_ms = int((time.perf_counter() - t0) * 1000)
     source = _classify_retrieval_source(result.get("rag_source"), result.get("count") or 0)
-    return _attach_edge_cases(
+    base = {**result, "retrieval_source": source, "retrieval_ms": retrieval_ms}
+    filtered_external = 0
+    if scope == "semantic":
+        base, filtered_external = _filter_platform_synced_chunks(base)
+    enrich_kw = _split_multi(question)
+    if scope == "semantic" and not (base.get("chunks") or []):
+        # 平台同步语义语料零命中：增强链也不按问题词从旁路抓口径充数（coverage 仍如实给扫描量）
+        enrich_kw = []
+    shaped = _attach_edge_cases(
         _attach_state_machines(
             _attach_paths(
-                _attach_graph_relations(_attach_dict_candidates(_attach_routes(
-                    {**result, "retrieval_source": source, "retrieval_ms": retrieval_ms}),
-                    question, ds_id)),
-                keywords=_split_multi(question)),
-            keywords=_split_multi(question)),
-        keywords=_split_multi(question))
+                _attach_graph_relations(
+                    _attach_dict_candidates(_attach_routes(base), question, ds_id)),
+                keywords=enrich_kw),
+            keywords=enrich_kw),
+        keywords=enrich_kw)
+    shaped["scope_applied"] = scope
+    shaped["filtered_external_count"] = filtered_external
+    if scope == "semantic":
+        shaped["scope_note"] = (
+            f"scope=semantic：仅保留平台同步语义语料（corpus_origin=platform_synced），"
+            f"已过滤外部语料片段 {filtered_external} 条"
+            + ("；平台同步语料本次零命中，未回退外部 FAQ 充数。" if not base.get("chunks") else "。"))
+    return shaped
+
+
+def _shape_knowledge_details(result: dict, include_details: bool = False) -> dict:
+    """默认只给 state_machines/routes/edge_cases 摘要计数/键名，显式 include_details=True 才给全文。"""
+    out = dict(result)
+    if include_details:
+        out["details_omitted"] = []
+        return out
+    omitted: list[str] = []
+    sms = out.get("state_machines")
+    if isinstance(sms, list) and sms:
+        out["state_machines"] = [
+            {k: v for k, v in {
+                "object_key": s.get("object_key"), "property": s.get("property"),
+                "dimension": s.get("dimension") or "",
+                "state_count": len(s.get("states") or []),
+                "transition_count": len(s.get("transitions") or []),
+            }.items() if v not in (None, "")}
+            for s in sms if isinstance(s, dict)
+        ]
+        omitted.append("state_machines")
+    rts = out.get("routes")
+    if isinstance(rts, list) and rts:
+        out["routes"] = [
+            {k: r[k] for k in ("object_key", "key", "name", "title", "route_key") if r.get(k) not in (None, "")}
+            for r in rts if isinstance(r, dict)
+        ]
+        omitted.append("routes")
+    ecs = out.get("edge_cases")
+    if isinstance(ecs, list) and ecs:
+        out["edge_cases"] = [
+            {k: e[k] for k in ("object_key", "name") if e.get(k) not in (None, "")}
+            for e in ecs if isinstance(e, dict)
+        ]
+        omitted.append("edge_cases")
+    out["details_omitted"] = omitted
+    if omitted:
+        out["details_note"] = (
+            "state_machines/routes/edge_cases 默认只给摘要计数/键名（details_omitted 列出已折叠项）；"
+            "需要迁移条件/例外处置全文时传 include_details=true。")
+    return out
+
+
+def _truthy_arg(v) -> bool:
+    if isinstance(v, bool):
+        return v
+    return str(v or "").strip().lower() in ("1", "true", "yes", "y")
 
 
 async def knowledge_search(args):
@@ -1045,20 +1139,26 @@ async def knowledge_search(args):
         # 会话已选源由服务端上下文提供；不把 datasource_id 暴露给 LLM——
         # 护栏 _check_source 本就拒绝非会话源，暴露可选参数只会诱导模型猜 id 而被反复拒。
         ds_id = (ctx.datasource_id if ctx else 0) or 0
+        scope = str(args.get("scope") or "all").strip().lower()
+        if scope not in ("all", "semantic"):
+            return _text({"error": "scope 仅支持 'all'（默认，含外部背景资料）或 'semantic'（仅平台同步语义语料）"},
+                         is_error=True)
+        include_details = _truthy_arg(args.get("include_details"))
         questions = _split_multi(args.get("questions")) or _split_multi(args.get("question"))
         questions = _dedupe(questions)[:8]
         if not questions:
             return _text({"error": "请传 question 或 questions(多个用逗号/JSON数组)"}, is_error=True)
         if len(questions) == 1:
             result = await asyncio.to_thread(
-                _retrieve_and_enrich, questions[0], ds_id, bound_kb_ids, system_scope_flag)
+                _retrieve_and_enrich, questions[0], ds_id, bound_kb_ids, system_scope_flag, scope)
             # 归因不写敏感 SQL/PII, 仅来源标签 + 耗时(护栏 §9)
             record_span(kind="retrieval", name="knowledge_search", status="success",
                         duration_ms=int(result.get("retrieval_ms") or 0),
                         input_text=questions[0][:200],
                         output_text=f"source={result.get('retrieval_source')} "
                                     f"count={result.get('count') or 0}")
-            fitted = fit_knowledge_result(result, questions[0])
+            fitted = fit_knowledge_result(
+                _shape_knowledge_details(result, include_details), questions[0])
             return _text(fitted, compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS)
         # 多问法**并发**检索（历史缺陷：for 循环串行，2 问=2 段检索时间直接叠加）。
         t0 = time.perf_counter()
@@ -1067,7 +1167,7 @@ async def knowledge_search(args):
         async def _one(qtext: str) -> dict:
             async with sem:
                 return await asyncio.to_thread(
-                    _retrieve_and_enrich, qtext, ds_id, bound_kb_ids, system_scope_flag)
+                    _retrieve_and_enrich, qtext, ds_id, bound_kb_ids, system_scope_flag, scope)
 
         fetched = await asyncio.gather(*(_one(q) for q in questions))
         wall_ms = int((time.perf_counter() - t0) * 1000)
@@ -1076,8 +1176,9 @@ async def knowledge_search(args):
         def _batch_view(per_result_budget: int) -> dict:
             fitted = [
                 {"question": item["question"],
-                 **fit_knowledge_result({k: v for k, v in item.items() if k != "question"},
-                                        item["question"], per_result_budget)}
+                 **fit_knowledge_result(
+                     _shape_knowledge_details({k: v for k, v in item.items() if k != "question"}, include_details),
+                     item["question"], per_result_budget)}
                 for item in raw_results
             ]
             attribution: dict[str, int] = {}
@@ -1086,9 +1187,22 @@ async def knowledge_search(args):
                 attribution[label] = attribution.get(label, 0) + 1
             attribution.setdefault("qmind_hit", 0)
             attribution.setdefault("local_hybrid_fallback", 0)
-            return {"results": fitted, "total": len(fitted),
+            all_chunks = [
+                {**c, "question": item["question"]}
+                for item in fitted for c in (item.get("chunks") or [])
+            ]
+            return {"chunks": all_chunks,
+                    "by_question": [
+                        {"question": x["question"], "count": x.get("count") or 0,
+                         "chunks_total": x.get("chunks_total", 0),
+                         "chunks_shown": x.get("chunks_shown", len(x.get("chunks") or [])),
+                         "doc_stale": x.get("doc_stale")}
+                        for x in fitted],
+                    "results": fitted, "total": len(fitted),
+                    "scope_applied": scope,
                     "attribution": attribution,
-                    "usage": "多问题已在一次调用内并发检索；结果按总字符预算裁剪，窄问题请单独查。"}
+                    "usage": "多问题已在一次调用内并发检索；chunks 为各问命中汇总（带 question 归属），"
+                             "by_question/results 为分问摘要与明细；结果按总字符预算裁剪，窄问题请单独查。"}
 
         per_result_budget = max(1000, (MAX_TOOL_PAYLOAD_CHARS - 1500) // len(raw_results))
         batch = _batch_view(per_result_budget)
@@ -1124,21 +1238,57 @@ _MAX_NETWORK_FLOW_ITEMS = 6
 _MAX_NETWORK_HOPS = 3
 
 
-def _business_graph_uris(system_scope_flag: bool) -> list[str]:
-    """业务网络的命名图域。
+def _business_graph_uris(system_scope_flag: bool = False, include_system: bool = False) -> list[str]:
+    """业务网络的命名图域：默认只含业务图 ds:0，显式 include_system=True 才并入系统图 ds:-1。
 
-    业务本体统一建在跨源聚合图 ``ds:0``（``oxigraph_store.graph_target_for_model``），
-    系统能力本体在 ``ds:-1`` —— 全命名图扫描会把系统本体的关系混进业务网络
-    （as-bot-system-waker 域边界）。系统图仅在策略授权 system 工具组时叠加
-    （能力叠加，不屏蔽业务）。
+    即使会话拥有 system 工具组（`system_scope_flag=True`），业务遍历也默认不混入
+    `account` 等系统能力节点（FIX-O-07）；只有调用方显式传 `include_system=True` 才叠加。
     """
     from backend.common.rdf.namespaces import ADH_NS
     from backend.semantics.graph_rag.oxigraph_store import SYSTEM_DATASOURCE_ID
 
     uris = [f"{ADH_NS}ds:0"]
-    if system_scope_flag:
+    if include_system:
         uris.append(f"{ADH_NS}ds:{SYSTEM_DATASOURCE_ID}")
     return uris
+
+
+def _network_relation_how_to(ctx) -> dict:
+    """按当前 policy.allowed ∩ 模式禁用生成三态关系取数建议（未授权通道绝不承诺）。"""
+    extra = getattr(ctx, "extra", None) or {}
+    runtime = extra.get("secure_runtime")
+    policy = getattr(runtime, "policy", None)
+    allowed = {str(x) for x in (getattr(policy, "allowed", None) or set())}
+    standard = {str(x) for x in (getattr(policy, "standard", None) or set())}
+
+    def _has(suffix: str) -> bool:
+        return suffix in allowed or any(a.endswith("__" + suffix) for a in allowed)
+
+    has_sem = _has("run_semantic_query")
+    has_bash = ("bash" in standard) or _has("bash")
+    has_export = _has("export_query_file")
+    from backend.modules.mind.execution import slash_commands
+    mode = str(extra.get("chat_mode") or "").strip().lower()
+    sql_ok = _has("execute_sql") and not slash_commands.deny_reason_for_tool(mode, "execute_sql")
+
+    opts: list[str] = []
+    if has_bash and has_sem:
+        opts.append("写沙箱脚本经 adh_semantic 循环语义查询按两侧业务键批量拉取并本地 DuckDB 关联"
+                    "（单批 limit≤2000、in≤500 键，游标由 SDK 生成），未匹配键可用回退键对补查，stdout 只打聚合摘要")
+    if has_export:
+        opts.append("用已授权的 export_query_file(intent_json=...) 分别自动分页落盘后在本地关联")
+    if has_sem:
+        opts.append("分两次用 run_semantic_query 先拉上游业务键集再按 in 过滤下游（单批 in≤500 键）")
+    non_join = "；或用".join(opts[:2]) if opts else (
+        "当前会话未授权跨源脚本/语义取数通道，请如实说明需管理员授权 run_semantic_query 或沙箱通道")
+    if sql_ok and has_bash:
+        non_join += "；本轮为 SOLO 且有 SQL 授权时，同引擎关系也可先经 check_sql/execute_sql 取数后脚本本地加工"
+    return {
+        "key_map": "跨源/跨引擎业务键映射（key_map，不可单 SQL JOIN）：" + non_join,
+        "semantic_only": "语义/路由型关系（无物理 JOIN，不进 SQL 跨表链）：" + non_join,
+        "sql_join": ("已登记物理关联：同引擎未超 3 跳时优先用 run_semantic_query 跨对象引用" if has_sem else "已登记物理关联，但当前未授权 run_semantic_query")
+                   + ("；跨源/超跳数或需大批量循环时：" + "；或用".join(opts[:2]) if opts else ""),
+    }
 
 
 def _path_view(path: dict) -> dict:
@@ -1174,7 +1324,8 @@ def _path_view(path: dict) -> dict:
     return view
 
 
-def _resolve_network(objects: list[str], max_hops: int, system_scope_flag: bool) -> dict:
+def _resolve_network(objects: list[str], max_hops: int, system_scope_flag: bool,
+                     include_system: bool = False) -> dict:
     """同步执行：图谱多跳遍历 + 按对象聚合的状态流转/行为路径口径。
 
     必须是同步函数并由调用方丢进线程：图查询与 canonical 读取都是阻塞 IO，
@@ -1189,7 +1340,7 @@ def _resolve_network(objects: list[str], max_hops: int, system_scope_flag: bool)
     out: dict = {"network_resolution": "ok"}
     try:
         out.update(traverse_network(objects, max_hops=max_hops,
-                                    graph_uris=_business_graph_uris(system_scope_flag)))
+                                    graph_uris=_business_graph_uris(system_scope_flag, include_system)))
     except Exception as e:  # noqa: BLE001 — 图不可达是本工具的主功能失败
         logger.exception("[traverse_business_network] 关系网络遍历失败（fail-loud）")
         out.update({
@@ -1241,7 +1392,7 @@ def _resolve_network(objects: list[str], max_hops: int, system_scope_flag: bool)
         degraded.append("behavior_paths")
 
     # 只回语义域标签，不回命名图 IRI（IRI 里带 ds 哨兵，属内部标识）。
-    out["scope"] = {"graphs": ["business", "system"] if system_scope_flag else ["business"]}
+    out["scope"] = {"graphs": ["business", "system"] if include_system else ["business"]}
     if degraded:
         out["degraded"] = True
         out["degraded_reason"] = degraded
@@ -1257,12 +1408,17 @@ def fit_network_result(result: dict, budget: int = MAX_TOOL_PAYLOAD_CHARS) -> di
     if not isinstance(result, dict):
         return enforce_payload_budget(result, budget, "traverse_business_network")
     out = dict(result)
+    edges_now = list(out.get("edges") or [])
+    out["edges_total"] = int(out.get("edges_total") or len(edges_now))
+    out["edges_returned"] = len(edges_now)
+    out.setdefault("edges_truncated", out["edges_returned"] < out["edges_total"])
     for key in ("state_machines", "behavior_paths", "cross_object_paths"):
         rows = out.get(key)
         if isinstance(rows, list) and len(rows) > _MAX_NETWORK_FLOW_ITEMS:
             out[key] = rows[:_MAX_NETWORK_FLOW_ITEMS]
             out[f"{key}_truncated"] = True
     if payload_chars(out) <= budget:
+        out.setdefault("truncated", False)
         return out
 
     # 第二刀：节点别名是冗余信息（业务名已在 name），先清空
@@ -1292,12 +1448,32 @@ def fit_network_result(result: dict, budget: int = MAX_TOOL_PAYLOAD_CHARS) -> di
                               if p.get("from") in kept_keys and p.get("to") in kept_keys]
         candidate["nodes_shown"] = len(kept)
         candidate["nodes_total"] = len(nodes)
+        candidate["edges_returned"] = len(candidate["edges"])
+        candidate["edges_truncated"] = len(candidate["edges"]) < int(out["edges_total"])
         if payload_chars(candidate) <= budget:
             candidate["truncated"] = True
             candidate["truncated_note"] = (
                 f"业务网络超出 {budget} 字符预算：仅保留离起点最近的 {len(kept)}/{len(nodes)} 个对象，"
                 "其外的对象、关系与路径未下发（**不得**据此断言它们之间无关系）。"
                 "需要更大范围时减少 objects 或分批查询。")
+            return candidate
+
+    # 边预算裁剪：edges 已按 hop 升序 + relation_kind 优先级排好，从尾部裁掉最不重要的边
+    cur_edges = list(out.get("edges") or [])
+    e_cands = sorted({int(len(cur_edges) * r) for r in (0.75, 0.5, 0.25)} | {30, 15, 5, 0}, reverse=True)
+    for e_keep in e_cands:
+        if e_keep >= len(cur_edges):
+            continue
+        candidate = dict(out)
+        candidate["edges"] = cur_edges[:e_keep]
+        candidate["edges_returned"] = e_keep
+        candidate["edges_truncated"] = e_keep < int(out["edges_total"])
+        candidate["truncated"] = True
+        candidate["truncated_note"] = (
+            f"业务网络超出 {budget} 字符预算：共 {out['edges_total']} 条关系仅下发优先级最高的前 {e_keep} 条"
+            f"（edges_total={out['edges_total']}, edges_returned={e_keep}, truncated=true）。"
+            "未下发关系**不得**据此断言为无关系；请减少 objects 或降低 max_hops 分批查询。")
+        if payload_chars(candidate) <= budget:
             return candidate
     return enforce_payload_budget(out, budget, "traverse_business_network")
 
@@ -1324,8 +1500,10 @@ async def traverse_business_network(args):
 
         from backend.modules.mind.execution.sdk_tools.scoped_metadata import system_scope
         system_scope_flag = system_scope(ctx)
+        include_system = _truthy_arg(args.get("include_system"))
 
-        result = await asyncio.to_thread(_resolve_network, objects, max_hops, system_scope_flag)
+        result = await asyncio.to_thread(
+            _resolve_network, objects, max_hops, system_scope_flag, include_system)
         if result.get("network_resolution") != "ok":
             # 图不可达 = 主功能失败：显式报错，不得把空网络说成「对象之间没关系」。
             return _text({
@@ -1346,6 +1524,28 @@ async def traverse_business_network(args):
             result["inputs_truncated"] = True
             result["inputs_shown"] = objects
         result["max_hops"] = max_hops
+        result["include_system"] = include_system
+        result["scope"] = "business+system" if include_system else "business"
+        how_to_map = _network_relation_how_to(ctx)
+        node_hops = {str(n.get("object_key") or ""): int(n.get("hop") or 0)
+                     for n in (result.get("nodes") or []) if isinstance(n, dict)}
+        rel_rank = {"sql_join": 0, "key_map": 1, "semantic_only": 2}
+        sorted_edges = []
+        for e in (result.get("edges") or []):
+            if not isinstance(e, dict):
+                continue
+            e = dict(e)
+            rk = str(e.get("relation_kind") or (
+                "sql_join" if e.get("join_registered") else "semantic_only"))
+            e["relation_kind"] = rk
+            e["how_to"] = how_to_map.get(rk, how_to_map["semantic_only"])
+            hop = min(node_hops.get(str(e.get("source") or ""), 99),
+                      node_hops.get(str(e.get("target") or ""), 99))
+            sorted_edges.append((hop, rel_rank.get(rk, 3), str(e.get("source") or ""),
+                                 str(e.get("target") or ""), e))
+        sorted_edges.sort(key=lambda t: t[:4])
+        result["edges"] = [t[4] for t in sorted_edges]
+        result["edges_total"] = len(result["edges"])
         fitted = fit_network_result(result)
         # 归因不写敏感 SQL/PII，仅规模 + 耗时（护栏 §9）
         record_span(kind="retrieval", name="traverse_business_network", status="success",
@@ -1360,11 +1560,17 @@ async def traverse_business_network(args):
         return _text({"error": "业务关系网络未完成，请稍后重试或联系管理员"}, is_error=True)
 
 
+#: list_datasets 工具整体字符预算硬门（远低于宿主 harness 单次工具结果大小上限）
+LIST_DATASETS_MAX_CHARS = 24_000
+_LIST_DATASETS_DESC_MAX = 120
+
+
 async def list_datasets(args):
-    """列出当前用户可见的 BI 数据集(治理建模层)."""
+    """列出当前用户可见的 BI 数据集(治理建模层)：默认隔离会话直建产物，分页+字符预算硬门。"""
     from backend.modules.mind.execution.sdk_tools.context import get_execution_context
 
     ctx = get_execution_context()
+    args = args or {}
     try:
         from backend.modules.viz.services import dataset_service
         identity = {
@@ -1373,24 +1579,85 @@ async def list_datasets(args):
             "role": (ctx.user_role if ctx else "") or "",
             "workspace_id": (ctx.workspace_id if ctx else 0) or 0,
         }
-        items = await asyncio.to_thread(
-            dataset_service.list_datasets, identity, args.get("keyword") or "")
-        return _text({
-            "datasets": [
-                {"id": d["id"], "name": d["name"], "source_type": d["source_type"],
-                 "object_key": d.get("object_key") or "", "description": d.get("description") or "",
-                 "field_count": d.get("field_count"),
-                 # 可用数据源范围只回业务名（护栏 §7）：多源数据集靠 site/datasource 逐查询定源
-                 "datasource": d.get("datasource_name") or "",
-                 "available_datasources": d.get("available_source_names") or [],
-                 "usable_datasources": d.get("usable_now") or []}
-                for d in items
-            ],
-            "total": len(items),
-            "usage": ("用 query_dataset(name=...) 取数; 已内置行级范围/RLS/敏感脱敏, 与看板同口径。"
-                      "available_datasources 多于 1 个源的数据集可跨源执行：用 site（站点业务名）或 "
-                      "datasource（数据源业务名）指定本站；不传则由服务端按会话源/执行源定源。"),
-        })
+        keyword = str(args.get("keyword") or "").strip()
+        object_key = str(args.get("object_key") or "").strip()
+        include_adhoc = bool(args.get("include_adhoc", False))
+        try:
+            limit = int(args.get("limit") if args.get("limit") is not None else 50)
+            offset = int(args.get("offset") or 0)
+        except (TypeError, ValueError):
+            return _text({"error": "limit/offset 必须为整数（limit 1..200，offset >= 0）"}, is_error=True)
+        limit = max(1, min(limit, 200))
+        offset = max(0, offset)
+
+        def _fetch():
+            rows = dataset_service.list_datasets(
+                identity, keyword=keyword, exclude_adhoc=not include_adhoc,
+                object_key=object_key, limit=limit, offset=offset, keep_unexecutable=True)
+            total = dataset_service.count_datasets(
+                identity, keyword=keyword, exclude_adhoc=not include_adhoc, object_key=object_key)
+            excluded = 0
+            if not include_adhoc:
+                raw_total = dataset_service.count_datasets(
+                    identity, keyword=keyword, exclude_adhoc=False, object_key=object_key)
+                excluded = max(0, int(raw_total) - int(total))
+            return rows or [], int(total), excluded
+
+        items, total, excluded_adhoc_count = await asyncio.to_thread(_fetch)
+
+        def _compact(d: dict) -> dict:
+            raw_desc = str(d.get("description") or "")
+            desc_cut = raw_desc[:_LIST_DATASETS_DESC_MAX]
+            return {
+                "id": d["id"], "name": d["name"], "source_type": d["source_type"],
+                "object_key": d.get("object_key") or "",
+                "description": desc_cut,
+                "description_truncated": len(raw_desc) > _LIST_DATASETS_DESC_MAX,
+                "field_count": d.get("field_count"),
+                # 可用数据源范围只回业务名（护栏 §7）：多源数据集靠 site/datasource 逐查询定源
+                "datasource": d.get("datasource_name") or "",
+                "available_datasources": d.get("available_source_names") or [],
+            }
+
+        compact_items = [_compact(d) for d in items]
+
+        def _envelope(kept: list[dict], budget_cut: bool) -> dict:
+            returned = len(kept)
+            has_next = bool(kept) and (offset + returned < total)
+            env = {
+                "datasets": kept,
+                "total": total,
+                "returned": returned,
+                "offset": offset,
+                "next_offset": (offset + returned) if has_next else None,
+                "truncated": bool(budget_cut or has_next),
+                "excluded_adhoc_count": excluded_adhoc_count,
+                "usage": ("分页/关键词清单工具：用 query_dataset(name=...) 取数（内置 RLS/脱敏，与看板同口径）；"
+                          "禁止不带 keyword/object_key 连续全量翻页搬运，请用 keyword/object_key 精准查。"
+                          "available_datasources 多于 1 个源时用 site 或 datasource（业务名）指定目标源。"),
+            }
+            if excluded_adhoc_count > 0:
+                env["adhoc_hint"] = (
+                    f"另有 {excluded_adhoc_count} 个会话直建数据集已隐藏，传 include_adhoc=true 可查看。")
+            if budget_cut:
+                env["hint"] = (
+                    "本页超出单次结果字符预算，已缩减返回条数（未回的行可用 next_offset 续取，"
+                    "但更推荐用 keyword 或 object_key 缩小范围）。")
+            return env
+
+        # 整体字符预算硬门：超预算缩减当前页返回条数（保留前缀顺序），绝不整包爆 harness 上限
+        kept = compact_items
+        budget_cut = False
+        while True:
+            env = _envelope(kept, budget_cut)
+            size = len(json.dumps(env, ensure_ascii=False, default=str))
+            if size <= LIST_DATASETS_MAX_CHARS or not kept:
+                break
+            budget_cut = True
+            keep_n = max(1, int(len(kept) * 0.7)) if len(kept) > 1 else 0
+            kept = kept[:keep_n]
+        return _text(_envelope(kept, budget_cut), compact=True,
+                     max_chars=LIST_DATASETS_MAX_CHARS, tool_name="list_datasets")
     except Exception as e:
         logger.error("list_datasets error: %s", e)
         return _text({"error": str(e)}, is_error=True)
@@ -1567,9 +1834,9 @@ TOOL_SPECS = [
             "不要凭术语表、SQL 结果或常识推断、改写或另造；目录与平台语义层文档都没有的名称一律不得使用。"
             "趋势用 is_time=true 的维度并配 time_grain；enum 给出枚举码值→业务名，filter 两种写法都可；"
             "relations 列出对象间关联；dimensions/metrics 的 name/aliases/unit/口径以本目录返回为准。"
-            "**keyword 必填**：空关键词的全量列举已取消（整层字典 60KB+ 会被运行时判「输出过大」截断）。"
-            "多个概念用逗号分隔或 JSON 数组一次带齐。**只回命中条目**（BM25+子串排序取 topK），"
-            "每个对象附 metric_total/dimension_total（该对象一共多少条）；要取某对象全量口径用 object=\"<object>\"。"
+            "keyword 与 object 至少其一：已知对象用 object=\"<object_key>\" 一次拿全该对象全量字典指标/维度（mode=object_full）；"
+            "按词检索时用 keyword（多个概念逗号分隔或 JSON 数组一次带齐），**只回命中条目**（BM25+子串排序取 topK），"
+            "每个对象附 metric_total/dimension_total（该对象一共多少条），避免整层字典超预算被截断。"
         ),
         "schema": {"keyword": Annotated[Optional[str],
                      "指标/维度/对象的业务关键词（与 object 二选一）。多个概念一次带齐："
@@ -1638,7 +1905,12 @@ TOOL_SPECS = [
             "`by_action_nature=static` 的动作是**业务过程描述，AI 不可执行**，不得声称能做或已做；"
             "`state_machine_resolution=failed` 表示解析不可用（**不等于**未建模），无命中才说「状态流转尚未建模」，"
             "两种情况都不得自行推测迁移规则。"
-            "`state_machine_coverage` 给出本次实际扫描的模型/对象数：`state_machines=[]` 时先看它——"
+            "输入契约：`question`（单问）或 `questions`（多问 JSON 数组/逗号分隔，≤8）；可选 `scope`（`'all'` 默认 / `'semantic'` 只留平台同步语义语料，"
+            "回 `scope_applied`/`filtered_external_count`，零命中不回退外部 FAQ 充数）与 `include_details`（默认 false，状态机/路由/长尾边界只回摘要计数/键名"
+            "并在 `details_omitted` 标明，true 才展开全文）。"
+            "返回契约：主数组恒为 `chunks`（单问即命中片段；多问为带 `question` 归属的汇总片段，另附 `by_question` 摘要与 `results` 分问明细）。"
+            "查完整对象指标/维度清单直接 `get_metrics(object=...)` 一次拿全，不必连发多次 RAG。"
+            "`state_machine_coverage` 给出本次实际扫描的模型/对象数（active 口径）：`state_machines=[]` 时先看它——"
             "有覆盖量才能说「已扫描 N 个模型 M 个对象，均未声明状态流转」，否则只能说本次未命中。"
             "`edge_cases[]` 是命中对象的**长尾边界口径**：异常/例外情况下业务怎么处置（`situation`/`handling`），"
             "`related_states`/`related_rules`（含规则人话 `statement`）指向约束它的状态与规则；"
@@ -1650,6 +1922,8 @@ TOOL_SPECS = [
         "schema": {
             "question": Annotated[Optional[str], "Single natural-language question, e.g. '上个月的销售额'"],
             "questions": Annotated[Optional[str], "Prefer 1~3 focused questions; max 8 in one concurrent call — results aligned by order and capped by total char budget"],
+            "scope": Annotated[Optional[str], "'all' (default, includes external background corpus) or 'semantic' (only platform_synced ontology docs; zero-hit never falls back to external FAQ)"],
+            "include_details": Annotated[Optional[bool], "Default false: state_machines/routes/edge_cases return compact summaries with details_omitted; set true for full transition/edge-case text"],
         },
         "handler": knowledge_search,
     },
@@ -1667,8 +1941,14 @@ TOOL_SPECS = [
             "`object`/`objects` 只能传业务名、别名或 object key，**不得改写、不得自造**；"
             "对不上的名称会进 `unresolved` 并回抛 `candidates` 真实候选，全部对不上时整体报错（宁缺勿错）。 "
             "`nodes[].hop` 是离最近起点的跳数（0=起点）；`edges[]` 只给声明方向，"
-            "`join_registered=false` 表示该关系是语义/路由型关系、**没有可编译的物理关联**，"
-            "不得把它当成 run_semantic_query 的跨对象取数链（那会取不到数）。 "
+            "`join_registered=false` 表示该关系是语义/路由型或业务键映射关系、**没有可编译的物理关联**，"
+            "不得把它当成 run_semantic_query 的跨对象 SQL 取数链（那会取不到数）。 "
+            "`edges[].relation_kind` 三态：`sql_join`（可编译单 SQL JOIN）/ `key_map`（跨源业务键映射，附 `key_map` 有序业务键对，"
+            "不可单 SQL JOIN，按 `how_to` 在沙箱脚本内循环语义查询本地关联）/ `semantic_only`（纯语义关系）；"
+            "`how_to` 已按本轮实际授权与模式生成，未授权通道不会承诺。"
+            "默认只遍历业务图（即使会话有 system 工具组也不混 `account` 等系统节点）；确需系统能力关系时显式传 `include_system=true`"
+            "（返回 `scope.graphs` 如实反映）。边按 hop 与关系类型排序，返回 `edges_total`/`edges_returned`/`truncated`，"
+            "被预算裁掉的边数显式可见。 "
             "`state_machines[]` 是**各对象自己的**状态流转口径：不同对象的状态机不得拼成一条迁移；"
             "跨对象的先后顺序只认 `behavior_paths[].steps`（每步带 `order` 与 `object_key`），"
             "`cross_object_paths[]` 列出其中真正跨 ≥2 个对象的路径（其 steps 见 behavior_paths）。"
@@ -1685,6 +1965,7 @@ TOOL_SPECS = [
             "object": Annotated[Optional[str], "单个业务对象名/别名/object key，如「案例」"],
             "objects": Annotated[Optional[str], "多个对象一次带齐（最多 6 个）：逗号分隔或 JSON 数组，如「案例,订单」"],
             "max_hops": Annotated[Optional[int], "展开跳数 1~3，默认 2；超过 3 跳语义层也编译不出取数链"],
+            "include_system": Annotated[Optional[bool], "Default false: traverse business graph ds:0 only (never mixes system account/role nodes). Set true to also include system capability graph."],
         },
         "handler": traverse_business_network,
     },
@@ -1692,11 +1973,22 @@ TOOL_SPECS = [
         "name": "list_datasets",
         "description": (
             "List published BI datasets visible to the current user (governed modeling layer on "
-            "top of the ontology). Each dataset has a stable name, fields (dimensions/measures) "
-            "and row-scope policy. Prefer querying a published dataset over ad-hoc "
-            "run_semantic_query when one matches the user's question — same numbers as dashboards."
+            "top of the ontology) as compact summaries with server-side pagination. By default "
+            "AI chat ad-hoc session-created datasets ('ai_session') are excluded and reported via "
+            "excluded_adhoc_count (pass include_adhoc=true to include them). Returns total, returned, "
+            "offset, next_offset, truncated; descriptions are capped at 120 chars. Use keyword or "
+            "object_key to narrow down; do NOT loop paging the entire catalog without filters. "
+            "Each dataset has a stable name, fields (dimensions/measures) and row-scope policy. "
+            "Prefer querying a published dataset over ad-hoc run_semantic_query when one matches "
+            "the user's question — same numbers as dashboards."
         ),
-        "schema": {"keyword": Annotated[Optional[str], "Optional name/description keyword"]},
+        "schema": {
+            "keyword": Annotated[Optional[str], "Optional name/description keyword"],
+            "object_key": Annotated[Optional[str], "Optional owning business object key filter (exact match)"],
+            "include_adhoc": Annotated[Optional[bool], "Include AI session ad-hoc datasets (default false; excluded count is always reported in excluded_adhoc_count)"],
+            "limit": Annotated[Optional[int], "Page size 1..200 (default 50)"],
+            "offset": Annotated[Optional[int], "Pagination offset >= 0 (default 0); use next_offset from the previous response"],
+        },
         "handler": list_datasets,
     },
     {

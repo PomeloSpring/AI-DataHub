@@ -148,6 +148,39 @@ def _get_table_detail_with_global(table_name: str, workspace_id: int):
 
 # ── 工具 handler(SDK 无关) ─────────────────────────────────────
 
+def _aggregate_tables_by_name(rows: list[dict], allowed_ids, ds_names: dict) -> list[dict]:
+    """同名表跨源聚合：附角色授权集内包含该表的源业务名列表（available_datasources）。
+
+    显式给定 allowed_ids（含空列表）时只聚合授权集内源的行，防未授权源名/描述泄露。
+    """
+    allowed_set = None if allowed_ids is None else {
+        int(i) for i in allowed_ids if str(i or "").strip() != ""}
+    grouped: dict[str, list[dict]] = {}
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        try:
+            ds_id = int(r.get("datasource_id") or 0)
+        except (TypeError, ValueError):
+            ds_id = 0
+        if allowed_set is not None and ds_id not in allowed_set:
+            continue
+        grouped.setdefault(str(r.get("table_name") or ""), []).append(r)
+    out = []
+    for tname, grp in grouped.items():
+        base = dict(grp[0])
+        names = []
+        for r in grp:
+            ds_id = int(r.get("datasource_id") or 0)
+            nm = ds_names.get(ds_id) or ""
+            if nm and nm not in names:
+                names.append(nm)
+        base["available_datasources"] = sorted(names)
+        base.pop("datasource_id", None)
+        out.append(base)
+    return out
+
+
 async def search_metadata(args):
     from backend.modules.mind.execution.sdk_tools.context import get_execution_context
 
@@ -160,7 +193,14 @@ async def search_metadata(args):
             ctx.workspace_id,
             10,
         )
-        return _text(_strip_physical_ids(result, _ds_name_map()),
+        ds_names = _ds_name_map()
+        extra = (getattr(ctx, "extra", None) or {})
+        allowed_ids = extra.get("available_datasource_ids")
+        result["tables"] = _aggregate_tables_by_name(result.get("tables") or [], allowed_ids, ds_names)
+        result["search_note"] = (
+            "tables 已按 table_name 聚合（支持驼峰/下划线等价匹配）；available_datasources 给出当前角色授权集内"
+            "包含该表的数据源业务名，执行 SQL 前仍需用 site/datasource 明确目标源，服务端不替模型猜源。")
+        return _text(_strip_physical_ids(result, ds_names),
                      compact=True, max_chars=MAX_TOOL_PAYLOAD_CHARS,
                      tool_name="search_metadata")
     except Exception as e:
@@ -212,8 +252,11 @@ TOOL_SPECS = [
         "name": "search_metadata",
         "description": (
             "Search the data catalog for tables, columns, metrics and business terms by keyword. "
-            "Use this FIRST to discover which tables exist before writing any SQL. "
-            "Prefer specific keywords (e.g. 'orders', '用户'); pass empty string to browse all."
+            "Supports camelCase / snake_case equivalence (e.g. userCode matches user_code) and searches "
+            "table_name/table_comment/table_business_desc/keywords/domain_tag/column_name. "
+            "Returned tables are aggregated by table_name with available_datasources (business names within "
+            "your role authorization) — pick site/datasource explicitly before executing SQL. "
+            "Prefer specific keywords (e.g. 'orders', '用户')."
         ),
         "schema": {
             "query": Annotated[str, "Search keyword, e.g. '用户' or 'sales'; empty means list all"],

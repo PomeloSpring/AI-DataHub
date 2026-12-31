@@ -86,10 +86,13 @@ def run_case(case: Case) -> dict:
 
     payload = case.payload or {}
     observed: dict = {"parsed": None, "bound": False, "planned": False,
-                     "sql": "", "warnings": [], "sources": {}}
+                     "sql": "", "warnings": [], "sources": {}, "parse_error": "",
+                     "error_code": "", "time_filter": {}}
 
     with _patched_resolver_catalog():
-        q, err, _notes = parse_intent(payload.get("intent") or {})
+        # strict=True 由用例显式开启（LLM 主路同口径：未知键/残缺 filter 硬拒）；缺省 False 不影响存量用例。
+        q, err, _notes = parse_intent(payload.get("intent") or {},
+                                      strict=bool(payload.get("strict", False)))
         if err:
             observed["intent_rejected"] = True
             observed["parse_error"] = err
@@ -106,10 +109,13 @@ def run_case(case: Case) -> dict:
         p = plan(q, binding)
         if p is None:
             return observed
+        prov = p.provenance or {}
         observed["planned"] = True
         observed["sql"] = p.sql or ""
         observed["warnings"] = list(p.warnings or [])
-        observed["sources"] = dict((p.provenance or {}).get("resolution_sources") or {})
+        observed["sources"] = dict(prov.get("resolution_sources") or {})
+        observed["error_code"] = str(prov.get("error_code") or "")
+        observed["time_filter"] = dict(prov.get("time_filter") or {})
     return observed
 
 

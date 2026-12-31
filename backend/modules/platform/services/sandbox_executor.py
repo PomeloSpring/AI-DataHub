@@ -212,7 +212,7 @@ class SessionToolSandbox:
             ) from exc
 
     @staticmethod
-    def command(runtime, name):
+    def command(runtime, name, *, gw_dir: str | None = None):
         import uuid
         image = _python_runtime_image()
         container = f"adh-agent-{runtime.key}-{uuid.uuid4().hex}"
@@ -223,7 +223,7 @@ class SessionToolSandbox:
             gid = os.getgid() or 65534
         else:
             uid = gid = 65534  # Windows 宿主：容器内固定以 nobody 运行（与镜像 USER 65534 对齐）
-        return container, [
+        argv = [
             "docker", "run", "--name", container, "--pull=never", "--rm", "-i",
             "--label", f"adh.agent.session={runtime.key}",
             "--label", f"adh.agent.execution={runtime.token}",
@@ -231,22 +231,31 @@ class SessionToolSandbox:
             "--security-opt=no-new-privileges", "--pids-limit=64",
             f"--memory={_sandbox_memory_mb()}m", f"--memory-swap={_sandbox_memory_mb()}m", "--cpus=1",
             "--user", f"{uid}:{gid}", "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
-            "--mount", mount, "--workdir", "/workspace", image,
+            "--mount", mount,
         ]
+        if gw_dir:
+            # UDS 语义桥目录整目录 bind 到 /run/adh-gw（不依赖 IP 网络；目录 0o555 保护 socket）
+            argv += ["--mount", f"type=bind,src={gw_dir},dst=/run/adh-gw"]
+        argv += ["--workdir", "/workspace", image]
+        return container, argv
 
     @staticmethod
-    async def run(runtime, name, args):
+    async def run(runtime, name, args, *, gw_dir: str | None = None):
         # 后端可插拔：docker（默认/生产）或 bwrap（本地开发）；两者均 fail-closed，
         # 后端不可用即显式报错，绝不回退到宿主裸跑（沙箱安全隔离硬性规范）。
         if resolve_backend() == "bwrap":
-            return await SessionToolSandbox._run_bwrap(runtime, name, args)
-        return await SessionToolSandbox._run_docker(runtime, name, args)
+            if gw_dir is None:
+                return await SessionToolSandbox._run_bwrap(runtime, name, args)
+            return await SessionToolSandbox._run_bwrap(runtime, name, args, gw_dir=gw_dir)
+        if gw_dir is None:
+            return await SessionToolSandbox._run_docker(runtime, name, args)
+        return await SessionToolSandbox._run_docker(runtime, name, args, gw_dir=gw_dir)
 
     @staticmethod
-    async def _run_docker(runtime, name, args):
+    async def _run_docker(runtime, name, args, *, gw_dir: str | None = None):
         import asyncio
         runtime.verify()
-        container, command = SessionToolSandbox.command(runtime, name)
+        container, command = SessionToolSandbox.command(runtime, name, gw_dir=gw_dir)
         payload = json.dumps({"name": name, "args": args}, ensure_ascii=False).encode()
         if len(payload) > 500_000:
             raise ValueError("工具参数超过大小限制")
@@ -320,7 +329,7 @@ class SessionToolSandbox:
 
     # ── bwrap 后端（bubblewrap 用户命名空间；本地开发等价隔离）──────────
     @staticmethod
-    def bwrap_command(runtime, name, cfg=None):
+    def bwrap_command(runtime, name, cfg=None, *, gw_dir: str | None = None):
         """构造 bwrap argv：只挂本会话目录（非写只读）、断网、非 root、无宿主泄漏。
 
     两种镜像来源（mode）：
@@ -361,17 +370,24 @@ class SessionToolSandbox:
                 raise ValueError("bwrap rootfs 模式缺少 rootfs_dir：请配置或改用 mode=host-python")
             root_args = ["--ro-bind", rootfs, "/"]
             python = "python"
-        return [
+        argv = [
             "bwrap",
             "--unshare-net", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup",
             "--die-with-parent", "--new-session",
             *root_args,
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        ]
+        if gw_dir:
+            # 私有 tmpfs /run：确保 rootfs 只读挂载下也能建挂载点，且与宿主 /run 完全隔离；
+            # 必须挂在 *envs / --chdir 之前。
+            argv += ["--tmpfs", "/run", "--bind", str(gw_dir), "/run/adh-gw"]
+        argv += [
             bind, str(runtime.workspace), "/workspace",
             *envs,
             "--chdir", "/workspace",
             python, "-I", "/opt/agent/sandbox_worker.py",
         ]
+        return argv
 
     @staticmethod
     def _ensure_bwrap():
@@ -403,11 +419,11 @@ class SessionToolSandbox:
                 "（检查 bubblewrap/挂载权限；非 root 部署可能需 user namespace 或改用 Docker 后端）")
 
     @staticmethod
-    async def _run_bwrap(runtime, name, args):
+    async def _run_bwrap(runtime, name, args, *, gw_dir: str | None = None):
         import asyncio
         runtime.verify()
         cfg = _bwrap_config()
-        command = SessionToolSandbox.bwrap_command(runtime, name, cfg)
+        command = SessionToolSandbox.bwrap_command(runtime, name, cfg, gw_dir=gw_dir)
         payload = json.dumps({"name": name, "args": args}, ensure_ascii=False).encode()
         if len(payload) > 500_000:
             raise ValueError("工具参数超过大小限制")

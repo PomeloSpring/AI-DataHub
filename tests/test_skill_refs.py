@@ -309,7 +309,7 @@ def test_guide_tool_description_explains_ref():
 def test_analysis_refs_come_from_the_shared_pool():
     base = skill_loader.load_skill("data-analysis")["refs"]
     copy = skill_loader.load_skill("pro-analysis")["refs"]
-    assert len(base) == 5, "data-analysis 必须声明 5 份参考剧本"
+    assert len(base) == 6, "data-analysis 必须声明 6 份参考剧本"
     assert [(r["key"], r["file"]) for r in copy] == [(r["key"], r["file"]) for r in base]
     for ref in base:
         assert ref["file"].startswith(skill_loader.SHARED_REFS_DIR + "/"), \
@@ -325,7 +325,7 @@ def test_no_per_skill_copies_of_shared_refs_are_left():
     for name in ("data-analysis", "pro-analysis"):
         assert not (root / name / "references").exists(), f"{name} 又开了一份 ref 副本"
     pool = root / skill_loader.SHARED_REFS_DIR / "references"
-    assert pool.is_dir() and len(list(pool.glob("*.md"))) == 5, "共享池必须是那 5 份的唯一落点"
+    assert pool.is_dir() and len(list(pool.glob("*.md"))) == 6, "共享池必须是那 6 份的唯一落点"
 
 
 def test_shared_ref_resolves_outside_the_skill_dir(tmp_path, monkeypatch):
@@ -368,9 +368,9 @@ def test_pro_analysis_reads_the_same_bytes_as_data_analysis():
 
 def test_pro_analysis_advertises_the_same_ref_index():
     skills = as_bots.load_skills(["pro-analysis"])
-    assert skills and len(skills[0]["refs"]) == 5
+    assert skills and len(skills[0]["refs"]) == 6
     line = pc._skill_lines(skills, [], {})[0]
-    assert "参考剧本 5 份" in line
+    assert "参考剧本 6 份" in line
     for ref in skills[0]["refs"]:
         assert ref["key"] in line, "advertise 漏了 key，模型按 key 取回时无从下手"
 

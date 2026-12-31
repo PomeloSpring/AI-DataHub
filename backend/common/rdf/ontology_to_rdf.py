@@ -879,7 +879,15 @@ def _emit_link_instance(lines: list[str], src_iri: str, src_key: str, rel: dict)
         return
     tgt_iri = _class_iri(target)
     rel_name = _safe_uri(str(rel.get("type") or rel.get("name") or "linked"))
-    join_expr = str(rel.get("join") or "")
+    km = rel.get("key_map") or []
+    km_clean = [
+        {"from_prop": str(p.get("from_prop") or "").strip(),
+         "to_prop": str(p.get("to_prop") or "").strip()}
+        for p in km if isinstance(p, dict)
+        and str(p.get("from_prop") or "").strip() and str(p.get("to_prop") or "").strip()
+    ] if isinstance(km, list) else []
+    # 含 key_map 的业务键映射边绝不带物理 join（应用层循环关联，不进 SQL JOIN 编译）
+    join_expr = "" if km_clean else str(rel.get("join") or "")
     cardinality = str(rel.get("cardinality") or "")
     link_label = rel.get("description") or rel.get("label") or rel_name
 
@@ -897,6 +905,10 @@ def _emit_link_instance(lines: list[str], src_iri: str, src_key: str, rel: dict)
     if cardinality:
         lines.append(f'    adh:cardinality "{_escape(cardinality)}"^^xsd:string ;')
     lines.append(f'    adh:joinExpr "{_escape(join_expr)}"^^xsd:string ;')
+    if km_clean:
+        import json as _json
+        km_json = _json.dumps(km_clean, ensure_ascii=False)
+        lines.append(f'    adh:keyMapSpec "{_escape(km_json)}"^^xsd:string ;')
     lines.append(f'    rdfs:label "{_escape(str(link_label))}"@zh .')
     lines.append("")
 

@@ -173,12 +173,21 @@ def execute(name, args, ctx, resource_scope=None):
 
     if name == "get_glossary":
         from backend.modules.mind.rag import terminology_manager
-        rows = terminology_manager.get_all_terms(datasource_id)
+        rows = terminology_manager.get_all_terms(datasource_id)  # 已按 is_active=1 加载
         keyword = str(args.get("keywords") or args.get("keyword") or "").strip()
-        terms = [{"name": r.get("term_cn"), "aliases": r.get("term_aliases"), "description": r.get("description")}
-                 for r in rows if int(r.get("datasource_id") or 0) in (0, datasource_id)
-                 and (not keyword or keyword in str(r.get("term_cn", "")))]
-        return {"items": terms[:50]}
+
+        def _term_hit(r):
+            if int(r.get("datasource_id") or 0) not in (0, datasource_id):
+                return False
+            if not keyword:
+                return True
+            hay = f"{r.get('term_cn') or ''} {r.get('term_en') or ''} {r.get('term_aliases') or ''}"
+            return keyword in hay
+
+        terms = [{"id": r.get("id"), "name": r.get("term_cn"), "term_cn": r.get("term_cn"),
+                  "aliases": r.get("term_aliases"), "description": r.get("description")}
+                 for r in rows if _term_hit(r)]
+        return {"items": terms[:50], "total": min(len(terms), 50)}
     if name == "list_datasources":
         out = []
         if system:
@@ -482,12 +491,31 @@ def execute(name, args, ctx, resource_scope=None):
     expand = bool(object_key_want)
     objects = []
     candidate_limit = result_limit if name in ("search_metadata", "search_ontology") else 50
+    dict_names_by_obj: dict = {}
+    if want_dynamic and name in ("search_ontology", "get_ontology_model"):
+        okeys = sorted({str(obj.get("key") or "") for _, _, obj, _, _, _ in candidates[:candidate_limit]
+                        if obj.get("key")})
+        if okeys:
+            try:
+                marks = ",".join(["%s"] * len(okeys))
+                for r in execute_query(
+                        f"SELECT bound_object_key, name, name_en FROM adh_metrics "
+                        f"WHERE is_active=1 AND bound_object_key IN ({marks})",
+                        tuple(okeys)) or []:
+                    bucket = dict_names_by_obj.setdefault(str(r.get("bound_object_key") or ""), set())
+                    for k in ("name", "name_en"):
+                        v = str(r.get(k) or "").strip()
+                        if v:
+                            bucket.add(v)
+            except Exception:  # noqa: BLE001 — 增强查询失败不毁读接口主结果
+                dict_names_by_obj = {}
     for view, raw_props, obj, doc, maps, index in candidates[:candidate_limit]:
+        dm_names = dict_names_by_obj.get(str(obj.get("key") or ""), set())
         if want_dynamic:
             # 关系与动态层计数：摘要面必须给（**0 也给**），否则模型把「本次没下发」当「本体没登记」
             view["link_count"] = len([l for l in (obj.get("links") or []) if isinstance(l, dict)])
             view.update(ov.object_dynamic_counts(obj, doc, index))
-            view.update(ov.object_extra_view(obj))
+            view.update(ov.object_extra_view(obj, dict_metric_names=dm_names))
         if expand:
             props = [v for v in (_prop_view(p) for p in raw_props) if v]
             view["properties"] = props
@@ -498,7 +526,7 @@ def execute(name, args, ctx, resource_scope=None):
                 links = ov.object_links(obj, maps)
                 if links:
                     view["links"] = links
-                dyn = ov.object_dynamic_view(obj, doc, maps, index)
+                dyn = ov.object_dynamic_view(obj, doc, maps, index, dict_metric_names=dm_names)
                 if dyn:
                     view.update(dyn)
                 view["dynamic_note"] = ov.dynamic_note(True, ml_counts, include_model_level,

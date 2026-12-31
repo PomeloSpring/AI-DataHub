@@ -152,9 +152,12 @@ def test_kb_sync_failure_is_loud_not_silent(monkeypatch):
 
 def _stub_sync_internals(monkeypatch, uploaded):
     """把 sync_model_to_qmind 的 CLI/渲染/水位线副作用换成可观察的桩。"""
-    monkeypatch.setattr(ontology_kb_sync, "_render_cloud_doc", lambda model: "语义文档正文")
+    monkeypatch.setattr(ontology_kb_sync, "_render_cloud_sections",
+                        lambda model: [{"section_key": "overview", "source_title": "本体模型[m1]-doc-soverview.md", "markdown": "语义文档正文"}])
     monkeypatch.setattr(ontology_kb_sync, "ensure_notebook",
                         lambda kb: (kb["notebook_id"], ""))
+    monkeypatch.setattr(ontology_kb_sync, "_list_notebook_sources", lambda nb: [])
+    monkeypatch.setattr(ontology_kb_sync, "_read_synced_titles", lambda mid, kid: [])
     monkeypatch.setattr(ontology_kb_sync, "_delete_old_sources", lambda nb, title: 0)
     monkeypatch.setattr(ontology_kb_sync, "_upload_markdown",
                         lambda nb, title, md: uploaded.append(nb) or (True, ""))

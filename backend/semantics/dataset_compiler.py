@@ -26,6 +26,7 @@ from dataclasses import dataclass, field as _dc_field
 from typing import Any, Optional
 
 from backend.semantics import dialect as sem_dialect
+from backend.semantics.batch_limits import SEMANTIC_IN_FILTER_MAX_KEYS
 from backend.semantics.sql_params import (
     declared_names, literal, parse_json_obj, parse_variables, placeholder_names,
     pick_body, render_body,
@@ -315,7 +316,12 @@ def _render_condition(lhs: str, op: str, value: Any, values: Any) -> Optional[st
         arr = values if isinstance(values, list) else (value if isinstance(value, list) else [])
         if not arr:
             return None
-        joined = ", ".join(literal(v) for v in arr[:1000])
+        if len(arr) > SEMANTIC_IN_FILTER_MAX_KEYS:
+            raise DatasetCompileError(
+                f"IN_FILTER_TOO_MANY_KEYS: 本批传了 {len(arr)} 个键，in/nin 单批上限 "
+                f"{SEMANTIC_IN_FILTER_MAX_KEYS}；请在脚本中按 ≤{SEMANTIC_IN_FILTER_MAX_KEYS}"
+                "（建议 100~200）切分 keys[i:i+batch] 循环调用后本地合并，不要一次传全部键。")
+        joined = ", ".join(literal(v) for v in arr)
         return f"{lhs} {'IN' if op == 'in' else 'NOT IN'} ({joined})"
     if op == "between":
         arr = values if isinstance(values, list) else (value if isinstance(value, list) else [])

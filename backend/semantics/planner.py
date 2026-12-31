@@ -36,6 +36,8 @@ from typing import Any, Optional
 
 from backend.common.db.metadata_db import get_metadata_conn
 from backend.semantics import dialect as sem_dialect
+from backend.semantics.batch_limits import SEMANTIC_BATCH_MAX_ROWS, SEMANTIC_IN_FILTER_MAX_KEYS
+from backend.semantics.contract import InFilterTooManyKeysError
 from backend.semantics.models import (
     PlannedExecution, ResolvedBinding, SemanticFilter, SemanticQuery, SemanticWindow,
 )
@@ -565,7 +567,8 @@ def _apply_column_policy(expr: str, policies: dict[str, str], *, dialect: str,
 
 
 def plan(query: SemanticQuery, binding: ResolvedBinding,
-         column_policies: Optional[dict[str, str]] = None) -> PlannedExecution:
+         column_policies: Optional[dict[str, str]] = None,
+         *, internal_limit_exempt: bool = False) -> PlannedExecution:
     """编译 SemanticQuery -> PlannedExecution。
 
     失败(违反护栏)时, warnings 非空且 sql 为空;调用方据此拒绝执行。
@@ -586,7 +589,8 @@ def plan(query: SemanticQuery, binding: ResolvedBinding,
             f"unknown db_type '{binding.db_type}', compiled with mysql dialect fallback")
 
     if query.nest:
-        return _plan_nested_query(query, binding, dialect, column_policies)
+        return _plan_nested_query(query, binding, dialect, column_policies,
+                                  internal_limit_exempt=internal_limit_exempt)
 
     # 结构化窗口与数据集对象互斥(fail-loud, 不静默忽略窗口诉求)
     if query.window and binding.bind_kind == "dataset":
@@ -599,7 +603,8 @@ def plan(query: SemanticQuery, binding: ResolvedBinding,
 
     # 数据集对象: 绑定的是参数化预制 SQL 而非单表聚合, 走独立编译分支
     if binding.bind_kind == "dataset":
-        return _plan_dataset(query, binding, dialect, warnings)
+        return _plan_dataset(query, binding, dialect, warnings,
+                             internal_limit_exempt=internal_limit_exempt)
 
     # ES(Elasticsearch SQL) 不可表达形态: 编译期 fail-loud(不降级/不拿别的形状凑合)
     if is_es:
@@ -950,7 +955,10 @@ def plan(query: SemanticQuery, binding: ResolvedBinding,
                                    "reason": "no_join_path", "candidates": []})
             continue
         f_arg = f.model_copy(update={"dim": f_rest}) if f_rest != f.dim else f
-        cond = r.render_filter(f_arg)
+        try:
+            cond = r.render_filter(f_arg)
+        except InFilterTooManyKeysError as exc:
+            return _batch_reject_plan(binding, query, dialect, warnings, exc.error_code, str(exc))
         if cond:
             where_parts.append(cond)
         else:
@@ -965,21 +973,38 @@ def plan(query: SemanticQuery, binding: ResolvedBinding,
                 })
 
     # ③.5 时间条件(优先级): time_range(日历) > time_start/time_end(绝对) > time_window(相对滚动)
-    if query.time_range:
-        _tc = resolver.render_time_range(
-            query.time_range, query.time_column, warnings)
-        if _tc:
-            where_parts.append(_tc)
-    elif query.time_start or query.time_end:
-        _tc = resolver.render_time_bounds(
-            query.time_start, query.time_end, query.time_column, warnings)
-        if _tc:
-            where_parts.append(_tc)
-    elif query.time_window:
-        win_cond = resolver.render_time_window(
-            query.time_window, query.time_column, warnings)
-        if win_cond:
-            where_parts.append(win_cond)
+    tf_requested = bool(query.time_window or query.time_range or query.time_start or query.time_end)
+    tf_applied = False
+    tf_note = ""
+    time_mode = str(getattr(binding, "time_mode", "event") or "event")
+    if tf_requested and time_mode == "snapshot" and not query.time_column:
+        # 快照主档不自动抓注册时间充当事件时间轴（用户拍板 AC-02）：如实记 applied=False，
+        # 由工具执行核心在 execute_plan 前以 TIME_FILTER_UNRESOLVED 拒绝裸跑。
+        tf_note = "snapshot_time_column_required"
+        warnings.append(
+            "本对象为快照主档（time_mode=snapshot），传入时间窗/区间但未显式指定 time_column："
+            "不自动套注册时间轴，本次时间过滤未生效；统计存量请去掉时间参数，"
+            "统计窗口内新注册请显式传 time_column 或使用新增注册口径指标")
+    elif tf_requested:
+        _where_before = len(where_parts)
+        if query.time_range:
+            _tc = resolver.render_time_range(
+                query.time_range, query.time_column, warnings)
+            if _tc:
+                where_parts.append(_tc)
+        elif query.time_start or query.time_end:
+            _tc = resolver.render_time_bounds(
+                query.time_start, query.time_end, query.time_column, warnings)
+            if _tc:
+                where_parts.append(_tc)
+        elif query.time_window:
+            win_cond = resolver.render_time_window(
+                query.time_window, query.time_column, warnings)
+            if win_cond:
+                where_parts.append(win_cond)
+        tf_applied = len(where_parts) > _where_before
+        if not tf_applied:
+            tf_note = "time_column_unresolved_or_invalid"
 
     # 聚合后过滤必须引用已解析指标表达式；不把 HAVING 当作普通列过滤，
     # 也不允许把用户给的原始字段/SQL片段拼进语句。
@@ -989,7 +1014,10 @@ def plan(query: SemanticQuery, binding: ResolvedBinding,
         if not expr:
             warnings.append(f"无法解析聚合过滤指标「{f.dim}」，HAVING 条件已跳过")
             continue
-        cond = _render_condition(expr, f.op, f.value, f.values)
+        try:
+            cond = _render_condition(expr, f.op, f.value, f.values)
+        except InFilterTooManyKeysError as exc:
+            return _batch_reject_plan(binding, query, dialect, warnings, exc.error_code, str(exc))
         if cond:
             having_parts.append(cond)
         else:
@@ -1008,7 +1036,14 @@ def plan(query: SemanticQuery, binding: ResolvedBinding,
         else:
             warnings.append(f"order-by references unknown field: {o.by}")
 
-    # ⑤ LIMIT (护栏兜底)
+    # ⑤ LIMIT (护栏兜底)：显式超预算 limit 硬拒；护栏元数据 g.max_rows 兜底值收口到 2,000（显式告警）
+    if (query.limit is not None and query.limit > SEMANTIC_BATCH_MAX_ROWS
+            and not internal_limit_exempt):
+        return _batch_reject_plan(
+            binding, query, dialect, warnings, "BATCH_LIMIT_EXCEEDED",
+            f"单批 SQL limit={query.limit} 超过硬上限 {SEMANTIC_BATCH_MAX_ROWS}，已拒绝生成 SQL；"
+            f"请用分页迭代器 iter_semantic_pages 或自动分页导出逐批拉取（游标由分页器生成）。",
+            max_limit=SEMANTIC_BATCH_MAX_ROWS)
     limit_val = query.limit
     if limit_val is None:
         if g.force_limit:
@@ -1023,6 +1058,10 @@ def plan(query: SemanticQuery, binding: ResolvedBinding,
         # ES SQL 不带 LIMIT 一律被引擎拒(硬要求)；这里显式补齐并留痕，不靠执行层兜
         limit_val = _DEFAULT_LIMIT
         warnings.append(f"Elasticsearch 必须带 LIMIT: 已按默认 {limit_val} 行补齐")
+    if (not internal_limit_exempt and limit_val is not None
+            and limit_val > SEMANTIC_BATCH_MAX_ROWS):
+        limit_val = SEMANTIC_BATCH_MAX_ROWS
+        warnings.append(f"guardrail: limit clamped to batch max_rows ({limit_val})")
 
     table_ref = _exec_table_ref(binding, dialect)
     if join_parts:
@@ -1064,6 +1103,8 @@ def plan(query: SemanticQuery, binding: ResolvedBinding,
             return _empty_plan(binding, query, dialect, warnings)
 
     prov = _provenance(binding, query)
+    prov["time_filter"] = _time_filter_info(query, applied=tf_applied, note=tf_note)
+    prov["effective_limit"] = int(limit_val) if limit_val is not None else None
     # 服务端诊断用(工具侧 provenance 已剥离): 供 gates/Playground 在解析失败时给出候选
     prov["available_dimensions"] = resolver.available_dimension_names()
     # 归因: 每个请求名字的解析来源(dict_exact/dict_alias/column_map/physical_desc/phys_col/fuzzy_rejected)
@@ -1189,7 +1230,8 @@ def _compile_computed_expression(expr: str, operands: list[str],
 
 
 def _plan_nested_query(query: SemanticQuery, binding: ResolvedBinding, dialect: str,
-                       column_policies: Optional[dict[str, str]]) -> PlannedExecution:
+                       column_policies: Optional[dict[str, str]],
+                       *, internal_limit_exempt: bool = False) -> PlannedExecution:
     """编译受控的两层聚合：inner 语义查询作为派生表，outer 只引用其输出别名。"""
     warnings: list[str] = []
     nest = query.nest
@@ -1222,8 +1264,13 @@ def _plan_nested_query(query: SemanticQuery, binding: ResolvedBinding, dialect: 
         "having": [], "computed_metrics": [], "nest": None,
         "order": [], "limit": None, "window": None,
     })
-    inner_plan = plan(inner_query, inner_binding, column_policies=column_policies)
+    inner_plan = plan(inner_query, inner_binding, column_policies=column_policies,
+                      internal_limit_exempt=internal_limit_exempt)
     warnings.extend(inner_plan.warnings or [])
+    inner_err_code = str((inner_plan.provenance or {}).get("error_code") or "")
+    if inner_err_code in ("BATCH_LIMIT_EXCEEDED", "IN_FILTER_TOO_MANY_KEYS"):
+        return _empty_plan(binding, query, dialect, warnings, error_code=inner_err_code,
+                           max_limit=(SEMANTIC_BATCH_MAX_ROWS if inner_err_code == "BATCH_LIMIT_EXCEEDED" else None))
     if not inner_plan.sql or any(
             "无法解析" in w or "未配置" in w or "no valid" in w for w in warnings):
         if not warnings:
@@ -1285,7 +1332,10 @@ def _plan_nested_query(query: SemanticQuery, binding: ResolvedBinding, dialect: 
         if not inner_alias:
             warnings.append(f"nest.outer filter 引用了未投影的 inner 字段「{f.dim}」")
             return _empty_plan(binding, query, dialect, warnings)
-        cond = _render_condition(_quote_alias(inner_alias, dialect), f.op, f.value, f.values)
+        try:
+            cond = _render_condition(_quote_alias(inner_alias, dialect), f.op, f.value, f.values)
+        except InFilterTooManyKeysError as exc:
+            return _batch_reject_plan(binding, query, dialect, warnings, exc.error_code, str(exc))
         if not cond:
             warnings.append(f"nest.outer filter「{f.dim}」条件无效")
             return _empty_plan(binding, query, dialect, warnings)
@@ -1297,7 +1347,10 @@ def _plan_nested_query(query: SemanticQuery, binding: ResolvedBinding, dialect: 
         if not expr:
             warnings.append(f"nest.outer having 引用了未声明的外层指标「{f.dim}」")
             return _empty_plan(binding, query, dialect, warnings)
-        cond = _render_condition(expr, f.op, f.value, f.values)
+        try:
+            cond = _render_condition(expr, f.op, f.value, f.values)
+        except InFilterTooManyKeysError as exc:
+            return _batch_reject_plan(binding, query, dialect, warnings, exc.error_code, str(exc))
         if not cond:
             warnings.append(f"nest.outer having「{f.dim}」条件无效")
             return _empty_plan(binding, query, dialect, warnings)
@@ -1315,9 +1368,17 @@ def _plan_nested_query(query: SemanticQuery, binding: ResolvedBinding, dialect: 
         order_parts.append(f"{_quote_alias(alias, dialect)} {'DESC' if order.desc else 'ASC'}")
 
     g = binding.guardrail
+    if query.limit is not None and query.limit > SEMANTIC_BATCH_MAX_ROWS and not internal_limit_exempt:
+        return _batch_reject_plan(
+            binding, query, dialect, warnings, "BATCH_LIMIT_EXCEEDED",
+            f"单批 SQL limit={query.limit} 超过硬上限 {SEMANTIC_BATCH_MAX_ROWS}，已拒绝生成 SQL。",
+            max_limit=SEMANTIC_BATCH_MAX_ROWS)
     limit = query.limit
     if limit is None:
         limit = g.max_rows or (_DEFAULT_LIMIT if g.force_limit else None)
+    if limit is not None and limit > SEMANTIC_BATCH_MAX_ROWS and not internal_limit_exempt:
+        limit = SEMANTIC_BATCH_MAX_ROWS
+        warnings.append(f"guardrail: limit clamped to batch max_rows ({limit})")
     sql = _render_sql(
         table_ref=f"({inner_plan.sql}) AS _nest",
         select_items=select_items,
@@ -1327,6 +1388,10 @@ def _plan_nested_query(query: SemanticQuery, binding: ResolvedBinding, dialect: 
     )
     provenance = _provenance(binding, query)
     provenance["nested"] = True
+    provenance["time_filter"] = dict(
+        (inner_plan.provenance or {}).get("time_filter")
+        or _time_filter_info(query, applied=False))
+    provenance["effective_limit"] = int(limit) if limit is not None else None
     return PlannedExecution(
         sql=sql, secured_sql=sql, dialect=dialect, route=g.query_mode,
         datasource_id=binding.datasource_id,
@@ -2293,7 +2358,11 @@ class _ColumnResolver:
         self, start: Optional[str], end: Optional[str],
         time_column: Optional[str], warnings: list[str],
     ) -> Optional[str]:
-        """绝对区间兜底: time_start/time_end(严格 ISO, 服务端单一时钟) 编译为闭区间谓词。"""
+        """绝对区间兜底: time_start/time_end(严格 ISO, 服务端单一时钟)。
+
+        纯日期（YYYY-MM-DD）右端按左闭右开编译为 `<` 次日零点（与 ES 分支一致，不漏最后一天）；
+        带时分秒的 datetime 右端保留原精度闭区间 `<=`。
+        """
         s, e = str(start or "").strip(), str(end or "").strip()
         for v in (s, e):
             if v and not _ABS_DATE_RE.match(v):
@@ -2331,7 +2400,11 @@ class _ColumnResolver:
         if s:
             parts.append(f"{col_expr} >= {_bound(s)}")
         if e:
-            parts.append(f"{col_expr} <= {_bound(e)}")
+            if len(e) == 10:
+                nxt = (date.fromisoformat(e) + timedelta(days=1)).isoformat() + " 00:00:00"
+                parts.append(f"{col_expr} < {_bound(nxt)}")
+            else:
+                parts.append(f"{col_expr} <= {_bound(e)}")
         return " AND ".join(parts)
     
     def suggest_time_dimensions(self) -> list[str]:
@@ -2370,14 +2443,35 @@ def _load_dataset_row(ref: str) -> Optional[dict[str, Any]]:
 def _empty_plan(
     binding: ResolvedBinding, query: SemanticQuery,
     dialect: str, warnings: list[str],
+    *, error_code: str = "", max_limit: Optional[int] = None,
 ) -> PlannedExecution:
     g = binding.guardrail
+    prov = _provenance(binding, query)
+    if error_code:
+        prov["error_code"] = error_code
+        prov["retryable"] = True
+    if max_limit is not None:
+        prov["max_limit"] = int(max_limit)
     return PlannedExecution(
         sql="", secured_sql="", route=g.query_mode, dialect=dialect,
         datasource_id=binding.datasource_id,
         resolved_tables=[p for p in [binding.physical_table] if p],
         guardrail=g, access=binding.access,
-        warnings=warnings, provenance=_provenance(binding, query),
+        warnings=warnings, provenance=prov,
+    )
+
+
+def _batch_reject_plan(
+    binding: ResolvedBinding, query: SemanticQuery, dialect: str,
+    warnings: list[str], error_code: str, message: str,
+    *, max_limit: Optional[int] = None,
+) -> PlannedExecution:
+    return _empty_plan(
+        binding, query, dialect,
+        [*warnings, f"{error_code}: {message}"],
+        error_code=error_code,
+        max_limit=max_limit if max_limit is not None else (
+            SEMANTIC_BATCH_MAX_ROWS if error_code == "BATCH_LIMIT_EXCEEDED" else None),
     )
 
 
@@ -2459,6 +2553,7 @@ def _dataset_source_scope(ds: dict) -> tuple[set[int], list[str]]:
 
 def _plan_dataset(
     query: SemanticQuery, binding: ResolvedBinding, dialect: str, warnings: list[str],
+    *, internal_limit_exempt: bool = False,
 ) -> PlannedExecution:
     """数据集对象编译: 载数据集 -> 委托 dataset_compiler 编译(参数/方言正文/输出列聚合)。
 
@@ -2529,6 +2624,16 @@ def _plan_dataset(
             "数据集对象忽略 time_window/time_range/time_start/time_end: "
             "时间窗请用 params 传数据集声明的时间参数(否则口径与正文里写死的窗口不一致)")
 
+    # 外层 LIMIT 只取调用方显式 query.limit；未传时交 compile_dataset 默认外层 200 行
+    # （不要把护栏元数据 g.max_rows=5000 当外层 limit 传下去触发拒跑）。内层保底 LIMIT 不受影响。
+    ds_limit = query.limit
+    if ds_limit is not None and ds_limit > SEMANTIC_BATCH_MAX_ROWS and not internal_limit_exempt:
+        return _batch_reject_plan(
+            binding, query, dialect, warnings, "BATCH_LIMIT_EXCEEDED",
+            f"单批 limit={ds_limit} 超过硬上限 {SEMANTIC_BATCH_MAX_ROWS}，已拒绝生成 SQL。",
+            max_limit=SEMANTIC_BATCH_MAX_ROWS)
+    ds_max_limit = (max(SEMANTIC_BATCH_MAX_ROWS, int(ds_limit or 0))
+                    if internal_limit_exempt else SEMANTIC_BATCH_MAX_ROWS)
     try:
         compiled = compile_dataset(
             ds,
@@ -2538,19 +2643,28 @@ def _plan_dataset(
             filters=[{"field": f.dim, "op": f.op, "value": f.value, "values": f.values}
                      for f in query.filters],
             order=[{"by": o.by, "desc": o.desc} for o in query.order],
-            limit=query.limit if query.limit is not None else (g.max_rows or None),
+            limit=ds_limit,
             time_grain=query.time_grain,
             db_type=binding.db_type,
+            max_limit=ds_max_limit,
         )
     except DatasetCompileError as e:
-        warnings.append(str(e))
-        return _empty_plan(binding, query, dialect, warnings)
+        msg = str(e)
+        warnings.append(msg)
+        code = "IN_FILTER_TOO_MANY_KEYS" if msg.startswith("IN_FILTER_TOO_MANY_KEYS:") else ""
+        return _empty_plan(binding, query, dialect, warnings, error_code=code)
 
     warnings.extend(compiled.warnings)
     if g.force_limit and query.limit is None:
         warnings.append(f"guardrail: force_limit applied ({g.max_rows or _DEFAULT_LIMIT})")
 
     provenance = _provenance(binding, query)
+    has_time_req = bool(query.time_window or query.time_range or query.time_start or query.time_end)
+    provenance["time_filter"] = _time_filter_info(
+        query, applied=False, note=("dataset_time_via_params" if has_time_req else ""))
+    _lim_m = re.search(r"\bLIMIT\s+(\d+)\s*$", str(compiled.sql or ""), re.IGNORECASE)
+    provenance["effective_limit"] = int(_lim_m.group(1)) if _lim_m else (
+        int(ds_limit) if ds_limit is not None else None)
     provenance["dataset_ref"] = str(ds.get("name") or ref)
     provenance["dataset_id"] = int(ds.get("id") or 0)
     provenance["dataset_certified"] = bool(ds.get("certified") or 0)
@@ -2579,10 +2693,20 @@ def _render_condition(lhs: str, op: str, value: Any, values: Optional[list[Any]]
     if op == "eq":
         # 业务标签反查出多个码值时，等值语义等价于 IN（不得只取首个码值）
         if isinstance(value, (list, tuple)):
+            if len(value) > SEMANTIC_IN_FILTER_MAX_KEYS:
+                raise InFilterTooManyKeysError(
+                    f"本批传了 {len(value)} 个键，in/nin 单批上限 {SEMANTIC_IN_FILTER_MAX_KEYS}；"
+                    f"请在脚本中按 ≤{SEMANTIC_IN_FILTER_MAX_KEYS}（建议 100~200）切分 "
+                    "keys[i:i+batch] 循环调用后本地合并，不要一次传全部键。")
             return (f"{lhs} IN (" + ", ".join(lit(v) for v in value) + ")") if value else None
         return f"{lhs} = {lit(value)}"
     if op == "ne":
         if isinstance(value, (list, tuple)):
+            if len(value) > SEMANTIC_IN_FILTER_MAX_KEYS:
+                raise InFilterTooManyKeysError(
+                    f"本批传了 {len(value)} 个键，in/nin 单批上限 {SEMANTIC_IN_FILTER_MAX_KEYS}；"
+                    f"请在脚本中按 ≤{SEMANTIC_IN_FILTER_MAX_KEYS}（建议 100~200）切分 "
+                    "keys[i:i+batch] 循环调用后本地合并，不要一次传全部键。")
             return (f"{lhs} NOT IN (" + ", ".join(lit(v) for v in value) + ")") if value else None
         return f"{lhs} <> {lit(value)}"
     if op == "gt":       return f"{lhs} > {lit(value)}"
@@ -2592,14 +2716,16 @@ def _render_condition(lhs: str, op: str, value: Any, values: Optional[list[Any]]
     if op == "like":     return f"{lhs} LIKE {lit(value)}"
     if op == "is_null":  return f"{lhs} IS NULL"
     if op == "is_not_null": return f"{lhs} IS NOT NULL"
-    if op == "in":
+    if op in ("in", "nin"):
         arr = values if values is not None else (value if isinstance(value, list) else [])
         if not arr: return None
-        return f"{lhs} IN (" + ", ".join(lit(v) for v in arr) + ")"
-    if op == "nin":
-        arr = values if values is not None else (value if isinstance(value, list) else [])
-        if not arr: return None
-        return f"{lhs} NOT IN (" + ", ".join(lit(v) for v in arr) + ")"
+        if len(arr) > SEMANTIC_IN_FILTER_MAX_KEYS:
+            raise InFilterTooManyKeysError(
+                f"本批传了 {len(arr)} 个键，in/nin 单批上限 {SEMANTIC_IN_FILTER_MAX_KEYS}；"
+                f"请在脚本中按 ≤{SEMANTIC_IN_FILTER_MAX_KEYS}（建议 100~200）切分 "
+                "keys[i:i+batch] 循环调用后本地合并，不要一次传全部键。")
+        kw = "IN" if op == "in" else "NOT IN"
+        return f"{lhs} {kw} (" + ", ".join(lit(v) for v in arr) + ")"
     if op == "between":
         arr = values if values is not None else (value if isinstance(value, list) else [])
         if not arr or len(arr) < 2: return None
@@ -2609,8 +2735,29 @@ def _render_condition(lhs: str, op: str, value: Any, values: Optional[list[Any]]
 
 # ── provenance ──────────────────────────────────────────────────
 
+def _time_filter_info(q: SemanticQuery, *, applied: bool, note: str = "") -> dict[str, Any]:
+    requested = bool(q.time_window or q.time_range or q.time_start or q.time_end)
+    kind = ("range" if q.time_range
+            else ("bounds" if (q.time_start or q.time_end)
+                  else ("window" if q.time_window else "")))
+    out: dict[str, Any] = {
+        "requested": requested,
+        "kind": kind,
+        "applied": bool(applied and requested),
+        "time_window": str(q.time_window or ""),
+        "time_range": str(q.time_range or ""),
+        "time_start": str(q.time_start or ""),
+        "time_end": str(q.time_end or ""),
+    }
+    if note:
+        out["note"] = note
+    return out
+
+
 def _provenance(b: ResolvedBinding, q: SemanticQuery) -> dict[str, Any]:
     return {
+        "time_filter": _time_filter_info(q, applied=False),
+        "effective_limit": int(q.limit) if q.limit is not None else None,
         "object": b.object_key,
         "model_id": b.model_id,
         "datasource_id": b.datasource_id,

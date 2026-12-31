@@ -71,21 +71,50 @@ def _object_exists(model_id: int, object_key: str) -> bool:
 # 只读工具 handler
 # ═══════════════════════════════════════════════════════════════════
 
+def _dict_metric_names_map(object_keys) -> dict:
+    """查询对象在指标字典中已登记的 name/name_en 集合（供 derived_metrics 去重）。"""
+    keys = sorted({str(k or "").strip() for k in (object_keys or []) if str(k or "").strip()})
+    if not keys:
+        return {}
+    try:
+        from backend.common.db import execute_query
+        marks = ",".join(["%s"] * len(keys))
+        rows = execute_query(
+            f"SELECT bound_object_key, name, name_en FROM adh_metrics "
+            f"WHERE is_active=1 AND bound_object_key IN ({marks})",
+            tuple(keys)) or []
+    except Exception as e:  # noqa: BLE001 — 增强查询失败不毁本体读主链路，记日志可诊断
+        logger.warning("[ontology_tools] 字典指标名查询失败: %s", e)
+        return {}
+    out: dict = {}
+    for r in rows:
+        bucket = out.setdefault(str(r.get("bound_object_key") or ""), set())
+        for k in ("name", "name_en"):
+            v = str(r.get(k) or "").strip()
+            if v:
+                bucket.add(v)
+    return out
+
+
 async def search_ontology(args):
-    """搜索本体对象."""
+    """搜索本体对象（keyword 与 object_key 至少传其一；仅传 object_key 时下钻该对象）."""
     try:
         from backend.modules.catalog.services import ontology_service
 
-        keyword = args.get("keyword", "").strip()
+        keyword = str(args.get("keyword") or "").strip()
         datasource_id = args.get("datasource_id") or 0
-        limit = min(args.get("limit", 10), 20)
+        try:
+            limit = min(int(args.get("limit") or 10), 20)
+        except (TypeError, ValueError):
+            limit = 10
         object_key_want = str(args.get("object_key") or "").strip()
 
-        if not keyword:
-            return _text({"error": "keyword 不能为空"}, is_error=True)
+        if not keyword and not object_key_want:
+            return _text({"error": "keyword 与 object_key 至少传其一"}, is_error=True)
 
         hits = await asyncio.to_thread(
-            ontology_service.search_objects, keyword, datasource_id=datasource_id, limit=limit
+            ontology_service.search_objects, keyword or object_key_want,
+            datasource_id=datasource_id, limit=max(limit, 20 if object_key_want else limit)
         )
         from backend.modules.mind.execution.sdk_tools.semantic_tools import _prop_view, _public_aliases
         from backend.modules.mind.execution.sdk_tools import ontology_view as ov
@@ -107,6 +136,7 @@ async def search_ontology(args):
             except (json.JSONDecodeError, TypeError):
                 docs[mid] = {}
 
+        dm_map = _dict_metric_names_map([str(h.get("object_key") or "") for h in hits])
         results = []
         for h in hits:
             obj = h.get("object") or {}
@@ -128,7 +158,9 @@ async def search_ontology(args):
                 if raw_props and not item["properties"]:
                     item["properties_note"] = "该对象已登记属性但缺失业务名，无法投影；不得据此认为对象没有字段"
                 item["links"] = ov.object_links(obj, maps)
-                item.update(ov.object_dynamic_view(obj, doc, maps, index))
+                item.update(ov.object_dynamic_view(
+                    obj, doc, maps, index,
+                    dict_metric_names=dm_map.get(str(h.get("object_key") or ""), set())))
             results.append(item)
         if object_key_want:
             results = [r for r in results if str(r.get("object_key") or "") == object_key_want]
@@ -189,6 +221,7 @@ async def get_ontology_model(args):
         maps = ov.label_maps(doc)
         index = ov.rule_index(doc)
         ml_counts = ov.model_level_counts(doc)
+        dm_map = _dict_metric_names_map([str(o.get("key") or "") for o in (doc.get("objects") or [])])
         summary: list[dict] = []
         for obj in doc.get("objects", []):
             key = obj.get("key") or obj.get("class")
@@ -201,7 +234,7 @@ async def get_ontology_model(args):
                 "property_count": len(props),
                 "link_count": len(links),
                 **ov.object_dynamic_counts(obj, doc, index),
-                **ov.object_extra_view(obj),
+                **ov.object_extra_view(obj, dict_metric_names=dm_map.get(str(key or ""), set())),
             }
             if object_key_want and str(key or "") == object_key_want:
                 item["properties"] = [v for v in (_prop_view(p) for p in props) if v]
@@ -212,7 +245,8 @@ async def get_ontology_model(args):
                     "属性物理列与关系 join 表达式属内部标识，读接口不下发；修改时也**不必**提交它们——"
                     "update_ontology_object 局部合并会保留未提交的属性/关系/列绑定；"
                     "新增关系由服务端按两表同名业务列推导单跳 join，多列同名时用 links[].join_on=<业务属性名> 指名")
-                item.update(ov.object_dynamic_view(obj, doc, maps, index))
+                item.update(ov.object_dynamic_view(
+                    obj, doc, maps, index, dict_metric_names=dm_map.get(str(key or ""), set())))
             summary.append(item)
         if object_key_want:
             summary = [s for s in summary if str(s.get("key") or "") == object_key_want]
@@ -597,22 +631,37 @@ async def save_ontology_model(args):
     return _text(out)
 
 
-def _dict_publish_decision(args, ctx, row_kind: str):
-    """字典写的发布判定：默认**不生效**，要生效必须显式发布且持 ontology:publish。
+def _dict_publish_decision(args, ctx, row_kind: str, *, existing: dict | None = None):
+    """字典写的启停判定：新建默认未生效；更新未显式传 publish/is_active 时保留原 is_active。
 
     为什么：新建的指标/维度会立即进入 get_metrics / planner / binding_resolver
-    （它们都按 is_active=1 过滤），口径错了（如挂在错对象上、恒返回 0）会直接污染线上取数。
-    未发布的行以 is_active=0 落库：列表页可见可编，但语义检索/查询拿不到，不影响现有功能。
+    （它们都按 is_active=1 过滤），口径错了会直接污染线上取数；而更新时省略 publish
+    绝不能把已有生效行静默停用。显式启用或停用（含 is_active=true/false）必须持 ontology:publish。
     """
-    if not args.get("publish"):
-        return 0, (f"{row_kind}行已落库为**未发布**状态（is_active=0）："
-                   f"不参与语义检索与语义查询，不影响现有取数；"
-                   f"确认口径无误后传 publish=true 才会生效")
-    try:
-        _require_write_perm("ontology:publish", f"发布{row_kind}字典行")
-    except PermissionError as e:
-        raise ValueError(str(e)) from None
-    return 1, f"{row_kind}行已发布生效（is_active=1），对语义检索与查询可见"
+    is_update = existing is not None
+    prev_active = int(existing.get("is_active") or 0) if is_update else 0
+    has_is_active = "is_active" in args and args.get("is_active") is not None
+    has_publish = "publish" in args and args.get("publish") is not None
+    if is_update and not has_is_active and not has_publish:
+        return prev_active, f"{row_kind}行保持原启用状态（is_active={prev_active}）不变"
+    if has_is_active:
+        want_active = 1 if args.get("is_active") else 0
+    else:
+        want_active = 1 if args.get("publish") else 0
+    need_publish_perm = bool(
+        want_active == 1 or (is_update and (want_active != prev_active or has_is_active)))
+    if need_publish_perm:
+        try:
+            _require_write_perm("ontology:publish", f"启停/发布{row_kind}字典行")
+        except PermissionError as e:
+            raise ValueError(str(e)) from None
+    if want_active == 1:
+        return 1, f"{row_kind}行已发布生效（is_active=1），对语义检索与查询可见"
+    if is_update and prev_active == 1:
+        return 0, f"{row_kind}行已停用（is_active=0），不再参与语义检索与查询（保留历史引用，可重新启用）"
+    return 0, (f"{row_kind}行已落库为**未发布**状态（is_active=0）："
+               f"不参与语义检索与语义查询，不影响现有取数；"
+               f"确认口径无误后传 publish=true 或 is_active=true 才会生效")
 
 
 async def add_ontology_objects(args):
@@ -929,27 +978,68 @@ def _assert_model_editable(model_id: int) -> None:
 #     业务本体放行，2026-10-27 拍板；源本体退役后非 system 即业务）；
 #   * 字典写工具不受该约束，但 bound_object_key 必须指向当前生效对象（服层
 #     _require_object_keys fail-closed），悬空即拒；
-#   * 只落库 + 审计，图谱/上云级联由用户在建模页显式触发（受 graph:manage/kb:manage）。
+#   * 落库 + 审计后由服务层自动触发异步 KB 同步（窗口合并去重），无需建模页手工点同步。
 
-def _dict_payload(args: dict, ctx) -> dict:
-    """字典行公共字段；归属与审计字段一律服务端注入，不接受 LLM 传值。"""
-    aliases = args.get("aliases")
-    if isinstance(aliases, str):
+_DICT_KB_SYNC_NOTE = (
+    "字典已写入；已触发异步 KB 同步（窗口合并去重），实际完成状态看 adh_ontology_kb_sync_state/doc_stale"
+)
+
+
+def _parse_str_list(raw) -> list:
+    if isinstance(raw, str):
         try:
-            aliases = json.loads(aliases)
+            raw = json.loads(raw)
         except ValueError:
-            aliases = [s.strip() for s in aliases.split(",") if s.strip()]
-    return {
-        "display_name": str(args.get("display_name") or "").strip(),
-        "bound_object_key": str(args.get("bound_object_key") or "").strip(),
-        "description": str(args.get("description") or "").strip(),
-        "aliases": aliases if isinstance(aliases, list) else [],
+            raw = [s.strip() for s in raw.split(",") if s.strip()]
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("列表字段必须是数组（或 JSON 数组字符串）")
+    return [str(x).strip() for x in raw if str(x).strip()]
+
+
+def _dict_payload(args: dict, ctx, *, partial: bool = False) -> dict:
+    """字典行公共字段；归属与审计字段一律服务端注入，不接受 LLM 传值。
+
+    partial=True（按 id 更新）时只放 args 显式给出且非 None 的键：省略绝不覆盖成空串/空数组，
+    显式传 []/""/{} 才表达清空（根治局部改描述清空别名/枚举的毁数据地雷）。
+    """
+    out = {
         # 字典行是跨数据源/跨工作空间口径：datasource_id 与 workspace_id 恒为 0，
         # 物理/业务归属由 bound_object_key 决定（不得从会话空间继承，否则同一字典会被空间碎片化）
         "datasource_id": 0,
         "workspace_id": 0,
         "owner": str(getattr(ctx, "username", "") or ""),   # 审计：谁写的，服务端注入
     }
+    if partial:
+        for k in ("display_name", "bound_object_key", "description"):
+            if k in args and args[k] is not None:
+                out[k] = str(args[k]).strip()
+        if "aliases" in args and args["aliases"] is not None:
+            out["aliases"] = _parse_str_list(args["aliases"])
+        return out
+    return {
+        **out,
+        "display_name": str(args.get("display_name") or "").strip(),
+        "bound_object_key": str(args.get("bound_object_key") or "").strip(),
+        "description": str(args.get("description") or "").strip(),
+        "aliases": _parse_str_list(args.get("aliases")),
+    }
+
+
+def _dict_full_row(table: str, row_id: int) -> dict:
+    """更新前读取原完整行（含 is_active/formula/aliases/value_labels 等），用于安全合并与保持状态。"""
+    from backend.common.db.metadata_db import get_metadata_conn
+
+    if table not in ("adh_metrics", "adh_dimensions"):
+        raise ValueError("非法字典表名")
+    conn = get_metadata_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT * FROM {table} WHERE id = %s", (int(row_id),))
+            return dict(cur.fetchone() or {})
+    finally:
+        conn.close()
 
 
 def _dict_row(table: str, row_id: int) -> dict:
@@ -979,30 +1069,58 @@ async def save_metric(args):
     except (ValueError, PermissionError) as e:
         return _text({"error": str(e)}, is_error=True)
 
-    payload = _dict_payload(args, ctx)
-    payload["name"] = str(args.get("name") or "").strip()          # 英文标识 → name_en
-    payload["formula"] = str(args.get("formula") or "").strip()
-    payload["agg_type"] = str(args.get("agg_type") or "").strip().lower()
-    payload["unit"] = str(args.get("unit") or "").strip()
-    payload["category"] = str(args.get("category") or "").strip() or "业务"
-    # 口径标签（基础/衍生/复合等）与业务域分类是两个维度：category 只存业务域，
-    # 标签落 tags 列，不得再往 category 里写 basic/derived/composite。
-    tags = args.get("tags")
-    if isinstance(tags, str):
+    metric_id = int(args.get("id") or 0)
+    existing: dict = {}
+    if metric_id:
         try:
-            tags = json.loads(tags)
-        except ValueError:
-            tags = [s.strip() for s in tags.split(",") if s.strip()]
-    payload["tags"] = [str(t).strip() for t in tags if str(t).strip()] if isinstance(tags, list) else []
-    missing = [k for k in ("display_name", "bound_object_key", "formula", "agg_type")
-               if not payload.get(k)]
+            existing = await asyncio.to_thread(_dict_full_row, "adh_metrics", metric_id)
+        except Exception as e:  # noqa: BLE001
+            return _text({"error": f"读取原指标行失败（{type(e).__name__}），未执行写入"}, is_error=True)
+        if not existing:
+            return _text({"error": f"待更新指标不存在（id={metric_id}），未执行写入"}, is_error=True)
+
+    try:
+        payload = _dict_payload(args, ctx, partial=bool(metric_id))
+        if not metric_id:
+            payload["name"] = str(args.get("name") or "").strip()      # 英文标识 → name_en
+            payload["formula"] = str(args.get("formula") or "").strip()
+            payload["agg_type"] = str(args.get("agg_type") or "").strip().lower()
+            payload["unit"] = str(args.get("unit") or "").strip()
+            payload["category"] = str(args.get("category") or "").strip() or "业务"
+            payload["tags"] = _parse_str_list(args.get("tags"))
+        else:
+            # 更新只在显式传 name 时写 name_en（未传绝不把 payload["name"] 置 "" 覆盖 name_en）
+            if args.get("name") is not None and "name" in args:
+                payload["name"] = str(args["name"]).strip()
+            if "formula" in args and args["formula"] is not None:
+                payload["formula"] = str(args["formula"]).strip()
+            if "agg_type" in args and args["agg_type"] is not None:
+                payload["agg_type"] = str(args["agg_type"]).strip().lower()
+            if "unit" in args and args["unit"] is not None:
+                payload["unit"] = str(args["unit"]).strip()
+            if "category" in args and args["category"] is not None:
+                payload["category"] = str(args["category"]).strip()
+            if "tags" in args and args["tags"] is not None:
+                payload["tags"] = _parse_str_list(args["tags"])
+    except ValueError as e:
+        return _text({"error": str(e)}, is_error=True)
+
+    # 口径标签（基础/衍生/复合等）与业务域分类是两个维度：category 只存业务域，标签落 tags 列。
+    # 必填校验对「更新补齐原行值后」的完整口径判断，但 payload 只保留显式要改的字段。
+    eff_display = payload["display_name"] if "display_name" in payload else (existing.get("name") or "")
+    eff_bound = payload.get("bound_object_key", existing.get("bound_object_key") or "")
+    eff_formula = payload.get("formula", existing.get("formula") or "")
+    eff_agg = payload.get("agg_type", existing.get("agg_type") or "")
+    missing = [k for k, v in (("display_name", eff_display), ("bound_object_key", eff_bound),
+                              ("formula", eff_formula), ("agg_type", eff_agg)) if not str(v or "").strip()]
     if missing:
         return _text({"error": "指标必填项缺失: " + ", ".join(missing)
-                      + "（口径唯一登记在字典，formula 与 agg_type 不可省）"}, is_error=True)
+                      + "（新建必填 display_name/bound_object_key/formula/agg_type；口径唯一登记在字典）"},
+                     is_error=True)
 
-    metric_id = int(args.get("id") or 0)
     try:
-        payload["is_active"], publish_note = _dict_publish_decision(args, ctx, "指标")
+        payload["is_active"], publish_note = _dict_publish_decision(
+            args, ctx, "指标", existing=existing if metric_id else None)
     except ValueError as e:
         return _text({"error": str(e)}, is_error=True)
 
@@ -1025,7 +1143,7 @@ async def save_metric(args):
     if not out["target_table_bound"]:
         out["warning"] = ("该指标未能自动绑定到归属对象的单一主表（formula 不是合法单表聚合或"
                           "对象主表不唯一），语义层可能无法直接编译；请在建模页核对口径。")
-    out["note"] = publish_note + "；图谱与云端知识库需用户在建模页显式点「同步图谱/同步知识库」才会更新"
+    out["note"] = publish_note + "；" + _DICT_KB_SYNC_NOTE
     return _text(out)
 
 
@@ -1040,28 +1158,56 @@ async def save_dimension(args):
     except (ValueError, PermissionError) as e:
         return _text({"error": str(e)}, is_error=True)
 
-    payload = _dict_payload(args, ctx)
-    payload["name_en"] = str(args.get("name_en") or "").strip()
-    payload["category"] = str(args.get("category") or "").strip() or "属性"
-    prop_name = str(args.get("property_name") or "").strip()
-    value_labels = args.get("value_labels")
-    if isinstance(value_labels, str):
+    dim_id = int(args.get("id") or 0)
+    existing: dict = {}
+    if dim_id:
         try:
-            value_labels = json.loads(value_labels)
-        except ValueError:
-            return _text({"error": "value_labels 不是合法 JSON 对象"}, is_error=True)
-    payload["value_labels"] = value_labels if isinstance(value_labels, dict) else None
+            existing = await asyncio.to_thread(_dict_full_row, "adh_dimensions", dim_id)
+        except Exception as e:  # noqa: BLE001
+            return _text({"error": f"读取原维度行失败（{type(e).__name__}），未执行写入"}, is_error=True)
+        if not existing:
+            return _text({"error": f"待更新维度不存在（id={dim_id}），未执行写入"}, is_error=True)
 
-    missing = [k for k in ("display_name", "bound_object_key") if not payload.get(k)]
+    try:
+        payload = _dict_payload(args, ctx, partial=bool(dim_id))
+        if not dim_id:
+            payload["name_en"] = str(args.get("name_en") or "").strip()
+            payload["category"] = str(args.get("category") or "").strip() or "属性"
+        else:
+            if "name_en" in args and args["name_en"] is not None:
+                payload["name_en"] = str(args["name_en"]).strip()
+            if "category" in args and args["category"] is not None:
+                payload["category"] = str(args["category"]).strip()
+        # value_labels 省略（或 None）绝不入 payload，否则 update_dimension 会写 NULL 清掉枚举
+        if "value_labels" in args and args["value_labels"] is not None:
+            value_labels = args["value_labels"]
+            if isinstance(value_labels, str):
+                try:
+                    value_labels = json.loads(value_labels)
+                except ValueError:
+                    return _text({"error": "value_labels 不是合法 JSON 对象"}, is_error=True)
+            if not isinstance(value_labels, dict):
+                return _text({"error": "value_labels 必须是 JSON 对象（枚举码→业务标签）"}, is_error=True)
+            payload["value_labels"] = value_labels
+    except ValueError as e:
+        return _text({"error": str(e)}, is_error=True)
+
+    prop_name = str(args.get("property_name") or "").strip()
+    eff_display = payload["display_name"] if "display_name" in payload else (existing.get("name") or "")
+    eff_bound = payload.get("bound_object_key", existing.get("bound_object_key") or "")
+    missing = [k for k, v in (("display_name", eff_display), ("bound_object_key", eff_bound))
+               if not str(v or "").strip()]
     if missing:
         return _text({"error": "维度必填项缺失: " + ", ".join(missing)}, is_error=True)
-    if not prop_name:
-        # 不传 property_name 会落成无物理列的空维度，取数时永远解析不出列（静默失效）。
-        # 维度必须含 target_column（ontology-modeling §3），故直接拒。
+    # 更新未传 property_name 且原行已有 target_column 时沿用原物理绑定，不强制重传；
+    # 新建缺 property_name 会落成无物理列的空维度（取数永远解析不出列），直接拒。
+    keep_physical = bool(dim_id and not prop_name and existing.get("target_column"))
+    if not prop_name and not keep_physical:
         return _text({"error": "必须传 property_name（对象属性的业务中文名，如 创建时间）："
                                 "维度靠它解析物理列，不传会落成取数不可用的空维度"}, is_error=True)
     try:
-        payload["is_active"], publish_note = _dict_publish_decision(args, ctx, "维度")
+        payload["is_active"], publish_note = _dict_publish_decision(
+            args, ctx, "维度", existing=existing if dim_id else None)
     except ValueError as e:
         return _text({"error": str(e)}, is_error=True)
 
@@ -1070,18 +1216,19 @@ async def save_dimension(args):
     def _resolve_and_run():
         from backend.modules.catalog.services import metrics_service
         if prop_name:
-            got = metrics_service.resolve_object_property(payload["bound_object_key"], prop_name)
+            obj_key = payload.get("bound_object_key") or existing.get("bound_object_key") or ""
+            got = metrics_service.resolve_object_property(obj_key, prop_name)
             if not got.get("matched"):
                 if got.get("reason") == "property_column_not_found":
                     # 属性名命中但本体登记的物理列在对象绑定表上不存在（建模字段错配）：
                     # 必须提醒用户回炉，不能退而猜一个列（宁缺勿错）
                     raise ValueError(
-                        f"属性「{prop_name}」在对象「{payload['bound_object_key']}」的本体定义里"
+                        f"属性「{prop_name}」在对象「{obj_key}」的本体定义里"
                         "登记的物理列，与其当前绑定表的实存列不一致（建模字段错配），"
                         "因此不会写入维度。请先在本体建模页修正该属性的物理列映射后再建维度。")
                 # 宁缺勿错：名字对不上就回抛该对象的可用属性业务名，绝不模糊绑一个列
                 raise ValueError(
-                    f"在对象「{payload['bound_object_key']}」上找不到属性「{prop_name}」；"
+                    f"在对象「{obj_key}」上找不到属性「{prop_name}」；"
                     f"可用属性业务名: {(got.get('available') or [])[:30] or '（该对象无已登记属性）'}"
                     + "；若属性确实缺失，请先在本体模型中补该属性再建维度")
             payload["target_table"] = got["table"]
@@ -1091,7 +1238,6 @@ async def save_dimension(args):
                 resolve_note["unverified"] = (
                     "提示：目标源列元数据未同步，物理列未经验证（仅按对象绑定表推导），"
                     "建议同步该数据源元数据后核对维度列。")
-        dim_id = int(args.get("id") or 0)
         if dim_id:
             metrics_service.update_dimension(dim_id, payload)
             return dim_id
@@ -1106,7 +1252,7 @@ async def save_dimension(args):
     return _text({"success": True, "id": row_id, "dimension": row.get("name"),
                   "is_active": bool(payload["is_active"]),
                   "bound_column": bool(row.get("target_column")),
-                  "note": publish_note + "；图谱与云端知识库需用户在建模页显式点「同步图谱/同步知识库」才会更新"
+                  "note": publish_note + "；" + _DICT_KB_SYNC_NOTE
                           + (("；" + resolve_note["unverified"])
                              if resolve_note.get("unverified") else "")})
 
@@ -1141,8 +1287,8 @@ TOOL_SPECS = [
             "ontology, and never fall back to knowledge_search)."
         ),
         "schema": {
-            "keyword": Annotated[str, "Search keyword, e.g. '订单' or 'Shipment'"],
-            "object_key": Annotated[Optional[str], "Optional exact object key to expand its properties"],
+            "keyword": Annotated[Optional[str], "Search keyword, e.g. '订单' or 'Shipment' (at least one of keyword / object_key required)"],
+            "object_key": Annotated[Optional[str], "Exact object key to drill down directly (can be passed alone without keyword)"],
             "layers": Annotated[Optional[List[str]], "Optional subset of object-level layers to return when object_key is given: properties/links/actions/state_machines/rules/edge_cases/notes/derived_metrics/dimensions/route. Omit for all."],
             "datasource_id": Annotated[Optional[int], "Filter by datasource (0 or omit = all)"],
             "limit": Annotated[Optional[int], "Max results (default 10, max 20)"],
@@ -1404,27 +1550,30 @@ TOOL_SPECS = [
         "object_key": "metric",
         "description": (
             "创建/更新**指标字典行**（adh_metrics，指标口径的唯一权威）。传 id 则更新，不传则创建。"
-            "必填：display_name(业务名)、bound_object_key(归属对象，必须是已激活对象)、"
+            "新建必填：display_name(业务名)、bound_object_key(归属对象，必须是已激活对象)、"
             "formula(聚合口径，列名只能来自已查到的表结构/对象属性，不得臆造)、"
             "agg_type(sum/count/avg/min/max/custom)。可选：name(英文标识)、unit、description、"
             "aliases、category(业务域分类，如 可观测/客户/案例，默认 业务)、tags(口径标签，如 基础/衍生/复合)。"
+            "**局部更新安全合并**：传 id 更新时只传要改的字段即可，省略的字段（含 is_active/aliases/"
+            "description/formula/tags/name）一律保留原值，只有显式传 []/\"\" 才清空对应字段。"
             "不接受数据源参数（字典是跨源口径，归属由对象决定）。"
             "category 与 tags 是两个维度：业务域写进 category，基础/衍生/复合这类标签写进 tags，互不混用。"
-            "只落库+审计；图谱与云端知识库的级联由用户在建模页显式触发。"
+            "写入后由服务层自动触发异步 KB 同步（窗口合并去重）。"
         ),
         "schema": {
-            "display_name": Annotated[str, "指标业务名（如 案例数量）"],
-            "bound_object_key": Annotated[str, "归属对象 key（必须已激活，如 case）"],
-            "formula": Annotated[str, "聚合口径（如 COUNT(pc_case.id)），列名需来自工具已返回的结构"],
-            "agg_type": Annotated[str, "sum/count/count_distinct/avg/min/max/custom"],
+            "display_name": Annotated[Optional[str], "指标业务名（新建必填，如 案例数量；更新省略保持原值）"],
+            "bound_object_key": Annotated[Optional[str], "归属对象 key（必须已激活，如 case；新建必填，更新省略保持原值）"],
+            "formula": Annotated[Optional[str], "聚合口径（如 COUNT(pc_case.id)），列名需来自工具已返回的结构；新建必填"],
+            "agg_type": Annotated[Optional[str], "sum/count/count_distinct/avg/min/max/custom；新建必填"],
             "id": Annotated[Optional[int], "更新已有指标时传其 id；新增不传"],
             "name": Annotated[Optional[str], "英文标识（如 case_count）"],
             "unit": Annotated[Optional[str], "单位（例/人/元）"],
-            "description": Annotated[Optional[str], "口径文字说明"],
-            "aliases": Annotated[Optional[list], "别名清单（同义词）"],
-            "category": Annotated[Optional[str], "业务域分类（如 可观测/客户/案例；默认 业务）"],
+            "description": Annotated[Optional[str], "口径文字说明（更新省略保留原说明）"],
+            "aliases": Annotated[Optional[list], "别名清单（同义词；省略保留原别名，显式 [] 才清空）"],
+            "category": Annotated[Optional[str], "业务域分类（如 可观测/客户/案例；新建默认 业务）"],
             "tags": Annotated[Optional[list], "口径标签（如 基础/衍生/复合；与业务域分类正交）"],
-            "publish": Annotated[Optional[bool], "true=立即发布生效（需 ontology:publish）；省略/false=只落库为未发布，不参与语义检索与查询"],
+            "is_active": Annotated[Optional[bool], "true=启用 / false=停用（停用垃圾指标优先用 false，保留历史引用；显式启停需 ontology:publish）。更新省略时保持原 is_active 不变"],
+            "publish": Annotated[Optional[bool], "true=启用生效（需 ontology:publish）。新建省略默认未发布(is_active=0)；更新省略保持原 is_active 不变（不会停用生效行）"],
         },
         "handler": save_metric,
         "readonly": False,
@@ -1437,23 +1586,25 @@ TOOL_SPECS = [
         "object_key": "dimension",
         "description": (
             "创建/更新**维度字典行**（adh_dimensions）。传 id 则更新，不传则创建。"
-            "必填：display_name(业务名)、bound_object_key(归属对象)；"
-            "强烈建议传 property_name：对象属性的**业务中文名**（如 创建时间），"
-            "服务端会从本体属性解析出物理列（物理列不得手敲；名字对不上会回抛该对象可用属性名让你选）。"
+            "新建必填：display_name(业务名)、bound_object_key(归属对象) 与 property_name（对象属性的**业务中文名**，"
+            "如 创建时间，服务端据此解析物理列，物理列不得手敲；更新未传 property_name 时沿用原物理绑定）。"
             "可选：category(时间/属性/状态等)、name_en、aliases、value_labels(枚举码→业务标签)、description。"
-            "不接受数据源参数；图谱/知识库级联由用户在建模页显式触发。"
+            "**局部更新安全合并**：传 id 更新时只传要改的字段，省略的 is_active/aliases/value_labels/description "
+            "等一律保留原值，显式传 []/{} 才清空；更新未传 publish/is_active 不会把生效维度停用。"
+            "不接受数据源参数；写入后由服务层自动触发异步 KB 同步（窗口合并去重）。"
         ),
         "schema": {
-            "display_name": Annotated[str, "维度业务名（如 注册日期）"],
-            "bound_object_key": Annotated[str, "归属对象 key（必须已激活，如 user）"],
-            "property_name": Annotated[Optional[str], "对象属性的业务中文名（如 创建时间）——服务端据此解析物理列"],
+            "display_name": Annotated[Optional[str], "维度业务名（新建必填，如 注册日期；更新省略保持原值）"],
+            "bound_object_key": Annotated[Optional[str], "归属对象 key（必须已激活，如 user；新建必填）"],
+            "property_name": Annotated[Optional[str], "对象属性的业务中文名（如 创建时间）——服务端据此解析物理列；新建必填，更新省略沿用原绑定"],
             "id": Annotated[Optional[int], "更新已有维度时传其 id；新增不传"],
-            "category": Annotated[Optional[str], "分类：时间/属性/状态等（默认 属性）"],
+            "category": Annotated[Optional[str], "分类：时间/属性/状态等（新建默认 属性）"],
             "name_en": Annotated[Optional[str], "英文标识"],
-            "aliases": Annotated[Optional[list], "别名清单（同义词）"],
-            "value_labels": Annotated[Optional[dict], "枚举码→业务标签（与本体 enum / 字典 value_labels 同构）"],
-            "description": Annotated[Optional[str], "维度说明"],
-            "publish": Annotated[Optional[bool], "true=立即发布生效（需 ontology:publish）；省略/false=只落库为未发布，不参与语义检索与查询"],
+            "aliases": Annotated[Optional[list], "别名清单（同义词；省略保留原别名）"],
+            "value_labels": Annotated[Optional[dict], "枚举码→业务标签（省略保留原枚举，绝不写 NULL；显式 {} 才清空）"],
+            "description": Annotated[Optional[str], "维度说明（更新省略保留原说明）"],
+            "is_active": Annotated[Optional[bool], "true=启用 / false=停用（显式启停需 ontology:publish）。更新省略时保持原 is_active 不变"],
+            "publish": Annotated[Optional[bool], "true=启用生效（需 ontology:publish）。新建省略默认未发布(is_active=0)；更新省略保持原 is_active 不变"],
         },
         "handler": save_dimension,
         "readonly": False,

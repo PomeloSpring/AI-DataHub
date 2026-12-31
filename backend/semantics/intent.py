@@ -94,12 +94,20 @@ def _normalize_payload(obj: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         notes.append("coerce:filters=dict->list")
     elif isinstance(payload.get("filters"), list):
         cleaned: list[dict[str, Any]] = []
+        dropped_filters = 0
         for f in payload["filters"]:
-            if isinstance(f, dict) and "dim" in f:
+            if isinstance(f, dict) and "dim" in f and str(f.get("dim") or "").strip():
                 cleaned.append(f)
             elif isinstance(f, dict) and len(f) == 1:
                 (k, v), = f.items()
-                cleaned.append({"dim": k, "op": "eq", "value": v})
+                if str(k or "").strip():
+                    cleaned.append({"dim": k, "op": "eq", "value": v})
+                else:
+                    dropped_filters += 1
+            else:
+                dropped_filters += 1
+        if dropped_filters:
+            notes.append(f"dropped_invalid_filters:{dropped_filters}")
         payload["filters"] = cleaned
 
     # limit 容错
@@ -147,12 +155,14 @@ def _normalize_payload(obj: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     return payload, notes
 
 
-def parse_intent(text_or_dict: Any) -> tuple[SemanticQuery | None, str | None, list[str]]:
+def parse_intent(text_or_dict: Any, *, strict: bool = False) -> tuple[SemanticQuery | None, str | None, list[str]]:
     """宽容解析 -> (query, error, notes)。
 
     - query: 成功时的 SemanticQuery; 失败为 None
     - error: 人类可读错误; 无错为 None (可直接回喂 LLM 重试)
     - notes: 归一化过程的提示(别名/丢弃未知字段), 供审计展示
+    - strict=True（LLM 工具主路）：凡丢弃未知字段或残缺 filter 即显式失败，
+      不再静默剔键后按残缺口径执行；默认 False 保持 REST 等既有调用方兼容。
     """
     if isinstance(text_or_dict, SemanticQuery):
         return text_or_dict, None, []
@@ -166,6 +176,22 @@ def parse_intent(text_or_dict: Any) -> tuple[SemanticQuery | None, str | None, l
         return None, f"unsupported intent type: {type(text_or_dict).__name__}", []
 
     payload, notes = _normalize_payload(raw)
+    if strict:
+        unknown_note = next((n for n in notes if n.startswith("dropped_unknown_keys:")), None)
+        bad_filter_note = next((n for n in notes if n.startswith("dropped_invalid_filters:")), None)
+        if unknown_note or bad_filter_note:
+            allowed_keys = ", ".join(sorted(SemanticQuery.model_fields.keys()))
+            parts: list[str] = []
+            if unknown_note:
+                keys = unknown_note.split(":", 1)[1]
+                parts.append(f"存在未知字段 [{keys}]")
+            if bad_filter_note:
+                cnt = bad_filter_note.split(":", 1)[1]
+                parts.append(f"有 {cnt} 个残缺 filter 无法归一（每个 filter 需含非空 dim）")
+            return None, (
+                "intent 参数不合法：" + "；".join(parts)
+                + f"。合法契约字段: {allowed_keys}"
+            ), notes
     # SQL 旁路 = 确定性拒绝(Palantir "约束到合法 IRI" 那一环): 回供错误 -> LLM 重试
     sql_hit_note = next((n for n in notes if n.startswith("forbidden_keys:")), None)
     if sql_hit_note:

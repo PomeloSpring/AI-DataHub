@@ -423,11 +423,35 @@ def enum_pairs(enum) -> list[tuple[str, str]]:
     return []
 
 
+def _object_biz_prop_names(o: dict) -> set[str]:
+    """对象可用于 key_map 的业务属性名集合（properties 业务名 ∪ column_map 业务键）。"""
+    names: set[str] = set()
+    for p in (o or {}).get("properties") or []:
+        if isinstance(p, dict):
+            nm = str(p.get("name") or "").strip()
+            if nm:
+                names.add(nm)
+    cm = (o or {}).get("column_map")
+    if isinstance(cm, dict):
+        for k in cm:
+            ks = str(k or "").strip()
+            if ks:
+                names.add(ks)
+    return names
+
+
 def validate_doc_formats(doc: dict) -> list[str]:
-    """写闸（迁移后 fail-loud）：metrics 仅接受名字字符串、enum 仅接受 {code: label} 对象。"""
+    """写闸（迁移后 fail-loud）：metrics 仅接受名字字符串、enum 仅接受 {code: label} 对象、key_map 业务键对合法。"""
     errors: list[str] = []
-    for o in doc.get("objects") or []:
+    objs = [o for o in (doc.get("objects") or []) if isinstance(o, dict)]
+    obj_by_key = {str(o.get("key") or ""): o for o in objs if str(o.get("key") or "").strip()}
+    for o in objs:
         key = o.get("key") or ""
+        tm = o.get("time_mode")
+        if tm is not None and str(tm).strip() not in ("event", "snapshot"):
+            errors.append(
+                f"对象 {key} 的 time_mode={tm!r} 非法：仅支持 \"event\"（默认事件时间轴）或 "
+                "\"snapshot\"（主档快照，未显式传 time_column 不自动套时间轴）")
         for m in o.get("metrics") or []:
             if not isinstance(m, str):
                 errors.append(
@@ -439,6 +463,34 @@ def validate_doc_formats(doc: dict) -> list[str]:
                 errors.append(
                     f"对象 {key} 属性 {p.get('column') or p.get('name')!r} 的 enum 为旧格式；"
                     "仅接受 {code: label} 对象（与 value_labels 同构）")
+        src_names = _object_biz_prop_names(o)
+        for lk in o.get("links") or []:
+            if not isinstance(lk, dict) or "key_map" not in lk or lk.get("key_map") is None:
+                continue
+            km = lk.get("key_map")
+            if not isinstance(km, list) or not km:
+                errors.append(f"对象 {key} → {lk.get('target', '')} 的 key_map 必须为非空业务键对数组")
+                continue
+            for idx, pair in enumerate(km):
+                if not isinstance(pair, dict):
+                    errors.append(f"对象 {key} key_map[{idx}] 必须是 {{from_prop, to_prop}} 对象")
+                    continue
+                fp = str(pair.get("from_prop") or "").strip()
+                tp = str(pair.get("to_prop") or "").strip()
+                if not fp or not tp:
+                    errors.append(f"对象 {key} key_map[{idx}] 的 from_prop/to_prop 不能为空")
+                    continue
+                if fp not in src_names:
+                    errors.append(
+                        f"对象 {key} key_map 的 from_prop「{fp}」不是本对象已声明的业务属性名")
+                tgt = obj_by_key.get(str(lk.get("target") or "").strip())
+                if tgt is not None and tp not in _object_biz_prop_names(tgt):
+                    errors.append(
+                        f"对象 {key} key_map 的 to_prop「{tp}」不是目标对象 {lk.get('target')} 的业务属性名")
+            if str(lk.get("join") or "").strip():
+                errors.append(
+                    f"对象 {key} → {lk.get('target', '')} 的 key_map 与非空物理 join 互斥"
+                    "（跨源业务键映射不可编译单条 SQL JOIN，join 必须留空）")
     return errors
 
 
@@ -1404,16 +1456,18 @@ def to_md(doc: dict) -> str:
 _CLOUD_STRIP_NOTICE = (
     "> 说明: 本文档仅供业务语义参考, 已剔除物理表/列名、JOIN 表达式与指标计算式等实现细节。"
 )
+_CLOUD_LEGEND = (
+    "> 图例: [已生效·已认证] 与 [已生效·未认证] 均为 is_active=1 已生效口径、可直接用于取数；"
+    "「未认证」仅表示口径认证等级而非草稿，is_active=0 未生效条目不出现在本文档。"
+)
 
 
 def _cert_label(entry: dict = None) -> str:
-    """口径权威性标注：已认证 / 草稿。
+    """口径认证等级标注：已生效·已认证 / 已生效·未认证（均 is_active=1 已生效可用）。
 
-    **默认标草稿**——未认证口径不得被当成权威答案（认证机制一直在、
-    但曾有 55 个口径零认证，若默认标权威就是在误导业务决策）。
-    entry 来自字典（adh_metrics/adh_dimensions），带 certified/owner。
+    字典 SQL 已过滤 is_active=1，只有未认证而非未生效，不能再用「草稿」误导模型不敢用。
     """
-    return "[已认证]" if (entry or {}).get("certified") else "[草稿]"
+    return "[已生效·已认证]" if (entry or {}).get("certified") else "[已生效·未认证]"
 
 
 def _aka_text(entry: dict) -> str:
@@ -1458,10 +1512,10 @@ def _cloud_action_semantics_md(a: dict, object_labels: dict = None,
     return out
 
 
-def _cloud_object_md(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
-                     dict_dimensions: dict = None,
-                     action_natures: dict = None, action_labels: dict = None,
-                     object_labels: dict = None, rule_statements: dict = None) -> str:
+def _object_cloud_lines(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
+                        dict_dimensions: dict = None,
+                        action_natures: dict = None, action_labels: dict = None,
+                        object_labels: dict = None, rule_statements: dict = None) -> list[str]:
     """单个对象的对外 MD 段(白名单渲染, 不含物理标识)。"""
     lines = [f"## 业务对象: {obj.get('display_name', obj.get('key', ''))} ({obj.get('key', '')})"]
     aliases = obj.get("aliases") or []
@@ -1616,25 +1670,44 @@ def _cloud_object_md(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
             if lk.get("description"):
                 seg += f"：{lk['description']}"
             lines.append(seg)
+            km = lk.get("key_map") or []
+            pairs = []
+            if isinstance(km, list):
+                for pair in km:
+                    if isinstance(pair, dict):
+                        fp = str(pair.get("from_prop") or "").strip()
+                        tp = str(pair.get("to_prop") or "").strip()
+                        if fp and tp:
+                            pairs.append(f"{fp} ↔ {tp}")
+            if pairs:
+                lines.append(f"  业务键映射（首选在前、可回退）：{'；'.join(pairs)}")
+                lines.append("  关联方式：跨源/跨引擎业务键映射，不可单 SQL JOIN；"
+                             "请在沙箱脚本内循环语义查询分批拉取后本地关联并核对未匹配键。")
 
     # ── 口径指标（字典层，带认证状态）────────────────────────────
     # 语义分层：字典指标 = 权威业务口径（有 certified/owner）；
-    # 对象级 metrics = 派生计算字段（is_active/days_since_x 这类），不是口径。
-    # 故「指标」段只渲染字典指标，派生字段另起一段且不标认证。
+    # 对象级 metrics = 对象上的计算字段引用，须剔除已入字典的项避免重复与误导。
+    # 多行短条目给 QMind 分块器天然换行切点，避免单条超长行在句中断句。
     dict_ms = (dict_metrics or {}).get(str(obj.get("key") or "")) or []
     if dict_ms:
         lines.append("")
         lines.append("### 指标（业务口径）")
         for e in dict_ms:
-            seg = f"- {e.get('name', '')} {_cert_label(e)}{_aka_text(e)}"
-            if e.get("unit") or e.get("agg_type"):
-                bits = [str(x) for x in (e.get("unit"), e.get("agg_type")) if x]
-                seg += f" 单位/聚合: {'/'.join(bits)}"
+            lines.append(f"- {e.get('name', '')} {_cert_label(e)}{_aka_text(e)}")
+            agg = str(e.get("agg_type") or "").strip()
+            if agg.upper() == "NONE":
+                agg = ""
+            unit = str(e.get("unit") or "").strip()
+            bits = [x for x in (unit, agg) if x]
+            if bits or e.get("owner"):
+                extra = []
+                if bits:
+                    extra.append(f"单位/聚合：{'/'.join(bits)}")
+                if e.get("owner"):
+                    extra.append(f"责任人：{e['owner']}")
+                lines.append("  " + "；".join(extra))
             if e.get("description"):
-                seg += f"（{e['description']}）"
-            if e.get("owner"):
-                seg += f" 责任人: {e['owner']}"
-            lines.append(seg)
+                lines.append(f"  口径：{e['description']}")
 
     # ── 维度（字典层）──────────────────────────────────────────────
     # 与指标同源：adh_dimensions 按 bound_object_key 分组，由调用方查库传入。
@@ -1644,19 +1717,22 @@ def _cloud_object_md(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
         lines.append("")
         lines.append("### 维度（业务口径）")
         for e in dict_ds:
-            seg = f"- {e.get('name', '')}{_aka_text(e)}"
+            head = f"- {e.get('name', '')}{_aka_text(e)}"
+            tags = []
             if e.get("hierarchy") or e.get("level"):
                 bits = [str(x) for x in (e.get("hierarchy"), e.get("level")) if x]
-                seg += f"（层级: {'/'.join(bits)}）"
+                tags.append(f"层级：{'/'.join(bits)}")
             if e.get("is_time"):
-                seg += "（时间维度，趋势需配时间粒度）"
+                tags.append("时间维度，趋势需配时间粒度")
+            if tags:
+                head += f"（{'；'.join(tags)}）"
+            lines.append(head)
             labels = e.get("value_labels") or {}
             if isinstance(labels, dict) and labels:
-                seg += "；枚举: " + "; ".join(
-                    f"{k}:{v}" for k, v in sorted(labels.items(), key=lambda kv: str(kv[0])))
+                lines.append("  枚举：" + "; ".join(
+                    f"{k}:{v}" for k, v in sorted(labels.items(), key=lambda kv: str(kv[0]))))
             if e.get("description"):
-                seg += f"（{e['description']}）"
-            lines.append(seg)
+                lines.append(f"  口径：{e['description']}")
 
     # ── 行为（M2）：按 nature 分档渲染，static 绝不能看起来可执行 ──
     # dynamic = 可执行动作（出执行通道与权限码，模型知道能不能自己做）；
@@ -1704,11 +1780,19 @@ def _cloud_object_md(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
             lines.append(seg)
             lines.extend(_cloud_action_semantics_md(a, object_labels, rule_statements))
 
-    # ── 派生字段（对象级 metrics，非口径）────────────────────────
-    derived = obj.get("metrics") or []
+    # ── 对象级计算字段（剔除已入指标字典项，不与「指标（业务口径）」重复）──
+    dict_metric_names = {
+        str(x).strip() for row in dict_ms for x in (row.get("name"), row.get("display_name"))
+        if str(x or "").strip()
+    }
+    derived = []
+    for m in obj.get("metrics") or []:
+        nm = _metric_name(m)
+        if nm and nm not in dict_metric_names:
+            derived.append(m)
     if derived:
         lines.append("")
-        lines.append("### 派生字段（对象上的计算字段，非口径）")
+        lines.append("### 对象级计算字段（未登记为指标字典口径）")
         for m in derived:
             # 保留名称与文字说明, 剔除 formula 原文（可能含物理列名）
             name = _metric_name(m)
@@ -1717,7 +1801,7 @@ def _cloud_object_md(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
                 continue
             seg = f"- {name}"
             if m.get("description"):
-                seg += f"（{m['description']}）"
+                seg += f"：{m['description']}"
             lines.append(seg)
 
     # ── 维度（业务）：只出业务名/时间标注/枚举标签，剔 target_column 物理列（护栏 §7）──
@@ -1775,7 +1859,17 @@ def _cloud_object_md(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
                 seg += "（" + "；".join(ec_extras) + "）"
             lines.append(seg)
 
-    return "\n".join(lines)
+    return lines
+
+
+def _cloud_object_md(obj: dict, dataset_vars_fn=None, dict_metrics: dict = None,
+                     dict_dimensions: dict = None,
+                     action_natures: dict = None, action_labels: dict = None,
+                     object_labels: dict = None, rule_statements: dict = None) -> str:
+    """单个对象的对外 MD 段（兼容旧调用的拼接包装，逻辑唯一真源为 _object_cloud_lines）。"""
+    return "\n".join(_object_cloud_lines(
+        obj, dataset_vars_fn, dict_metrics, dict_dimensions,
+        action_natures, action_labels, object_labels, rule_statements))
 
 
 def _cloud_path_md(path) -> str:
@@ -1861,48 +1955,7 @@ def _cloud_flow_md(flow, action_labels: dict, rule_statements: dict,
     return out
 
 
-def to_cloud_md(doc: dict, dataset_vars_fn=None, dict_metrics: dict = None,
-                dict_dimensions: dict = None, business_terms: list = None) -> str:
-    """把 canonical 本体 doc 渲染为可安全上云的业务语义文档(白名单)。
-
-    dict_metrics: {object_key: [{name, name_en, aliases, unit, agg_type, description,
-    certified, owner}]}，字典层口径指标（adh_metrics 按 bound_object_key 分组），由调用方查库后传入。
-    dict_dimensions: {object_key: [{name, name_en, aliases, category, hierarchy, level,
-    is_time, value_labels, description}]}，字典层维度（adh_dimensions 同上）——不传时「维度（业务口径）」段为空。
-    business_terms: [{term_cn, term_en, term_aliases, description}]，业务黑话术语（adh_business_terms）——
-    只出术语与别名/描述，calculation（可能是含物理列的表达式）与 target_column 一律不上云。
-    不传时对应段为空，只渲染对象级派生字段——宁可少说，也不把派生字段冒充成权威口径。
-    """
-    parts = [f"# 本体模型: {doc.get('domain', '')}"]
-    if doc.get("description"):
-        parts.append("")
-        parts.append(doc["description"])
-    parts.append("")
-    parts.append(_CLOUD_STRIP_NOTICE)
-    parts.append("")
-    # ── 业务术语（口语入口）：术语名 + 别名/英文 + 描述 ──
-    # 为什么置前：用户口语词（黑话/简称）命中靠这一段，放在对象段之后容易被
-    # 规范化名称挤掉检索名次。calculation 可能含物理列表达式，不上云（护栏 §7）。
-    terms = [t for t in (business_terms or []) if str((t or {}).get("term_cn") or "").strip()]
-    if terms:
-        parts.append("### 业务术语（口语与别名）")
-        for t in terms:
-            seg = f"- {str(t.get('term_cn')).strip()}"
-            aka: list[str] = []
-            alias = t.get("term_aliases") or []
-            if isinstance(alias, str):
-                alias = [a.strip() for a in alias.split(",") if a.strip()]
-            aka.extend(str(a).strip() for a in alias if str(a).strip())
-            en = str(t.get("term_en") or "").strip()
-            if en and en not in aka:
-                aka.append(en)
-            if aka:
-                seg += f"（又称: {'、'.join(aka)}）"
-            if t.get("description"):
-                seg += f"：{t['description']}"
-            parts.append(seg)
-        parts.append("")
-    # 动作 key → 业务名 / 性质：对象段的状态机与场景段的任务流都要反查（不手写第二份清单）
+def _cloud_maps(doc: dict) -> tuple[dict, dict, dict, dict]:
     action_labels = {
         str(a.get("key") or ""): str(a.get("label") or "")
         for o in (doc.get("objects") or []) for a in (o.get("actions") or [])
@@ -1913,7 +1966,6 @@ def to_cloud_md(doc: dict, dataset_vars_fn=None, dict_metrics: dict = None,
         for o in (doc.get("objects") or []) for a in (o.get("actions") or [])
         if isinstance(a, dict)
     }
-    # 引用一律反查业务名/口径：模型看的是人话，key 只会在文档里变成噪声
     object_labels = {
         str(o.get("key") or ""): str(o.get("display_name") or o.get("key") or "")
         for o in (doc.get("objects") or [])
@@ -1922,78 +1974,203 @@ def to_cloud_md(doc: dict, dataset_vars_fn=None, dict_metrics: dict = None,
         str(r.get("key") or ""): str(r.get("statement") or "")
         for r in (doc.get("rules") or [])
     }
+    return action_labels, action_natures, object_labels, rule_statements
+
+
+def _cloud_terms_lines(business_terms: list) -> list[str]:
+    # calculation 可能含物理列表达式，不上云（护栏 §7）。
+    terms = [t for t in (business_terms or []) if str((t or {}).get("term_cn") or "").strip()]
+    if not terms:
+        return []
+    out = ["### 业务术语（口语与别名）"]
+    for t in terms:
+        seg = f"- {str(t.get('term_cn')).strip()}"
+        aka: list[str] = []
+        alias = t.get("term_aliases") or []
+        if isinstance(alias, str):
+            alias = [a.strip() for a in alias.split(",") if a.strip()]
+        aka.extend(str(a).strip() for a in alias if str(a).strip())
+        en = str(t.get("term_en") or "").strip()
+        if en and en not in aka:
+            aka.append(en)
+        if aka:
+            seg += f"（又称: {'、'.join(aka)}）"
+        if t.get("description"):
+            seg += f"：{t['description']}"
+        out.append(seg)
+    out.append("")
+    return out
+
+
+def _cloud_rules_lines(doc: dict, action_labels: dict, object_labels: dict) -> list[str]:
+    # 只出 statement（人话），enforcement 不上云（可能含过滤表达式/物理列）
+    rules = doc.get("rules") or []
+    if not rules:
+        return []
+    out = ["### 业务规则与约束"]
+    for r in rules:
+        seg = f"- [{r.get('key', '')}] {r.get('statement') or ''}".rstrip()
+        if r.get("source"):
+            seg += f"（依据: {r['source']}）"
+        out.append(seg)
+        r_extras: list[str] = []
+        if str(r.get("category") or "").strip():
+            r_extras.append(f"分类: {str(r['category']).strip()}")
+        gs = [str(x).strip() for x in (r.get("governs_states") or []) if str(x).strip()]
+        if gs:
+            r_extras.append(f"约束状态: {'、'.join(gs)}")
+        ga = [str(action_labels.get(str(x).strip()) or str(x).strip())
+              for x in (r.get("governs_actions") or []) if str(x).strip()]
+        if ga:
+            r_extras.append(f"约束动作: {'、'.join(ga)}")
+        ro = [str(object_labels.get(str(x).strip()) or str(x).strip())
+              for x in (r.get("related_objects") or []) if str(x).strip()]
+        if ro:
+            r_extras.append(f"涉及对象: {'、'.join(ro)}")
+        if r_extras:
+            out.append("  · " + "；".join(r_extras))
+    out.append("")
+    return out
+
+
+def _cloud_scenarios_lines(doc: dict, action_labels: dict, action_natures: dict,
+                           rule_statements: dict) -> list[str]:
+    scenarios = doc.get("scenarios") or []
+    if not scenarios:
+        return []
+    out = ["### 典型使用场景"]
+    for s in scenarios:
+        seg = f"- {s.get('title') or s.get('key', '')}"
+        alias_names = [str(a).strip() for a in (s.get("aliases") or []) if str(a).strip()]
+        if alias_names:
+            seg += f"（又称：{'、'.join(alias_names)}）"
+        if s.get("goal"):
+            seg += f"：{s['goal']}"
+        out.append(seg)
+        s_actors = [str(x).strip() for x in (s.get("actors") or []) if str(x).strip()]
+        if s_actors:
+            out.append(f"  · 参与方：{'、'.join(s_actors)}")
+        if str(s.get("trigger") or "").strip():
+            out.append(f"  · 何时发生：{str(s['trigger']).strip()}")
+        if str(s.get("result") or "").strip():
+            out.append(f"  · 最终结果：{str(s['result']).strip()}")
+        seg = _cloud_path_md(s.get("path"))
+        if seg:
+            out.append(seg)
+        out.extend(_cloud_flow_md(s.get("flow"), action_labels, rule_statements,
+                                  action_natures))
+        sroute = s.get("route") or {}
+        for e in (sroute.get("sources") or []):
+            e = e or {}
+            seg2 = (f"  · 数据源「{e.get('datasource_name') or e.get('source_ontology') or ''}」"
+                    f"（源本体「{e.get('source_ontology') or ''}」）")
+            if e.get("object_keys"):
+                seg2 += f" 对象: {'、'.join(str(k) for k in e['object_keys'])}"
+            out.append(seg2)
+        if sroute.get("join_hint"):
+            out.append(f"  · 跨源关联说明: {sroute['join_hint']}")
+    out.append("")
+    return out
+
+
+def to_cloud_md(doc: dict, dataset_vars_fn=None, dict_metrics: dict = None,
+                dict_dimensions: dict = None, business_terms: list = None,
+                model_name: str = "") -> str:
+    """把 canonical 本体 doc 渲染为可安全上云的业务语义文档(白名单)。
+
+    dict_metrics: {object_key: [{name, name_en, aliases, unit, agg_type, description,
+    certified, owner}]}，字典层口径指标（adh_metrics 按 bound_object_key 分组），由调用方查库后传入。
+    dict_dimensions: {object_key: [{name, name_en, aliases, category, hierarchy, level,
+    is_time, value_labels, description}]}，字典层维度（adh_dimensions 同上）——不传时「维度（业务口径）」段为空。
+    business_terms: [{term_cn, term_en, term_aliases, description}]，业务黑话术语（adh_business_terms）——
+    只出术语与别名/描述，calculation（可能是含物理列的表达式）与 target_column 一律不上云。
+    不传时对应段为空，只渲染对象级计算字段——宁可少说，也不把计算字段冒充成权威口径。
+    """
+    parts = [f"# 本体模型: {model_name or doc.get('domain', '')}"]
+    if doc.get("description"):
+        parts.append("")
+        parts.append(doc["description"])
+    parts.extend(["", _CLOUD_STRIP_NOTICE, _CLOUD_LEGEND, ""])
+    parts.extend(_cloud_terms_lines(business_terms))
+    action_labels, action_natures, object_labels, rule_statements = _cloud_maps(doc)
     for obj in doc.get("objects", []):
         parts.append(_cloud_object_md(obj, dataset_vars_fn, dict_metrics, dict_dimensions,
                                       action_natures, action_labels,
                                       object_labels, rule_statements))
         parts.append("")
-    # ── M3 规则：只出 statement（人话），enforcement 不上云（可能含过滤表达式/物理列）──
-    rules = doc.get("rules") or []
-    if rules:
-        parts.append("### 业务规则与约束")
-        for r in rules:
-            seg = f"- [{r.get('key', '')}] {r.get('statement') or ''}".rstrip()
-            if r.get("source"):
-                seg += f"（依据: {r['source']}）"
-            parts.append(seg)
-            # 规则管哪片业务（状态/动作/对象）：模型问「这个状态受什么约束」时靠它定位
-            r_extras: list[str] = []
-            if str(r.get("category") or "").strip():
-                r_extras.append(f"分类: {str(r['category']).strip()}")
-            gs = [str(x).strip() for x in (r.get("governs_states") or []) if str(x).strip()]
-            if gs:
-                r_extras.append(f"约束状态: {'、'.join(gs)}")
-            ga = [str(action_labels.get(str(x).strip()) or str(x).strip())
-                  for x in (r.get("governs_actions") or []) if str(x).strip()]
-            if ga:
-                r_extras.append(f"约束动作: {'、'.join(ga)}")
-            ro = [str(object_labels.get(str(x).strip()) or str(x).strip())
-                  for x in (r.get("related_objects") or []) if str(x).strip()]
-            if ro:
-                r_extras.append(f"涉及对象: {'、'.join(ro)}")
-            if r_extras:
-                parts.append("  · " + "；".join(r_extras))
-        parts.append("")
-    # ── M4 场景：只出 title/goal + 引用名，eval_seed 等内部建模信息不上云；
-    # 路由场景额外渲染数据源清单与跨源关联说明（name 级，join_hint 是人话不含物理 JOIN）──
-    scenarios = doc.get("scenarios") or []
-    if scenarios:
-        parts.append("### 典型使用场景")
-        for s in scenarios:
-            seg = f"- {s.get('title') or s.get('key', '')}"
-            # 业务别名必须上云：模型是拿口语名（如「看板发布」）问的，不知道别名就找不到场景
-            alias_names = [str(a).strip() for a in (s.get("aliases") or []) if str(a).strip()]
-            if alias_names:
-                seg += f"（又称：{'、'.join(alias_names)}）"
-            if s.get("goal"):
-                seg += f"：{s['goal']}"
-            parts.append(seg)
-            s_actors = [str(x).strip() for x in (s.get("actors") or []) if str(x).strip()]
-            if s_actors:
-                parts.append(f"  · 参与方：{'、'.join(s_actors)}")
-            if str(s.get("trigger") or "").strip():
-                parts.append(f"  · 何时发生：{str(s['trigger']).strip()}")
-            if str(s.get("result") or "").strip():
-                parts.append(f"  · 最终结果：{str(s['result']).strip()}")
-            # 行为路径：只渲染业务名步骤序列（dataset_ref/谓词/物理列一律不上云）
-            seg = _cloud_path_md(s.get("path"))
-            if seg:
-                parts.append(seg)
-            # 任务流：场景→有序步骤→（动作/权限码/规则门）；channel 显式区分 AI 可执行与需人工
-            parts.extend(_cloud_flow_md(s.get("flow"), action_labels, rule_statements,
-                                        action_natures))
-            sroute = s.get("route") or {}
-            for e in (sroute.get("sources") or []):
-                e = e or {}
-                seg2 = (f"  · 数据源「{e.get('datasource_name') or e.get('source_ontology') or ''}」"
-                        f"（源本体「{e.get('source_ontology') or ''}」）")
-                if e.get("object_keys"):
-                    seg2 += f" 对象: {'、'.join(str(k) for k in e['object_keys'])}"
-                parts.append(seg2)
-            if sroute.get("join_hint"):
-                parts.append(f"  · 跨源关联说明: {sroute['join_hint']}")
-        parts.append("")
+    parts.extend(_cloud_rules_lines(doc, action_labels, object_labels))
+    parts.extend(_cloud_scenarios_lines(doc, action_labels, action_natures, rule_statements))
     return "\n".join(parts)
+
+
+def to_cloud_sections(doc: dict, dataset_vars_fn=None, dict_metrics: dict = None,
+                      dict_dimensions: dict = None, business_terms: list = None,
+                      model: dict = None) -> list[dict]:
+    """按「模型概览 1 篇 + 每对象 1 篇」渲染上云分源文档（每篇只有一个对象标题）。
+
+    每篇同时带 HTML 版本戳头与可见纯文本版本行 `本体版本 model_id=... model_version=...`
+    （QMind 分块剥掉 HTML 注释或非首 chunk 仍可读戳），title/一级标题只含当前模型名与
+    当前对象，避免 QMind 面包屑跨对象拼接。
+    """
+    from backend.modules.catalog.services.ontology_kb_sync import _model_version, _version_header
+
+    model = model or {}
+    model_name = str(model.get("name") or doc.get("domain") or "本体模型").strip()
+    ver = _model_version(model)
+    mid = model.get("id") or ""
+    vis_stamp = f"本体版本 model_id={mid} model_version={ver}"
+    header_md = _version_header(model)
+    action_labels, action_natures, object_labels, rule_statements = _cloud_maps(doc)
+    objs = [o for o in (doc.get("objects") or []) if isinstance(o, dict) and str(o.get("key") or "").strip()]
+
+    overview_lines = [
+        f"# {model_name}｜模型概览",
+        vis_stamp,
+        "",
+        _CLOUD_LEGEND,
+        _CLOUD_STRIP_NOTICE,
+    ]
+    if doc.get("description"):
+        overview_lines.extend(["", str(doc["description"])])
+    overview_lines.append("")
+    overview_lines.extend(_cloud_terms_lines(business_terms))
+    overview_lines.extend(_cloud_rules_lines(doc, action_labels, object_labels))
+    overview_lines.extend(_cloud_scenarios_lines(doc, action_labels, action_natures, rule_statements))
+    if objs:
+        overview_lines.append("### 对象业务索引")
+        for o in objs:
+            okey = str(o.get("key") or "").strip()
+            disp = str(o.get("display_name") or okey).strip()
+            line = f"- {disp}（object_key={okey}）"
+            if str(o.get("time_mode") or "").strip() == "snapshot":
+                line += "（主档快照：存量统计不套默认时间窗）"
+            desc = str(o.get("description") or "").strip()
+            if desc:
+                line += f"：{desc[:160]}"
+            overview_lines.append(line)
+        overview_lines.append("")
+
+    sections = [{
+        "section_key": "overview",
+        "object_key": "",
+        "title": f"{model_name}｜模型概览",
+        "markdown": header_md + "\n".join(overview_lines).strip() + "\n",
+    }]
+    for o in objs:
+        okey = str(o.get("key") or "").strip()
+        disp = str(o.get("display_name") or okey).strip()
+        doc_title = f"{model_name}｜{disp}({okey})"
+        body_lines = [f"# {doc_title}", vis_stamp, "", _CLOUD_LEGEND, ""]
+        body_lines.append("\n".join(_object_cloud_lines(
+            o, dataset_vars_fn, dict_metrics, dict_dimensions,
+            action_natures, action_labels, object_labels, rule_statements)))
+        sections.append({
+            "section_key": okey,
+            "object_key": okey,
+            "title": doc_title,
+            "markdown": header_md + "\n".join(body_lines).strip() + "\n",
+        })
+    return sections
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -2706,6 +2883,9 @@ def save_draft_only(model_id: int, json_content: str, name: str = None,
         raise ValueError(f"json_content 不是合法 JSON: {e}")
     if not isinstance(doc, dict):
         raise ValueError("json_content 必须是对象")
+    fmt_errors = validate_doc_formats(doc)
+    if fmt_errors:
+        raise ValueError("本体条目格式不符合规范，拒绝写入草案: " + "; ".join(fmt_errors[:10]))
     # 草案与生效版的风险差异：草案是沙箱（可以写坏、可丢弃），但**不能静默**——
     # 历史缺陷：AS-BOT 用脱敏摘要重建对象写进草案，工具回 success，直到发布才被护栏
     # 打回（“存好了但发不出去”）。这里把“发布会被阻断 / 哪些定义会丢”随回执带出。
@@ -4850,7 +5030,7 @@ def set_model_kb_targets(model_id: int, kb_ids: Optional[list]) -> dict:
                     )
                     old_targets = [kb for kb in (resolve_kb_target(k) for k in removed_ids) if kb]
                     if old_targets:
-                        _remove_from_targets(name, old_targets)
+                        _remove_from_targets(name, old_targets, model_id=int(model_id or 0))
             except Exception as e:  # noqa: BLE001
                 logger.warning("[Ontology] model %s 旧同步目标下线失败: %s", model_id, e)
             try:

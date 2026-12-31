@@ -439,7 +439,7 @@ def test_dict_alias_adoption_uses_metrics_service_not_raw_update(monkeypatch):
         return True
 
     monkeypatch.setattr(metrics_service, "update_metric", fake_update)
-    monkeypatch.setattr(metrics_service, "_sync_kb_after_dict_write", lambda ds: None)
+    monkeypatch.setattr(metrics_service, "_sync_kb_after_dict_write", lambda ds=0, **k: None)
 
     result = decide.decide_candidate(
         _ctx(), candidate_id=7, action_key="evolution_candidate.adopt",

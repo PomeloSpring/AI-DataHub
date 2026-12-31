@@ -42,6 +42,24 @@ def _as_dict(v: Any) -> dict[str, Any]:
     return {}
 
 
+def _enrich_time_mode(conn, binding: ResolvedBinding) -> None:
+    """从所属模型 canonical doc 读取对象 `time_mode`（缺省 event，不另建派生真源）。"""
+    try:
+        if not binding.model_id:
+            return
+        with conn.cursor() as cur:
+            cur.execute("SELECT json_content FROM adh_ontology_models WHERE id=%s LIMIT 1",
+                        (int(binding.model_id),))
+            row = cur.fetchone()
+        doc = _as_dict((row or {}).get("json_content"))
+        for o in doc.get("objects") or []:
+            if isinstance(o, dict) and str(o.get("key") or o.get("name") or "") == str(binding.object_key):
+                binding.time_mode = "snapshot" if o.get("time_mode") == "snapshot" else "event"
+                return
+    except Exception as exc:  # noqa: BLE001 — 时间轴模式读取失败回缺省 event，由时间列校验兜底
+        logger.debug("[binding] time_mode enrich skipped: %s", exc)
+
+
 def _guardrail_from_row(row: dict[str, Any], fallback_mode: str = "materialized") -> Guardrail:
     size = row.get("size_class") or None
     mode = row.get("query_mode") or fallback_mode
@@ -215,6 +233,8 @@ def resolve_binding(
 
         # 统一用 adh_table_info 补齐 catalog / guardrail (若未显式设置)
         _enrich_from_table_info(conn, binding, warnings)
+        # 对象时间轴模式（event/snapshot，canonical 可选字段）
+        _enrich_time_mode(conn, binding)
         # 标注解析档位 + 同名兜底可观测（P2.5）
         binding.resolution_source = _resolution_source_of(binding)
         if _norm_ref(object_key) == _norm_ref(binding.physical_table or ""):

@@ -53,6 +53,19 @@ description: AI-DataHub 数据与安全护栏铁律（数据护城河）。任�
   （自带 `exec_category="capacity_queue"` + `safe_business_message`）：文案必须原样到达人（图表卡片「取数未完成」+ 排队原因），
   **不得**退化成"连接/凭据不可用"或空结果（`no-silent-degradation.md`）。ES 的 `pool_size` 是连接**复用**、不限并发，拿它当限流属误用；
   闸门是进程内的，多副本 / celery-worker 部署必须先换成 Redis 租约式实现，不得假装已跨进程限流。
+- **语义批量查询单批预算（强制契约，2026-12 拍板；唯一常量真源 `backend/semantics/batch_limits.py`）**：
+  - 数值契约（改值必须同步改 `batch_limits.py` 与工具 description/提示词/Skill ref，禁止手抄漂移）：
+    - **LLM 直调预览** `run_semantic_query` 的 `intent.limit` ≤ **200** 行（`SEMANTIC_PREVIEW_MAX_ROWS = 200`）；
+    - **批量循环 / 沙箱语义桥 / 自动分页导出的单批 SQL `limit`** ≤ **2,000** 行（`SEMANTIC_BATCH_MAX_ROWS = 2000`），推荐默认每批 **1,000** 行（`SEMANTIC_BATCH_DEFAULT_ROWS = 1000`）；
+    - **`in`/`nin` 过滤单批键数** ≤ **500** 个（`SEMANTIC_IN_FILTER_MAX_KEYS = 500`，脚本建议按 100~200 键切批再本地合并）；
+    - **`intents_json` 单批条数** ≤ **8** 条（`SEMANTIC_INTENTS_MAX_ITEMS = 8`）且服务端有界并发 ≤ **4**（`SEMANTIC_BATCH_CONCURRENCY = 4`）。
+  - 任何入口不得把语义查询默认/上限设到 >5,000 撞 `gates.head(5000)` 最后兜底防线（历史事故：导出器自设 `limit=10000` → `gates.head(5000)` 砍半 → 报「只返回 5000 行但源侧 10000 行」必现失败）；`SemanticQuery.limit` schema `le` 必须与 `SEMANTIC_BATCH_MAX_ROWS` 一致。
+  - **禁止静默截断冒充完整**：不得用 `arr[:N]` 切片或 `head` 静默截掉超限 `IN` 键或批量结果（原 `dataset_compiler.py` `arr[:1000]` 已删除）；超预算必须在 SQL 下发数据源**之前**拒绝并返回结构化错误码：
+    - 行数超限 → `BATCH_LIMIT_EXCEEDED`（附 `max_limit` 与实际正确的上限值、`retryable=true` 及下一步指引）；
+    - `IN` 键数超限 → `IN_FILTER_TOO_MANY_KEYS`（planner 返回显式拒绝计划、`dataset_compiler` 抛 `DatasetCompileError`，文案含本批键数与 ≤500 切批建议）；
+    - 分页缺唯一游标键 / 页不完整 / 游标不前进 → `BATCH_PAGE_BY_REQUIRED` / `PAGE_INCOMPLETE`，绝不把残页写盘冒充全量。
+  - **模型不得手拼分页参数**：禁止让模型手写游标 `gt`/`lt`、`offset` 或时间切片分页做多批搬运；多页拉取必须走封装接口（服务端 `sdk_tools/semantic_paging.py` 的 `aiter_semantic_page_batches`、沙箱 SDK `adh_semantic.iter_semantic_pages`/`fetch_all`、导出工具 `intent_json` 自动分页导出）。工程 rule 只有研发 agent 可见，Chat 模型必须在运行时工具 schema/description、模式边界提示与 Skill ref 拿到同一约束，代码执行层硬校验兜底。
+  - 触碰本条涉及的 `batch_limits.py` / `models.py` / `planner.py` / `dataset_compiler.py` / `semantic_query.py` / `semantic_paging.py` / `query_file_export.py` 后，必跑 `tests/test_batch_limits_contract.py`、`tests/test_semantic_tool_contract.py`、`tests/test_export_query_file.py`、`tests/test_semantic_payload_budget.py` 与下方 §11 护城河/planner 回归。
 
 ## 6. Chat / Agent 取数：语义层与 nl2sql 双路径（均须受治理）
 > 只要满足本护栏全部安全要求（§1–§5、§7–§10），**语义层与 nl2sql 都是允许的取数路径**；

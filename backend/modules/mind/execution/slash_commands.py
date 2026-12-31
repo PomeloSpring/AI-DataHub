@@ -21,6 +21,14 @@
 import logging
 
 from backend.common import i18n
+from backend.semantics.batch_limits import (
+    SEMANTIC_BATCH_CONCURRENCY,
+    SEMANTIC_BATCH_DEFAULT_ROWS,
+    SEMANTIC_BATCH_MAX_ROWS,
+    SEMANTIC_IN_FILTER_MAX_KEYS,
+    SEMANTIC_INTENTS_MAX_ITEMS,
+    SEMANTIC_PREVIEW_MAX_ROWS,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -251,29 +259,54 @@ _MODE_SPEC = {m["key"]: m for m in MODES}
 #: 双写同一规则产生互斥指令）：取数通道与禁用工具由提示词的「本轮模式与能力边界」段
 #: 按本表同源生成，这里不重复列举工具名。三档都必须**条件式**生效 —— Chat 是通用入口，
 #: Studio 还要建大屏/改本体/写内容，无条件注入查数消歧要求会污染其他域。
+_BATCH_CONTRACT_BRIEF = (
+    f"批预算硬约束：直调 run_semantic_query 预览 limit≤{SEMANTIC_PREVIEW_MAX_ROWS}；"
+    f"批量/脚本循环单批 limit≤{SEMANTIC_BATCH_MAX_ROWS}（默认 {SEMANTIC_BATCH_DEFAULT_ROWS}）；"
+    f"in/nin 单批键数≤{SEMANTIC_IN_FILTER_MAX_KEYS}（脚本内按 keys[i:i+200] 切片分批循环再本地合并）；"
+    f"intents_json≤{SEMANTIC_INTENTS_MAX_ITEMS} 条且并发≤{SEMANTIC_BATCH_CONCURRENCY}；"
+    "多页拉取用封装分页（脚本 SDK iter_semantic_pages/fetch_all 或导出工具自动分页），不手拼游标/offset。"
+)
+
+_SANDBOX_SEM_LOOP_BRIEF = (
+    "若本轮已授权 run_semantic_query 且沙箱 bash 可用：脚本内可经预置 /workspace/.adh_sdk 下的 "
+    "adh_semantic 客户端循环调语义查询（单批≤2000 行完整页不过模型，strict=True 默认遇报错/未解析即抛 "
+    "SemanticQueryError，绝不把异常当空列表算 0 人）；沙箱 IP 仍全断、桥只分发语义查询。"
+)
+
 _MODE_DIRECTIVES = {
     "rigorous": (
         "用户把输入框的思考模式切到「严谨」（准确度优先）。\n"
         "要求：\n"
         "- 若本轮主任务是查数分析：口径、维度、时间窗、站点任一缺失或多义，先用 ask_user "
-        "一次问清（给 2~4 个真实候选），**不要先按某个默认值跑出结果再解释**；\n"
-        "- 严谨是不自行推测，不是只能用一种工具：先查 `get_metrics`/`search_ontology` 或单对象语义导出落盘用脚本核实字段与事实"
-        "（细则见技能正文）；核实后仍不确定的口径/关联键再问用户，不拿代理口径冒充原口径；\n"
+        "一次问清纯业务口径（给 2~4 个真实业务候选），**不要先按某个默认值跑出结果再解释**；\n"
+        "- 严谨是不自行推测，不是只能用一种工具：先查 `get_metrics`/`search_ontology`（`get_metrics` 的 keyword 与 object 至少其一）"
+        "核对字段、枚举与关系 key_map；核实后仍不确定的口径/关联键再问用户，不拿代理口径冒充原口径；\n"
+        "- **脚本内同样不推测**：严禁在自写脚本里拿猜测的字段名/枚举码逐个试错挑非空结果；遇到未解析字段/枚举"
+        "（`UNRESOLVED_FIELD_NAME` 或 SDK 的 `SemanticQueryError`）必须停下核对真实目录/字典，或向用户回抛候选，"
+        "绝不把假设悄悄写进脚本当事实；\n"
         "- 自定义脚本与文件任务放开（三档皆可）：可用沙箱自由写脚本、跑计算、写中间文件与生成产物；"
-        "严谨档要求自定义任务的目标、关键口径或交付形态有歧义时先与用户确认再执行，脚本里不夹带未确认的筛选假设（可先落小样本核实事实）；\n"
+        "严谨档自定义任务的目标、关键口径或交付形态有歧义时先与用户确认再执行，脚本里不夹带未确认的筛选假设（可先落小样本核实事实）；\n"
+        + _SANDBOX_SEM_LOOP_BRIEF + "\n"
+        + _BATCH_CONTRACT_BRIEF + "\n"
+        "- ask_user 只问纯业务口径（指标/维度/枚举含义/业务关联键），不问切模式、选通道、是否继续分页等技术选路；\n"
         "- 取数通道与本轮禁用工具以「本轮模式与能力边界」段为准；\n"
         "- 非查数任务（建大屏 / 改本体 / 写内容 / 知识问答）不受本模式约束，按各自剧本与权限码作业。"
     ),
     "explore": (
         "用户把输入框的思考模式切到「探索」（准确度与自由度均衡）。\n"
         "要求：\n"
-        "- 若本轮主任务是查数分析：可自主探索下钻，不必为每个可推断的项打断用户 —— 在**真实候选**里"
-        "选最贴近的口径/维度/时间窗，先取数后**回显所用口径与假设**；\n"
-        "- 跨源/跨对象或语义层算不了时，可用已授权的语义明细导出分步落盘、写沙箱脚本验证关联与口径假设（细则见技能正文），"
-        "回显假设、匹配率与数据完整性；自定义清洗/推导/建模/文件生成任务可自主拆解为多步脚本与中间产物迭代完成；\n"
-        "- 只有口径不存在、选错会使结论反向、站点未选或涉及破坏性动作时才 ask_user；\n"
+        "- 若本轮主任务是查数分析：可自主探索下钻，不必为每个可推断的项打断用户 —— 只在**真实候选**"
+        "（字典 `dict_candidates`/元数据/本体关系与 `key_map` 候选）里推测口径/维度/键映射并在脚本内对比验证，"
+        "结论必须**回显所用假设、各候选命中差异与所选口径**；\n"
+        "- 跨源/跨对象或语义层一次编译不出时，可用沙箱脚本循环语义查询按两侧业务键分批拉取并本地 DuckDB 关联"
+        "（双键回退、未匹配键进 `unmatched` 单列桶如实报数），或在已授权导出工具时用 `intent_json` 自动分页落盘后脚本合并"
+        "（细则见技能正文与 ref `sandbox-semantic-loop`）；自定义清洗/推导/建模/文件生成任务可自主拆解迭代；\n"
+        + _SANDBOX_SEM_LOOP_BRIEF + "\n"
+        + _BATCH_CONTRACT_BRIEF + "\n"
+        "- 只有口径不存在、选错会使结论反向、站点未选或涉及破坏性动作时才 ask_user（只问纯业务口径，"
+        "**绝不就技术选路打扰用户**：不问走 SQL 还是语义、是否切模式、是否继续分页）；\n"
         "- 红线不因模式放宽：不得编造不存在的对象/指标/维度名；名称解析失败或模糊时仍回抛候选，"
-        "**绝不静默绑定**；\n"
+        "**绝不静默绑定**，报错/`unresolved` 绝不冒充 0 或空结果；\n"
         "- 消歧口径的**权威条款在「探索档消歧让路」段**（与本段同源、由服务端按模式注入，"
         "位置在各段取数闸门之后）；取数通道与本轮禁用工具以「本轮模式与能力边界」段为准。"
     ),
@@ -281,9 +314,15 @@ _MODE_DIRECTIVES = {
         "用户把输入框的思考模式切到「SOLO」（自由度优先）。\n"
         "要求：\n"
         "- 若本轮主任务是查数分析：语义层表达不了的形状（多表 JOIN、窗口函数、未建模对象）"
-        "可写只读 SELECT/WITH，**必须先 check_sql 预检再 execute_sql**；\n"
-        "- 沙箱自定义脚本与文件任务同样放开：可把受治理 SQL 取数/导出与自定义脚本串成端到端流水线，自由产出中间文件与交付物；\n"
+        "可写只读 SELECT/WITH，**必须先 check_sql 预检再 execute_sql**（若已授权对应工具）；"
+        "已授权导出工具且本轮模式允许时也可用其 `sql` 参数导出（仍走审批闸）；\n"
+        "- 沙箱自定义脚本与文件任务同样放开：可把受治理 SQL 取数/导出与自定义脚本串成端到端流水线，自由产出中间文件与交付物；"
+        + _SANDBOX_SEM_LOOP_BRIEF + "\n"
+        "- **SQL 与脚本循环分工**：SQL 查询仍经 `check_sql`→`execute_sql` 工具调用完成（或授权导出落盘）后再由脚本本地加工，"
+        "**不要在后台脚本循环里跑未审批 SQL 导致审批闸死锁**；脚本内循环一律走语义查询；\n"
+        + _BATCH_CONTRACT_BRIEF + "\n"
         "- 不绕过本体去查已治理对象；不得把裸 SQL 塞进语义 intent；\n"
+        "- ask_user 只问纯业务口径，不问切模式、选 SQL/语义通道或是否继续分页等技术选路；\n"
         "- 审批档位以「本轮模式与能力边界」段为准：需要人工确认时 SQL 会挂起等用户批准，"
         "被拒要如实说明并换方案，**不得原样重试同一条 SQL**。"
     ),
@@ -399,10 +438,10 @@ def deny_reason_for_tool(mode: str, tool_name: str) -> str:
         return ""
     label = label_for_mode(mode)
     return (f"本轮为「{label}」模式，禁用自由 SQL 工具，因此 {suffix} 在本轮不可用。"
-            "直接查询用 run_semantic_query；若已授权 export_query_file，跨源/跨对象或语义层算不了时可用其 intent_json "
-            "语义导出落盘交沙箱脚本计算（勿用 sql 参数），并与用户协作确认关联与口径。"
-            f"需要自由 SQL 请让用户把输入框的模式切到「{sql_mode_label()}」；"
-            "不要绕道冒充已取数，也不要声称已执行过 SQL。")
+            "直接查询用 run_semantic_query；若已授权导出工具可用其 intent_json 自动分页落盘交沙箱脚本计算（勿用 sql 参数）；"
+            "若已授权 run_semantic_query 且沙箱 bash 可用，也可在脚本内经 adh_semantic 循环调语义查询后本地关联。"
+            f"确实需要自由 SQL 时如实说明，由用户决定是否把输入框模式切到「{sql_mode_label()}」"
+            "（不要用 ask_user 问切模式/选通道这类技术选路）；不要绕道冒充已取数，也不要声称已执行过 SQL。")
 
 
 def normalize_approval(mode: str, approval: str) -> str:

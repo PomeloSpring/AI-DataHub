@@ -1,8 +1,8 @@
 """本体质量与口径权威性标注（P4 剩余）回归。
 
 两件事：
-1. **上云文档标注认证状态**：未认证口径必须标 `[草稿]`，不得默认当权威答案
-   （认证机制一直在、但 55 个口径零认证，默认标权威就是在误导业务决策）；
+1. **上云文档标注认证状态**：字典只含 is_active=1 已生效口径，标 `[已生效·已认证]`/`[已生效·未认证]`
+   并配图例说明「未认证仅指认证等级、非草稿」（避免模型把未认证误读成草稿不敢用）；
 2. **本体质量校验器**：把 ontology-modeling 的建模规范变成可执行检查，
    只报告不阻断（阻断在 activate），产出建模待办而非缺陷清单。
 
@@ -22,18 +22,18 @@ from backend.modules.catalog.services.ontology_service import (
 
 
 class TestCertLabel:
-    def test_defaults_to_draft_without_entry(self):
-        """不传条目一律标草稿——宁可保守也不冒充权威。"""
-        assert _cert_label(None) == "[草稿]"
-        assert _cert_label({}) == "[草稿]"
+    def test_defaults_to_uncertified_effective_without_entry(self):
+        """不传条目默认标未认证（但已生效可用），不再误导为草稿。"""
+        assert _cert_label(None) == "[已生效·未认证]"
+        assert _cert_label({}) == "[已生效·未认证]"
 
     def test_reads_certified_flag_from_dict_entry(self):
-        assert _cert_label({"name": "GMV", "certified": True}) == "[已认证]"
-        assert _cert_label({"name": "GMV", "certified": False}) == "[草稿]"
+        assert _cert_label({"name": "GMV", "certified": True}) == "[已生效·已认证]"
+        assert _cert_label({"name": "GMV", "certified": False}) == "[已生效·未认证]"
 
     def test_owner_is_not_required_for_label(self):
         """标注只看 certified，owner 是展示信息。"""
-        assert _cert_label({"certified": True, "owner": ""}) == "[已认证]"
+        assert _cert_label({"certified": True, "owner": ""}) == "[已生效·已认证]"
 
 
 class TestCloudMdMarksCertification:
@@ -44,10 +44,10 @@ class TestCloudMdMarksCertification:
         }]}
 
     def test_no_dict_metrics_means_no_claim_section(self):
-        """不传字典口径时不得把派生字段冒充成口径——宁可少说。"""
+        """不传字典口径时不得把对象级计算字段冒充成口径——宁可少说。"""
         md = to_cloud_md(self._doc())
         assert "指标（业务口径）" not in md
-        assert "派生字段" in md
+        assert "对象级计算字段（未登记为指标字典口径）" in md
         assert "is_active" in md
 
     def test_dict_metrics_rendered_with_certification(self):
@@ -56,17 +56,27 @@ class TestCloudMdMarksCertification:
             {"name": "AI 会话数", "description": "会话", "certified": False, "owner": ""},
         ]})
         assert "指标（业务口径）" in md
-        gmv_line = [l for l in md.splitlines() if "GMV" in l][0]
-        ai_line = [l for l in md.splitlines() if "AI 会话数" in l][0]
-        assert "[已认证]" in gmv_line and "张三" in gmv_line
-        assert "[草稿]" in ai_line
+        assert "- GMV [已生效·已认证]" in md and "张三" in md
+        assert "- AI 会话数 [已生效·未认证]" in md
+        assert "[草稿]" not in md and "/NONE" not in md
+        assert "图例" in md
 
     def test_derived_metrics_are_not_labelled_as_claim(self):
-        """派生字段不带认证标注（它不是口径，不该参与权威性判断）。"""
+        """对象级计算字段不带认证标注（它不是口径，不该参与权威性判断）。"""
         md = to_cloud_md(self._doc(), dict_metrics={"case": [
             {"name": "GMV", "certified": True}]})
-        derived_line = [l for l in md.splitlines() if "is_active" in l][0]
-        assert "[已认证]" not in derived_line and "[草稿]" not in derived_line
+        derived_block = md.split("对象级计算字段（未登记为指标字典口径）", 1)[1]
+        assert "is_active" in derived_block
+        assert "已生效·已认证" not in derived_block and "已生效·未认证" not in derived_block
+
+    def test_registered_metrics_not_duplicated_in_derived(self):
+        md = to_cloud_md(self._doc(), dict_metrics={"case": [
+            {"name": "GMV", "certified": True}]})
+        doc = self._doc()
+        doc["objects"][0]["metrics"] = ["GMV", "is_active"]
+        md = to_cloud_md(doc, dict_metrics={"case": [{"name": "GMV", "certified": True}]})
+        derived_block = md.split("对象级计算字段（未登记为指标字典口径）", 1)[1]
+        assert "is_active" in derived_block and "GMV" not in derived_block
 
     def test_dict_metrics_for_other_object_not_leaked(self):
         md = to_cloud_md(self._doc(), dict_metrics={"other": [

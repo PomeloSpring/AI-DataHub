@@ -20,6 +20,10 @@ description: 本体建模规范（Ontology Modeling Spec）。本体是唯一语
 - 属性（properties）**必须有业务中文名**：云端渲染与用户提示只暴露业务名，无业务名的属性不渲染（物理列名即泄露源）。
 - `links[].join` 物理 JOIN 表达式仅存在于内部 md/图谱；**上云文档一律剔除**（`to_cloud_md` 白名单）。
 - 对象命名/别名：`{key, display_name, aliases[]}`；别名维护原则见 FDE 规则（由失败数据驱动，不靠拍脑袋堆）。
+- 对象可选 `time_mode`：`"event"`（默认，存量零变化）或 `"snapshot"`（用户/企业等主档快照对象；传了 `time_window`/`time_start` 等时间参数但未显式传 `time_column` 时不自动抓注册时间轴，`time_filter.applied=false` 并由执行核心以 `TIME_FILTER_UNRESOLVED` 拒跑，杜绝主档存量被静默套注册窗）。`ontology_service.validate_doc_formats` 在草案与激活保存时校验取值。
+- 跨源/跨引擎业务键映射用 `links[].key_map: [{"from_prop": "<源业务属性名>", "to_prop": "<目标业务属性名>"}, ...]`（有序，首选在前、回退键在后；A/U 混合编码规律与未匹配桶说明写进 link `description` 纯业务文字）：
+  - `key_map` 与非空物理 `join` **互斥**（含 `key_map` 的 link `join` 必须为空），`from_prop` 须命中源对象业务属性名、`to_prop` 须命中同 doc 目标对象业务属性名（跨模型 `target` 不在本 doc 时只校验 `from_prop`），由 `validate_doc_formats` 在保存/激活硬阻断。
+  - `key_map` 边**绝不参与 SQL JOIN 编译**（planner `load_link_graph` 拿不到 `join`，`_join_is_usable` 为 False）；RDF 写 `adh:keyMapSpec` JSON 字面量，`link_graph` 读作 `relation_kind='key_map'`（`sql_join`/`key_map`/`semantic_only` 三态），`traverse_business_network` 附 `how_to` 指引沙箱脚本循环语义查询本地关联。
 - 数据源关联**以 `datasource_name` 为全局唯一标识**参与绑定解析（删除重建 id 会变，name 不变）；`datasource_id` 仅服务端使用，严禁进 LLM 视野或请求体。
 - 一个对象在契约层**只登记一行形状描述**（物理表/`column_map`/`bind_kind`）；跨站取数由 `binding_resolver._route_by_site` 用模型 `deploy_sites` 展开并把生效源改写到请求站（同构假设）。路由目标与请求源不一致时**必须拒**（如拿 SLS 源查业务本体对象），不得静默拿别站/别库数据充数；改写后需同步刷新 `catalog_ref` 与产品身份（`product_ref` 清空重解析，产品是按站登记的）。
 
@@ -41,7 +45,10 @@ description: 本体建模规范（Ontology Modeling Spec）。本体是唯一语
 - 新增术语消费方（检索、选表、解析）一律经 `terminology_manager` 缓存，不得各自 SELECT `adh_business_terms`。
 
 ## 6. 发布链路一致性（本体→图→云）
-- 上云文档**只能**经 `ontology_service.to_cloud_md`（白名单渲染 + 版本戳头 `model-version-stamp`）由 `ontology_kb_sync` 推送；**严禁**直接把 `md_content`（含物理信息）上传。渲染→提取（`extract_object_keys`）、写戳→读戳（`_evaluate_doc_freshness`）均有跨层契约测试，改格式必须同步改两侧并跑契约测试。
+- 上云文档**只能**经白名单渲染（整篇预览 `ontology_service.to_cloud_md`；实际上传 `ontology_service.to_cloud_sections` 分对象源：overview 1 篇 + 每对象 1 篇，每篇只含当前模型名与当前对象一个一级标题，带 HTML `model-version-stamp` 头与可见纯文本行 `本体版本 model_id=<id> model_version=<ts>`）由 `ontology_kb_sync` 推送；**严禁**直接把 `md_content`（含物理信息）上传。渲染→提取（`extract_object_keys`）、写戳→读戳（`_extract_doc_stamps`/`_evaluate_doc_freshness`）均有跨层契约测试，改格式必须同步改两侧并跑契约测试。
+- 上云 source 标题固定 `本体模型[m{model_id}]-{清洗后的模型name}-s{section_key}.md`（`section_key` 为 `overview` 或 `object_key`）；上传前在 **per-model 进程内锁**内合并删除「`adh_ontology_kb_sync_state.synced_titles` 记录的旧标题 ∪ notebook 内带 `[m{model_id}]` 标记的本平台源 ∪ legacy `本体模型-{name}.md`」，再逐篇上传（有界并发 ≤3），全部成功才写 `status='success'` 与新 `synced_titles`；任一篇失败写 `status='failed'` 且**不更新 `synced_titles`**（下次重试先删再传自动收敛）。非 active 模型按 `synced_titles` + `[m{model_id}]` 清理全部残留篇。
+- 字典增删改触发 KB 重推走 `trigger_sync_for_dict_change(..., model_ids=..., bound_object_key=...)` **trailing 合并调度**：优先按 `bound_object_key` 映射受影响 active 模型（不盲目 `ds=0` 全推），窗口内变更进 `_DICT_SYNC_PENDING` 由到期任务补推，**禁止直接 return 丢弃尾部变更**。
+- 新鲜度判定 `_evaluate_doc_freshness` 按 chunk 中全部 stamp 的 `model_id` 逐一调 `active_version_by_model`（`status='active'` 的 `updated_at`，不要求 `datasource_id>0`）：无 stamp → `doc_stale=None`；模型非 active 或版本不等 → `True` 并附 `stale_model_ids`；全 active 且版本一致 → `False`。指标/维度云文档标签为 `[已生效·已认证]`/`[已生效·未认证]`（均 `is_active=1` 可用，「未认证」仅指口径认证等级而非草稿），已入字典指标不重复列入「对象级计算字段」段。
 - 同步成败必须落水位线表 `adh_ontology_kb_sync_state`（`_write_state`）；静默失败（只 warning）不允许——失败要可告警、可被 `reconcile()` 自愈。
 - 知识库与字典的权威划分（写入 `prompt_composer.SEMANTIC_QUERY_RULES`，改动时不得删弱）：**名称以 `get_metrics` 实时目录为唯一权威；知识库只对口径解释/业务背景/模板 variables 权威；doc_stale=true 时 KB 内容仅供参考**。
 
@@ -49,6 +56,8 @@ description: 本体建模规范（Ontology Modeling Spec）。本体是唯一语
 - 名字解析优先级固定：字典精确名(name/name_en) → 字典别名 → `binding.column_map` → 物理列业务名(business_desc) → 物理列名兜底；每一档必须记录 `resolution_source` 入 provenance。
 - **包含式模糊只回抛候选（`fuzzy_rejected` + `fuzzy_hint`），绝不静默绑定**——错数比无答案危害大（宁缺勿错）；被拒词自动落入候选真源 `adh_evolution_candidates`（旧 `adh_alias_suggestions` 仅冻结历史，处置统一走进化决策服务，见 FDE 规则）。
 - 解析失败/未解析提示只允许出现业务名候选与字典清单，**不得含任何物理表/列名**（有 no_leak 用例把门）。
+- **批量单批预算与分页契约交叉引用**：单批行数 / `IN` 键数 / `intents_json` 条数与并发、禁止 `arr[:N]` 静默切片与禁止模型手拼分页游标的统一契约见 `security-guardrails.md` §5「语义批量查询单批预算」与唯一常量模块 `backend/semantics/batch_limits.py`，本节不另写第二套数值。
+  另：语义显式元素（metrics/dimensions/filters）未解析（`unresolved`）默认硬失败（`UNRESOLVED_FIELD_NAME`，`row_count=null`、`rows=null`），不得返回缺条件结果或把报错冒充 0 行；时间过滤请求了但未真实生效（`time_filter.requested and not applied`，含 `time_mode="snapshot"` 主档快照未显式传 `time_column` 的情形）必须在执行前拒（`TIME_FILTER_UNRESOLVED`）。
 
 ## 8. 建模回归门禁
 触碰 `ontology_service.py` / `ontology_kb_sync.py` / `backend/semantics/{planner,models,intent,binding_resolver}.py` / `terminology_manager.py` 后必须跑：

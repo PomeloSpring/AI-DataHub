@@ -245,7 +245,7 @@ def test_metric_and_dimension_services_deep_merge_i18n(monkeypatch):
             return FakeCursor()
 
     monkeypatch.setattr(metrics_service, "_write_connection", lambda connection=None: _fake_cm(FakeConn()))
-    monkeypatch.setattr(metrics_service, "_sync_kb_after_dict_write", lambda ds_id=0: None)
+    monkeypatch.setattr(metrics_service, "_sync_kb_after_dict_write", lambda ds_id=0, **k: None)
     monkeypatch.setattr(metrics_service, "_invalidate_b1_label_cache", lambda: None)
 
     assert metrics_service.update_metric(7, {"i18n": {"name": {"en-US": "New"}}}) is True

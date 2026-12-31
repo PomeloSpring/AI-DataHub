@@ -13,23 +13,33 @@ secured_sql；Phase 6.2 将切至 `backend.semantics.execution`（datafusion-pyt
 """
 
 import asyncio
+import copy
 import json
 import logging
 import time
 from typing import Annotated, Optional
 
 from backend.modules.mind.execution.sdk_tools.catalog_tools import _text, record_execute_error
+from backend.semantics.batch_limits import (
+    SEMANTIC_BATCH_CONCURRENCY,
+    SEMANTIC_BATCH_DEFAULT_ROWS,
+    SEMANTIC_BATCH_MAX_ROWS,
+    SEMANTIC_IN_FILTER_MAX_KEYS,
+    SEMANTIC_INTENTS_MAX_ITEMS,
+    SEMANTIC_PREVIEW_MAX_ROWS,
+)
 from backend.semantics.contract import (
     safe_warnings as _safe_warnings,
     safe_unresolved as _safe_unresolved,
     safe_governance_notes as _safe_governance_notes,
     sanitize_execute_reason as _sanitize_execute_reason,
+    tool_error_meta as _tool_error_meta,
 )
 
 logger = logging.getLogger(__name__)
 
 
-_MAX_ROWS = 200
+_MAX_ROWS = SEMANTIC_PREVIEW_MAX_ROWS
 # 单次工具调用的**行载荷字符预算**（含批量：各条均分，见 run_semantic_query）。
 # 为什么行数上限不够：_MAX_ROWS 只管条数，200 行高基数维度（如「页面URL」）序列化后仍是
 # 6~7 万字符，被 agent 运行时判「输出过大」整份落盘换成文件指针 —— 模型拿到的是半本数据，
@@ -373,91 +383,171 @@ async def _resolve_effective_source(payload: dict, ctx) -> tuple[str, dict | Non
     return auto_source_note, None
 
 
-async def _execute_single(raw_payload: dict, ctx, *, row_limit: int | None = _MAX_ROWS) -> tuple[dict, bool]:
-    """执行单个 intent, 返回 (结果 payload, is_error). 由单发/批量入口共用.
+def _public_time_filter(tf_prov: dict | None, q=None) -> dict:
+    """下发给 LLM 的安全时间过滤摘要（不含物理列名/SQL/provenance 内部字段）。"""
+    tf = dict(tf_prov or {})
+    if not tf and q is not None:
+        tf = {
+            "requested": bool(q.time_window or q.time_range or q.time_start or q.time_end),
+            "kind": ("range" if q.time_range else
+                     ("bounds" if (q.time_start or q.time_end) else
+                      ("window" if q.time_window else ""))),
+            "applied": False,
+            "time_window": q.time_window or "", "time_range": q.time_range or "",
+            "time_start": q.time_start or "", "time_end": q.time_end or "",
+        }
+    return {
+        "requested": bool(tf.get("requested")),
+        "kind": str(tf.get("kind") or ""),
+        "applied": bool(tf.get("applied")),
+        "start": str(tf.get("time_start") or ""),
+        "end": str(tf.get("time_end") or ""),
+        "window": str(tf.get("time_window") or ""),
+        "range": str(tf.get("time_range") or ""),
+    }
 
-    datasource_id 对 LLM 是黑盒: 一律以执行上下文(会话选定的数据源)为权威,
-    仅当上下文缺失时才回落到显式入参(供非 chat 的程序化调用路径)。
-    row_limit 为工具预览下发上限；传 None 时不做预览切片、不加截断提示（供
-    export_query_file 导出完整结果用——语义七闸门自身上限仍由调用方核对）。
+
+def _normalization_notes(notes: list[str]) -> list[str]:
+    """非致命归一化只回安全类别摘要（不回字段原值或物理细节）。"""
+    cats: list[str] = []
+    for n in (notes or []):
+        s = str(n or "")
+        if not s.startswith(("coerce:", "alias:", "precedence:")):
+            continue
+        tag = s.split(":", 1)[0]
+        if tag not in cats:
+            cats.append(tag)
+    return cats
+
+
+def _core_error(message: str, *, error_code: str, retryable: bool | None = None,
+                retry_hint: str = "", hint: str = "", stage: str = "",
+                extra: dict | None = None) -> tuple[dict, bool]:
+    meta = _tool_error_meta(error_code, stage=stage, retryable=retryable, retry_hint=retry_hint)
+    out = {
+        "ok": False,
+        "error": str(message),
+        "error_code": meta["error_code"],
+        "stage": meta["stage"],
+        "retryable": meta["retryable"],
+        "row_count": None,
+        "columns": None,
+        "rows": None,
+    }
+    if extra:
+        for k, v in extra.items():
+            if v is not None or k in ("row_count", "columns", "rows"):
+                out[k] = v
+    out["hint"] = hint or meta["retry_hint"]
+    if meta["retry_hint"] and meta["retry_hint"] != out["hint"]:
+        out["retry_hint"] = meta["retry_hint"]
+    return out, True
+
+
+async def execute_semantic_core(
+    raw_payload: dict,
+    ctx,
+    *,
+    row_limit: int | None = None,
+    llm_preview: bool = False,
+    allow_partial: bool = False,
+) -> tuple[dict, bool]:
+    """语义取数业务执行同源核心（`run_semantic_query` 与沙箱 UDS 语义桥共用）。
+
+    - `llm_preview=True`（`_execute_single` 直调预览）：显式 `intent.limit` 硬上限
+      `SEMANTIC_PREVIEW_MAX_ROWS`(200)，默认预览下发 `row_limit=200` 行 + 16K 字符预算。
+    - `llm_preview=False`（桥 / 批量内部 / 导出分页回调）：单批 `limit` 硬上限
+      `SEMANTIC_BATCH_MAX_ROWS`(2000)，`row_limit=None` 时返回完整本页（不过预览切片）。
+    - 所有硬校验都在 SQL 下发源库**之前**完成；失败恒 `ok=False, row_count=None`，
+      绝不回 `row_count=0`/`rows=[]` 冒充“0 人/空结果”；`allow_partial=False` 时显式字段
+      `unresolved` 硬失败（`UNRESOLVED_FIELD_NAME`）。
     """
     from backend.semantics.binding_resolver import resolve_binding
     from backend.semantics.intent import parse_intent
     from backend.semantics.planner import plan
 
-    payload = dict(raw_payload or {})
+    payload = copy.deepcopy(dict(raw_payload or {})) if isinstance(raw_payload, dict) else {}
+    if not isinstance(raw_payload, dict):
+        return _core_error("intent 必须是 JSON 对象（dict）", error_code="INVALID_INTENT_SHAPE")
+
+    limit_cap = SEMANTIC_PREVIEW_MAX_ROWS if llm_preview else SEMANTIC_BATCH_MAX_ROWS
+    eff_row_limit = row_limit if row_limit is not None else (
+        SEMANTIC_PREVIEW_MAX_ROWS if llm_preview else None)
+
+    raw_limit = payload.get("limit")
+    if raw_limit not in (None, ""):
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            return _core_error(
+                f"intent.limit 必须是 ≥1 的整数（当前 {raw_limit!r}），单批上限 {limit_cap}。",
+                error_code="INVALID_INTENT_FIELD")
+        if raw_limit > limit_cap:
+            hint = (f"直接返回模型的预览行数上限为 {SEMANTIC_PREVIEW_MAX_ROWS}：查分组总量请改用 metrics 聚合；"
+                    "需全量明细请写沙箱脚本用 adh_semantic.iter_semantic_pages / fetch_all 分页拉取，"
+                    "或调用已授权的 export_query_file(intent_json=...) 自动分页落盘（不要加大 limit）。"
+                    if llm_preview else
+                    f"批量单批 limit 上限为 {SEMANTIC_BATCH_MAX_ROWS}（推荐默认 {SEMANTIC_BATCH_DEFAULT_ROWS}）；"
+                    "请改用 iter_semantic_pages / fetch_all 自动分页拉取多页，不要加大单批 limit。")
+            return _core_error(
+                f"单批 limit={raw_limit} 超过本通道上限 {limit_cap}（SQL 未下发数据源）。",
+                error_code="BATCH_LIMIT_EXCEEDED", hint=hint,
+                extra={"max_limit": limit_cap, "requested_limit": raw_limit})
 
     # 定源口径与 probe_object_scale 同一份实现（不得第二套）。
     site_arg = str(payload.get("site") or "").strip()
     ds_arg = str(payload.get("datasource") or "").strip()
     auto_source_note, src_err = await _resolve_effective_source(payload, ctx)
     if src_err is not None:
-        return (src_err, True)
+        out = dict(src_err)
+        out.update({"ok": False, "row_count": None,
+                    "error_code": ("DATASOURCE_AMBIGUOUS" if out.get("candidate_sources")
+                                   else "SOURCE_NOT_RESOLVED"),
+                    "stage": "binding", "retryable": True})
+        return out, True
 
-    q, err, notes = parse_intent(payload)
+    q, err, notes = parse_intent(payload, strict=True)
     if err:
-        # 关键护栏：LLM 只允许声明式意图；SQL 旁路在这里被拒
-        return ({
-            "error": err,
-            "notes": notes,
-            "hint": "只允许 {object, metrics[], dimensions[], filters[], order[], limit}；禁止传任何 SQL 字段。",
-        }, True)
+        return _core_error(
+            err, error_code="INVALID_INTENT_FIELD",
+            hint="只允许契约字段 {object, metrics[], dimensions[], filters[], order[], limit, time_window/time_range/time_start/time_end, ...}；禁止 SQL 字段与未知键。",
+            extra={"normalization_notes": _normalization_notes(notes)})
 
-    # v0.5: 服务端跨站展开已退役——全球/多站点由 LLM 按站点编排多次单站查询
-    # (各带 site 或 datasource 名, 见 GLOBAL_SEMANTIC_LAYER_DESIGN.md §7/§8);
-    # 站点维度已在 parse_intent 拒收, 勿再引入服务端展开/合并(防旧机制回潮)。
-
-    # 取数路径（carrier）已下线：全球/多站点统一由 LLM 按站点逐站编排单站查询（各带 site
-    # 或 datasource 名，见 GLOBAL_SEMANTIC_LAYER_DESIGN §7/§8），不再在服务端做跨源承载择路。
+    # v0.5: 服务端跨站展开已退役——全球/多站点由 LLM 按站点编排多次单站查询（各带 site 或 datasource）。
     binding, bind_warnings = await asyncio.to_thread(
         resolve_binding, q.object, datasource_id=q.datasource_id,
     )
     if binding is None and ctx is not None and not site_arg and not ds_arg:
-        # 会话源上没有该对象的绑定：若对象在授权集内**只有一处**部署（含未归站的
-        # 跨站聚合仓），改用该源重试一次并留痕。否则会报“未绑定”，把模型引向
-        # “该对象未建模/该站无数据”（历史缺陷：cn 会话问云平台 ES 就撞在这）。
-        # 只在本次**未显式点名** site/datasource 时兜底：点名了就该尊重调用方选择。
         _auto_id, auto_source_note, _cands = await asyncio.to_thread(
             _auto_source_for_object, ctx, q.object)
         if _auto_id and _auto_id != int(q.datasource_id or 0):
             binding, bind_warnings = await asyncio.to_thread(
                 resolve_binding, q.object, datasource_id=_auto_id)
             if binding is not None:
-                # 生效源随绑定切走：执行/RLS/敏感策略必须按同一源施力，不得
-                # 用旧会话源的策略去跑新源的 SQL。
                 q.datasource_id = _auto_id
             else:
                 auto_source_note = ""
     if binding is None:
-        return ({
-            "error": f"object '{q.object}' 在本次生效数据源上未绑定到任何物理表",
-            "warnings": bind_warnings,
-            # unbound = 对象建模了、但本数据源没有它的绑定（≠ 无数据、≠ 无权限），
-            # 这一支才允许进候选队列（binding_gap），D4 三分类不得混。
-            "unresolved": _safe_unresolved(reason="unbound", term=q.object, type="object"),
-            "hint": "未绑定 ≠ 无数据：这表示该数据源/站点尚未为此对象生成业务本体或绑定物理表，"
-                    "并非库里没有数据，严禁据此向用户回答'该站点暂无数据'。"
-                    "先用 get_metrics 带上对象名/业务关键词看本目录实际有哪些对象（不支持空关键词全量列举；聚合态已按授权站点纳入业务本体），"
-                    "或如实告知用户该站点尚未建模、需先生成/部署业务本体。",
-        }, True)
+        return _core_error(
+            f"object '{q.object}' 在本次生效数据源上未绑定到任何物理表",
+            error_code="OBJECT_UNBOUND_ON_SOURCE",
+            hint="未绑定 ≠ 无数据：这表示该数据源/站点尚未为此对象生成业务本体或绑定物理表，"
+                 "并非库里没有数据，严禁据此向用户回答'该站点暂无数据'。"
+                 "先用 get_metrics 带上对象名/业务关键词看本目录实际有哪些对象，"
+                 "或如实告知用户该站点尚未建模、需先生成/部署业务本体。",
+            extra={"warnings": _safe_warnings(bind_warnings),
+                   "unresolved": _safe_unresolved(reason="unbound", term=q.object, type="object")})
 
     from backend.modules.mind.execution.resource_guard import validate_binding
     try:
-        # 传入本次调用生效源 q.datasource_id（跨站编排时=按 datasource 名在授权集内解析出的源），
-        # 使"会话绑在 A 站、单次查询指向 B 站"的逐站编排不被误拒（GLOBAL_SEMANTIC_LAYER_DESIGN §7/§8）。
         await asyncio.to_thread(validate_binding, ctx, binding, int(q.datasource_id or 0))
     except PermissionError as exc:
-        # forbidden 必须单独承载（旧实现只回裸 str(exc)，与“未建模”无法机器区分）：
-        # term 用已被调用方点名的对象名（不是库里搜出来的），因此不构成权限探测；
-        # 这一支**不进候选队列**，也绝不建议用户去建一个他本来就看不见的对象（D4）。
-        return ({"error": str(exc),
-                 "unresolved": _safe_unresolved(reason="forbidden", term=q.object, type="object")},
-                True)
+        return _core_error(
+            str(exc), error_code="GOVERNANCE_BLOCKED",
+            extra={"unresolved": _safe_unresolved(reason="forbidden", term=q.object, type="object")})
 
     plan_started = time.perf_counter()
     try:
         p = await asyncio.to_thread(plan, q, binding)
-    except Exception as exc:  # noqa: BLE001 — 记录后保持既有失败语义
+    except Exception as exc:  # noqa: BLE001
         _record_semantic_phase("semantic_plan", plan_started, status="error",
                                error_text=type(exc).__name__)
         raise
@@ -469,35 +559,61 @@ async def _execute_single(raw_payload: dict, ctx, *, row_limit: int | None = _MA
                      f"unresolved={len(plan_unresolved)}"),
     )
 
-    # 自进化入口（2026-12-04 用户拍板：**不再自动收集**）：解析失败/近似被拒的词
-    # 过去会直接落入进化候选队列，结果是聊天里任何黑话/错字都会变成待办，
-    # "垃圾话"淹没真信号。现在只认用户主动提单（Chat 点踩必填类别+内容），
-    # 工具层只把缺口回给模型（`unresolved`），由模型如实告知用户并可点踩提单。
-    # 保留 `evolution_service.record_parse_fail_terms` 供脚本/人工补录，但不在主链路调用。
-
-    # 本次的缺口（planner 产出，只做白名单裁剪）：三个下游分支共用同一份，
-    # 保证“失败也能说清是哪个词”在护栏拒绝/ 闸门拒绝/ 部分成功三条路上口径一致。
     _gap = _safe_unresolved(p.provenance)
 
-    # 护栏拒绝：planner 已经产出了空 SQL + warning。数据源对 LLM 是黑盒,
-    # 这里只回声明式原因,不回 catalog_ref / provenance / 生成的 SQL。
+    # 护栏/编译拒绝：planner 已产出空 SQL + warning（不回 catalog_ref/provenance/SQL）。
     if not p.sql:
-        return ({
-            "error": "语义层护栏拒绝了本次查询",
-            "reason": _safe_warnings(p.warnings) or ["查询被安全护栏拦截,请调整意图后重试"],
-            # 被护栏拒但已解析出具体缺口时，必须把缺口一并交出：
-            # 否则 Chat 只能拿到一段自然语言，无法说准“哪个词没认出来”。
-            **({"unresolved": _gap} if _gap else {}),
-            "guardrail": {
-                "query_mode": p.guardrail.query_mode,
-                "size_class": p.guardrail.size_class,
-                "allow_full_scan": bool(p.guardrail.allow_full_scan),
-            },
-        }, True)
+        prov = p.provenance or {}
+        plan_err_code = str(prov.get("error_code") or "")
+        safe_ws = _safe_warnings(p.warnings, bind_warnings) or ["查询被安全护栏拦截,请调整意图后重试"]
+        if plan_err_code in ("BATCH_LIMIT_EXCEEDED", "IN_FILTER_TOO_MANY_KEYS"):
+            return _core_error(
+                "; ".join(safe_ws[:3]), error_code=plan_err_code,
+                extra={**({"max_limit": prov.get("max_limit")} if prov.get("max_limit") else {}),
+                       "reason": safe_ws, "warnings": _safe_warnings(bind_warnings)})
+        return _core_error(
+            "语义层护栏拒绝了本次查询", error_code="GUARDRAIL_BLOCKED", retryable=True,
+            hint="按 reason 中的业务原因调整意图（收窄时间窗/过滤或核对名称）后重试。",
+            extra={
+                "reason": safe_ws,
+                **({"unresolved": _gap} if _gap else {}),
+                "guardrail": {
+                    "query_mode": p.guardrail.query_mode,
+                    "size_class": p.guardrail.size_class,
+                    "allow_full_scan": bool(p.guardrail.allow_full_scan),
+                },
+                "warnings": _safe_warnings(bind_warnings),
+            })
 
-    # 未收窄的跨对象关联：先要量级（见 `unbounded_join_probe_payload` 的现网取证）。
-    # 判据 = 编译产物里真的出现了 JOIN（resolved_tables > 1）+ 本次未收窄 + 调用方未显式
-    # 确认。`dry_run` 不拦（预演不碰数据源，拿形状/合法性是本它的职责）。
+    # 时间参数请求了却未生效（时间列解析失败 / SLS 退化 / 数据集忽略 / 快照主档未指定 time_column）：
+    # 直接拒绝且不调用 execute_plan，消灭无时间过滤裸跑与假窗口。
+    tf_prov = (p.provenance or {}).get("time_filter")
+    public_tf = _public_time_filter(tf_prov, q)
+    if public_tf["requested"] and not public_tf["applied"]:
+        snapshot_hint = ""
+        if any("快照主档" in str(w) or "time_mode=snapshot" in str(w) for w in (p.warnings or [])):
+            snapshot_hint = ("当前对象为快照主档：统计存量请去掉时间窗参数；统计窗口内新注册请显式传 "
+                             "time_column（如已登记的时间维度业务名）或使用新增注册口径指标。")
+        return _core_error(
+            "时间过滤未生效，已拒绝执行（避免无时间条件裸跑或落到日志源默认窗口）。",
+            error_code="TIME_FILTER_UNRESOLVED",
+            hint=(snapshot_hint + "请用 get_metrics(object=...) 核对可用的业务时间维度名，显式传 time_column 后重试。"
+                  if snapshot_hint else
+                  "请用 get_metrics(object=...) 核对可用业务时间维度名并显式传 time_column，或调整 time_window/time_range/time_start/time_end 后重试。"),
+            extra={"time_filter": public_tf,
+                   "warnings": _safe_warnings(p.warnings, bind_warnings,
+                                              [auto_source_note] if auto_source_note else [])})
+
+    # 显式查询元素未解析：默认宁缺勿错，不执行也不返回缺条件结果（消灭把报错读成 0 人）。
+    if _gap and not allow_partial:
+        return _core_error(
+            "部分显式请求的指标/维度/过滤字段未能解析，已拒绝按缺失条件执行（宁缺勿错）。",
+            error_code="UNRESOLVED_FIELD_NAME",
+            extra={"unresolved": _gap,
+                   "warnings": _safe_warnings(p.warnings, bind_warnings,
+                                              [auto_source_note] if auto_source_note else [])})
+
+    # 未收窄的跨对象关联：先要量级（探量门）。
     from backend.semantics.planner import _join_unbounded_scan
 
     if (len(getattr(p, "resolved_tables", None) or []) > 1 and not q.dry_run
@@ -511,10 +627,11 @@ async def _execute_single(raw_payload: dict, ctx, *, row_limit: int | None = _MA
                 join_refs.append(_o)
         _record_semantic_phase("semantic_execute", time.perf_counter(), status="blocked",
                                output_text="blocked_at=needs_probe")
-        return unbounded_join_probe_payload(q, join_refs), True
+        out = unbounded_join_probe_payload(q, join_refs)
+        out.update({"ok": False, "error_code": "NEEDS_SCALE_PROBE", "stage": "plan",
+                    "retryable": True, "row_count": None, "columns": None, "rows": None})
+        return out, True
 
-    # Phase 6.4：执行段统一经 semantics.execute.execute_plan（护栏 §1 统一执行口）；
-    # 上方 bind/plan 间的 L2 职责（资源护栏/别名回流）保持不变。
     from backend.semantics.contract import SemanticError
     from backend.semantics.execute import PolicyContext, execute_plan
 
@@ -525,22 +642,20 @@ async def _execute_single(raw_payload: dict, ctx, *, row_limit: int | None = _MA
         datasource_id=int(q.datasource_id or 0),
     )
 
-    # intent 回显中剔除系统注入的基础设施标识(datasource/workspace/user id)。
     intent_echo = {k: v for k, v in q.model_dump().items()
                    if k not in ("datasource_id", "workspace_id", "user_id")}
-    # 治理串脱敏口径：物理列 -> 业务名（binding.column_map 反向）+ 物理表名 redact。
-    # 不回修服务端值（审计/评测仍消原始策略串），只修对 LLM 下发的这一份。
     gov_kwargs = {
         "label_map": {v: k for k, v in (binding.column_map or {}).items()},
         "redact": [binding.physical_table, binding.dataset_ref],
     }
+    question = str(((getattr(ctx, "extra", None) or {}).get("question")) or "") if ctx else ""
 
     execution_started = time.perf_counter()
     try:
-        result = await asyncio.to_thread(execute_plan, q, binding, p, policy_ctx, "")
+        result = await asyncio.to_thread(
+            execute_plan, q, binding, p, policy_ctx, question,
+            bind_warnings=list(bind_warnings or []))
     except SemanticError as e:
-        # 执行阶段原始引擎错因写进管理端 trace(对外仍只回脱敏文案), 供区分
-        # 编译缺陷/连接故障/权限拦截 —— 否则日志滚后无法回溯本轮问答。
         record_execute_error("run_semantic_query", e)
         _db_type = _effective_db_type(q.datasource_id)
         safe_error = _sanitize_execute_error(e, _db_type)
@@ -550,9 +665,10 @@ async def _execute_single(raw_payload: dict, ctx, *, row_limit: int | None = _MA
             output_text=f"blocked_at={str(e.blocked_at or '')[:80]}",
             error_text=safe_error,
         )
+        meta = _tool_error_meta(e.code, failure_category=_category, blocked_at=e.blocked_at)
         payload_out = {
+            "ok": False,
             "object": binding.object_key,
-            "intent": intent_echo,
             "query_mode": binding.guardrail.query_mode,
             **_safe_governance_notes(
                 list((e.detail or {}).get("applied_rls") or []),
@@ -561,77 +677,88 @@ async def _execute_single(raw_payload: dict, ctx, *, row_limit: int | None = _MA
             ),
             "warnings": _safe_warnings(p.warnings, bind_warnings,
                                        [auto_source_note] if auto_source_note else []),
-            # 闸门/执行阶段失败也可能伴随未解析词（比如一维未解析导致 SQL 被拒），
-            # 同样是“缺口”，不得只在成功分支下发。
             **({"unresolved": _gap} if _gap else {}),
-            "columns": [], "rows": [], "row_count": 0, "execution_ms": None,
+            "row_count": None, "columns": None, "rows": None, "execution_ms": None,
             "error": safe_error,
+            "error_code": meta["error_code"],
+            "stage": meta["stage"],
+            "retryable": meta["retryable"],
+            "retry_hint": meta["retry_hint"],
             "blocked_at": e.blocked_at,
             "needs_approval": bool((e.detail or {}).get("needs_approval")),
         }
         if (e.detail or {}).get("proposed_edit"):
             payload_out["proposed_edit"] = e.detail["proposed_edit"]
         if _category:
-            # 与 query_tools（execute_sql/check_sql）同口径：错因类别随结果带走，
-            # 模型据此改姿势（收窄区间/换源/改重写），不再拿中文文案反推事实。
             payload_out["failure_category"] = _category
+        payload_out["intent"] = intent_echo
         return payload_out, True
-    except Exception as exc:  # noqa: BLE001 — 观测后仍交给现有上层异常处理
+    except Exception as exc:  # noqa: BLE001
         _record_semantic_phase("semantic_execute", execution_started, status="error",
                                error_text=f"执行异常（{type(exc).__name__}）")
         raise
 
+    row_count_val = int(result.row_count)
     _record_semantic_phase(
         "semantic_execute", execution_started, status="success",
-        output_text=(f"row_count={int(result.row_count)}; "
-                     f"engine_elapsed_ms={int(result.elapsed_ms or 0)}"),
+        output_text=(f"row_count={row_count_val}; engine_elapsed_ms={int(result.elapsed_ms or 0)}"),
     )
 
     names = [c.name for c in result.columns]
-    rows_records = [dict(zip(names, row)) for row in result.rows]  # LLM 契约为 records
-    rows_result = {
-        "columns": names,
-        "rows": rows_records,
-        "row_count": int(result.row_count),
-        "execution_ms": result.elapsed_ms,
-    }
-    if row_limit is not None and int(result.row_count) > row_limit:
-        rows_result = {**rows_result, "truncated": True, "rows": rows_records[:row_limit]}
+    rows_records = [dict(zip(names, row)) for row in result.rows]
+    preview_cut = bool(eff_row_limit is not None and len(rows_records) > eff_row_limit)
+    shown_rows = rows_records[:eff_row_limit] if preview_cut else rows_records
+    gate_truncated = len(rows_records) < row_count_val
+    prov = p.provenance or {}
+    eff_limit = prov.get("effective_limit", q.limit)
+    effective_limit = int(eff_limit) if eff_limit is not None else None
+    may_be_limited = bool(effective_limit is not None and row_count_val >= effective_limit)
 
-    # 无人值守采集点：定时任务的报告需要服务端受控结果（含待执行 SQL/生效源/方言）
-    # 来登记来源权限快照；行数据同时照常下发 LLM（与 Chat 同口径，治理与脱敏已在
-    # 编译期施加）。交互链路没有 sink，本调用 no-op。
     from backend.modules.mind.execution.sdk_tools.context import record_unattended_query
     record_unattended_query(ctx, sql=p.sql, datasource_id=int(binding.datasource_id or 0),
                             dialect=p.dialect, columns=names, rows=rows_records,
-                            row_count=int(result.row_count),
-                            truncated=bool(rows_result.get("truncated")),
+                            row_count=row_count_val,
+                            truncated=bool(preview_cut or gate_truncated),
                             source="run_semantic_query")
 
-    # 数据源对 LLM 是黑盒：只回声明式结果 + 安全告警,
-    # 剥离 base_sql / secured_sql / datasource_id / catalog_ref / provenance / 原始报错，
-    # 并把治理串里的物理列名换成业务名（护栏 §7）。
+    # 行数/截断键按契约顺序放在 `columns`/`rows`/`intent` 之前，说真话不冒充源侧全量。
     payload_out = {
+        "ok": True,
         "object": binding.object_key,
-        "intent": intent_echo,
         "query_mode": binding.guardrail.query_mode,
         **_safe_governance_notes(result.applied_rls, result.masked_columns, **gov_kwargs),
         "warnings": _safe_warnings(p.warnings, bind_warnings,
                                    [auto_source_note] if auto_source_note else []),
-        # 部分成功：本次取数跑通了，但仍有词没认出来（比如过滤条件里的未建模维度被跳过）。
-        # 不把这块带回去，Chat 就会把一份“看起来完整”的结果当全量交付。
+        "time_filter": public_tf,
+        "row_count": row_count_val,
+        "rows_returned": len(shown_rows),
+        "rows_shown": len(shown_rows),
+        "gate_truncated": gate_truncated,
+        "effective_limit": effective_limit,
+        "may_be_limited": may_be_limited,
+        "truncated": bool(preview_cut or gate_truncated),
+        "columns": names,
+        "rows": shown_rows,
+        "execution_ms": result.elapsed_ms,
         **({"unresolved": _gap} if _gap else {}),
-        **{k: rows_result[k] for k in
-           ("columns", "rows", "row_count", "execution_ms", "truncated") if k in rows_result},
+        **({"normalization_notes": _normalization_notes(notes)} if _normalization_notes(notes) else {}),
     }
-    if row_limit is not None and int(result.row_count) > row_limit:
+    if preview_cut or gate_truncated:
         payload_out["aggregation_warning"] = (
             "结果已被截断展示：不要对截断后的行做求和/计数并当作全量值，"
             "改为让语义层直接算（metrics + 聚合）后输出。")
+    payload_out["intent"] = intent_echo
     return payload_out, False
 
 
-_MAX_BATCH = 8
+async def _execute_single(raw_payload: dict, ctx, *, row_limit: int | None = _MAX_ROWS) -> tuple[dict, bool]:
+    """LLM 直调预览入口（`run_semantic_query` / `render_chart` 共用）：同源核心 + 预览预算。"""
+    return await execute_semantic_core(
+        raw_payload, ctx, row_limit=row_limit, llm_preview=True, allow_partial=False)
+
+
+_MAX_BATCH = SEMANTIC_INTENTS_MAX_ITEMS
+_BATCH_CONCURRENCY = SEMANTIC_BATCH_CONCURRENCY
 
 #: 探量的读超时预算（秒）。**故意低于**取数侧缺省 30s（`datasource_db.DEFAULT_READ_TIMEOUT_SEC`）：
 #: 探量是“先看多大再决定怎么查”的辅助步骤，不能比取数本身更贵、更不能把天花板抬高
@@ -801,92 +928,155 @@ def _fit_rows(rows: list, char_budget: int) -> list:
 def _apply_payload_budget(payload: dict, char_budget: int) -> None:
     """把单条结果的行载荷收进字符预算，截断事实**必须显式**（no-silent-degradation §1）。
 
-    只动 LLM 信封里的 rows：`row_count` 仍是数据源真实行数（不得改成已回行数），
-    服务端受控结果（unattended sink）与渲染机走各自通道，不经过这里。
+    `row_count` 是本批 SQL LIMIT 之后、预览裁剪之前的行数（失败为 None）；
+    只裁展示 `rows`，同步更新 `rows_returned`/`rows_shown`/`truncated`，且保持
+    `rows` 与 `intent` 在行数/截断键之后（`intent` 恒为最后一个键）。
     """
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("ok") is False:
         return
     rows = payload.get("rows")
     if not isinstance(rows, list) or not rows:
         return
     total_chars = _rows_chars(rows)
     kept = rows if total_chars <= char_budget else _fit_rows(rows, char_budget)
-    payload["rows"] = kept
-    payload["rows_shown"] = len(kept)
+    char_cut = len(kept) < len(rows)
     reasons = []
-    if payload.get("truncated"):  # 先被 _MAX_ROWS 咬过一道
+    if payload.get("gate_truncated"):
+        reasons.append("平台执行链路单次结果行数闸门（gate_truncated）")
+    elif payload.get("truncated"):
         reasons.append(f"展示行数上限 {_MAX_ROWS} 行")
-    if len(kept) < len(rows):
+    if char_cut:
         reasons.append(f"单次返回字符预算 {char_budget}（本条 {len(rows)} 行共 {total_chars} 字符，"
                        f"只回得下前 {len(kept)} 行 / {_rows_chars(kept)} 字符）")
-    if not reasons:
-        return
-    payload["truncated"] = True
-    payload["truncated_note"] = (
-        "行数据被截断展示，原因：" + "；".join(reasons) + "。"
-        f"row_count={payload.get('row_count')} 是数据源真实行数，被砍掉的行**没有**下发；"
-        "严禁对已回行做求和/计数/排名当全量结论，也不要据此断言“只有这些”。"
-        "要全量口径就让语义层直接算（metrics + 聚合 + having/order），"
-        "或去掉高基数维度（如逐条 URL/设备标识）、加 filters 收窄、调小 limit；"
-        "确实要逐行明细就走导出/下载通道，而不是反复重取。")
-    # 同一条“别拿截断行当全量”的告诫只留一份（_execute_single 在行数超限时已给过）。
-    payload.setdefault("aggregation_warning",
-                       "结果已被截断展示：不要对截断后的行做求和/计数并当作全量值，"
-                       "改为让语义层直接算（metrics + 聚合）后输出。")
+
+    new_values = dict(payload)
+    new_values["rows"] = kept
+    new_values["rows_shown"] = len(kept)
+    if "rows_returned" in new_values or "row_count" in new_values:
+        new_values["rows_returned"] = len(kept)
+    if reasons:
+        new_values["truncated"] = True
+        new_values["truncated_note"] = (
+            "行数据被截断展示，原因：" + "；".join(reasons) + "。"
+            f"row_count={payload.get('row_count')} 是本批 SQL LIMIT 之后、预览裁剪前的行数（不是跨站/无 LIMIT 的真实总数），"
+            "被砍掉的行**没有**下发；严禁对已回行做求和/计数/排名当全量结论，也不要据此断言“只有这些”。"
+            "要全量口径就让语义层直接算（metrics + 聚合 + having/order），"
+            "或去掉高基数维度、加 filters 收窄；需多页全量明细请在沙箱脚本里用 adh_semantic 的 "
+            "iter_semantic_pages/fetch_all 自动分页拉取（或已授权时调 export_query_file 自动分页落盘），"
+            "不要手写游标/offset 分页参数。")
+        new_values.setdefault(
+            "aggregation_warning",
+            "结果已被截断展示：不要对截断后的行做求和/计数并当作全量值，"
+            "改为让语义层直接算（metrics + 聚合）后输出。")
+
+    # 保序重建：truncated_note / aggregation_warning 归入 columns/rows 之前，intent 恒排最后。
+    intent_present = "intent" in payload
+    intent_val = new_values.pop("intent", None)
+    moved_notes = {k: new_values.pop(k) for k in ("truncated_note", "aggregation_warning")
+                   if k in new_values}
+    rebuilt: dict = {}
+    inserted_notes = False
+    for k, v in new_values.items():
+        if k in ("columns", "rows") and not inserted_notes:
+            rebuilt.update(moved_notes)
+            inserted_notes = True
+        rebuilt[k] = v
+    if not inserted_notes:
+        rebuilt.update(moved_notes)
+    if intent_present:
+        rebuilt["intent"] = intent_val
+    payload.clear()
+    payload.update(rebuilt)
 
 
 async def run_semantic_query(args):
     """LLM 面向语义层的主入口：intent -> binding -> plan -> (secured) SQL -> rows。
 
-    支持两种入参(事二选一):
-      intent_json:  单个 SemanticQuery JSON 字符串
-      intents_json: JSON 数组(多个 intent 一次串行执行), 多维下钻/对比场景用,
-                    返回 {results:[{intent摘要, ...各条结果}]}, 减少工具调用轮次。
+    - `intent_json`：单个 JSON 对象（dict 或 JSON 对象字符串）；数组/标量显式回
+      `INVALID_INTENT_SHAPE`（不抛 TypeError 500）。
+    - `intents_json`：JSON 数组（list 或 JSON 数组字符串），≤`SEMANTIC_INTENTS_MAX_ITEMS` 条，
+      服务端按 `Semaphore(SEMANTIC_BATCH_CONCURRENCY)` 有界并发、按输入顺序回 `{results:[...]}`。
     """
     from backend.modules.mind.execution.sdk_tools.context import get_execution_context
 
     ctx = get_execution_context()
+    args = args if isinstance(args, dict) else {}
+
+    def _shape_err(msg: str, code: str = "INVALID_INTENT_SHAPE") -> dict:
+        return _text({
+            "ok": False, "error": msg, "error_code": code, "stage": "validate",
+            "retryable": True, "row_count": None,
+            "hint": _tool_error_meta(code)["retry_hint"],
+        }, is_error=True)
+
     batch_raw = args.get("intents_json")
-    batch_items: list | None = None
-    if batch_raw and str(batch_raw).strip():
+    has_batch = batch_raw is not None and not (
+        isinstance(batch_raw, str) and not batch_raw.strip())
+    if has_batch:
         try:
             items = json.loads(batch_raw) if isinstance(batch_raw, str) else batch_raw
-        except (json.JSONDecodeError, TypeError):
-            items = None
+        except (json.JSONDecodeError, TypeError) as exc:
+            return _shape_err(f"intents_json 不是合法 JSON 数组：{exc}")
         if isinstance(items, dict):
-            items = [items]  # LLM 误把单对象塞进 intents_json → 归一为 1 元素批, 不再报错白耗一轮推理
-        if isinstance(items, list) and items:
-            if len(items) > _MAX_BATCH:
-                return _text({"error": f"批量上限 {_MAX_BATCH} 条, 当前 {len(items)} 条, 请拆分"}, is_error=True)
-            batch_items = items
-        # intents_json 解析失败/空但携了合法 intent_json 时, 不硬报错, 落到下方单 intent 路径(避免因参数形式耗额外一轮)
-    if batch_items is not None:
-        results: list[dict] = []
-        err_count = 0
-        # 预算是**整次调用**的：批量按条数均分（下限 _MIN_PAYLOAD_CHARS，8 条时正好等于均分值），
-        # 否则多维下钻一次回 8 份 × 16K 字符照样撞穿运行时上限，退化成半本数据。
-        per_result_budget = max(_MIN_PAYLOAD_CHARS, _MAX_PAYLOAD_CHARS // len(batch_items))
-        for idx, it in enumerate(batch_items):
+            items = [items]
+        if not isinstance(items, list) or not items:
+            return _shape_err("intents_json 必须是非空 JSON 数组；单条请用 intent_json。")
+        if len(items) > _MAX_BATCH:
+            return _shape_err(f"批量上限 {_MAX_BATCH} 条，当前 {len(items)} 条，请拆分后再调。",
+                              code="INVALID_INTENT_FIELD")
+
+        # 每条独立上下文副本，避免并发子任务共享/串写 datasource_id 或 extra。
+        base_extra = dict((getattr(ctx, "extra", None) or {}))
+        sem = asyncio.Semaphore(max(1, int(_BATCH_CONCURRENCY)))
+        per_result_budget = max(_MIN_PAYLOAD_CHARS, _MAX_PAYLOAD_CHARS // len(items))
+
+        async def _one(idx: int, it):
             if not isinstance(it, dict):
-                results.append({"index": idx, "error": "批量元素必须是 intent 对象"})
-                err_count += 1
-                continue
-            res, is_err = await _execute_single(it, ctx)
-            _apply_payload_budget(res, per_result_budget)
-            results.append({"index": idx, **res})
-            if is_err:
-                err_count += 1
+                return {"index": idx, "ok": False, "error": "批量元素必须是 intent JSON 对象",
+                        "error_code": "INVALID_INTENT_SHAPE", "retryable": True,
+                        "row_count": None}, True
+            req_ctx = None
+            if ctx is not None:
+                req_ctx = copy.copy(ctx)
+                req_ctx.extra = dict(base_extra)
+            async with sem:
+                try:
+                    res, is_err = await _execute_single(copy.deepcopy(it), req_ctx)
+                except Exception as exc:  # noqa: BLE001 — 单条异常隔离到该条，不拖垮整批
+                    logger.error("[run_semantic_query] intents_json[%s] failed: %s", idx, exc)
+                    return {"index": idx, "ok": False,
+                            "error": f"批量第 {idx + 1} 条执行异常（{type(exc).__name__}），可单独重试该条或拆小范围",
+                            "error_code": "INTERNAL_EXECUTION_ERROR", "retryable": True,
+                            "row_count": None}, True
+            if isinstance(res, dict):
+                _apply_payload_budget(res, per_result_budget)
+                return {"index": idx, **res}, bool(is_err)
+            return {"index": idx, "ok": False, "error": "批量执行返回了非对象结果",
+                    "error_code": "INTERNAL_EXECUTION_ERROR", "row_count": None}, True
+
+        pairs = await asyncio.gather(*(_one(i, it) for i, it in enumerate(items)))
+        results = [r for r, _ in pairs]
+        err_count = sum(1 for _, is_e in pairs if is_e)
         return _text(
             {"results": results, "total": len(results), "failed": err_count,
              "all_ok": err_count == 0},
             is_error=err_count == len(results),
         )
 
-    raw = args.get("intent_json") or "{}"
-    try:
-        payload = json.loads(raw) if isinstance(raw, str) else dict(raw)
-    except json.JSONDecodeError as e:
-        return _text({"error": f"intent_json 不是合法 JSON: {e}"}, is_error=True)
+    raw = args.get("intent_json")
+    if raw is None or raw == "":
+        payload = {}
+    elif isinstance(raw, str):
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as e:
+            return _shape_err(f"intent_json 不是合法 JSON: {e}", code="INVALID_INTENT_FIELD")
+    elif isinstance(raw, dict):
+        payload = dict(raw)
+    else:
+        return _shape_err("intent_json 必须是 JSON 对象（dict）或 JSON 对象字符串。")
+    if not isinstance(payload, dict):
+        return _shape_err("intent_json 解析后必须是 JSON 对象；多条 intent 请改用 intents_json（JSON 数组）。")
     res, is_err = await _execute_single(payload, ctx)
     _apply_payload_budget(res, _MAX_PAYLOAD_CHARS)
     return _text(res, is_error=is_err)
@@ -939,7 +1129,8 @@ TOOL_SPECS = [
             '"limit": 100, "time_grain": "day|week|month|null", "site": "<site business name or code, e.g. 中国/cn>", '
             '"datasource": "<source business name>", '
             '"dry_run": false, '
-            '"time_window": "7d", "time_range": "last_week", "time_column": "<dim_name>", "params": {"<tpl_var>": ...}}. '
+            '"time_window": "7d", "time_range": "last_week", "time_start": "YYYY-MM-DD", "time_end": "YYYY-MM-DD", '
+            '"time_column": "<dim_name>", "params": {"<tpl_var>": ...}}. '
             "For multi-site/global questions: call this tool once per site with \"site\" "
             "(business name from the session '数据源拓扑' context; the server resolves it to that site's "
             "datasource within your authorized sources) and combine results yourself — sites are NOT a "
@@ -979,16 +1170,32 @@ TOOL_SPECS = [
             "visible from every site) or when entities repeat across sites (users/companies) — give the reason and the per-site numbers. "
             "If the object is bound to a governed dataset (bind_kind=dataset), pass its declared "
             "variables via params — run knowledge_search first to see the dataset's parameter list. "
-            "Rows are returned within a per-call character budget (`rows_shown` / `truncated` / "
-            "`truncated_note` mark what was dropped while `row_count` stays the true source row count): "
-            "never sum, count or rank truncated rows as if they were the whole result — ask the semantic "
-            "layer for the aggregate instead (metrics + having/order), or drop high-cardinality dimensions. "
-            "Use knowledge_search first to discover legal object/metric/dimension names. "
+            "time_start/time_end are valid ISO bounds (pure-date YYYY-MM-DD time_end compiles to `<` next-day 00:00 "
+            "on non-ES engines; datetime keeps `<=`). Objects marked time_mode='snapshot' (master snapshots) do NOT "
+            "auto-bind registration time when you pass time_window/time_range without explicit time_column: time_filter "
+            "returns applied=false and the call is refused with TIME_FILTER_UNRESOLVED (omit time params for current "
+            "stock, or pass explicit time_column for new registrations). Any requested time filter that cannot be "
+            "applied is refused BEFORE execution (never runs unfiltered or on a default ~15min log window). "
+            "Strict input contract: unknown keys and malformed filters are rejected (INVALID_INTENT_FIELD); "
+            "explicit metrics/dimensions/filters that stay unresolved return ok=false, "
+            "error_code='UNRESOLVED_FIELD_NAME' — ALL errors carry row_count=null (never 0/[]) so an error is "
+            "never read as '0 people'. Use get_metrics(object=...) to get an object's full metric/dimension list. "
+            f"Batch & row budget (hard-checked BEFORE SQL execution): direct LLM preview `limit` <= {SEMANTIC_PREVIEW_MAX_ROWS}; "
+            f"in/nin single filter <= {SEMANTIC_IN_FILTER_MAX_KEYS} keys (split keys[i:i+200] in scripts and merge locally); "
+            f"intents_json <= {SEMANTIC_INTENTS_MAX_ITEMS} items with server concurrency <= {SEMANTIC_BATCH_CONCURRENCY} "
+            "(each item must be an object; pass explicit site/datasource per item for multi-site parallel queries). "
+            "Row semantics: `row_count` is rows after SQL LIMIT and before preview trimming (null on error); "
+            "`rows_returned`/`rows_shown` is rows actually delivered; `gate_truncated` = execution-gate head(5000) cut; "
+            "`effective_limit` = compiled SQL LIMIT; `may_be_limited` = row_count >= effective_limit; `truncated` is true "
+            "if preview/char-budget cut or gate_truncated. Never sum/count truncated rows as full totals; for multi-page "
+            f"detail use the sandbox semantic loop (adh_semantic.iter_semantic_pages/fetch_all, single page limit <= {SEMANTIC_BATCH_MAX_ROWS}, "
+            "default 1000 — never hand-write cursor/offset/time-slice paging params) or an authorized export tool with auto-paging. "
+            "Use get_metrics(object=...) / get_metrics(keyword=...) to discover legal object/metric/dimension names. "
             "Prefer this over execute_sql for agent-mode queries."
         ),
         "schema": {
-            "intent_json": Annotated[Optional[str], "SemanticQuery JSON string (see description for shape); single query"],
-            "intents_json": Annotated[Optional[str], 'JSON ARRAY of intent objects for one-shot batch execution (max 8), e.g. \'[{"object":"case","dimensions":["医院"]},{"object":"case","dimensions":["下单渠道"]}]\'. PREFER this over calling the tool repeatedly when drilling down by multiple dimensions; returns {results:[...]} aligned with input order.'],
+            "intent_json": Annotated[Optional[str | dict], "SemanticQuery JSON object (dict) or JSON object string (see description for shape); single query. Arrays/scalars are rejected with INVALID_INTENT_SHAPE."],
+            "intents_json": Annotated[Optional[str | list], f'JSON ARRAY (list or JSON array string) of intent objects for bounded-concurrency batch execution (max {SEMANTIC_INTENTS_MAX_ITEMS}, concurrency <= {SEMANTIC_BATCH_CONCURRENCY}), e.g. \'[{{"object":"case","dimensions":["医院"],"site":"中国"}},{{"object":"case","dimensions":["下单渠道"],"site":"日本"}}]\'. PREFER this over calling the tool repeatedly when drilling down by multiple dimensions or multiple sites; returns {{results:[...]}} aligned with input order.'],
         },
         "handler": run_semantic_query,
     },

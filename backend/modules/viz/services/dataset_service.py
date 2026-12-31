@@ -641,7 +641,9 @@ def effective_source_name(effective_id: int) -> str:
 
 def list_datasets(identity: dict, keyword: str = "", datasource_id: int = 0,
                   channel: str = "", tags="", origin: str = "",
-                  source_type: str = "") -> list[dict]:
+                  source_type: str = "", *, exclude_adhoc: bool = False,
+                  object_key: str = "", limit: int | None = None, offset: int = 0,
+                  keep_unexecutable: bool = False) -> list[dict]:
     """列出数据集(按角色授权过滤可见性, admin bypass); datasource_id>0 时按可用范围筛选。
 
     可见性 = 角色数据集授权 ∧ (可用数据源范围 ∩ 角色授权源 ≠ ∅)：
@@ -661,10 +663,18 @@ def list_datasets(identity: dict, keyword: str = "", datasource_id: int = 0,
         return []                      # 筛选的源已不存在 → 无命中（不静默当"全部"）
     select_sql, _where, params, allowed_ids, user_role, user_id = _list_sql(
         identity, keyword=keyword, datasource_id=datasource_id, filter_name=filter_name,
-        tags=parse_tag_filter(tags), origin=origin, source_type=source_type)
-    rows = execute_query(
-        select_sql + " ORDER BY d.updated_at DESC, d.id DESC LIMIT 200",
-        tuple(params)) or []
+        tags=parse_tag_filter(tags), origin=origin, source_type=source_type,
+        exclude_adhoc=exclude_adhoc, object_key=object_key)
+    if limit is not None:
+        lim = max(1, min(int(limit), 200))
+        off = max(0, int(offset or 0))
+        rows = execute_query(
+            select_sql + " ORDER BY d.updated_at DESC, d.id DESC LIMIT %s OFFSET %s",
+            tuple(params) + (lim, off)) or []
+    else:
+        rows = execute_query(
+            select_sql + " ORDER BY d.updated_at DESC, d.id DESC LIMIT 200",
+            tuple(params)) or []
 
     # 数据源筛选（数据集页顶栏选择器）：语义 = 该源在可用范围内（含执行源）。
     # 按可用范围/交集的判定要拿全量源清单与授权集，故在 Python 侧一次算好（源表行数个位数）。
@@ -674,9 +684,25 @@ def list_datasets(identity: dict, keyword: str = "", datasource_id: int = 0,
     db_type_by_id = {int(v["id"]): str(v.get("db_type") or "") for v in catalog.values()}
     out = _hydrate_dataset_rows(
         rows, identity=identity, allowed_ids=allowed_ids, catalog=catalog,
-        db_type_by_id=db_type_by_id, channel=channel, datasource_id=datasource_id)
+        db_type_by_id=db_type_by_id, channel=channel, datasource_id=datasource_id,
+        keep_unexecutable=keep_unexecutable)
     _fill_param_summaries(out)
     return out
+
+
+def count_datasets(identity: dict, keyword: str = "", datasource_id: int = 0, *,
+                   exclude_adhoc: bool = False, object_key: str = "") -> int:
+    """与 `list_datasets` 同谓词的可见总数 COUNT(*)（供语义工具分页信封 `total`）。"""
+    catalog = _load_datasource_catalog()
+    filter_name = _datasource_name_by_id(int(datasource_id or 0), catalog) if datasource_id else ""
+    if datasource_id and not filter_name and int(datasource_id) != _DEFAULT_ENGINE_ID:
+        return 0
+    _select, where_sql, params, _ids, _role, _uid = _list_sql(
+        identity, keyword=keyword, datasource_id=datasource_id, filter_name=filter_name,
+        exclude_adhoc=exclude_adhoc, object_key=object_key)
+    row = execute_query(f"SELECT COUNT(*) AS n FROM adh_datasets d{where_sql}",
+                        tuple(params), fetchone=True) or {}
+    return int(row.get("n") or 0)
 
 
 _LIST_SELECT = (
@@ -697,7 +723,8 @@ _LIST_SELECT = (
 
 def _list_sql(identity: dict, *, keyword: str = "", datasource_id: int = 0,
               filter_name: str = "", visibility: str = "", owner_id: int = 0,
-              tags=None, origin: str = "", source_type: str = ""):
+              tags=None, origin: str = "", source_type: str = "",
+              exclude_adhoc: bool = False, object_key: str = ""):
     """清单与分页共用的 SELECT/WHERE 构造（唯一谓词来源，禁止两套漂移）。
 
     返回 `(select_sql, where_sql, params, allowed_ids, user_role, user_id)`；
@@ -763,6 +790,17 @@ def _list_sql(identity: dict, *, keyword: str = "", datasource_id: int = 0,
     if st:
         where += " AND d.source_type = %s"
         params.append(st)
+
+    obj_key = str(object_key or "").strip()
+    if obj_key:
+        where += " AND d.object_key = %s"
+        params.append(obj_key)
+
+    # 会话直建产物隔离（语义 list_datasets 默认开启；管理页默认 False 零影响）：
+    # 同时兼容存量 origin 尚未标 ai_session 但描述带「会话直建产物」标记的旧行。
+    if exclude_adhoc:
+        where += (" AND NOT (COALESCE(d.origin,'manual') = 'ai_session'"
+                  " OR d.description LIKE '%会话直建产物%')")
 
     return _LIST_SELECT + where, where, params, allowed_ids, user_role, user_id
 

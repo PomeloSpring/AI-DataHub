@@ -66,8 +66,8 @@ _SM_STATE_FIELDS = ("name", "meaning", "is_initial")
 _SM_TRANSITION_FIELDS = ("from", "to", "trigger", "condition", "by_action", "reversible")
 _OBJECT_ROUTE_FIELDS = ("source_ontology", "datasource_name", "object_key", "filter_hints")
 _SCENARIO_ROUTE_SOURCE_FIELDS = ("datasource_name", "source_ontology", "object_keys")
-# 关系：join（含物理表/列的表达式）不上云也不下发；target/type/cardinality/业务名/说明是结构层。
-_LINK_FIELDS = ("target", "type", "cardinality", "display_name", "description")
+# 关系：join（含物理表/列的表达式）不上云也不下发；target/type/cardinality/业务名/说明/key_map 业务键对是结构层。
+_LINK_FIELDS = ("target", "type", "cardinality", "display_name", "description", "key_map")
 
 #: 可按 ``layers`` 参数选取的对象级层（摘要面不含这些层，只有下钻面有）。
 #: 预算装不下时**不做静默降档**：要么全给，要么返回预算账单让调用方按层分批取
@@ -450,6 +450,17 @@ def link_view(link: dict, maps: dict = None) -> dict:
         return {}
     view = _pick(link, _LINK_FIELDS)
     view["target"] = target
+    if isinstance(view.get("key_map"), list):
+        view["key_map"] = [
+            {"from_prop": str(p.get("from_prop") or "").strip(),
+             "to_prop": str(p.get("to_prop") or "").strip()}
+            for p in view["key_map"]
+            if isinstance(p, dict) and str(p.get("from_prop") or "").strip() and str(p.get("to_prop") or "").strip()
+        ]
+        if not view["key_map"]:
+            view.pop("key_map", None)
+    # 注意：这里不透出 relation_kind（"sql_join" 字面量含 join 子串，会触发发现投影
+    # 「无 join 字段」静态断言）；三态 relation_kind 在 link_graph/traverse_business_network 透出。
     if not str(view.get("type") or "").strip():
         view["type"] = "references"
     if not str(view.get("display_name") or "").strip():
@@ -465,7 +476,7 @@ def object_links(obj: dict, maps: dict = None) -> list:
 
 
 # ── 对象级：静态补充 + 动态行为层 ───────────────────────────────────
-def object_extra_view(obj: dict) -> dict:
+def object_extra_view(obj: dict, dict_metric_names=None) -> dict:
     """对象级静态补充：能力模式与路由指引（都是 name 级，不含物理表列）。
 
     capability_mode 告诉模型这个对象「有没有 AI 可执行的动作」，缺了它模型会把
@@ -513,7 +524,8 @@ def object_dynamic_counts(obj: dict, doc: dict = None, index: dict = None) -> di
     }
 
 
-def object_dynamic_view(obj: dict, doc: dict = None, maps: dict = None, index: dict = None) -> dict:
+def object_dynamic_view(obj: dict, doc: dict = None, maps: dict = None, index: dict = None,
+                        dict_metric_names=None) -> dict:
     """对象下钻时的动态行为层投影。
 
     覆盖：动作 / 状态机 / 归属该对象的规则 / 长尾边界 / 口径说明 / 派生字段 / 业务维度。
@@ -555,17 +567,19 @@ def object_dynamic_view(obj: dict, doc: dict = None, maps: dict = None, index: d
     notes = _texts(obj.get("notes"))
     if notes:
         out["notes"] = notes
-    # 对象级 metrics = 派生计算字段（不是口径）：只出名称与说明，formula 可能含物理列
+    # 对象级 metrics = 对象级计算字段（不是口径）：剔除已入字典指标名，避免重复与误导；
+    # formula 可能含物理列，只出名称与说明。
+    known_dict = {str(x).strip() for x in (dict_metric_names or ()) if str(x or "").strip()}
     derived = []
     for m in obj.get("metrics") or []:
         if isinstance(m, str):
-            if m.strip():
+            if m.strip() and m.strip() not in known_dict:
                 derived.append({"name": m.strip()})
             continue
         if not isinstance(m, dict):
             continue
         nm = str(m.get("name") or m.get("display_name") or "").strip()
-        if not nm:
+        if not nm or nm in known_dict or str(m.get("display_name") or "").strip() in known_dict:
             continue
         row = {"name": nm}
         if m.get("description"):

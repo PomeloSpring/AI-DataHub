@@ -41,18 +41,19 @@ def _write_connection(connection=None):
         yield conn
 
 
-def _sync_kb_after_dict_write(datasource_id=0) -> None:
+def _sync_kb_after_dict_write(datasource_id=0, bound_object_key=None) -> None:
     """字典行增删改后重推知识库（延迟导入，避免与 ontology_kb_sync 循环）。
 
     知识库是检索主路（不建向量索引），字典层的指标/维度名称、别名、枚举就是
-    它的内容来源。此前字典页改完口径云端文档不动——knowledge_search 继续按旧别名/
-    旧描述命中，用户拿到过期口径。异步 + 节流（见 trigger_sync_for_dict_change），
-    失败落 `adh_ontology_kb_sync_state`，不回滚已落库的字典行。
+    它的内容来源。异步 + trailing 合并节流（见 trigger_sync_for_dict_change），
+    按 bound_object_key 精确缩小受影响模型范围；失败落 `adh_ontology_kb_sync_state`，
+    不回滚已落库的字典行。
     """
     try:
         from backend.modules.catalog.services.ontology_kb_sync import (
             trigger_sync_for_dict_change)
-        trigger_sync_for_dict_change(int(datasource_id or 0))
+        trigger_sync_for_dict_change(int(datasource_id or 0),
+                                     bound_object_key=bound_object_key)
     except Exception as e:  # noqa: BLE001 — 同步启动失败不得抛回写入口
         logger.warning("[metrics] 字典变更后的知识库同步未启动: %s", e)
 
@@ -642,7 +643,8 @@ def create_metric(data: dict, *, connection=None) -> dict:
     if data.get("i18n"):
         _invalidate_b1_label_cache()
     if connection is None:
-        _sync_kb_after_dict_write(data.get("datasource_id", 0))
+        _sync_kb_after_dict_write(data.get("datasource_id", 0),
+                                  bound_object_key=data.get("bound_object_key"))
     return {"id": row_id, "success": True}
 
 
@@ -830,7 +832,7 @@ def update_metric(metric_id: int, data: dict, *, connection=None) -> bool:
     with _write_connection(connection) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, formula, COALESCE(datasource_id, 0) AS datasource_id, i18n "
+                "SELECT id, formula, COALESCE(datasource_id, 0) AS datasource_id, i18n, bound_object_key "
                 "FROM adh_metrics WHERE id = %s", (metric_id,))
             row = cur.fetchone()
             if not row:
@@ -936,7 +938,8 @@ def update_metric(metric_id: int, data: dict, *, connection=None) -> bool:
         _invalidate_b1_label_cache()
     if connection is None:
         _sync_kb_after_dict_write(data.get("datasource_id") if data.get("datasource_id") is not None
-                                  else (row.get("datasource_id") or 0))
+                                  else (row.get("datasource_id") or 0),
+                                  bound_object_key=data.get("bound_object_key") or row.get("bound_object_key"))
     return True
 
 
@@ -951,7 +954,7 @@ def delete_metric(metric_id: int) -> bool:
     """
     with DBConnection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, datasource_id FROM adh_metrics WHERE id = %s", (metric_id,))
+            cur.execute("SELECT id, datasource_id, bound_object_key FROM adh_metrics WHERE id = %s", (metric_id,))
             row = cur.fetchone()
             if not row:
                 return False
@@ -960,7 +963,8 @@ def delete_metric(metric_id: int) -> bool:
             cur.execute("DELETE FROM adh_metrics WHERE id = %s", (metric_id,))
 
     # 删除也要上云：文档里残留的旧指标会让 knowledge_search 继续命中不存在口径。
-    _sync_kb_after_dict_write((row or {}).get("datasource_id") or 0)
+    _sync_kb_after_dict_write((row or {}).get("datasource_id") or 0,
+                              bound_object_key=(row or {}).get("bound_object_key"))
     return True
 
 
@@ -1342,7 +1346,8 @@ def create_dimension(data: dict, *, connection=None) -> dict:
     if data.get("i18n"):
         _invalidate_b1_label_cache()
     if connection is None:
-        _sync_kb_after_dict_write(data.get("datasource_id", 0))
+        _sync_kb_after_dict_write(data.get("datasource_id", 0),
+                                  bound_object_key=data.get("bound_object_key"))
     return {"id": row_id, "success": True}
 
 
@@ -1624,7 +1629,8 @@ def update_dimension(dim_id: int, data: dict, *, connection=None) -> bool:
     if "i18n" in data:
         _invalidate_b1_label_cache()
     if connection is None:
-        _sync_kb_after_dict_write(sync_ds)
+        _sync_kb_after_dict_write(sync_ds,
+                                  bound_object_key=data.get("bound_object_key") or row.get("bound_object_key"))
     return True
 
 
@@ -1638,7 +1644,7 @@ def delete_dimension(dim_id: int) -> bool:
     """
     with DBConnection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, datasource_id FROM adh_dimensions WHERE id = %s", (dim_id,))
+            cur.execute("SELECT id, datasource_id, bound_object_key FROM adh_dimensions WHERE id = %s", (dim_id,))
             row = cur.fetchone()
             if not row:
                 return False
@@ -1646,7 +1652,8 @@ def delete_dimension(dim_id: int) -> bool:
             cur.execute("DELETE FROM adh_metric_dimensions WHERE dimension_id = %s", (dim_id,))
             cur.execute("DELETE FROM adh_dimensions WHERE id = %s", (dim_id,))
 
-    _sync_kb_after_dict_write((row or {}).get("datasource_id") or 0)
+    _sync_kb_after_dict_write((row or {}).get("datasource_id") or 0,
+                              bound_object_key=(row or {}).get("bound_object_key"))
     return True
 
 

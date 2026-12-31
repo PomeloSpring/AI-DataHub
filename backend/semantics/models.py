@@ -18,6 +18,8 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from backend.semantics.batch_limits import SEMANTIC_BATCH_MAX_ROWS
+
 QueryMode = Literal["materialized", "federated", "raw_source"]
 SizeClass = Literal["small", "large", "huge"]
 BindKind = Literal["primary", "lateral", "bridge", "metric_source", "dataset"]
@@ -136,7 +138,10 @@ class SemanticQuery(BaseModel):
     nest: Optional[SemanticNestedQuery] = Field(
         None, description="受控的内层分组 + 外层聚合，不接受自由子查询 SQL")
     order: list[SemanticOrder] = Field(default_factory=list)
-    limit: Optional[int] = Field(None, ge=1, le=10000)
+    limit: Optional[int] = Field(
+        None, ge=1, le=SEMANTIC_BATCH_MAX_ROWS,
+        description=(f"单批行数硬上限 {SEMANTIC_BATCH_MAX_ROWS}（>2000 请用唯一业务键游标分页接口"
+                     " iter_semantic_pages / 自动分页导出逐批取，由分页器自动生成游标）"))
     time_grain: Optional[TimeGrain] = None
     time_window: Optional[str] = Field(
         None, pattern=r"^\d{1,4}[smhdwMy]$",
@@ -220,6 +225,8 @@ class ResolvedBinding(BaseModel):
     object_key: str
     model_id: Optional[int] = None
     datasource_id: int
+    time_mode: str = Field(
+        "event", description="对象时间轴模式: event(事件时间轴, 默认) | snapshot(主档快照, 不自动套注册时间)")
     datasource_name: str = Field(
         "", description="数据源名(全局唯一标识); 解析时用它映射到当前有效 datasource_id, 删除重建后仍可关联",
     )

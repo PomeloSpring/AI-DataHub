@@ -417,6 +417,8 @@ def execute_semantic(
             # 签名: (sql, datasource_id, user_context, workspace_id, ...) — 无 source 参数
             user_context or {}, int(q.workspace_id or (user_context or {}).get("workspace_id") or 0),
         )
+        # 最后兜底防线：正常语义入口已把单批 SQL LIMIT 前置于 ≤2,000（batch_limits.py），
+        # 不会走到 5,000 截断；若内部受控通道仍超 5,000，row_count 保留 LIMIT 后行数供上层判截断。
         exec_res.result = {
             "columns": list(df.columns),
             "rows": _df_records(df.head(5000)),

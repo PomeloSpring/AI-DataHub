@@ -676,8 +676,83 @@ def _norm_obj_ref(s: Any) -> str:
     return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
 
 
+def _object_active_targets_by_model(object_ref: str, site_code: str,
+                                    candidate_ids: Iterable[int]) -> dict[int, dict]:
+    """按模型拆分「该对象在本站候选源内可路由的源 id」与模型名（仅 active 非系统模型）。"""
+    cands = {int(i) for i in (candidate_ids or []) if str(i).strip() != ""}
+    ref = _norm_obj_ref(object_ref)
+    code = str(site_code or "").strip()
+    if not ref or not code or not cands:
+        return {}
+    conn = get_metadata_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT b.model_id, b.datasource_id, m.name, m.deploy_sites "
+                "FROM adh_ontology_bindings b "
+                "JOIN adh_ontology_models m ON m.id = b.model_id "
+                "WHERE b.status = 'active' AND m.status = 'active' "
+                "AND COALESCE(m.kind, 'business') <> 'system' "
+                "AND LOWER(REPLACE(b.object_key, '_', '')) = %s",
+                (ref,))
+            rows = cur.fetchall() or []
+            # canonical 已展开对象表补充没有绑定行但声明了 deploy_sites 的模型
+            try:
+                cur.execute(
+                    "SELECT DISTINCT o.model_id, m.name, m.deploy_sites "
+                    "FROM adh_ontology_objects o "
+                    "JOIN adh_ontology_models m ON m.id = o.model_id "
+                    "WHERE o.is_active = 1 AND m.status = 'active' "
+                    "AND COALESCE(m.kind, 'business') <> 'system' AND o.object_key = %s",
+                    (str(object_ref or "").strip(),))
+                obj_rows = cur.fetchall() or []
+            except Exception:  # noqa: BLE001 — 展开表不可读时退绑定行
+                obj_rows = []
+    except Exception as e:  # noqa: BLE001 — 拓扑不可用交回调用方原链路
+        logger.debug("[site] model-scoped object lookup skipped: %s", e)
+        return {}
+    finally:
+        conn.close()
+
+    by_mid: dict[int, dict] = {}
+    for r in rows:
+        mid = int(r.get("model_id") or 0)
+        if not mid:
+            continue
+        ent = by_mid.setdefault(mid, {"model_id": mid, "model_name": r.get("name") or "",
+                                      "deploy_sites": r.get("deploy_sites"),
+                                      "binding_ds": set(), "target_ids": set()})
+        if r.get("datasource_id"):
+            ent["binding_ds"].add(int(r["datasource_id"]))
+    for r in obj_rows:
+        mid = int(r.get("model_id") or 0)
+        if not mid:
+            continue
+        by_mid.setdefault(mid, {"model_id": mid, "model_name": r.get("name") or "",
+                                "deploy_sites": r.get("deploy_sites"),
+                                "binding_ds": set(), "target_ids": set()})
+    name_id = datasource_name_id_map() if by_mid else {}
+    for mid, ent in by_mid.items():
+        targets = set(ent["binding_ds"]) & cands
+        raw = ent.get("deploy_sites")
+        if isinstance(raw, (bytes, bytearray)):
+            raw = raw.decode("utf-8", errors="replace")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw or "[]")
+            except (ValueError, TypeError):
+                raw = []
+        for item in raw or []:
+            if isinstance(item, dict) and str(item.get("site_code") or "") == code:
+                got = name_id.get(str(item.get("datasource") or ""))
+                if got in cands:
+                    targets.add(int(got))
+        ent["target_ids"] = targets
+    return {mid: ent for mid, ent in by_mid.items() if ent["target_ids"]}
+
+
 def object_site_target_ids(object_ref: str, site_code: str,
-                           candidate_ids: Iterable[int]) -> set[int]:
+                           candidate_ids: Iterable[int], model_id: int = 0) -> set[int]:
     """候选源里「该对象在本站可取数」的源 id（读部署事实，不是猜）。
 
     背景：一个站点常挂多个已授权源（业务库 + ARMS/SLS 观测源）。`site` 参数只能
@@ -687,12 +762,14 @@ def object_site_target_ids(object_ref: str, site_code: str,
     （waker-datasource-domain.md §2「站点内多源时用模型 deploy_sites 路由目标消歧」）。
 
     口径（宁缺勿错）：同时取「对象 active 绑定行自带的源」∩候选与「对象所属模型在
-    本站声明的路由目标」∩候选；命中不唯一（≥2）或零命中 → 返回空集，由调用方回到
+    本站声明的路由目标」∩候选（传 `model_id` 时只认该模型，防止另一模型同名 object_key
+    的绑定把候选撑成多义）；命中不唯一（≥2）或零命中 → 返回空集，由调用方回到
     原有链路与 fail-loud 提示，绝不在这里猜一个源。
     """
     cands = {int(i) for i in (candidate_ids or []) if str(i).strip() != ""}
     code = str(site_code or "").strip()
     ref = _norm_obj_ref(object_ref)
+    mid_filter = int(model_id or 0)
     if not ref or not code or not cands:
         return set()
     conn = get_metadata_conn()
@@ -707,11 +784,12 @@ def object_site_target_ids(object_ref: str, site_code: str,
         return set()
     finally:
         conn.close()
-    hit_rows = [r for r in rows if _norm_obj_ref(r.get("object_key")) == ref]
-    if not hit_rows:
+    hit_rows = [r for r in rows if _norm_obj_ref(r.get("object_key")) == ref
+                and (not mid_filter or int(r.get("model_id") or 0) == mid_filter)]
+    if not hit_rows and not mid_filter:
         return set()
     targets = {int(r["datasource_id"]) for r in hit_rows if r.get("datasource_id")} & cands
-    model_ids = {int(r["model_id"]) for r in hit_rows if r.get("model_id")}
+    model_ids = {mid_filter} if mid_filter else {int(r["model_id"]) for r in hit_rows if r.get("model_id")}
     if model_ids:
         name_id = datasource_name_id_map()
         for mid in model_ids:
@@ -806,11 +884,40 @@ def resolve_site_to_source(site_ref: Any, allowed_ids: Iterable[int],
             f"当前可查站点：{available or '无'}。请如实告知用户，不要换站重试。")
     if len(candidates) == 1:
         return int(candidates[0]["id"])
-    target = site_of_model_target(model_id, code) if model_id else ""
+    effective_model_id = int(model_id or 0)
+    target = site_of_model_target(effective_model_id, code) if effective_model_id else ""
     if not target and object_key:
         # 问的是具体对象 → 用该对象在本站的部署事实定源（观测对象不会被“默认业务库”
-        # 启发式抢走），命中唯一才生效，多义仍回到下面的 fail-loud。
-        hits = object_site_target_ids(object_key, code, [int(c["id"]) for c in candidates])
+        # 启发式抢走）。未指定 model_id 时先锁定该对象所属 active 模型：只归属单一模型
+        # 就只用该模型的绑定/deploy_sites；多模型撞 key 且目标不一致时 fail-loud 报模型名，
+        # 绝不把另一模型（如 CRM 员工）的源并进候选后退回全局默认业务库。
+        cands = [int(c["id"]) for c in candidates]
+        hits: set[int] = set()
+        if not effective_model_id:
+            by_model = _object_active_targets_by_model(object_key, code, cands)
+            if len(by_model) == 1:
+                effective_model_id = next(iter(by_model))
+            elif len(by_model) > 1:
+                single_targets = {next(iter(ent["target_ids"])) for ent in by_model.values()
+                                  if len(ent["target_ids"]) == 1}
+                if len(single_targets) == 1 and all(len(e["target_ids"]) == 1 for e in by_model.values()):
+                    return next(iter(single_targets))
+                id_name = {int(c["id"]): str(c.get("name") or "") for c in candidates}
+                detail = "；".join(
+                    f"模型「{ent['model_name'] or ent['model_id']}」→ "
+                    + "/".join(sorted(id_name.get(i, str(i)) for i in ent["target_ids"]))
+                    for ent in by_model.values())
+                raise SiteError(
+                    f"对象「{object_key}」在「{site['display_name']}」被多个已生效模型同名声明且路由目标不同："
+                    f"{detail}。请用 datasource=<数据源业务名> 显式指定目标源，或联系建模管理员先消除同名对象撞车。")
+        if effective_model_id:
+            target = site_of_model_target(effective_model_id, code)
+            if target:
+                for c in candidates:
+                    if c["name"] == target:
+                        return int(c["id"])
+        if not hits:
+            hits = object_site_target_ids(object_key, code, cands, model_id=effective_model_id)
         if len(hits) == 1:
             return int(next(iter(hits)))
     if not target and table_hint:

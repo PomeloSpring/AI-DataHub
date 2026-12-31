@@ -323,6 +323,93 @@ def block_code(blocked_at: str) -> ErrorCode:
     return BLOCK_CODE_MAP.get(blocked_at or "", ErrorCode.INTERNAL)
 
 
+class InFilterTooManyKeysError(ValueError):
+    """`in`/`nin` 单批键数超过 `SEMANTIC_IN_FILTER_MAX_KEYS`（SQL 下发前硬拒）。"""
+
+    error_code = "IN_FILTER_TOO_MANY_KEYS"
+
+
+#: `tool_error_meta` 默认元数据表：只写稳定机器可读口径，不替代 `failure_category`。
+_TOOL_ERROR_DEFAULTS: dict[str, tuple[str, bool, str]] = {
+    "GOVERNANCE_BLOCKED": ("governance", False,
+                         "权限或治理策略拒绝，禁止换工具或换参数绕过；请核对授权范围或如实告知用户。"),
+    "QUERY_TIMEOUT": ("execute", True,
+                      "查询超时：请用 time_window/time_range 收窄时间窗或先 probe_object_scale 探量后再试。"),
+    "DATASOURCE_AMBIGUOUS": ("binding", True,
+                             "数据源多义：请从候选业务名中带 site（站点业务名）或 datasource（源业务名）指定其一，不要猜。"),
+    "SOURCE_NOT_RESOLVED": ("binding", True,
+                            "未确定生效数据源：请带 site 或 datasource（业务名）指定后重试。"),
+    "OBJECT_UNBOUND_ON_SOURCE": ("binding", False,
+                                 "该对象在当前生效源未绑定：先用 get_metrics 核对对象目录，或换已部署该对象的 site/datasource。"),
+    "NEEDS_SCALE_PROBE": ("plan", True,
+                          "未收窄跨对象关联：先调 probe_object_scale 探量，再补时间窗/主对象过滤或确认 confirm_unbounded_join。"),
+    "INVALID_INTENT_FIELD": ("validate", True, "按合法契约字段与业务名修正 intent 后重试。"),
+    "INVALID_INTENT_SHAPE": ("validate", True,
+                             "intent_json 传单个 JSON 对象；多条 intent 请改用 intents_json（JSON 数组，≤8 条）。"),
+    "UNRESOLVED_FIELD_NAME": ("plan", True,
+                              "存在未解析的指标/维度/过滤字段，已拒绝按缺条件执行；请用 get_metrics(object=...) 核对名称或从候选中选择。"),
+    "TIME_FILTER_UNRESOLVED": ("plan", True,
+                               "时间过滤未生效，已拒绝裸跑；请核对可用业务时间维度名并显式传 time_column（快照主档统计存量请去掉时间窗）。"),
+    "BATCH_LIMIT_EXCEEDED": ("validate", True,
+                             "单批 limit 超过上限；请调小单批 limit 或用分页迭代器 iter_semantic_pages / 自动分页导出拉取多页。"),
+    "IN_FILTER_TOO_MANY_KEYS": ("validate", True,
+                                "in/nin 单批键数超上限；请在脚本中按 ≤500（建议 100~200）切分 keys[i:i+200] 循环查询后本地合并。"),
+    "PAGE_INCOMPLETE": ("execute", True, "分页页数据不完整或被闸门截断，未落盘；请减小 page_size 后重试。"),
+    "BATCH_PAGE_BY_REQUIRED": ("validate", True,
+                               "结果超过单批上限且维度不唯一，请给 page_by 指定一个唯一业务键维度名。"),
+}
+
+
+def tool_error_meta(
+    error_code: str | ErrorCode = "",
+    *,
+    stage: str = "",
+    retryable: bool | None = None,
+    retry_hint: str = "",
+    failure_category: str = "",
+    blocked_at: str = "",
+) -> dict[str, Any]:
+    """统一产出工具错误的 `error_code` / `stage` / `retryable` / `retry_hint`（纯函数）。
+
+    复用既有 `ErrorCode` 与 `failure_category`，不另造平行错误体系；`failure_category` 原样保留。
+    """
+    code = str(error_code.value if isinstance(error_code, ErrorCode) else (error_code or "")).strip()
+    cat = str(failure_category or "").strip()
+    b_at = str(blocked_at or "").strip()
+
+    if code in _TOOL_ERROR_DEFAULTS:
+        def_stage, def_retry, def_hint = _TOOL_ERROR_DEFAULTS[code]
+        return {
+            "error_code": code,
+            "stage": stage or def_stage,
+            "retryable": def_retry if retryable is None else bool(retryable),
+            "retry_hint": retry_hint or def_hint,
+        }
+
+    # 未显式指定细分码时按既有 ErrorCode / failure_category / blocked_at 归类
+    if (code in (ErrorCode.FORBIDDEN.value, ErrorCode.NO_IDENTITY.value, ErrorCode.RLS_BLOCKED.value)
+            or b_at in ("permission", "identity", "rls")):
+        mapped = "GOVERNANCE_BLOCKED"
+    elif cat == "query_timeout":
+        mapped = "QUERY_TIMEOUT"
+    elif code == ErrorCode.UNBOUND.value:
+        mapped = "OBJECT_UNBOUND_ON_SOURCE"
+    elif code == ErrorCode.INVALID_INTENT.value:
+        mapped = "INVALID_INTENT_FIELD"
+    elif code == ErrorCode.APPROVAL_REQUIRED.value:
+        mapped = "GOVERNANCE_BLOCKED"
+    else:
+        mapped = code or "INTERNAL_EXECUTION_ERROR"
+    def_stage, def_retry, def_hint = _TOOL_ERROR_DEFAULTS.get(
+        mapped, (stage or "execute", False if mapped == "GOVERNANCE_BLOCKED" else True, ""))
+    return {
+        "error_code": mapped,
+        "stage": stage or def_stage,
+        "retryable": def_retry if retryable is None else bool(retryable),
+        "retry_hint": retry_hint or def_hint,
+    }
+
+
 # 治理串里“冒号后是逗分隔的物理列清单”的那一类前缀（enforcer.policies_applied 口径）
 _GOVERNANCE_COL_PREFIXES = ("sensitive_block", "sensitive_fields", "hidden_columns", "column_policy")
 

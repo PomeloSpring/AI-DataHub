@@ -165,11 +165,12 @@ def load_network(graph_uris: list[str] | None = None) -> dict:
         alts = client.query(
             f"SELECT ?s ?o WHERE {{ {scope}GRAPH ?g {{ ?s <{_SKOS_ALT}> ?o }} }}") or []
         links = client.query(
-            "SELECT ?f ?t ?ty ?c ?j WHERE { " + scope + "GRAPH ?g { "
+            "SELECT ?f ?t ?ty ?c ?j ?km WHERE { " + scope + "GRAPH ?g { "
             "?l a adh:Link ; adh:linkFrom ?f ; adh:linkTo ?t . "
             "OPTIONAL { ?l adh:joinExpr ?j } "
             "OPTIONAL { ?l adh:linkType ?ty } "
-            "OPTIONAL { ?l adh:cardinality ?c } } }") or []
+            "OPTIONAL { ?l adh:cardinality ?c } "
+            "OPTIONAL { ?l adh:keyMapSpec ?km } } }") or []
     except Exception as e:  # noqa: BLE001 — 图查询失败必须显式暴露
         logger.error("[link_graph] load_network 失败（fail-loud）: %s", e)
         raise RuntimeError(f"知识图谱查询失败，业务网络无法解析（fail-loud）: {e}") from e
@@ -190,17 +191,36 @@ def load_network(graph_uris: list[str] | None = None) -> dict:
             if value not in bucket:
                 bucket.append(value)
 
+    import json as _json
     edges: dict[str, list[dict]] = {}
     for row in links:
         f_key, t_key = _iri_key(row.get("f")), _iri_key(row.get("t"))
         if not f_key or not t_key:
             continue
+        key_map: list[dict] = []
+        raw_km = str(row.get("km") or "").strip()
+        if raw_km:
+            try:
+                parsed = _json.loads(raw_km)
+                if isinstance(parsed, list):
+                    key_map = [
+                        {"from_prop": str(p.get("from_prop") or "").strip(),
+                         "to_prop": str(p.get("to_prop") or "").strip()}
+                        for p in parsed if isinstance(p, dict)
+                        and str(p.get("from_prop") or "").strip() and str(p.get("to_prop") or "").strip()
+                    ]
+            except (ValueError, TypeError):
+                logger.warning("[link_graph] keyMapSpec JSON 解析失败（忽略键对映射，不降级成 SQL join）")
+        join_registered = bool(str(row.get("j") or "").strip())
+        relation_kind = "key_map" if key_map else ("sql_join" if join_registered else "semantic_only")
         edges.setdefault(f_key, []).append({
             "target": t_key,
             "type": str(row.get("ty") or "linked").strip(),
             "cardinality": str(row.get("c") or "").strip(),
             # 物理 join 表达式只留服务端；对外只说「这条关系登记了可编译的物理关联」
-            "join_registered": bool(str(row.get("j") or "").strip()),
+            "join_registered": False if key_map else join_registered,
+            "relation_kind": relation_kind,
+            **({"key_map": key_map} if key_map else {}),
         })
     logger.info("[link_graph] load_network: graphs=%s 对齐名 %d 个, 关系边 %d 条",
                 uris or "*", len(names), sum(len(v) for v in edges.values()))
@@ -295,6 +315,8 @@ def traverse_network(starts, *, max_hops: int = 2, max_nodes: int = 60,
                     "from": prev, "to": cur,
                     "type": edge["type"], "cardinality": edge["cardinality"],
                     "join_registered": edge["join_registered"],
+                    "relation_kind": edge.get("relation_kind") or (
+                        "sql_join" if edge["join_registered"] else "semantic_only"),
                     "direction": edge["direction"],
                 })
                 cur = prev
@@ -309,11 +331,27 @@ def traverse_network(starts, *, max_hops: int = 2, max_nodes: int = 60,
     } for key in sorted(node_hop, key=lambda k: (node_hop[k], k))]
 
     node_set = set(node_hop)
-    out_edges = [{
-        "source": src, "target": row["target"], "type": row["type"],
-        "cardinality": row["cardinality"], "join_registered": row["join_registered"],
-    } for src in sorted(edges) if src in node_set
-        for row in edges[src] if row["target"] in node_set]
+    _rel_rank = {"sql_join": 0, "key_map": 1, "semantic_only": 2}
+    out_edges = []
+    for src in sorted(edges):
+        if src not in node_set:
+            continue
+        for row in edges[src]:
+            if row["target"] not in node_set:
+                continue
+            rk = row.get("relation_kind") or ("sql_join" if row["join_registered"] else "semantic_only")
+            e = {
+                "source": src, "target": row["target"], "type": row["type"],
+                "cardinality": row["cardinality"], "join_registered": row["join_registered"],
+                "relation_kind": rk,
+                "hop": min(node_hop.get(src, 0), node_hop.get(row["target"], 0)),
+            }
+            if row.get("key_map"):
+                e["key_map"] = row["key_map"]
+            out_edges.append(e)
+    out_edges.sort(key=lambda e: (int(e.get("hop") or 0),
+                                  _rel_rank.get(e.get("relation_kind"), 3),
+                                  e["source"], e["target"]))
 
     return {
         "resolved": resolved,

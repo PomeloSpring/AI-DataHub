@@ -2,7 +2,7 @@
 name: data-analysis
 intent: 查数分析（语义层）
 display_name: 数据分析（语义层）
-description: ChatBI 数据分析技能：优先用统一语义层(run_semantic_query)直接计算；跨源、跨对象或语义层算不了时，用 export_query_file(intent_json) 导出明细落盘并写沙箱脚本协同计算，与用户协作保证口径与关联准确度；覆盖趋势/异常/留存/漏斗/流量/画像分析，强调量化归因、统计严谨、自我校验与可执行结论。
+description: ChatBI 数据分析技能：优先用统一语义层(run_semantic_query)直接计算（intents_json ≤8 条并发 ≤4 多站聚合）；跨源、跨对象或大批量多轮回查时，可在沙箱脚本内经预置 adh_semantic 客户端循环语义查询本地关联（单批 ≤2,000、循环不过模型上下文），或在已授权 export_query_file 时用 intent_json 自动分页落盘协同计算；覆盖趋势/异常/留存/漏斗/流量/画像分析，强调三档模式边界、口径严谨与可执行结论。
 category: analysis
 exclusive_group: playbook
 requires_any: [run_semantic_query]
@@ -13,6 +13,7 @@ refs:
   - {key: funnel-path, file: _shared/references/funnel-path.md, when: 算漏斗或路径（步骤定义、判序窗口、严格与宽松）时}
   - {key: exploration-playbook, file: _shared/references/exploration-playbook.md, when: 自主探索（先看目录再取数、口径歧义给代理口径并标注）时}
   - {key: device-scan-quality, file: _shared/references/device-scan-quality.md, when: 算作业/设备质量类指标（计数/耗时/比率/消耗）时}
+  - {key: sandbox-semantic-loop, file: _shared/references/sandbox-semantic-loop.md, when: 跨源关联、大批量键回查或需要在沙箱内循环调用语义查询时}
 display_name_en: "Data Analysis"
 description_en: "Semantic-layer business data analysis: metrics, dimensions, drill-down, cross-site comparison and charts via governed queries."
 ---
@@ -27,7 +28,7 @@ description_en: "Semantic-layer business data analysis: metrics, dimensions, dri
 > （多义不自问，在真实候选里自选最贴近的一个并回显假设）——该段由服务端按模式注入，是唯一真值源，
 > 本正文不再复制一份（两处各写一份必然漂移成互斥指令）。
 
-1. **要解释、要名称、还是要数字？** 要解释/背景/资料里登记的事实 → `knowledge_search`（没绑知识库就如实说明，不要说成「平台没这个口径」）；要可查名称 → 知识库语义层文档或 `get_metrics` 目录（后者 **keyword 必填**：取问题里的业务词，多个概念一次传齐）；要数字 → 先过「取数前语义契约」，通过后才组装取数意图。不必三件都做，缺哪块补哪块。
+1. **要解释、要名称、还是要数字？** 要解释/背景/资料里登记的事实 → `knowledge_search`（没绑知识库就如实说明，不要说成「平台没这个口径」）；要可查名称 → 知识库语义层文档或 `get_metrics` 目录（后者 **keyword 与 object 至少其一**：已知对象直接 `object="<object_key>"` 一次拿全该对象字典指标/维度；按词检索传业务 keyword，多个概念一次传齐）；要数字 → 先过「取数前语义契约」，通过后才组装取数意图。不必三件都做，缺哪块补哪块。
 2. **关键语义是否缺失或多义？** 逐项检查对象/指标口径、时间窗/粒度、站点与过滤范围、分组维度、必要模板参数。任一缺失或多义，先 `ask_user` 一次问清（候选只能来自目录/字典/知识库原文，各配一句差别），**不要先按默认值跑出结果再解释**。**时间窗不拿全表冒充默认**：时间敏感的问题而用户未给区间，且固定偏好里也没有「默认统计区间」时 → 候选里给出时间档（7天 / 30天 / 90天 / 全量历史）让用户确认（模式有让路规则时按模式段执行），不得默默拿“全表”当窗口（明细/日志类对象上这就是超时或错数）。
 3. **已明确且唯一的别重复问**：用户本轮/同一会话已确认且未改口，或会话已明确选择的站点、字典唯一且精确对应的口径已确定 → 直接做，并在结论里**回显所用口径**；个人记忆不得自动补时间、维度或范围（唯一例外：固定偏好里显式设置的「默认统计区间」在本轮与会话都没给区间时按「平台硬约束」取用顺序补空缺并注明来源，绝不覆盖本轮明示）。用户只要总量/单值时 `dimensions=[]`；要趋势/分布/排名/对比但未给分组维度时，给真实候选让用户选，不得自己补“最贴近”的维度。
 
@@ -51,24 +52,25 @@ description_en: "Semantic-layer business data analysis: metrics, dimensions, dri
 
 ## 二、取数与治理（语义层治理链：直接查询 + 落盘脚本协同）
 
-- **首选 `run_semantic_query`**：intent = `{object, metrics[], dimensions[], filters[], order[], limit, time_window, time_grain, params}`；传入任何 sql/raw_sql/statement/datasource_id 都会被拒收。同一治理链上的 `export_query_file(intent_json=...)` 与 `run_semantic_query` 权限/RLS/脱敏/审计一致，用于把明细落到沙箱可读文件。
+- **首选 `run_semantic_query`**：intent = `{object, metrics[], dimensions[], filters[], order[], limit, time_window, time_grain, params}`；传入任何 sql/raw_sql/statement/datasource_id 都会被拒收。已授权时，同一治理链上的 `export_query_file(intent_json=...)` 与 `run_semantic_query` 权限/RLS/脱敏/审计一致，用于把明细落到沙箱可读文件。
 - **名称与业务属性来源（两类来源互补，缺一不可）**：
   - **对象业务属性**：`get_metrics(object=...)` 只返回**字典指标/维度**，**不含对象全部可分组/可过滤字段**——`get_metrics` 里查不到某个字段，**不等于**该对象没有这个字段。用已授权的 `search_ontology(keyword=<业务词>, object_key=<对象key>, layers=["properties"])` 展开精简属性层核对 `properties` 的**业务属性名**（如关联账号编码属性），属性业务名可直接放进 `dimensions[]` / `filters[]`（`filters` 写 `{"dim": "<属性业务名>", "op": "...", "value": ...}`）。若未授权 `search_ontology`，再用 `get_ontology_model` / `knowledge_search` 核对；仍核不到就向用户说明，不猜字段名。
-  - **字典指标/维度与枚举**：`get_metrics`（keyword 必填）与知识库语义层文档（`dict_candidates`/`hit_object_keys`）给带口径和枚举翻译的维度名（如带码值标签的类型维度）。**推荐搭配**：关联键用 `properties` 里的业务属性名，分组口径优先用 `get_metrics` 的字典维度名（自动翻枚举业务标签）。名称由服务端解析裁决，**不臆造、不改写、不复制物理列名**；`get_glossary`/`query_by_tags` 取数链不调用。
-- **时间**：相对时间用 `time_window`（7d/24h/1M），按天/月趋势用 is_time 维度 + `time_grain`；不手算绝对日期。
+  - **字典指标/维度与枚举**：`get_metrics`（keyword 或 object 至少其一）与知识库语义层文档（`dict_candidates`/`hit_object_keys`）给带口径和枚举翻译的维度名（如带码值标签的类型维度）。**推荐搭配**：关联键用 `properties` 里的业务属性名，分组口径优先用 `get_metrics` 的字典维度名（自动翻枚举业务标签）。名称由服务端解析裁决，**不臆造、不改写、不复制物理列名**；`get_glossary`/`query_by_tags` 取数链不调用。
+- **时间**：相对时间用 `time_window`（7d/24h/1M），按天/月趋势用 is_time 维度 + `time_grain`；也可显式传 `time_start`/`time_end`（非 ES 源纯日期 `time_end="YYYY-MM-DD"` 编译为 `<` 次日零点，含当天整天）。`time_mode="snapshot"` 主档快照对象传了时间参数但未显式传 `time_column` 时，不自动拿注册时间充当事件轴并拒 `TIME_FILTER_UNRESOLVED`：存量统计去掉时间窗，统计窗口内新注册显式传 `time_column`。
+- **入参/行数契约**：`intent_json` 只收 JSON 对象（数组请用 `intents_json`，≤8 条、服务端并发 ≤4）；直调预览 `limit` ≤200（超限拒 `BATCH_LIMIT_EXCEEDED`）。显式指标/维度/过滤未解析默认硬失败 `UNRESOLVED_FIELD_NAME`，且所有报错 `ok=false, row_count=null, rows=null`——**报错不是 0 人/空结果**；成功返回的 `row_count` 是本次 SQL `LIMIT` 后行数，`rows_returned`/`truncated`/`gate_truncated`/`may_be_limited` 表明实际下发与截断状态（非表内总命中数）。
 - **量级靠实时探量，不靠目录里的行数估计**：`run_semantic_query` 回 `needs_probe=true`（要关联其他对象的字段，而本轮没有任何时间/主对象侧收窄）时，先 `probe_object_scale(object=...)` 拿真实行数再定策略：能收就加 `time_window` 或主对象自身维度过滤；形状表达不了就拆步取数、改走数据集或转单对象落盘脚本协同；只有量级确认可控（或用户明确要全量）才带 `confirm_unbounded_join=true` 重试。元数据 `est_rows/size_class` 是同步快照（实测可与真值差三个数量级），**不得**拿它当量级结论。本会话未接入 `probe_object_scale` 时不猜量级，直接收窄区间或如实说明“量级未知”。
 - **执行失败看 `failure_category` 字段**：以返回 JSON 里的 `failure_category` 为准，不要只读中文 `error` 文案猜错因（文案偶有把超时写成“连接/凭据问题”的误导表述）。`query_timeout` = 已下发但没跑完（**不是**连不上），同一姿势重发必然再超时 → 收窄时间窗/过滤条件或按区间/键集分批落盘；`ambiguous_column` = 关联到两张表的同名列（确定性缺陷）→ 改用主对象自身已登记的维度/指标或单对象落盘后脚本关联；两者都**不得**说成“数据源不可用”或“未建模”。
 - **枚举**：枚举维度结果已把码值翻成业务名，结论直接用业务名，不报裸码。
 - **序列型问题走数据集**（会话内页面序列、用户级最后活跃/沉默分层、同期群留存、窗口漏斗）：语义层单层/两层聚合表达不了这些形状，走 `list_datasets` 看可用数据集、`query_dataset(name=..., args=...)` 取数；参数名/类型以数据集声明为准。**当前没有任何本体对象绑定数据集**（`bind_kind=dataset` 零个），所以不要指望用 intent 的 `params` 传模板参数——那条路在本平台尚不存在。
 - **区分「对象未建模」与「关系/跨源一次算不出」**：object 未绑定/未在本体中 → 对象尚未建模，如实告知并建议补建模，不回退裸 SQL、不猜表名。**跨源、跨对象 JOIN 编译不出、无关联路径、多义关联路径或运行期失败 ≠ 未建模**：跨对象 `run_semantic_query` 累计失败 ≥2 次（含换对象链/换名重试）或 `traverse_business_network` 返回失败时，**立即停止跨对象试探**，转下方的单对象落盘脚本协同；没有导出/脚本工具时如实说明已试范围与缺口。
 - **数据源黑盒**：不向用户暴露 SQL/datasource/库表/账号/IP；执行失败按工具返回的错因类别如实说明（见系统注入的「平台硬约束」），不得一律说成“数据源当前不可用”。
-- **SLS 源的默认时间窗（日志类对象必读）**：日志服务源在未落到其内部时间戳谓词时只扫描自身默认窗（实测≈最近 15 分钟；用普通 `date`/`timestamp` 业务列过滤**不会**放宽该窗口，只能收窄）。所以 `row_count` 很小**不等于**「库里只有这么点数据/没数据」。语义层走 `time_window`/`time_range` 参数下发区间；工具返回里出现「SLS 默认时间窗陷阱」或窗口未生效提醒、且结果明显偏小时，先核对自己是否把已确认的区间正确传进了 `time_window`/`time_range`（或区间是否被写进了过滤条件而不是时间参数），修正后重查再下结论；确实只需最近 15 分钟可忽略。
+- **时间过滤必须真实生效（含 SLS 源）**：凡请求了时间窗但服务端未能把过滤落到有效时间轴（时间列解析失败、dataset 忽略时间参数、快照对象未指定 `time_column` 等），执行核心在 SQL 下发前直接拒 `TIME_FILTER_UNRESOLVED`（`row_count=null`），**不再退化成 SLS 默认 ~15 分钟假窗口裸跑**。收到该错按返回提示核对 `time_window`/`time_range`/`time_start`/`time_end` 或改用可用业务时间维度名/`time_column`；成功时核对 `time_filter`（`applied=true`）再下结论。
 
 ### 分步落盘与沙箱脚本协同（含沙箱自定义任务；脚本/文件放开，取数必须走系统）
 
 **自定义任务放开，不只是跨源兜底**：只要本轮工具清单有沙箱工具（`write`/`edit`/`bash`/`read` 等），你就可以**自主编写和运行脚本、自由读写会话文件**，完成任何自定义分析工程任务——非结构化文本/复杂 JSON 解析、数据清洗与特征工程、统计检验/建模/模拟、自定义指标与复合口径推导、批量格式转换、生成自定义图表或报表文件。不必把问题硬塞进语义层固定聚合模板，也不必因“怕写文件占磁盘”而束手束脚（产物由平台托管上云，机制见下）。
 
-- **取数必须走系统（最高红线，任何自定义任务都不例外）**：业务数据只能通过系统治理工具进入会话——首选 `run_semantic_query`/`query_dataset` 直接查（小结果也可由你整理成 `/workspace/data/*.json` 交脚本深度加工，但要注意返回行数/截断边界），全量明细或跨源合并用已授权的 `export_query_file` 落盘；`run_semantic_query`/`query_dataset` 返回的 JSON 本身也可以直接写进工作区文件再处理，这同样算系统取数。**沙箱脚本没有任何取数职责**：沙箱断网、无凭据，脚本里严禁连库、发 HTTP/下载业务数据、调内部接口或读 `/workspace` 外路径。用户上传或工作区已有文件可直接读取处理。
+- **取数必须走系统治理通道（最高红线，任何自定义任务都不例外）**：业务数据只能通过系统治理工具或平台语义桥进入会话——首选 `run_semantic_query`/`query_dataset`（若已授权）直接查；全量明细或跨源合并**若已授权** `export_query_file` 可用 `intent_json` 自动分页落盘；**若已授权 `run_semantic_query` 且沙箱 `bash` 可用**，还可写脚本经 `/run/adh-gw` 语义桥用 `/workspace/.adh_sdk/adh_semantic.py` 循环调语义查询（单批 ≤2,000 行完整页不过模型，详情见 ref `sandbox-semantic-loop`）。**沙箱 IP 网络仍全断、无凭据**：脚本里严禁连库、发 HTTP/下载业务数据或读 `/workspace` 外路径，沙箱桥也只提供语义查询、无 SQL 通道。用户上传或工作区已有文件可直接读取处理。
 - **OSS 托管与磁盘边界（如实认知，不虚构“写了就实时上云”）**：平台在**每轮收尾**自动把 `/workspace` 下文件增量镜像到 OSS（默认开启的用户「自动上云」开关；单文件默认上限 512MB，超限或上传失败会在产物面板标未同步并记服务端日志）。因此：① 同一轮后续脚本直接读本地 `/workspace` 文件即可（立即可读，不必等 OSS）；② 不要把“本地已写”说成“已上 OSS”——当场确认上云只看导出/转换工具返回的 `oss_sync.synced_to_oss=true`（false 时如实说明本地可用、未确认上云）；③ 本地工作空间仍有磁盘配额（主要拦截新建会话）：工具清单有 `disk_status` 时可查用量，接近上限或需跨会话长期保留时建议用户在「云空间 · 资产清单」归档/清理（若已授权 `asset_archive`/`cleanup_execute`，必须按其两步确认流程先预览、征得用户同意后再执行；**严禁用 bash 脚本擅自删除用户已有的业务产物**）。
 - **沙箱硬参数与文件组织**：`write`/`edit` 单文件 ≤200KB（超大代码拆成多个模块文件）；`bash` 的 `command` ≤100KB、`timeout` 1~120 秒（默认 60 秒，超时返回 `exit_code=124`/`timed_out=true`，应优化脚本/收窄批次而非盲加超时）；`stdout`/`stderr` 各最多返回 10 万字符（`truncated=true` 即被截断）——**中间结果与明细一律写文件，stdout 只打几十行诊断摘要与产物路径**。脚本 cwd 为 `/workspace`，所有路径不得越出 `/workspace`。建议 `data/` 放导出/输入数据、`scripts/` 放自定义脚本、`out/` 放中间产物接力（避免通配符误读中间产物）；交付给用户的下载文件写到 `/workspace` 根目录（如 `/workspace/自定义分析报告.xlsx`）并按系统注入的「文件产物交付约定」（若有）输出 ```artifact 卡片（`type` 只用契约支持的类型；`parquet`/`json`/`jsonl` 作中间交换格式，不作交付卡类型，需要交付时转 `xlsx`/`csv`；HTML 单文件自包含、内联主题令牌配色、不引外部 CDN/JS、不用 emoji；不要口头让用户去某个“文件面板”找下载件）。
 - **不同模式下的自定义执行区分（落盘/写脚本三档都允许，差异在推测尺度与取数通道）**：
@@ -79,18 +81,18 @@ description_en: "Semantic-layer business data analysis: metrics, dimensions, dri
 #### 跨源/跨对象或语义层算不了时：落盘协同剧本
 
 出现以下任一情况且工具清单有 `export_query_file`，用落盘+脚本就是首选正道，不必等「试遍所有对象名」才转：
-① **跨源/跨站**合并、对齐或比率计算（语义层不跨源连表）；② **跨对象**分组/过滤编译不出、关联路径缺失或多义、跨对象调用反复报错；③ 需要**自定义关联去重、行级映射、复杂窗口/集合运算或非标准口径推导**；④ 明细太大不适合塞进对话上下文。**落盘与模式无关**：严谨与探索都允许 `export_query_file(intent_json)` 落盘（禁用时严禁改用 `sql` 参数）。
+① **跨源/跨站**合并、对齐或比率计算（语义层不跨源连表）；② **跨对象**分组/过滤编译不出、关联路径缺失或多义、跨对象调用反复报错；③ 需要**自定义关联去重、行级映射、复杂窗口/集合运算或非标准口径推导**；④ 明细太大不适合塞进对话上下文。**落盘与模式无关（前提是工具已授权）**：已授权 `export_query_file` 时严谨与探索都允许 `export_query_file(intent_json)` 落盘（未授权或禁用时严禁改用 `sql` 参数）。
 
 **标准协同四步（按需裁剪，但第 4 步核对不可省）**：
 1. **核实两侧字段与口径**：先确定两侧对象 key、关联键与分组/过滤口径——用 `search_ontology(..., layers=["properties"])` 查关联键等业务属性名、用 `get_metrics` 查带枚举翻译的字典维度、用 `knowledge_search` 查口径与码值含义。用户已指定口径**只能去核实和取数，不得擅自换成别的近似口径**。
-2. **单对象分步导出**：每个对象/源各用 `export_query_file(intent_json=..., format="parquet", file_name=...)` 导明细到 `data/`（沙箱内 `/workspace/data/`）；**一次只导一个源/站点的一个对象**到独立文件，跨源用顶层 `site`/`datasource` 业务名指定。
+2. **单对象分步导出（已授权 `export_query_file` 时）**：每个对象/源各用 `export_query_file(intent_json=..., format="parquet", file_name=...)` 自动分页导明细到 `data/`（沙箱内 `/workspace/data/`）；**一次只导一个源/站点的一个对象**到独立文件，跨源用顶层 `site`/`datasource` 业务名指定。
 3. **沙箱脚本关联计算 + 先算诊断指标**：写 Python/DuckDB 读本地文件做 join/聚合，**先输出准确度诊断**再算业务指标：两侧行数与去重键数、关联键空值数、左右表 join 命中率、一对多放大倍数（join 后行数 / join 前主表行数）、未匹配样本特征。
 4. **对账与用户协作确认后下结论**：能做对账时，用一次轻量 `run_semantic_query`（单对象聚合计数/求和）核对脚本算出的总量是否吻合（不吻合通常是 join 一对多放大或重复键未去重）；关键口径/关联假设与异常信号向用户交代清楚，结论写明计算口径。
 
 **精度与完整性操作要点**：
 - **文件格式**：分析加工优先 `format="parquet"`（保留数值/时间类型，DuckDB/pandas 读取快、压缩高）。只有用户明确要下载表格交付件时才用 `format="xlsx"`（单表 ≤ 1,048,575 数据行）或 `format="csv"`（UTF-8 带 BOM）；记录流交换用 `format="jsonl"`。`file_name` 后缀须与 `format` 一致（如 `file_name="m_cn.parquet"`）。
-- **控制单批体量，防导出失败**：当前治理链单批结果过大会导致导出写不出文件（返回 `file_written=false`）。不要一次拉大区间全量明细——先按 `time_window`/`time_range` 或业务过滤收窄；若已拿到**完整未截断**的主侧键集，可按关联键分批 `IN` 导出（每批约 300~500 个键，视单行宽度调整，并在 intent 里只放已确认存在的属性名），一批超了就再拆小。**intent 不支持 `offset` 分页参数，不要编造该参数。**
-- **完整性红线**：`file_written=false`（如 `row_budget_exceeded=true`）即**未产文件**，严禁往下跑脚本假装有数据，也**不要听工具提示改走 `sql` 参数**（严谨/探索档禁 SQL，且绕开语义口径）。按时间窗或业务键区间分片导出多个文件（如 `orders_1.parquet`/`orders_2.parquet`）再在脚本里合并（DuckDB `read_parquet('data/orders_*.parquet')`）。每次核对 `row_count`、`may_be_limited`（true = 达到 LIMIT/源侧收紧，非全量，不得做 NOT IN 差集或全集总量结论）、`truncated` 与 `warnings`。
+- **批预算与分页封装（模型不手拼分页参数）**：直调 `run_semantic_query` 预览 `limit` ≤200；批量/沙箱脚本单批 SQL `limit` ≤2,000（默认 1,000）；`in`/`nin` 单批键数 ≤500（脚本内按 `keys[i:i+200]` 切批循环后本地合并）。超限在 SQL 下发前拒 `BATCH_LIMIT_EXCEEDED`/`IN_FILTER_TOO_MANY_KEYS` 并附 `max_limit`。**不要手写游标、`offset` 或人工切 N 段分页参数**：多页拉取用脚本 SDK `iter_semantic_pages`/`fetch_all`（游标由 SDK 生成，`page_by` 给唯一业务键维度名），或用已授权 `export_query_file(intent_json=...)` 自动分页完整落盘（多列维度超单批时按提示补 `page_by="<唯一业务键维度名>"`）。`intent` 不支持 `offset` 参数。
+- **完整性红线**：导出工具已自动分页单批 ≤2,000，不再自撞 5,000 截断；若仍 `file_written=false`（如 `row_budget_exceeded=true`）即**未产新文件**，严禁往下跑脚本拿旧文件冒充新结果，也**不要改走 `sql` 参数**（严谨/探索档禁 SQL）——按提示补 `page_by`、加过滤缩小范围，或改用沙箱脚本 `fetch_all`/分段 checkpoint 续跑。每次核对 `row_count`、`rows_returned`、`may_be_limited`、`truncated` 与 `warnings`。
 - **关联与去重细节**：join 前显式对齐两侧键类型（如都是字符串或都是数值，去除空白），确认主键是否唯一（不唯一先去重或说明一对多口径），`IN` 键集若来自查询结果必须先确认 `truncated=false` 且 `may_be_limited=false`；枚举码值过滤用底层码值还是业务标签按字段解析规则来，拿不准先用小样本试一批并核对返回行。DuckDB 建议 `SET memory_limit='512MB'`、`SET threads=2`、`SET temp_directory='out/.duckdb_tmp'` 并在收尾清理临时目录。
 
 **人机协作保证数据准确度（核心纪律）**：
@@ -106,7 +108,7 @@ description_en: "Semantic-layer business data analysis: metrics, dimensions, dri
 湖表（如 Doris 上 Paimon Catalog 中的表）真源在 Doris 实时 Catalog 里，**不在**本体对象与 `search_metadata`/`get_table_schema` 的同步目录中——查不到湖表属正常，不要去 `adh` 元数据表或 MySQL 业务库里找。已建模业务对象仍走语义层治理链不绕本体；只有用户点名湖表/湖仓目录，或同步目录找不到而目标 Doris 源存在湖仓 Catalog 时，才在**本轮模式未禁用 SQL 工具**（严谨/探索档禁用 `check_sql`/`execute_sql`，也不得改用 `export_query_file` 的 `sql` 参数绕过）且工具清单具备 `explore_lakehouse`、已授权 `check_sql`/`execute_sql` 的前提下走以下物理湖表通道：
 
 1. **先看目录与字段治理标签**：用 `explore_lakehouse`（`datasource` 传 Doris 数据源业务名，不传数字 id；未传则取会话当前源）逐层下钻：不传 `catalog` 列 Catalog → 传 `catalog` 列库 → 传 `catalog`+`database` 列该库表 → 再传 `table` 看字段、类型与 `policy` 标签（`visible`/`masked:<类型>`/`hidden`）和 `row_filter_applied`。`keyword` 只过滤当前层级名称；`truncated=true` 时用 `keyword` 收窄或调大 `limit`。某库返回 `TABLES_UNAVAILABLE` 等错误表示该库元数据异常，如实告知并换库/换表，**不得**当成空库。字段标 `hidden` 的不要点名。
-2. **查数与落盘都过治理口**：SQL 里表名用三段反引号限定标识符 `` `catalog`.`db`.`table` ``（内部库表也可 `db`.`table` 或按默认库裸表名），`datasource` 传同一个 Doris 业务名；先 `check_sql`（`verdict=blocked` 不执行）再 `execute_sql`。敏感列脱敏/剔除与行级过滤由平台自动下推，不要自己拼绕过脱敏的写法；结果含脱敏列时如实说明已脱敏。批量导出、湖表与其他源合并或结果太大时，用 `export_query_file`（`sql` + `datasource` 传 Doris 业务名，本技能分析加工**优先 `format="parquet"`**）落到 `data/` 再用断网沙箱脚本计算；`file_written=false` 即未产文件，按时间/主键分片，绝不拿截断子集下结论。
+2. **查数与落盘都过治理口**：SQL 里表名用三段反引号限定标识符 `` `catalog`.`db`.`table` ``（内部库表也可 `db`.`table` 或按默认库裸表名），`datasource` 传同一个 Doris 业务名；先 `check_sql`（`verdict=blocked` 不执行）再 `execute_sql`。敏感列脱敏/剔除与行级过滤由平台自动下推，不要自己拼绕过脱敏的写法；结果含脱敏列时如实说明已脱敏。批量导出、湖表与其他源合并或结果太大时，在已授权 `export_query_file` 且本轮模式允许 SQL 导出时用 `export_query_file`（`sql` + `datasource` 传 Doris 业务名，本技能分析加工**优先 `format="parquet"`**）落到 `data/` 再用断网沙箱脚本计算；`file_written=false` 即未产文件，按过滤条件缩小范围或改 `intent_json` 自动分页重试，绝不拿截断子集下结论。
 3. **格式转换双通道**：工作区已有文件在 `parquet`/`csv`/`xlsx`/`jsonl`/`json` 间做简单互转（例如把用户上传或中间产出的 `json` 转 `parquet` 加速分析、把脚本产出的 `parquet` 转 `xlsx` 交付）且清单里有 `convert_workspace_file` 时，优先直接调它（只转本地工作区文件、不访问数据源；`source_path`/`target_path` 用工作区相对路径或 `/workspace/` 前缀，`target_format` 与目标后缀保持一致；超行预算 `file_written=false` 不产文件，绝不截断冒充全量）。**仍保留并鼓励用沙箱脚本直接转换**：复杂嵌套 JSON 拍平、非表格 JSON 抽取、超预算大文件流式清洗或自定义 schema 时，直接用 `write`+`bash` 写 Python/DuckDB 脚本读写本地文件转换（沙箱断网无凭据，脚本里严禁连库/发请求/读工作区外路径）。
 
 ### 检索与网络结果去噪（召回是候选池，不是答案）
@@ -196,4 +198,4 @@ description_en: "Semantic-layer business data analysis: metrics, dimensions, dri
 2. 只用知识库语义层文档、`get_metrics` 目录或 `search_ontology` 返回的对象 `properties` 里真实存在的 object/metric/dimension/业务属性名；不臆造名称。
 3. 无对比数据不得称"上升/下降"；跨度/样本不足不得称"周期规律/显著"，并如实说明数据局限。
 4. 口径有歧义按本轮模式的消歧口径走（严谨档不自行推测、先核实或确认；探索档可在真实候选推测并用脚本验证后回显）；对象未绑定则说明并建议建模，跨源/跨对象算不出按「分步落盘与沙箱脚本协同」处理，不回退裸 SQL。
-5. **跨对象重试硬止损**：跨对象 `run_semantic_query` 累计失败 ≥2 次（含换对象链/换近义词）或 `traverse_business_network` 返回失败 → 立即停止跨对象路径试探，转单对象 `export_query_file(intent_json)` 落盘+脚本计算（无工具则如实说明）；同一工具相同参数连续调用>2 次同样停止（按已确认区间/业务键分批推进、跨源或多站按清单逐站取数不算同参空转，但每次必须有新区间/新源依据）。
+5. **跨对象重试硬止损**：跨对象 `run_semantic_query` 累计失败 ≥2 次（含换对象链/换近义词）→ 立即停止盲目换链/换名试探，转**沙箱脚本内 `adh_semantic` 分对象循环语义查询+本地关联**（已授权 `run_semantic_query` 与沙箱 `bash` 时），或在已授权导出工具时用 `export_query_file(intent_json)` 自动分页落盘+脚本计算（两者均无则如实说明）；同一工具相同参数连续调用>2 次同样停止（脚本内按业务键切批循环不算同参空转，但每次必须有真实新键集）。

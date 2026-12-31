@@ -53,13 +53,16 @@ class TermService:
 
     @staticmethod
     def list_terms(page: int = 1, size: int = 50, search: str = "",
-                   datasource_id: Optional[int] = None) -> dict:
-        """分页查询业务术语。"""
+                   datasource_id: Optional[int] = None,
+                   include_inactive: bool = False) -> dict:
+        """分页查询业务术语（默认只查 is_active=1 生效行；管理端显式传 include_inactive=True）。"""
         conn = get_metadata_conn()
         try:
             with conn.cursor() as cur:
                 conditions = []
                 params = []
+                if not include_inactive:
+                    conditions.append("is_active = 1")
                 if datasource_id:
                     conditions.append("(datasource_id = %s OR datasource_id = 0)")
                     params.append(datasource_id)
@@ -91,7 +94,8 @@ class TermService:
 
     @staticmethod
     def search_terms(keywords: list, size: int = 60,
-                     datasource_id: Optional[int] = None) -> dict:
+                     datasource_id: Optional[int] = None,
+                     include_inactive: bool = False) -> dict:
         """多关键词**一次查询**：每词一组 LIKE(term_cn/term_en/term_aliases)，词间 OR。
 
         存量的 list_terms 只接一个 search 串，调用方要查 N 个词就得跑 N 次
@@ -111,6 +115,8 @@ class TermService:
             with conn.cursor() as cur:
                 conditions: list[str] = []
                 params: list = []
+                if not include_inactive:
+                    conditions.append("is_active = 1")
                 if datasource_id:
                     conditions.append("(datasource_id = %s OR datasource_id = 0)")
                     params.append(datasource_id)

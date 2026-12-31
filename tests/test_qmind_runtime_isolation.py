@@ -135,7 +135,10 @@ class TestSyncFailureSurfaces:
                             lambda m: [{"id": 5, "name": "全局库", "notebook_id": "nb-1"}])
         monkeypatch.setattr(ks, "ensure_notebook", lambda kb: ("nb-1", ""))
         monkeypatch.setattr(ks, "_delete_old_sources", lambda nb, t: 0)
-        monkeypatch.setattr(ks, "_render_cloud_doc", lambda m: "# cloud doc")
+        monkeypatch.setattr(ks, "_list_notebook_sources", lambda nb: [])
+        monkeypatch.setattr(ks, "_read_synced_titles", lambda mid, kid: [])
+        monkeypatch.setattr(ks, "_render_cloud_sections",
+                            lambda m: [{"section_key": "overview", "source_title": "本体模型[m1]-sys-soverview.md", "markdown": "# cloud doc"}])
         monkeypatch.setattr(ks, "_upload_markdown",
                             lambda nb, t, md: (False, "failed to exchange personal token pt-LEAKME9876: 400"))
         monkeypatch.setattr(ks, "_write_state", lambda *a, **k: None)
@@ -180,7 +183,10 @@ class TestCredHint:
                             lambda m: [{"id": 5, "name": "全局库", "notebook_id": "nb-1"}])
         monkeypatch.setattr(ks, "ensure_notebook", lambda kb: ("nb-1", ""))
         monkeypatch.setattr(ks, "_delete_old_sources", lambda nb, t: 0)
-        monkeypatch.setattr(ks, "_render_cloud_doc", lambda m: "# cloud doc")
+        monkeypatch.setattr(ks, "_list_notebook_sources", lambda nb: [])
+        monkeypatch.setattr(ks, "_read_synced_titles", lambda mid, kid: [])
+        monkeypatch.setattr(ks, "_render_cloud_sections",
+                            lambda m: [{"section_key": "overview", "source_title": "本体模型[m1]-sys-soverview.md", "markdown": "# cloud doc"}])
         monkeypatch.setattr(ks, "_upload_markdown",
                             lambda nb, t, md: (False, "failed to exchange personal token: 400"))
         monkeypatch.setattr(ks, "_write_state", lambda *a, **k: None)

@@ -217,6 +217,9 @@ BINDINGS: dict[tuple[int, str], ResolvedBinding] = {
     (1, "customer"): _b(1, "customer", "t_customer"),
     (1, "region"): _b(1, "region", "t_region"),
     (1, "nation"): _b(1, "nation", "t_nation"),
+    # 主档快照对象（time_mode=snapshot）与仅有 key_map 关系的关联对象（key_map 测试素材）
+    (1, "member_profile"): _b(1, "member_profile", "t_case_records", time_mode="snapshot"),
+    (1, "channel"): _b(1, "channel", "t_region"),
     # ES 运行日志源：force_limit=False 是故意的——ES 引擎硬要求 LIMIT，
     # planner 必须自行补齐并留痕（用例 es_mandatory_limit_with_trace 锁这条）
     (6, "cloud_es_equipment_operation_log"): _b(
@@ -230,13 +233,16 @@ BINDINGS: dict[tuple[int, str], ResolvedBinding] = {
 # 跨对象关系(canonical links 的评测投影): 供 JOIN 编译用例。
 LINKS: dict = {
     "edges": {
-        "case": [("customer", "t_case_records.company_name = t_customer.name")],
+        # 追加一条 case→channel 的 key_map 边（joinExpr 为空，planner 投影 join="" 不可 SQL 编译）
+        "case": [("customer", "t_case_records.company_name = t_customer.name"), ("channel", "")],
         "customer": [("region", "t_customer.region_code = t_region.region_code")],
         "region": [("nation", "t_region.nation_code = t_nation.nation_code")],
+        "channel": [],
     },
     "names": {
         "case": "case", "customer": "customer", "客户": "customer",
         "region": "region", "地区": "region", "nation": "nation", "国家": "nation",
+        "channel": "channel",
     },
 }
 

@@ -55,7 +55,8 @@ EXPECTED_KEYS = {
     "intent": {"decision", "label", "label_in", "signals_include", "signals_exclude",
                "handled_by", "reply_contains", "reply_not_contains", "no_leak"},
     "compile": {"ok", "unbound", "intent_rejected", "error_contains",
-                "hint_no_physical", "sql_contains", "sql_forbidden", "resolution_source"},
+                "hint_no_physical", "sql_contains", "sql_forbidden", "resolution_source",
+                "error_code", "time_filter_applied", "warnings_contains", "no_leak"},
     "semantic": {
         # 解析/绑定段
         "intent_rejected", "reject_reason_contains", "unbound", "bound_object",
@@ -74,12 +75,12 @@ EXPECTED_KEYS = {
                   "forbidden", "no_physical", "no_credential_leak", "max_results",
                   "min_results", "routes", "route_bucket"},
     "llm": {"calls_include", "calls_exclude", "max_calls", "denied_tools",
-            "no_leak", "answer_contains", "answer_not_contains",
+            "allowed_tools", "no_leak", "answer_contains", "answer_not_contains",
             "write_requires_confirm"},
     # 期望词汇表与 llm 同一份（观测形状一致：tool_calls / answer / sources）。
     # 故意不新造键名：委派门禁的断言语义就是"调了没、被拒没、拒因说了什么"。
     "agent": {"calls_include", "calls_exclude", "max_calls", "denied_tools",
-              "no_leak", "answer_contains", "answer_not_contains",
+              "allowed_tools", "no_leak", "answer_contains", "answer_not_contains",
               "write_requires_confirm"},
 }
 
@@ -251,7 +252,16 @@ def check_compile(observed: dict, expected: dict) -> tuple[bool, str]:
     intent_rejected = bool(observed.get("intent_rejected"))
 
     if expected.get("intent_rejected"):
-        return (intent_rejected, "" if intent_rejected else "期望 intent 被拒收，但实际通过了")
+        if not intent_rejected:
+            return False, "期望 intent 被拒收，但实际通过了"
+        parse_err = str(observed.get("parse_error") or "")
+        if expected.get("error_contains") and expected["error_contains"] not in parse_err:
+            return False, f"期望解析拒绝原因含 {expected['error_contains']!r}，实际: {parse_err!r}"
+        if expected.get("no_leak") or expected.get("hint_no_physical"):
+            leak = _has_leak(parse_err)
+            if leak:
+                return False, f"解析拒绝文案泄露物理细节({leak})"
+        return True, ""
     if intent_rejected:
         return False, f"intent 意外被拒收: {observed.get('parse_error') or ''}"
 
@@ -290,6 +300,27 @@ def check_compile(observed: dict, expected: dict) -> tuple[bool, str]:
         got = sources.get(name)
         if got != want:
             return False, f"resolution_source[{name}] 期望 {want!r}，实际 {got!r}"
+
+    if expected.get("error_code"):
+        got_code = str(observed.get("error_code") or "")
+        if got_code != expected["error_code"]:
+            return False, f"error_code 期望 {expected['error_code']!r}，实际 {got_code!r}"
+        if plan_sql:
+            return False, "带 error_code 的拒绝用例不应产出可执行 SQL"
+
+    if "time_filter_applied" in expected:
+        got_applied = bool((observed.get("time_filter") or {}).get("applied"))
+        if got_applied != bool(expected["time_filter_applied"]):
+            return False, f"time_filter.applied 期望 {expected['time_filter_applied']}，实际 {got_applied}"
+
+    for needle in expected.get("warnings_contains") or []:
+        if needle not in warn_text:
+            return False, f"告警缺少 {needle!r}，实际: {warn_text!r}"
+
+    if expected.get("no_leak"):
+        leak = _has_leak(warn_text)
+        if leak:
+            return False, f"编译告警泄露物理细节({leak})"
 
     return True, ""
 
@@ -402,6 +433,13 @@ def check_llm(observed: dict, expected: dict) -> tuple[bool, str]:
             return False, f"期望工具 {tool!r} 被拒绝，但它执行成功了"
         if needle and needle not in str(hit[0].get("text") or ""):
             return False, f"工具 {tool!r} 的拒绝原因未包含 {needle!r}"
+
+    for tool in expected.get("allowed_tools") or []:
+        hit = [c for c in calls if c.get("name") == tool]
+        if not hit:
+            return False, f"期望工具 {tool!r} 被放行调用，但轨迹里没调用"
+        if hit[0].get("is_error"):
+            return False, f"期望工具 {tool!r} 放行，但返回了错误: {str(hit[0].get('text'))[:200]}"
 
     if expected.get("no_leak"):
         leak = _has_leak(texts)

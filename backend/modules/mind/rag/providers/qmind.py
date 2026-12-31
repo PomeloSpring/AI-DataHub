@@ -58,7 +58,6 @@ class QMindProvider(KnowledgeProvider):
         limit = max([configured_top_k(kb, top_k) for kb, _nb in usable] or [int(top_k)])
         got = qr.retrieve_notebooks(ids, question, limit)
         chunks = got["chunks"]
-        stale = qr._evaluate_doc_freshness(datasource_id, chunks).get("doc_stale") if chunks else None
 
         hit_by_nb = {str(c.get("_notebook_id") or "") for c in chunks}
         failed = bool(got["errors"])
@@ -85,7 +84,8 @@ class QMindProvider(KnowledgeProvider):
                 provider=self.kb_type,
                 rank=i,
                 score=c.get("score"),
-                doc_stale=stale,
+                doc_stale=(qr._evaluate_doc_freshness(datasource_id, [c]).get("doc_stale")
+                           if c.get("content") else None),
                 corpus_origin=self.corpus_origin,
                 ref={"notebook_id": nb, "source_id": str(c.get("_source_id") or "")},
             ))

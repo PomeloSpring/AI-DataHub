@@ -48,6 +48,10 @@ from pathlib import Path
 from typing import Annotated, Optional
 
 from backend.modules.mind.execution.sdk_tools.catalog_tools import _text
+from backend.semantics.batch_limits import (
+    SEMANTIC_BATCH_DEFAULT_ROWS,
+    SEMANTIC_BATCH_MAX_ROWS,
+)
 from backend.semantics.contract import SemanticError, classify_exec_failure
 
 logger = logging.getLogger(__name__)
@@ -68,8 +72,9 @@ XLSX_SHEET_NAME = "data"
 _FORMATS = ("parquet", "csv", "xlsx", "jsonl", "json")
 _EXT_TO_FORMAT = {f".{fmt}": fmt for fmt in _FORMATS}
 
-# 语义契约 SemanticQuery.limit 的上界（backend/semantics/models.py le=10000）
-_SEMANTIC_MAX_LIMIT = 10_000
+# 语义单批 SQL limit 上限与默认页大小（唯一真源 backend/semantics/batch_limits.py）
+_SEMANTIC_MAX_LIMIT = SEMANTIC_BATCH_MAX_ROWS
+_EXPORT_PAGE_SIZE = SEMANTIC_BATCH_DEFAULT_ROWS
 
 ANNOTATED_SITE_EXPORT = Annotated[
     Optional[str],
@@ -102,15 +107,24 @@ EXPORT_TOOL_SPEC = {
         "intent JSON object/string, SQL fields inside intent are rejected) is required. "
         "You must also hold the matching underlying tool permission (execute_sql for 'sql', "
         "run_semantic_query for 'intent_json'). "
-        "Limits are NEVER silently truncated: if the source exceeds 'max_rows' budget, or "
-        "semantic gate output is incomplete, NO file is written ('file_written': false) and "
-        "you must narrow filters/time windows or split by key/time ranges into multiple files. "
-        "Always check file_written, format, row_count, warnings and may_be_limited. "
+        "For 'intent_json', the tool AUTOMATICALLY keyset-paginates to fetch the complete result "
+        f"(per-page SQL limit <= {SEMANTIC_BATCH_MAX_ROWS}, default {SEMANTIC_BATCH_DEFAULT_ROWS}; "
+        "you NEVER write cursor/gt/offset/time-slice paging parameters yourself). If the result "
+        "may exceed one page and 'dimensions' has more than one column, pass 'page_by' with a UNIQUE "
+        "business key dimension name (single-dimension queries auto-infer it). "
+        "An explicit intent.limit in 'intent_json' means your TARGET maximum total rows for this "
+        "export (1..max_rows), NOT a per-page SQL LIMIT. "
+        "Limits are NEVER silently truncated: if the source exceeds 'max_rows' budget, needs a "
+        "'page_by' key, has unresolved fields, or semantic gate output is incomplete, NO file is "
+        "written ('file_written': false). Always check file_written, format, row_count, warnings "
+        "and may_be_limited. "
         "Available in Chat sessions only (not external MCP)."
     ),
     "schema": {
         "sql": Annotated[Optional[str], "Read-only SELECT/WITH SQL to export (mutually exclusive with intent_json). Omit outer LIMIT or keep it <= max_rows; outer LIMIT is respected and reported via source_limit/may_be_limited."],
-        "intent_json": Annotated[Optional[str], "Declarative semantic intent JSON string or object {object, metrics[], dimensions[], filters[], order[], limit?, time_window?, ...}; never contains SQL or datasource_id (use site/datasource). Mutually exclusive with sql."],
+        "intent_json": Annotated[Optional[str | dict], f"Declarative semantic intent JSON object or string {{object, metrics[], dimensions[], filters[], order[], limit?, time_window?, time_start?, time_end?, ...}}; never contains SQL or datasource_id (use site/datasource). Auto-paginated in pages of <= {SEMANTIC_BATCH_MAX_ROWS} rows; explicit intent.limit (1..max_rows) is treated as total target rows. Mutually exclusive with sql."],
+        "page_by": Annotated[Optional[str], "Unique business key dimension name for automatic cursor pagination when intent_json result exceeds one page and dimensions has >1 column (single-dimension auto-infers). Business name only, never a cursor value you compute."],
+        "strict_complete": Annotated[Optional[bool], "Require complete result (default true): any incomplete page, gate truncation or unresolved field aborts without writing a partial file."],
         "format": Annotated[Optional[str], "File format: 'parquet' | 'csv' | 'xlsx' | 'jsonl' | 'json'. Follow your active skill's format rule (analysis: 'parquet' preferred; user download deliverable: 'xlsx' or 'csv'). Omitted = inferred from file_name suffix, else 'parquet'."],
         "site": ANNOTATED_SITE_EXPORT,
         "datasource": Annotated[Optional[str], "Target datasource by business name (from list_datasources / 数据源拓扑); resolved within your authorized sources. Never a numeric id."],
@@ -678,7 +692,12 @@ async def _export_from_approval_csv(gate_payload: dict, ws_dir: Path, user_id: i
 
 async def _export_via_intent(args: dict, ctx, ws_dir: Path, user_id: int, session_key: str,
                              max_rows: int) -> dict:
-    from backend.modules.mind.execution.sdk_tools.semantic_query import _execute_single
+    from backend.modules.mind.execution.sdk_tools import semantic_query as sq
+    from backend.modules.mind.execution.sdk_tools.semantic_paging import (
+        SemanticPagingError,
+        aiter_semantic_page_batches,
+        resolve_page_by,
+    )
 
     raw = args.get("intent_json")
     if isinstance(raw, str):
@@ -696,82 +715,122 @@ async def _export_via_intent(args: dict, ctx, ws_dir: Path, user_id: int, sessio
         return _text({"error": "intent_json 解析后必须是 JSON 对象。",
                       "file_written": False}, is_error=True)
 
-    # 顶层 site/datasource 业务名优先合入（_execute_single 内 _resolve_effective_source 同口径解析）
+    # 顶层 site/datasource 业务名优先合入（execute_semantic_core 内同口径解析）
     if str(args.get("site") or "").strip():
         payload["site"] = str(args.get("site")).strip()
     elif str(args.get("datasource") or "").strip():
         payload["datasource"] = str(args.get("datasource")).strip()
-    # 不接受模型/调用方塞入的基础设施身份字段（_execute_single 也会用 ctx 覆盖，这里先剥净）
     for k in ("datasource_id", "workspace_id", "user_id"):
         payload.pop(k, None)
     payload["dry_run"] = False
 
+    # intent.limit 在此语义下是「本次导出目标最大行数」（1..max_rows），**不**当单页 SQL LIMIT。
     user_specified_limit = payload.get("limit") is not None
+    user_target = 0
     if user_specified_limit:
         lim = payload.get("limit")
-        if isinstance(lim, bool) or not isinstance(lim, int) or lim < 1 or lim > _SEMANTIC_MAX_LIMIT:
-            return _text({"error": f"intent_json.limit 必须是 1~{_SEMANTIC_MAX_LIMIT} 的整数；更大规模请去掉 limit 让工具按预算分批，或按时间窗/过滤条件分批导出。",
+        if isinstance(lim, bool) or not isinstance(lim, int) or lim < 1:
+            return _text({"error": f"intent_json.limit 作为导出目标最大行数必须是 ≥1 的整数（当前 {lim!r}）。",
                           "file_written": False}, is_error=True)
         if lim > max_rows:
             return _text({"error": f"intent_json.limit（{lim}）超过本次导出行数预算 max_rows（{max_rows}）。",
                           "max_rows": max_rows, "file_written": False}, is_error=True)
-        intent_limit = lim
-    else:
-        # 显式给 planner 一个预算上限（不超过契约 le=10000），避免 force_limit 默认补 1000 却不说明
-        intent_limit = min(max_rows + 1, _SEMANTIC_MAX_LIMIT)
-        payload["limit"] = intent_limit
+        user_target = int(lim)
+    # 模型不应手拼游标/分页 limit：剥掉后由分页器统一生成每页 limit（默认 1,000、≤2,000）。
+    payload.pop("limit", None)
 
-    payload_out, is_err = await _execute_single(payload, ctx, row_limit=None)
-    if is_err or payload_out.get("needs_probe"):
-        safe_out = {k: v for k, v in payload_out.items()
+    page_size = min(_EXPORT_PAGE_SIZE, _SEMANTIC_MAX_LIMIT)
+    page_by = str(args.get("page_by") or "").strip() or None
+    # 目标上限：用户指定目标时拉到目标即停；未指定时多拉 1 行探溢出（预算 max_rows）。
+    fetch_ceiling = user_target if user_target else (max_rows + 1)
+    max_pages = max(1, (fetch_ceiling + page_size - 1) // page_size) + 1
+
+    async def _fetch_page(page_intent: dict) -> dict:
+        res, is_err = await sq.execute_semantic_core(
+            page_intent, ctx, row_limit=None, llm_preview=False, allow_partial=False)
+        if not isinstance(res, dict):
+            return {"ok": False, "error": "语义核心返回了非对象结果", "error_code": "INTERNAL_EXECUTION_ERROR"}
+        if is_err:
+            res = {**res, "ok": False}
+        return res
+
+    rows_positional: list = []
+    cols: list[str] = []
+    last_page_out: dict = {}
+    page_count = 0
+    try:
+        async for batch in aiter_semantic_page_batches(
+                _fetch_page, payload, page_by=page_by, page_size=page_size,
+                max_pages=max_pages, max_rows=fetch_ceiling):
+            page_count += 1
+            raw_page = batch.get("raw") or {}
+            page_cols = list(raw_page.get("columns") or [])
+            if not cols and page_cols:
+                cols = page_cols
+            records = batch.get("rows") or []
+            if records or not cols:
+                if not cols and records and isinstance(records[0], dict):
+                    cols = list(records[0].keys())
+                if records:
+                    rows_positional.extend(
+                        [r.get(n) for n in cols] if isinstance(r, dict) else list(r)
+                        for r in records)
+            last_page_out = raw_page
+    except SemanticPagingError as e:
+        if e.error_code == "BATCH_MAX_PAGES_EXCEEDED":
+            return _text({
+                "error": str(e), "row_budget_exceeded": True, "file_written": False,
+                "max_rows": max_rows,
+                "hint": "结果页数超出预算上限，未写出文件；请加过滤条件缩小范围，或减小 page_by 单页大小后重试。",
+            }, is_error=True)
+        p_out = e.payload or {}
+        safe_out = {k: v for k, v in p_out.items()
                     if k not in ("rows", "base_sql", "secured_sql", "provenance", "datasource_id")}
-        safe_out["file_written"] = False
+        safe_out.update({"ok": False, "file_written": False, "error": str(e),
+                         "error_code": e.error_code})
+        if p_out.get("row_count") is not None:
+            safe_out["row_count"] = p_out.get("row_count")
+            safe_out["returned_rows"] = len(p_out.get("rows") or [])
         return _text(safe_out, is_error=True)
 
-    cols = list(payload_out.get("columns") or [])
-    records = payload_out.get("rows") or []
-    src_row_count = int(payload_out.get("row_count") or len(records))
-    rows_positional = [[rec.get(n) for n in cols] if isinstance(rec, dict) else list(rec)
-                       for rec in records]
-
-    # 平台语义执行链路（gates.py）对单次结果有 df.head(5000) 截断；若返回行数少于源侧 row_count，
-    # 绝不能把残批当全量落盘交付（no-silent-degradation §1）。
-    if len(rows_positional) < src_row_count:
+    effective_page_by = resolve_page_by(payload, page_by)
+    if not user_target and len(rows_positional) > max_rows:
         return _text({
-            "error": (f"语义执行链路本批只返回 {len(rows_positional)} 行，但源侧命中 {src_row_count} 行；"
-                      "为避免把截断子集冒充全量，本次未生成导出文件。"),
-            "row_count": src_row_count,
-            "returned_rows": len(rows_positional),
-            "file_written": False,
-            "hint": "收窄 filters / time_window 使单批不超过平台上限后分批导出多个文件再合并，或改用 sql 参数显式写 LIMIT 分批导出。",
-        }, is_error=True)
-    if len(rows_positional) > max_rows:
-        return _text({
-            "error": f"语义查询返回 {len(rows_positional)} 行，超过单次导出行数预算 {max_rows}，未写出文件。",
+            "error": f"语义查询完整结果超过本次导出行数预算 {max_rows}，为避免静默截断未写出文件（也未覆盖同名旧文件）。",
             "row_budget_exceeded": True, "max_rows": max_rows, "file_written": False,
+            "hint": "请加业务过滤条件缩小范围，或在沙箱脚本里用 adh_semantic.fetch_all 分块流式写 Parquet 后本地 DuckDB 处理。",
         }, is_error=True)
+    if user_target and len(rows_positional) > user_target:
+        rows_positional = rows_positional[:user_target]
 
-    warnings = [str(w) for w in (payload_out.get("warnings") or [])]
-    limit_reached = bool(intent_limit and src_row_count >= intent_limit)
-    clamped = any("max_rows" in w or "force_limit" in w for w in warnings)
-    may_be_limited = bool(limit_reached or clamped or user_specified_limit)
+    warnings = [str(w) for w in (last_page_out.get("warnings") or [])]
+    limit_reached = bool(user_target and len(rows_positional) >= user_target)
+    may_be_limited = bool(user_target)
     if limit_reached:
         warnings.append(
-            f"结果行数达到本次语义查询 LIMIT（{intent_limit}），源侧满足条件的总行数可能更多；"
-            "跨源全量关联/排除前请分批导出到 may_be_limited=false 或先聚合确认总量。")
+            f"本次按你指定的 intent.limit={user_target} 作为目标最大行数拉取（工具已自动分页完成），"
+            "源侧满足条件的总行数可能更多（may_be_limited=true / user_limit_reached=true）。")
     extra_meta = {
+        "ok": True,
         "truncated": False,
         "may_be_limited": may_be_limited,
-        "source_limit": intent_limit,
-        "object": payload_out.get("object"),
-        "query_mode": payload_out.get("query_mode"),
+        "source_limit": page_size,
+        "page_count": page_count,
+        "page_by": effective_page_by or page_by or "",
+        "user_limit_reached": bool(limit_reached) if user_target else False,
+        "object": last_page_out.get("object"),
+        "query_mode": last_page_out.get("query_mode"),
         "from_sql_approval": False,
     }
-    if payload_out.get("unresolved"):
-        extra_meta["unresolved"] = payload_out["unresolved"]
-        warnings.append("本次语义查询存在未解析词/字段（见 unresolved），对应条件或字段未完全纳入，请勿当作完整口径的全量结果。")
-    gov_notes = [str(s) for s in (payload_out.get("applied_rls") or []) if s]
-    gov_notes += [f"脱敏生效：{s}" for s in (payload_out.get("masked_columns") or []) if s]
+    if last_page_out.get("unresolved"):
+        # 完整性硬门兜底（核心 allow_partial=False 已先拒；此处双保险绝不把缺口文件写盘）
+        return _text({
+            "ok": False, "error": "语义查询存在未解析字段，已拒绝写出导出文件。",
+            "error_code": "UNRESOLVED_FIELD_NAME", "unresolved": last_page_out["unresolved"],
+            "file_written": False,
+        }, is_error=True)
+    gov_notes = [str(s) for s in (last_page_out.get("applied_rls") or []) if s]
+    gov_notes += [f"脱敏生效：{s}" for s in (last_page_out.get("masked_columns") or []) if s]
     if gov_notes:
         extra_meta["governance_notes"] = gov_notes
     return await _finalize_export(rows_positional, cols, ws_dir, user_id, session_key, args, warnings, extra_meta)

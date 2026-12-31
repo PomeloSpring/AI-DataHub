@@ -113,7 +113,7 @@ class TestSyncWithUnavailableTargets:
         monkeypatch.setattr(ks, "_kb_unavailable_reason",
                             lambda kid: ("停用库A" if kid == 22 else "已删库B",
                                          "知识库未启用" if kid == 22 else "id=%s 的目标库不存在" % kid))
-        monkeypatch.setattr(ks, "_render_cloud_doc",
+        monkeypatch.setattr(ks, "_render_cloud_sections",
                             lambda m: pytest.fail("全不可用时不应渲染/上传"))
         monkeypatch.setattr(ks, "_upload_markdown",
                             lambda nb, title, md: pytest.fail("全不可用时不应上传"))
@@ -134,14 +134,17 @@ class TestSyncWithUnavailableTargets:
                             if kid == 21 else None)
         monkeypatch.setattr(ks, "_kb_unavailable_reason",
                             lambda kid: ("坏库", "未配置可用的 notebook"))
-        monkeypatch.setattr(ks, "_render_cloud_doc", lambda m: "# doc\n正文")
+        monkeypatch.setattr(ks, "_render_cloud_sections",
+                            lambda m: [{"section_key": "overview", "source_title": "本体模型[m101]-doc-soverview.md", "markdown": "# doc\n正文"}])
         monkeypatch.setattr(ks, "ensure_notebook", lambda kb: (kb["notebook_id"], ""))
+        monkeypatch.setattr(ks, "_list_notebook_sources", lambda nb: [])
         monkeypatch.setattr(ks, "_delete_old_sources", lambda nb, title: 0)
+        monkeypatch.setattr(ks, "_read_synced_titles", lambda mid, kid: [])
         monkeypatch.setattr(ks, "_upload_markdown", lambda nb, title, md: (True, ""))
         written = []
         monkeypatch.setattr(
             ks, "_write_state",
-            lambda model_id, ds_id, nb, version, status, error="", kb_id=0:
+            lambda model_id, ds_id, nb, version, status, error="", kb_id=0, synced_titles=None:
                 written.append({"kb_id": kb_id, "status": status}))
 
         res = ks.sync_model_to_qmind(101)

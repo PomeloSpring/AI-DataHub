@@ -172,7 +172,9 @@ def validate_tool_resources(ctx, qualified_name, args):
         args = {k: v for k, v in args.items()
                 if k not in ("datasource", "datasource_id", "site")}
         if isinstance(chosen_site, str) and chosen_site.strip():
-            ctx.datasource_id = _resolve_site_arg(chosen_site.strip(), available_sources, ctx.model_id)
+            ctx.datasource_id = _resolve_site_arg(
+                chosen_site.strip(), available_sources, ctx.model_id,
+                object_key=str(args.get("object") or ""))
             source_scope.add(int(ctx.datasource_id))
         elif isinstance(chosen_name, str) and chosen_name.strip():
             ctx.datasource_id = _resolve_authorized_source(chosen_name.strip(), available_sources)
@@ -188,6 +190,57 @@ def validate_tool_resources(ctx, qualified_name, args):
             batch_self_resolved = True
         if ctx.datasource_id:
             args = {**args, "datasource_id": ctx.datasource_id}
+    elif name == "run_semantic_query":
+        # 语义批量 `intents_json` 逐项显式带 site/datasource 时，预演解析合法性（越权即拒）
+        # 且不回写会话 ctx.datasource_id；全部自解析才标记 batch_self_resolved。
+        raw_intents = args.get("intents_json")
+        if raw_intents is not None and not (
+                isinstance(raw_intents, str) and not raw_intents.strip()):
+            try:
+                parsed_items = json.loads(raw_intents) if isinstance(raw_intents, str) else raw_intents
+            except ValueError:
+                parsed_items = None
+            if isinstance(parsed_items, dict):
+                parsed_items = [parsed_items]
+            if isinstance(parsed_items, list) and parsed_items:
+                all_explicit = True
+                for item in parsed_items:
+                    if not isinstance(item, dict):
+                        all_explicit = False
+                        continue
+                    s_ref = str(item.get("site") or "").strip()
+                    d_ref = str(item.get("datasource") or "").strip()
+                    if s_ref:
+                        _resolve_site_arg(s_ref, available_sources, ctx.model_id,
+                                          object_key=str(item.get("object") or ""))
+                    elif d_ref:
+                        _resolve_authorized_source(d_ref, available_sources)
+                    else:
+                        all_explicit = False
+                if all_explicit:
+                    batch_self_resolved = True
+        else:
+            raw_intent = args.get("intent_json")
+            intent_dict = None
+            if isinstance(raw_intent, dict):
+                intent_dict = raw_intent
+            elif isinstance(raw_intent, str) and raw_intent.lstrip().startswith("{"):
+                try:
+                    intent_dict = json.loads(raw_intent)
+                except ValueError:
+                    intent_dict = None
+            top_s = str(args.get("site") or "").strip()
+            top_d = str(args.get("datasource") or "").strip()
+            in_s = str((intent_dict or {}).get("site") or "").strip() if isinstance(intent_dict, dict) else ""
+            in_d = str((intent_dict or {}).get("datasource") or "").strip() if isinstance(intent_dict, dict) else ""
+            if top_s or in_s:
+                _obj_ref = str(args.get("object") or (intent_dict or {}).get("object") or "")
+                _resolve_site_arg(top_s or in_s, available_sources, ctx.model_id,
+                                  object_key=_obj_ref)
+                batch_self_resolved = True
+            elif top_d or in_d:
+                _resolve_authorized_source(top_d or in_d, available_sources)
+                batch_self_resolved = True
     elif name == "query_dataset":
         # 数据集自带可用数据源范围（adh_datasets.available_datasources）：生效源由
         # dataset_service 在「可用范围 ∩ 角色授权集」内按 site/datasource 业务名解析，
@@ -531,7 +584,7 @@ def _resolve_authorized_source(name, available_sources):
         f"未找到已授权数据源「{name}」；可用数据源：{available_names or '无'}。若不确定用哪个，请询问用户。")
 
 
-def _resolve_site_arg(site_ref, available_sources, model_id=0) -> int:
+def _resolve_site_arg(site_ref, available_sources, model_id=0, object_key: str = "") -> int:
     """站点业务名/代码 → 生效 datasource_id（只在角色授权集内解析）。
 
     SiteError 换装为 ResourceScopeError：保留可操作文案（只含站点/数据源业务名），
@@ -540,6 +593,7 @@ def _resolve_site_arg(site_ref, available_sources, model_id=0) -> int:
     from backend.core.site_service import SiteError, resolve_site_to_source
 
     try:
-        return resolve_site_to_source(site_ref, available_sources, model_id=int(model_id or 0))
+        return resolve_site_to_source(site_ref, available_sources, model_id=int(model_id or 0),
+                                      object_key=str(object_key or ""))
     except SiteError as exc:
         raise ResourceScopeError(str(exc)) from exc

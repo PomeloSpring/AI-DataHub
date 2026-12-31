@@ -289,11 +289,12 @@ async def test_sql_branch_requires_execute_sql_grant_and_mode_allows(env, monkey
         assert is_err and body["file_written"] is False and "execute_sql" in body["error"]
         assert calls == []
 
-        async def fake_single(payload, c, *, row_limit="unset"):
-            assert row_limit is None
-            return {"columns": ["a"], "rows": [{"a": 1}], "row_count": 1, "object": "订单"}, False
+        async def fake_core(payload, c, *, row_limit=None, llm_preview=False, allow_partial=False):
+            assert row_limit is None and llm_preview is False and allow_partial is False
+            return {"ok": True, "columns": ["a"], "rows": [{"a": 1}], "row_count": 1,
+                    "may_be_limited": False, "object": "订单"}, False
 
-        monkeypatch.setattr(semantic_query, "_execute_single", fake_single)
+        monkeypatch.setattr(semantic_query, "execute_semantic_core", fake_core)
         res_ok = await export_query_file({"intent_json": {"object": "订单", "metrics": ["订单量"]},
                                             "file_name": "only_intent"})
         b_ok, e_ok = _payload(res_ok)
@@ -312,10 +313,11 @@ async def test_sql_branch_requires_execute_sql_grant_and_mode_allows(env, monkey
             assert em and bm["file_written"] is False
             assert "intent_json" in (bm.get("hint") or "")
 
-            async def fake_single2(payload, c, *, row_limit="unset"):
-                return {"columns": ["a"], "rows": [{"a": 9}], "row_count": 1}, False
+            async def fake_core2(payload, c, *, row_limit=None, llm_preview=False, allow_partial=False):
+                return {"ok": True, "columns": ["a"], "rows": [{"a": 9}], "row_count": 1,
+                        "may_be_limited": False}, False
 
-            monkeypatch.setattr(semantic_query, "_execute_single", fake_single2)
+            monkeypatch.setattr(semantic_query, "execute_semantic_core", fake_core2)
             r_int = await export_query_file({"intent_json": {"object": "订单"}, "file_name": f"ok_{mode}"})
             bi, ei = _payload(r_int)
             assert not ei and bi["file_written"] is True
@@ -338,15 +340,18 @@ async def test_intent_export_passes_row_limit_none_and_strips_identity(env, monk
     _make, ctx, _ = env
     seen = {}
 
-    async def fake_single(payload, c, *, row_limit="unset"):
+    async def fake_core(payload, c, *, row_limit=None, llm_preview=False, allow_partial=False):
+        seen.clear()
         seen.update(payload)
+        seen["_kw"] = (row_limit, llm_preview, allow_partial)
         return {
+            "ok": True,
             "columns": ["地区", "金额"], "rows": [{"地区": "华东", "金额": 10 + i} for i in range(300)],
-            "row_count": 300, "object": "订单", "query_mode": "semantic",
+            "row_count": 300, "may_be_limited": False, "object": "订单", "query_mode": "semantic",
             "applied_rls": ["华东"], "masked_columns": ["手机号"],
         }, False
 
-    monkeypatch.setattr(semantic_query, "_execute_single", fake_single)
+    monkeypatch.setattr(semantic_query, "execute_semantic_core", fake_core)
     intent = {"object": "订单", "metrics": ["销售额"], "datasource_id": 999, "user_id": 888}
     res = await export_query_file({"intent_json": json.dumps(intent), "site": "中国",
                                       "file_name": "cn_sales", "max_rows": 500})
@@ -354,25 +359,113 @@ async def test_intent_export_passes_row_limit_none_and_strips_identity(env, monk
     assert not is_err and body["row_count"] == 300
     assert "datasource_id" not in seen and "user_id" not in seen and "workspace_id" not in seen
     assert seen["dry_run"] is False and seen["site"] == "中国"
-    assert seen["limit"] == 501  # max_rows+1 且不超过契约上界 10000
+    assert seen["_kw"] == (None, False, False)
+    assert 1 <= seen["limit"] <= 1000 and "gt" not in json.dumps(seen.get("filters") or [])
+    assert body["may_be_limited"] is False and body["page_count"] == 1
     assert "governance_notes" in body
     t = pq.read_table(ctx_ws(ctx) / "data" / "cn_sales.parquet")
     assert t.num_rows == 300 and t.column_names == ["地区", "金额"]
 
 
 @_async_test
+async def test_intent_export_auto_paginates_over_5000_without_partial(env, monkeypatch):
+    """截图 63 回归：源侧 23,450 行自动分页拉全，单页 limit<=2000，绝不撞 5,000 截断。"""
+    _make, ctx, _ = env
+    total = 23450
+    seen_limits, seen_orders, oss_calls = [], [], []
+
+    async def fake_core(payload, c, *, row_limit=None, llm_preview=False, allow_partial=False):
+        assert row_limit is None and llm_preview is False and allow_partial is False
+        seen_limits.append(payload["limit"])
+        seen_orders.append(payload.get("order"))
+        after = None
+        for f in payload.get("filters") or []:
+            if f.get("op") == "gt":
+                after = f.get("value")
+        start = 0 if after is None else int(str(after)[1:]) + 1
+        end = min(total, start + int(payload["limit"]))
+        rows = [{"账号编码": f"A{k:06d}", "值": k} for k in range(start, end)]
+        return {
+            "ok": True, "columns": ["账号编码", "值"], "rows": rows, "row_count": len(rows),
+            "effective_limit": payload["limit"], "may_be_limited": len(rows) >= payload["limit"],
+            "gate_truncated": False, "object": "应用事件",
+        }, False
+
+    monkeypatch.setattr(semantic_query, "execute_semantic_core", fake_core)
+
+    def fake_oss(ws_dir, user_id, session_key, rel):
+        oss_calls.append(rel)
+        return {"synced_to_oss": True}
+
+    monkeypatch.setattr("backend.modules.mind.execution.sdk_tools.query_file_export._sync_oss", fake_oss)
+    res = await export_query_file({
+        "intent_json": {"object": "应用事件", "dimensions": ["账号编码"]},
+        "file_name": "full_23k", "max_rows": 30000,
+    })
+    body, is_err = _payload(res)
+    assert not is_err, body
+    assert body["file_written"] is True and body["row_count"] == total
+    assert body["may_be_limited"] is False and body["page_count"] == 24
+    assert len(body["preview_rows"]) <= 10
+    assert max(seen_limits) <= 1000 and all(1 <= n <= 2000 for n in seen_limits)
+    assert all(o == [{"by": "账号编码", "desc": False}] for o in seen_orders)
+    assert len(oss_calls) == 1
+    t = pq.read_table(ctx_ws(ctx) / "data" / "full_23k.parquet")
+    assert t.num_rows == total
+
+
+@_async_test
+async def test_intent_export_user_target_limit_and_page_by_required(env, monkeypatch):
+    _make, ctx, _ = env
+
+    async def fake_core(payload, c, *, row_limit=None, llm_preview=False, allow_partial=False):
+        after = None
+        for f in payload.get("filters") or []:
+            if f.get("op") == "gt":
+                after = f.get("value")
+        start = 0 if after is None else int(str(after)[1:]) + 1
+        end = min(100000, start + int(payload["limit"]))
+        rows = [{"编码": f"K{k:06d}", "地区": "华东"} for k in range(start, end)]
+        return {
+            "ok": True, "columns": ["编码", "地区"], "rows": rows, "row_count": len(rows),
+            "effective_limit": payload["limit"], "may_be_limited": len(rows) >= payload["limit"],
+        }, False
+
+    monkeypatch.setattr(semantic_query, "execute_semantic_core", fake_core)
+    # 显式 intent.limit=50000 作为导出目标最大行数：自动分页完成并标 may_be_limited=True
+    r1 = await export_query_file({
+        "intent_json": {"object": "应用事件", "dimensions": ["编码"], "limit": 50000},
+        "file_name": "target_50k",
+    })
+    b1, e1 = _payload(r1)
+    assert not e1 and b1["row_count"] == 50000 and b1["may_be_limited"] is True
+    assert b1["user_limit_reached"] is True
+
+    # 多列维度、结果超过单批且未给 page_by：显式 BATCH_PAGE_BY_REQUIRED 而非撞 5,000
+    r2 = await export_query_file({
+        "intent_json": {"object": "应用事件", "dimensions": ["编码", "地区"]},
+        "file_name": "no_page_by", "max_rows": 5000,
+    })
+    b2, e2 = _payload(r2)
+    assert e2 and b2["file_written"] is False
+    assert b2["error_code"] == "BATCH_PAGE_BY_REQUIRED"
+    assert not (ctx_ws(ctx) / "data" / "no_page_by.parquet").exists()
+
+
+@_async_test
 async def test_intent_gate_truncation_refuses_to_write_partial(env, monkeypatch):
     _make, ctx, _ = env
 
-    async def fake_single(payload, c, *, row_limit=None):
+    async def fake_core(payload, c, *, row_limit=None, llm_preview=False, allow_partial=False):
         # 模拟 gates.py df.head(5000) 截断：返回 5000 行但源侧 row_count=6000
-        return {"columns": ["a"], "rows": [{"a": i} for i in range(5000)], "row_count": 6000}, False
+        return {"ok": True, "columns": ["a"], "rows": [{"a": i} for i in range(5000)],
+                "row_count": 6000, "gate_truncated": True}, False
 
-    monkeypatch.setattr(semantic_query, "_execute_single", fake_single)
+    monkeypatch.setattr(semantic_query, "execute_semantic_core", fake_core)
     res = await export_query_file({"intent_json": {"object": "订单"}, "file_name": "truncated_sem"})
     body, is_err = _payload(res)
     assert is_err and body["file_written"] is False and body["returned_rows"] == 5000
-    assert body["row_count"] == 6000
+    assert body["row_count"] == 6000 and body["error_code"] == "PAGE_INCOMPLETE"
     assert not (ctx_ws(ctx) / "data" / "truncated_sem.parquet").exists()
 
 

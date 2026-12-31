@@ -22,7 +22,7 @@ def list_terms(
     admin: dict = Depends(require_admin),
 ):
     """分页查询业务术语。"""
-    return TermService.list_terms(page, size, search, datasource_id)
+    return TermService.list_terms(page, size, search, datasource_id, include_inactive=True)
 
 
 @router.get("/{row_id}")

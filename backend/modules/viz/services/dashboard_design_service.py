@@ -11,6 +11,7 @@ from dataclasses import asdict
 import hashlib
 import json
 import logging
+import re
 from types import SimpleNamespace
 import uuid
 
@@ -374,16 +375,21 @@ def business_knowledge(design_id, user, questions, conversation_id=None):
             for chunk in chunks:
                 stamp = qr._extract_doc_stamp([chunk])
                 if stamp and str(stamp["model_id"]).isdigit():
-                    models = execute_query("SELECT id,name,datasource_id,updated_at FROM adh_ontology_models WHERE id=%s", (int(stamp["model_id"]),))
+                    models = execute_query("SELECT id,name,datasource_id,updated_at,created_at FROM adh_ontology_models WHERE id=%s", (int(stamp["model_id"]),))
                 else:
                     title = str(chunk.get("title") or "").rsplit("/", 1)[-1]
-                    if not title.startswith("本体模型-") or not title.endswith(".md"):
+                    m_sec = re.fullmatch(r"本体模型\[m(\d+)\]-.+\.md", title)
+                    if m_sec:
+                        models = execute_query("SELECT id,name,datasource_id,updated_at,created_at FROM adh_ontology_models WHERE id=%s", (int(m_sec.group(1)),))
+                    elif title.startswith("本体模型-") and title.endswith(".md"):
+                        models = execute_query("SELECT id,name,datasource_id,updated_at,created_at FROM adh_ontology_models WHERE name=%s AND status='active'", (title[5:-3],))
+                    else:
                         raise DesignError("知识文档缺少可核验的业务模型来源，未向助手提供该内容", "unverified_source", 409)
-                    models = execute_query("SELECT id,name,datasource_id,updated_at FROM adh_ontology_models WHERE name=%s AND status='active'", (title[5:-3],))
                 if len(models) != 1 or models[0]["datasource_id"] != scope["datasource_id"]:
                     raise DesignError("知识库结果包含其他业务域或来源不明确，请重新选择知识库", "scope_mismatch", 409)
+                from backend.modules.catalog.services.ontology_kb_sync import _model_version
                 verified.append({**chunk, "model_name": models[0]["name"],
-                                 "doc_stale": str(stamp["model_version"]) != str(models[0]["updated_at"]) if stamp else None})
+                                 "doc_stale": str(stamp["model_version"]) != _model_version(models[0]) if stamp else None})
             results.append({"question": question, "knowledge_base": kb["name"], "chunks": verified,
                             "count": len(verified), "retrieval_source": "qmind_hit" if verified else "none"})
     # 检索期间撤权不得通过旧结果继续访问。

@@ -122,8 +122,17 @@ def _workspace_dir(root) -> Path:
     return Path(root) / "workspace"
 
 
+#: 平台预写进工作区的沙箱内部目录（如语义桥 SDK `.adh_sdk/`）：不是用户产物，不上云、不回落
+_INTERNAL_WORKSPACE_DIRS = (".adh_sdk",)
+
+
+def _is_internal_rel(rel: str) -> bool:
+    first = (rel or "").split("/", 1)[0]
+    return first in _INTERNAL_WORKSPACE_DIRS
+
+
 def local_files(root) -> dict:
-    """workspace/ 下的产物文件 → {相对路径: {"size", "mtime_ns"}}（不跟随符号链接）。"""
+    """workspace/ 下的产物文件 → {相对路径: {"size", "mtime_ns"}}（不跟随符号链接，排除 `.adh_sdk`）。"""
     ws = _workspace_dir(root)
     out: dict = {}
     if not ws.is_dir():
@@ -131,6 +140,8 @@ def local_files(root) -> dict:
     for p in sorted(ws.rglob("*")):
         try:
             if not p.is_file() or p.is_symlink():
+                continue
+            if _is_internal_rel(p.relative_to(ws).as_posix()):
                 continue
             st = p.stat()
             out[p.relative_to(ws).as_posix()] = {"size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)}  # key 恒用 POSIX 分隔符：跨平台云同步/恢复不因 Windows 反斜杠错位
@@ -377,6 +388,8 @@ def restore_workspace(root, user_id: int, session_key: str, remote: dict = None)
     snapshot = local_files(root)
     files: dict = {}
     for rel, size in remote.items():
+        if _is_internal_rel(rel):
+            continue
         target = ws / rel
         cached = snapshot.get(rel)
         if cached and cached["size"] == size:

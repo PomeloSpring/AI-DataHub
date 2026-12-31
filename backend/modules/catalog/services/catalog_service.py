@@ -1,9 +1,27 @@
 """Catalog service - Search and metadata business logic."""
 
 import logging
+import re
 from typing import Optional
 
 from backend.common.db import DBConnection
+
+
+def keyword_match_variants(keyword: str) -> tuple[list[str], str]:
+    """驼峰/下划线等价检索变体：userCode ↔ user_code，compact（去下划线小写）用于去 `_` 匹配。"""
+    raw = str(keyword or "").strip()
+    variants: list[str] = [raw] if raw else []
+    if re.search(r"[a-z0-9][A-Z]", raw) or re.search(r"[A-Z]{2}[a-z]", raw):
+        s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", raw)
+        snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+        if snake and snake not in variants:
+            variants.append(snake)
+    if "_" in raw:
+        camel = "".join(w[:1].upper() + w[1:] if i else w for i, w in enumerate(raw.split("_")))
+        if camel not in variants:
+            variants.append(camel)
+    compact = re.sub(r"[\s_]+", "", raw).lower()
+    return variants, compact
 
 logger = logging.getLogger(__name__)
 
@@ -29,22 +47,42 @@ def global_search(keyword: str, search_type: Optional[str] = None, workspace_id:
             ws_params = [workspace_id] if workspace_id else []
 
             if search_type is None or search_type == "table":
+                variants, compact = keyword_match_variants(keyword)
+                ors, t_params = [], []
+                for v in (variants or [keyword]):
+                    pv = f"%{v}%"
+                    for col in ("table_name", "table_comment", "table_business_desc", "keywords", "domain_tag"):
+                        ors.append(f"{col} LIKE %s")
+                        t_params.append(pv)
+                if compact and compact != str(keyword or "").strip():
+                    ors.append("REPLACE(table_name, '_', '') LIKE %s")
+                    t_params.append(f"%{compact}%")
                 cur.execute(
-                    f"SELECT id, table_name, table_comment, table_business_desc, datasource_id "
+                    f"SELECT id, table_name, table_comment, table_business_desc, domain_tag, datasource_id "
                     f"FROM adh_table_info "
-                    f"WHERE (table_name LIKE %s OR table_comment LIKE %s OR keywords LIKE %s) {ws_cond} "
+                    f"WHERE ({' OR '.join(ors)}) {ws_cond} "
                     f"ORDER BY table_name LIMIT %s",
-                    [pattern, pattern, pattern] + ws_params + [limit],
+                    t_params + ws_params + [max(limit * 4, limit)],
                 )
                 results["tables"] = cur.fetchall()
 
             if search_type is None or search_type == "column":
+                variants, compact = keyword_match_variants(keyword)
+                ors, c_params = [], []
+                for v in (variants or [keyword]):
+                    pv = f"%{v}%"
+                    for col in ("table_name", "column_name", "column_comment", "business_desc"):
+                        ors.append(f"{col} LIKE %s")
+                        c_params.append(pv)
+                if compact and compact != str(keyword or "").strip():
+                    ors.append("REPLACE(column_name, '_', '') LIKE %s")
+                    c_params.append(f"%{compact}%")
                 cur.execute(
-                    f"SELECT id, table_name, column_name, data_type, column_comment, business_desc "
+                    f"SELECT id, table_name, column_name, data_type, column_comment, business_desc, datasource_id "
                     f"FROM adh_column_metadata "
-                    f"WHERE (column_name LIKE %s OR column_comment LIKE %s OR business_desc LIKE %s) {ws_cond} "
+                    f"WHERE ({' OR '.join(ors)}) {ws_cond} "
                     f"ORDER BY table_name, column_name LIMIT %s",
-                    [pattern, pattern, pattern] + ws_params + [limit],
+                    c_params + ws_params + [max(limit * 4, limit)],
                 )
                 results["columns"] = cur.fetchall()
 
