@@ -9,8 +9,8 @@
 #   也可用 ADH_SANDBOX_BWRAP_ROOTFS 指定；配置默认 bwrap 沙箱时应与 rootfs_dir 指向同一路径。
 #
 # 依赖: 本机 Docker（仅构建期用，运行期 bwrap 不再需要 Docker）。
-# 注：bwrap 运行期已由 SessionToolSandbox 自动挂载仓库内置的 duckdb（vendor/ + runtime/sandbox_vendor/），
-# 仅需 duckdb 时无需重跑本脚本；本脚本用于整体 Python 基础运行时（pandas/pyarrow 等）的重建。
+# 注：给已有 rootfs 或宿主 python3 增量安装 duckdb/pandas/pyarrow/numpy（免重建镜像/免重导 rootfs）
+# 可执行: bash docker/agent-sandbox/install-packages.sh（用法见脚本头部注释）。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
