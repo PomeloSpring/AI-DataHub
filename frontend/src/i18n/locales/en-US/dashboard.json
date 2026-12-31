@@ -10,6 +10,9 @@
   },
   "chartTypes": {
     "bar": "Bar chart",
+    "combo": "Combo chart",
+    "donut": "Donut chart",
+    "progress_rank": "Progress ranking",
     "line": "Line chart",
     "pie": "Pie chart",
     "area": "Area chart",

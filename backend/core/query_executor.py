@@ -264,6 +264,23 @@ def execute_query(
         query_gate.QueryQueueTimeout: 该数据源并发已满且排队超预算（可读拒绝，
             不是把空结果当成"没数据"）。
     """
+    # 并发闸门只围“真正打源”那一段（护栏 §1：本函数是所有返回数据行的取数漏斗）。
+    # 上限按数据源配（`extra_config.max_concurrency`）：一次整板刷新 = N 图 × M 用户，
+    # 而 SQL 型源每次取数都新建连接，不设上限就是集体撞源侧 max_connections。
+    # 拒绝与校验不占名额（否则把语法错误的代价转嫁给正在排队的用户）。
+    from backend.core.query_gate import slot_for_datasource
+
+    if _is_es_datasource(datasource_id):
+        # ES 型数据源：SQL 硬门（只读/单表/必须 LIMIT/开放范围/收紧上限）由 es_client 用
+        # ES 自己的词法执行，不能过下面 mysql 向的 add_limit/validate_sql/_extract_sql_from_text
+        # （后者用正则剥 `--` 会误切 `'a--b'` 字面量，或把 ES 专属写法误拒/静默补 LIMIT）。
+        if federated:
+            raise PermissionError(
+                "ES 型数据源不参与跨源联邦（ES SQL 无 JOIN/子查询）；"
+                "请单独对 ES 源取数，或把待关联的数据物化到 MySQL/Doris 后再联邦")
+        with slot_for_datasource(datasource_id):
+            return _execute_via_es_client(_strip_outer_sql_fence(sql), int(datasource_id or 0))
+
     # Clean SQL: strip leading prose, markdown fences, etc.
     sql = _extract_sql_from_text(sql)
 
@@ -276,21 +293,6 @@ def execute_query(
     valid, reason = validate_sql(sql)
     if not valid:
         raise ValueError(f"SQL validation failed: {reason}")
-
-    # 并发闸门只围“真正打源”那一段（护栏 §1：本函数是所有返回数据行的取数漏斗）。
-    # 上限按数据源配（`extra_config.max_concurrency`）：一次整板刷新 = N 图 × M 用户，
-    # 而 SQL 型源每次取数都新建连接，不设上限就是集体撞源侧 max_connections。
-    # 拒绝与校验不占名额（否则把语法错误的代价转嫁给正在排队的用户）。
-    from backend.core.query_gate import slot_for_datasource
-
-    if _is_es_datasource(datasource_id):
-        # ES 型数据源：执行载体是 `core.es_client`（不是下推连接器）
-        if federated:
-            raise PermissionError(
-                "ES 型数据源不参与跨源联邦（ES SQL 无 JOIN/子查询）；"
-                "请单独对 ES 源取数，或把待关联的数据物化到 MySQL/Doris 后再联邦")
-        with slot_for_datasource(datasource_id):
-            return _execute_via_es_client(sql, int(datasource_id or 0))
 
     # 执行载体：semantics.execution（远程下推 / 跨源联邦）
     # 联邦场景只限主源并发（辅源连接配置由调用侧直传、无 id 可分桶）：不假装已跨源限流
@@ -314,6 +316,19 @@ def _is_es_datasource(datasource_id: Any) -> bool:
     return is_es_db_type(row.get("db_type"))
 
 
+def _strip_outer_sql_fence(text: str) -> str:
+    """只剥外层 markdown 代码围栏（不剥内部 `--`/`/* */` 注释或字符串内容，留给 es_client 状态机处理）。"""
+    s = str(text or "").strip()
+    if s.startswith("```"):
+        lines = s.splitlines()
+        if lines and lines[0].strip().lower() in ("```", "```sql"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        s = "\n".join(lines).strip()
+    return s
+
+
 def _execute_via_es_client(sql: str, datasource_id: int) -> tuple[pd.DataFrame, int, int]:
     """ES 型数据源的执行载体：`core.es_client`（REST `/_sql` + 索引开放范围硬门）。
 
@@ -335,6 +350,12 @@ def _execute_via_es_client(sql: str, datasource_id: int) -> tuple[pd.DataFrame, 
     names = _unique_columns([str(c.get("name") or "") for c in data.get("columns") or []])
     rows = data.get("rows") or []
     df = pd.DataFrame(list(rows), columns=names) if names else pd.DataFrame()
+    # 透传源侧截断/收紧事实（供 execute_sql 生成诚实 warnings，避免把截断批次当全量）：
+    # 注意 row_count 返回的是源侧实际拉取行数（受 LIMIT/max_rows 约束），不是索引总命中数。
+    df.attrs["es_limit_capped"] = bool(data.get("limit_capped"))
+    df.attrs["es_incomplete"] = bool(data.get("incomplete"))
+    df.attrs["es_limit_applied"] = data.get("limit_applied")
+    df.attrs["es_declared_limit"] = data.get("declared_limit")
     elapsed_ms = int((time.time() - start) * 1000)
     return df, elapsed_ms, int(len(rows))
 
@@ -631,7 +652,7 @@ def execute_es_page_with_permission(sql: str, datasource_id: int, user_context: 
     if len(refs) != 1:
         # 检索载体需要一个明确的索引目标（`/{target}/_search`）：拿不到就不能猜一个
         #（猜索引名 = 可能拿别的集合的行冒充答案）；多表正文同时会被 `parse_select` 的
-        # `_MULTI_INDEX_FROM` 硬门拒，两层不同名不重复判定也不互相遮着。
+        # 顶层 FROM 唯一/多表硬门拒，两层不同名不重复判定也不互相遮着。
         raise ValueError(f"ES 分页取数需要正文 FROM 中唯一的索引别名/模式，本次命中 {len(refs)} 个引用，已拒绝执行")
     ctx = ctx_for(datasource_id)
     start = time.time()

@@ -6,7 +6,10 @@ import { Button } from '@/components/ui/button';
 import client from '../api/client';
 import DashboardChart from './DashboardChart';
 import { useChartDesign } from '@/hooks/useChartDesign';
+import { visualConfig } from '@/lib/dashboardDesign';
 import { useDashboardStore, isRefreshableDataChart } from '@/stores/dashboardStore';
+import { useTranslation } from 'react-i18next';
+import { I18nFallbackNotice } from './DashboardCanvas';
 
 interface ModalPageProps {
   pageId: number;
@@ -21,9 +24,13 @@ interface DashboardPageData {
   charts: any[];
   layout: any[];
   filters?: any;
+  i18n_fallback_fields?: string[];
+  label_map_error?: string;
 }
 
 export default function ModalPage({ pageId, params, open, onClose }: ModalPageProps) {
+  const { i18n } = useTranslation();
+  const locale = i18n.resolvedLanguage || i18n.language;
   const [pageData, setPageData] = useState<DashboardPageData | null>(null);
   const [loading, setLoading] = useState(false);
   // 图表样式走 UI 字模库主题包管线(useChartDesign): 弹窗页与看板同一套字模(含该页自身设计)
@@ -57,7 +64,7 @@ export default function ModalPage({ pageId, params, open, onClose }: ModalPagePr
         if (!cancelled) setLoading(false);
       });
     return () => { cancelled = true; };
-  }, [open, pageId]);
+  }, [open, pageId, locale]);
 
   const reload = () => {
     if (!pageData?.id) return;
@@ -78,6 +85,7 @@ export default function ModalPage({ pageId, params, open, onClose }: ModalPagePr
             </div>
           ) : pageData ? (
             <div className="relative" style={{ minHeight: 600 }}>
+              <I18nFallbackNotice dashboard={pageData} />
               {pageData.charts?.map((chart: any) => {
                 const pos = chart.position || { x: 0, y: 0, w: 400, h: 300 };
                 // 覆盖层优先：点「刷新数据」后的新结果要即时上屏（不回读 DB 缓存）
@@ -98,6 +106,8 @@ export default function ModalPage({ pageId, params, open, onClose }: ModalPagePr
                       top: pos.y,
                       width: pos.w,
                       height: pos.h,
+                      // 无 DashboardChartCard 外框时由本容器承载卡片底色（含渐变），与画布透明 viewBg 同源
+                      background: visualConfig(styled.config).cardBg || undefined,
                     }}
                   >
                     <DashboardChart
@@ -108,6 +118,7 @@ export default function ModalPage({ pageId, params, open, onClose }: ModalPagePr
                       chartId={chart.id}
                       dashboardId={pageData.id}
                       chartName={chart.name}
+                      labelMap={chart.label_map}
                     />
                   </div>
                 );

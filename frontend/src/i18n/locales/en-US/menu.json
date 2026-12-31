@@ -78,8 +78,10 @@
     "knowledgeBase": "Knowledge Bases",
     "dashboards": "Dashboard Admin",
     "visLibrary": "UI Style Library",
+    "i18n": "Localization",
     "reportTemplates": "Template Center",
     "notificationChannels": "Notification Channels",
+    "embedBoards": "Board Embeds",
     "users": "Users",
     "workspaces": "Workspaces",
     "roles": "Roles & Permissions",
@@ -113,7 +115,8 @@
     "bento": { "label": "Bento Grid", "desc": "Soft rounded cards in a colorful block layout" },
     "glass": { "label": "Glass", "desc": "Dark translucent frosted-glass look" },
     "ainative": { "label": "AI-Native", "desc": "Deep-space neural network with glowing borders" },
-    "medical": { "label": "Medical", "desc": "Fresh blue-green, professional and trustworthy" }
+    "medical": { "label": "Medical", "desc": "Fresh blue-green, professional and trustworthy" },
+    "executive": { "label": "Executive", "desc": "Light operations canvas, blue primary with clean card hierarchy" }
   },
   "switcher": {
     "trigger": "Switch module",

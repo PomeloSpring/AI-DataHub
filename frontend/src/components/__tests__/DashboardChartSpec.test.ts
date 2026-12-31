@@ -120,6 +120,27 @@ describe('buildG2Spec 消费字模样式', () => {
     expect(spec.children[1].style.fill).toBe('#0037CB');
   });
 
+  it('单图卡片背景：渐变 viewBg 画布透明透出且 tooltip 不透明；实色 viewBg 原样进 viewFill', () => {
+    const grad = 'linear-gradient(135deg, #2563eb 0%, #1e3a8a 100%)';
+    const gradSpec: any = buildG2Spec('bar', cols, rows, { xCol: '日期', yCol: '数量' }, false, 800, 400,
+      { ...asLight, viewBg: grad, popoverBg: undefined });
+    expect(gradSpec.theme.view.viewFill).toBe('transparent');
+    expect(gradSpec.theme.tooltip.css['.g2-tooltip']['background-color']).not.toBe('transparent');
+    // 饼图扇区描边等 canvas 属性也不能拿到 CSS linear-gradient(...) 串
+    const pieGradSpec: any = buildG2Spec('pie', ['name', 'value'], [{ name: 'A', value: 1 }], { xCol: 'name', yCol: 'value' }, false, 800, 400,
+      { ...asLight, viewBg: grad });
+    expect(pieGradSpec.style.stroke).toBe('transparent');
+    // 调用方传 transparent（渐变由外层卡片 CSS background 承载）同样不透底 tooltip
+    const transparentSpec: any = buildG2Spec('bar', cols, rows, { xCol: '日期', yCol: '数量' }, false, 800, 400,
+      { ...asLight, viewBg: 'transparent', popoverBg: undefined });
+    expect(transparentSpec.theme.view.viewFill).toBe('transparent');
+    expect(transparentSpec.theme.tooltip.css['.g2-tooltip']['background-color']).not.toBe('transparent');
+    // 实色卡片底行为与改造前一致
+    const solidSpec: any = buildG2Spec('bar', cols, rows, { xCol: '日期', yCol: '数量' }, false, 800, 400,
+      { ...asLight, viewBg: '#eff6ff' });
+    expect(solidSpec.theme.view.viewFill).toBe('#eff6ff');
+  });
+
   it('timeseries_bar：无渐变/无标签时不写对应样式（默认单色无标签）', () => {
     const spec: any = buildG2Spec('timeseries_bar', cols, rows,
       { xCol: '日期', yCol: '数量', gradient: false, showLabel: false }, true, 800, 400, tech);

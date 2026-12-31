@@ -10,6 +10,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 import { useAuthStore } from '../stores/authStore';
 import { useWorkspaceStore } from '../stores/workspaceStore';
 import { useMenuAccess } from '../hooks/useMenuAccess';
+import { hasNonAdminSystemEntry } from '@/lib/menuRegistry';
 import { workspaceLandingPath } from './WorkspaceRoute';
 import { TOUR } from '@/lib/onboarding/guides';
 
@@ -111,7 +112,7 @@ export default function SectionSwitcher({ current }: SectionSwitcherProps) {
           <span className="flex-1">{t("switcher.content")}</span>
           {current === 'content' && <Check className="h-4 w-4 text-primary" />}
         </DropdownMenuItem>}
-        {isAdmin && (
+        {menuAccess.ready && (isAdmin || hasNonAdminSystemEntry(menuAccess.allowed)) && (
           <DropdownMenuItem
             onClick={goSystem}
             className={`flex items-center gap-2 ${current === 'system' ? 'bg-accent' : ''}`}

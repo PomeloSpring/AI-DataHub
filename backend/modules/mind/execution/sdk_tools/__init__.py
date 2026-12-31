@@ -87,8 +87,16 @@ TOOL_SERVER_BUILDERS = {
 
 # 工具组名 → server 名与工具名(用于 allowed_tools 精确预授权)
 TOOL_SERVER_TOOLS = {
-    "catalog": ("datahub_catalog", ["search_metadata", "get_table_schema", "list_datasources"]),
-    "query": ("datahub_query", ["check_sql", "execute_sql"]),
+    "catalog": ("datahub_catalog", [
+        "search_metadata", "get_table_schema", "list_datasources",
+        # Doris 湖仓/外部 Catalog 实时元数据浏览（仅 Chat；handler 内另按物理元数据权限分域）
+        "explore_lakehouse",
+    ]),
+    "query": ("datahub_query", [
+        "check_sql", "execute_sql", "export_query_file",
+        # 会话工作区本地文件多格式互转（仅 Chat，不连库取数）
+        "convert_workspace_file",
+    ]),
     "semantic": ("datahub_semantic", [
         "get_metrics", "get_glossary", "query_by_tags", "knowledge_search",
         # Phase 3: 声明式语义查询工具（与 retrieval 同层，LLM 主路）

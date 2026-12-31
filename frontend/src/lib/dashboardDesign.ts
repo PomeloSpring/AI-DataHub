@@ -24,6 +24,22 @@ const VISUAL_KEYS = ['colorScheme', 'gradient', 'barFade', 'barCap', 'axisLabelS
   'topN', 'bins', 'speedMs', 'rowHeight', 'headerBg', 'zebraBg',
   // 表值图（HTML 表格）字模旋钮：以前表头色/行高/表格字号在渲染里写死，挂字模不生效（§2“存了不生效”）
   'headerColor', 'tableFontSize',
+  // 主题包承载的整套视觉语言旋钮（KPI 排版 / 坐标轴 / 卡片标题与内距 / 进度排行 / 圆环 / 表格与药丸徽标 / 柱线组合）
+  'valueFontSize', 'valueFontWeight', 'valueFontFamily', 'valueLineHeight',
+  'kpiShowLabel', 'kpiLabel', 'kpiLabelColor', 'kpiLabelFontSize', 'kpiCaptionColor', 'kpiDeltaColor', 'kpiSubMarginTop',
+  'kpiGap', 'kpiValueOffset', 'kpiJustify', 'kpiBareCard',
+  'showGrid', 'xGrid', 'axisLine', 'axisTick', 'axisLabelWeight', 'barMaxWidth',
+  'cardPadding', 'headerPadding', 'headerMarginBottom', 'showDescription', 'titleFontFamily',
+  'barHeight', 'barGap', 'barTrackColor', 'barFill', 'barValueFontSize', 'barLabelFontSize',
+  'percentSuffix', 'percentField', 'showPercent', 'maxItems', 'labelPrefix', 'emptyText', 'noDeltaText', 'barValueDecimals', 'kpiDeltaStyle', 'percentColumns',
+  'donutSize', 'donutInnerRatio', 'donutPadAngle', 'donutCaption', 'donutLegendFontSize', 'donutTotalFontSize',
+  'tableBorderWidth', 'headerCellPadding', 'cellPadding', 'headerFontSize', 'headerFontWeight', 'tableLineHeight', 'headerLineHeight',
+  'numberThousands', 'tableMonoNumbers', 'boldFirstColumn', 'boldColumns', 'badgePill',
+  'tableFlushEdges', 'tableLastRowBorder', 'showIndex', 'striped', 'enablePagination', 'pageSize', 'indexLabel',
+  'hiddenColumns', 'rightAlignColumns', 'seriesField', 'defaultKind',
+  'areaStrokeWidth', 'htmlLegend', 'leftAlignColumns', 'donutTotalDecimals', 'emptyDashed', 'badgeGap',
+  // 图例色块圆角与圆环纵向对齐：通用旋钮，未配置时保持默认外观（色块 2px、圆环组居中）
+  'legendSwatchRadius', 'donutVAlign', 'kpiDeltaLineHeight',
   'nodeBg', 'nodeBorder', 'edgeColor', 'direction', 'nodeWidth', 'nodeHeight', 'ranksep', 'nodesep'];
 const TOP_KEYS = ['backgroundColor', 'backgroundImage', 'backgroundSize', 'overlay',
   'mode', 'palette', 'viewBg', 'popoverBg', 'textColor', 'subTextColor', 'gridColor'];
@@ -79,10 +95,80 @@ function pick(source: any, keys: string[]): Record<string, any> {
   }
   return result;
 }
+const cleanMapKey = (v: unknown): string =>
+  typeof v === 'string' && v.trim().length > 0 && v.length <= 128 && !/[<>;{}]/.test(v) ? v.trim() : '';
+/** 表格列名 → 标签/后缀/小数位等对象旋钮的净化（键与值都限安全短文本） */
+function cleanStringMap(raw: unknown): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = cleanMapKey(k);
+    const val = typeof v === 'number' && Number.isFinite(v) ? String(v)
+      : typeof v === 'string' && safeString(v) && v.length <= 80 ? v : undefined;
+    if (key && val !== undefined) out[key] = val;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+function cleanNumberMap(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const key = cleanMapKey(k);
+    const n = Number(v);
+    if (key && Number.isFinite(n) && n >= 0 && n <= 6) out[key] = Math.floor(n);
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+/** 柱线组合系列声明：只收白名单字段，颜色/类型名安全校验，防对象数组被 safeValue 整段剥掉 */
+function cleanSeriesDefs(raw: unknown): Record<string, any>[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Record<string, any>[] = [];
+  for (const item of raw.slice(0, 16)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const key = cleanMapKey(item.key);
+    if (!key) continue;
+    const row: Record<string, any> = { key };
+    const name = typeof item.name === 'string' && safeString(item.name) ? item.name.trim().slice(0, 80) : '';
+    const field = cleanMapKey(item.field);
+    const kind = ['bar', 'line', 'area'].includes(item.kind) ? item.kind : undefined;
+    const color = typeof item.color === 'string' && safeString(item.color) && item.color.length <= 120 ? item.color : undefined;
+    if (name) row.name = name;
+    if (field) row.field = field;
+    if (kind) row.kind = kind;
+    if (color) row.color = color;
+    if (typeof item.right === 'boolean') row.right = item.right;
+    out.push(row);
+  }
+  return out.length ? out : undefined;
+}
 export function visualConfig(config: any) {
   const result = pick(config, VISUAL_KEYS);
   if (config?.axisStyle) result.axisStyle = pick(config.axisStyle, ['gridColor']);
+  const columnLabels = cleanStringMap(config?.columnLabels);
+  const columnSuffix = cleanStringMap(config?.columnSuffix);
+  const columnPrefix = cleanStringMap(config?.columnPrefix);
+  const columnDecimals = cleanNumberMap(config?.columnDecimals);
+  const series = cleanSeriesDefs(config?.series);
+  if (columnLabels) result.columnLabels = columnLabels;
+  if (columnSuffix) result.columnSuffix = columnSuffix;
+  if (columnPrefix) result.columnPrefix = columnPrefix;
+  if (columnDecimals) result.columnDecimals = columnDecimals;
+  if (series) result.series = series;
   return result;
+}
+/** CSS 渐变背景：外层卡片 CSS background 直接支持，但不能塞进 G2 canvas viewFill/stroke。 */
+export function isCssGradientBg(value: unknown): value is string {
+  return typeof value === 'string' && /^\s*(repeating-)?(linear|radial|conic)-gradient\s*\(/i.test(value);
+}
+/**
+ * 图表画布（G2 viewFill / 扇区描边）的安全背景色：
+ * - cardBg 为实色 → 原样使用（与外层卡片同色）；
+ * - cardBg 为 CSS 渐变 → 返回 'transparent'，让外层卡片 CSS background 透出完整渐变，
+ *   避免把 'linear-gradient(...)' 交给 canvas fillStyle（非法值会被忽略成黑底或默认色）。
+ */
+export function chartCanvasBackground(cardBg: unknown, fallback?: string): string {
+  if (typeof cardBg !== 'string' || !cardBg.trim()) return fallback || '';
+  return isCssGradientBg(cardBg) ? 'transparent' : cardBg;
 }
 /**
  * 图形样式净化：标量走 DIAGRAM_KEYS 白名单，`stateKinds` 是唯一的嵌套结构（按档位深合并）。
@@ -169,6 +255,43 @@ function toCardStyle(v: any): Record<string, any> {
   delete out.borderRadius;
   return out;
 }
+export interface ThemePackShell {
+  /** CSS 自定义属性名后缀（不带 `--`），值写 hex 或 HSL 三元组；消费方统一转 HSL 三元组写 `<html>` */
+  colors?: Record<string, string>;
+  /** 原样写入的 CSS 变量（键必须以 `--` 开头，如 `--font-sans` / `--font-display` / `--radius`） */
+  vars?: Record<string, string>;
+  /** 字体样式表地址（仅 https，单独白名单：Google Fonts URL 的 `wght@400;500` 含分号，不能套禁分号的 safeString） */
+  fontUrl?: string;
+}
+const HSL_TRIPLE_RE = /^\d{1,3}(?:\.\d+)?\s+\d{1,3}(?:\.\d+)?%\s+\d{1,3}(?:\.\d+)?%(?:\s*\/\s*(?:0(?:\.\d+)?|1(?:\.0+)?|\d{1,3}(?:\.\d+)?%))?$/;
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+export function sanitizeShell(raw: any): ThemePackShell {
+  const out: ThemePackShell = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  if (raw.colors && typeof raw.colors === 'object' && !Array.isArray(raw.colors)) {
+    const colors: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.colors)) {
+      if (!/^[a-zA-Z][a-zA-Z0-9-]*$/.test(k) || typeof v !== 'string') continue;
+      const val = v.trim();
+      if (HEX_COLOR_RE.test(val) || HSL_TRIPLE_RE.test(val)) colors[k] = val;
+    }
+    if (Object.keys(colors).length) out.colors = colors;
+  }
+  if (raw.vars && typeof raw.vars === 'object' && !Array.isArray(raw.vars)) {
+    const vars: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.vars)) {
+      if (!/^--[a-zA-Z0-9-]+$/.test(k) || typeof v !== 'string') continue;
+      const val = v.trim();
+      if (val && val.length <= 160 && safeString(val)) vars[k] = val;
+    }
+    if (Object.keys(vars).length) out.vars = vars;
+  }
+  if (typeof raw.fontUrl === 'string') {
+    const u = raw.fontUrl.trim();
+    if (u.length <= 512 && /^https:\/\/[a-zA-Z0-9.\-/_?=&:%+@~;]+$/.test(u)) out.fontUrl = u;
+  }
+  return out;
+}
 export function sanitizePack(style: any): Record<string, any> {
   const s = style || {};
   const map = (src: any, fn: (v: any) => any) => {
@@ -176,6 +299,7 @@ export function sanitizePack(style: any): Record<string, any> {
     for (const [k, v] of Object.entries(src || {})) if (v && typeof v === 'object' && !Array.isArray(v)) out[k] = fn(v);
     return out;
   };
+  const shell = sanitizeShell(s.shell);
   return {
     ...pick(s, ['viewBg', 'popoverBg', 'textColor', 'subTextColor', 'gridColor']),
     mode: s.mode === 'dark' || s.mode === 'light' ? s.mode : undefined,
@@ -187,6 +311,8 @@ export function sanitizePack(style: any): Record<string, any> {
     widgets: map(s.widgets, (v) => pick(v, WIDGET_KEYS)),
     // 画布类产物（流程图/状态机/架构图/时序图/脑图）的排版语汇：与 charts/widgets 同层、不同命名空间
     diagrams: map(s.diagrams, sanitizeDiagram),
+    // 系统外壳（侧栏/背景/主色/字体/圆角）段：仅非空时挂载，保持无 shell 主题包的既有形状不变
+    ...(Object.keys(shell).length ? { shell } : {}),
   };
 }
 /**
@@ -652,6 +778,478 @@ export function pageSizeOf(cfg: Record<string, any> | undefined): number {
   return Math.min(n, TABLE_VALUE_PAGE_SIZE_MAX);
 }
 export const chartDataKey = (data: any) => JSON.stringify(data || {});
+
+// ── 数据页 / 嵌入增强配置（结构化对象，由专用净化器与渲染分支显式消费）──────────
+// 不进 VISUAL_KEYS：pick/safeValue 只收标量，对象型键交给通用白名单会被剥掉或丢失结构。
+
+export type FilterBarAlign = 'between' | 'left' | 'center' | 'right';
+export type FilterBarWrap = 'wrap' | 'nowrap';
+
+export interface FilterBarConfig {
+  enabled: boolean;
+  sticky: boolean;
+  autoApply: boolean;
+  subtitle: string;
+  showUpdatedAt: boolean;
+  /** 隐藏的参数名：参数定义与取数下发不受影响，只是不在顶部开输入口 */
+  hiddenParams: string[];
+  /** 参数顺序（按参数名）；未列入的参数保持原相对顺序排在已列项之后 */
+  paramOrder: string[];
+  /** 以下样式/布局旋钮均可选：缺省值与历史内联/Tailwind 观感完全一致，存量看板零视觉变化 */
+  visible?: boolean;
+  backgroundColor?: string;
+  textColor?: string;
+  labelColor?: string;
+  borderColor?: string;
+  showBorder?: boolean;
+  borderRadius?: number;
+  paddingX?: number;
+  /** 缺省：紧凑栏 10px（py-2.5）、默认参数带 8px（py-2） */
+  paddingY?: number;
+  controlHeight?: number;
+  fontSize?: number;
+  gap?: number;
+  /** 缺省：各参数控件按类型原宽；设置后统一宽度（px） */
+  controlWidth?: number;
+  align?: FilterBarAlign;
+  wrap?: FilterBarWrap;
+  showQueryButton?: boolean;
+  showResetButton?: boolean;
+  queryLabel?: string;
+  resetLabel?: string;
+}
+
+/** 经 sanitizeFilterBarConfig / filterBarConfigOf 解析后的完整配置（带默认值，paddingY/controlWidth 除外） */
+export interface ResolvedFilterBarConfig extends FilterBarConfig {
+  visible: boolean;
+  backgroundColor: string;
+  textColor: string;
+  labelColor: string;
+  borderColor: string;
+  showBorder: boolean;
+  borderRadius: number;
+  paddingX: number;
+  controlHeight: number;
+  fontSize: number;
+  gap: number;
+  align: FilterBarAlign;
+  wrap: FilterBarWrap;
+  showQueryButton: boolean;
+  showResetButton: boolean;
+  queryLabel: string;
+  resetLabel: string;
+}
+
+const safeCssText = (v: unknown, max: number): string =>
+  typeof v === 'string' && v.length <= max && safeString(v) ? v.trim() : '';
+const fbNumber = (v: unknown, min: number, max: number, fallback?: number): number | undefined => {
+  const n = Number(v);
+  if (v === undefined || v === null || v === '' || !Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+};
+
+export function sanitizeFilterBarConfig(raw: any): ResolvedFilterBarConfig {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const text = typeof src.subtitle === 'string' && safeString(src.subtitle) ? src.subtitle.trim().slice(0, 200) : '';
+  const names = (v: unknown): string[] => Array.isArray(v)
+    ? Array.from(new Set(v.filter((s): s is string => typeof s === 'string' && !!s.trim()).map(s => s.trim()))).slice(0, 100)
+    : [];
+  const align: FilterBarAlign = ['between', 'left', 'center', 'right'].includes(src.align) ? src.align : 'between';
+  const paddingY = fbNumber(src.paddingY, 0, 60);
+  const controlWidth = fbNumber(src.controlWidth, 60, 480);
+  return {
+    enabled: src.enabled === true,
+    sticky: src.sticky !== false,
+    autoApply: src.autoApply === true,
+    subtitle: text,
+    showUpdatedAt: src.showUpdatedAt !== false,
+    hiddenParams: names(src.hiddenParams),
+    paramOrder: names(src.paramOrder),
+    visible: src.visible !== false,
+    backgroundColor: safeCssText(src.backgroundColor, 300),
+    textColor: safeCssText(src.textColor, 120),
+    labelColor: safeCssText(src.labelColor, 120),
+    borderColor: safeCssText(src.borderColor, 120),
+    showBorder: src.showBorder !== false,
+    borderRadius: fbNumber(src.borderRadius, 0, 40, 0)!,
+    paddingX: fbNumber(src.paddingX, 0, 120, 16)!,
+    ...(paddingY !== undefined ? { paddingY } : {}),
+    controlHeight: fbNumber(src.controlHeight, 24, 64, 32)!,
+    fontSize: fbNumber(src.fontSize, 10, 20, 12)!,
+    gap: fbNumber(src.gap, 0, 64, 16)!,
+    ...(controlWidth !== undefined ? { controlWidth } : {}),
+    align,
+    wrap: src.wrap === 'nowrap' ? 'nowrap' : 'wrap',
+    showQueryButton: src.showQueryButton !== false,
+    showResetButton: src.showResetButton !== false,
+    queryLabel: safeCssText(src.queryLabel, 30),
+    resetLabel: safeCssText(src.resetLabel, 30),
+  };
+}
+
+/** 紧凑筛选栏实际渲染的参数行：剔除 hiddenParams，并按 paramOrder 稳定排序（只动顺序与显隐，不改参数值） */
+export function filterBarParamRows<T extends { param: { name: string } }>(
+  rows: T[], fb: Pick<FilterBarConfig, 'hiddenParams' | 'paramOrder'>,
+): T[] {
+  const hidden = new Set(fb.hiddenParams || []);
+  const visible = rows.filter(r => !hidden.has(r.param.name));
+  const order = fb.paramOrder || [];
+  if (!order.length) return visible;
+  const rank = new Map(order.map((name, i) => [name, i]));
+  return visible
+    .map((row, idx) => ({ row, idx, pos: rank.get(row.param.name) }))
+    .sort((a, b) => {
+      const pa = a.pos ?? order.length;
+      const pb = b.pos ?? order.length;
+      return pa !== pb ? pa - pb : a.idx - b.idx;
+    })
+    .map(x => x.row);
+}
+
+/**
+ * 读看板 filters.filterBar；副标题仅在 filterBar 未显式写过 `subtitle` 键时回退 pageHeader.subtitle。
+ * 用户在面板里把说明清空（显式写 `subtitle: ''`）后不再被 pageHeader.subtitle 顶回来。
+ */
+export function filterBarConfigOf(filters: any): ResolvedFilterBarConfig {
+  const fb = sanitizeFilterBarConfig(filters?.filterBar);
+  const rawFb = filters?.filterBar;
+  const hasExplicitSubtitle = !!rawFb && typeof rawFb === 'object' && 'subtitle' in rawFb;
+  if (!hasExplicitSubtitle && !fb.subtitle) {
+    const sub = filters?.pageHeader?.subtitle;
+    if (typeof sub === 'string' && safeString(sub)) fb.subtitle = sub.slice(0, 200);
+  }
+  return fb;
+}
+
+/**
+ * 可出现在顶部筛选栏的参数名候选：剔除空名、重名与画布控件已驱动的键，
+ * 排序复用 filterBarParamRows（与运行期渲染同源），保留被隐藏项以便重新勾回。
+ */
+export function filterBarCandidateNames(names: string[], drivenKeys: string[], paramOrder: string[]): string[] {
+  const driven = new Set(drivenKeys || []);
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const raw of names || []) {
+    const name = String(raw || '').trim();
+    if (!name || driven.has(name) || seen.has(name)) continue;
+    seen.add(name);
+    unique.push(name);
+  }
+  return filterBarParamRows(unique.map(name => ({ param: { name } })), { hiddenParams: [], paramOrder })
+    .map(r => r.param.name);
+}
+
+export interface KpiDisplayConfig {
+  valueField?: string;
+  valueTemplate?: string;
+  valueDecimals?: number;
+  deltaField?: string;
+  deltaLabel?: string;
+  deltaUnit?: string;
+  deltaDecimals?: number;
+  unit?: string;
+  captionField?: string;
+  captionTemplate?: string;
+  caption?: string;
+}
+
+const KPI_TEXT_KEYS = ['valueField', 'valueTemplate', 'deltaField', 'deltaLabel', 'deltaUnit', 'unit',
+  'captionField', 'captionTemplate', 'caption'] as const;
+// KPI 副行模板允许 {value} / {列名} 花括号占位，但禁尖括号与脚本/CSS 注入片段
+const safeKpiText = (v: unknown, max: number): string | undefined =>
+  typeof v === 'string' && v.length <= max && !/url\s*\(|javascript:|expression\s*\(|[<>;]/i.test(v)
+    ? v.trim() : undefined;
+const kpiDecimalsOf = (v: unknown): number | undefined => {
+  const n = Number(v);
+  return v !== undefined && v !== null && v !== '' && Number.isInteger(n) && n >= 0 && n <= 4 ? n : undefined;
+};
+
+export function sanitizeKpiConfig(raw: any): KpiDisplayConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out: KpiDisplayConfig = {};
+  for (const key of KPI_TEXT_KEYS) {
+    const v = safeKpiText(raw[key], key === 'captionTemplate' || key === 'caption' || key === 'valueTemplate' ? 300 : 120);
+    if (v) out[key] = v;
+  }
+  const valueDecimals = kpiDecimalsOf(raw.valueDecimals);
+  const deltaDecimals = kpiDecimalsOf(raw.deltaDecimals);
+  if (valueDecimals !== undefined) out.valueDecimals = valueDecimals;
+  if (deltaDecimals !== undefined) out.deltaDecimals = deltaDecimals;
+  return Object.keys(out).length ? out : undefined;
+}
+
+export const kpiConfigOf = (config: any): KpiDisplayConfig | undefined => sanitizeKpiConfig(config?.kpi);
+
+/** KPI 数值展示：已是百分数口径的值（SQL 已乘 100）不再乘 100，只保留合理小数位与千分位 */
+function formatKpiValue(v: unknown, signed = false, decimals?: number): string {
+  if (v === undefined || v === null || v === '') return '-';
+  const n = Number(v);
+  if (!Number.isFinite(n)) return String(v);
+  if (decimals !== undefined) {
+    const body = Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+    if (n < 0) return `-${body}`;
+    return signed && n > 0 ? `+${body}` : body;
+  }
+  const rounded = Math.round(n * 100) / 100;
+  const abs = Math.abs(rounded);
+  const body = abs.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: Number.isInteger(rounded) ? 0 : 2,
+  });
+  if (n < 0) return `-${body}`;
+  return signed && n > 0 ? `+${body}` : body;
+}
+
+const interpolateKpiText = (tpl: string, row: Record<string, any>, capVal: string): string =>
+  tpl.replace(/\{value\}/g, capVal).replace(/\{([^}{]+)\}/g, (_, col: string) => {
+    const v = row[col.trim()];
+    return v === undefined || v === null ? '' : formatKpiValue(v);
+  }).trim();
+
+export interface KpiCardModel {
+  hasValue: boolean;
+  valueText: string;
+  unit: string;
+  hasDelta: boolean;
+  deltaText: string;
+  /** 分段渲染用：带符号数值+单位（如 `+12.3%`）与说明文字（如 `vs previous period`） */
+  deltaValueText: string;
+  deltaLabelText: string;
+  deltaUp: boolean | null;
+  hasCaption: boolean;
+  captionText: string;
+}
+
+/**
+ * 首行 KPI 模型：主值（valueField/yCol 或 valueTemplate）+ 单位、可选环比行（deltaField 数值为百分数，带正负号）、
+ * 可选副行说明（captionTemplate 优先，支持 {value}=captionField 值与其它 {列名} 插值；否则静态 caption）。
+ */
+export function kpiCardModel(rows: any[], kpi: KpiDisplayConfig, fallbackValueField = ''): KpiCardModel {
+  const row = Array.isArray(rows) && rows.length && rows[0] && typeof rows[0] === 'object' ? rows[0] : null;
+  if (!row) {
+    return { hasValue: false, valueText: '-', unit: '', hasDelta: false, deltaText: '', deltaValueText: '', deltaLabelText: '', deltaUp: null, hasCaption: false, captionText: '' };
+  }
+  const field = kpi.valueField || fallbackValueField || '';
+  const rawValue = field ? row[field] : undefined;
+  const unit = kpi.unit || '';
+  const valueText = formatKpiValue(rawValue, false, kpi.valueDecimals);
+  const deltaRaw = kpi.deltaField ? row[kpi.deltaField] : undefined;
+  const hasDelta = deltaRaw !== undefined && deltaRaw !== null && deltaRaw !== '' && Number.isFinite(Number(deltaRaw));
+  const deltaUp = hasDelta ? (Number(deltaRaw) > 0 ? true : Number(deltaRaw) < 0 ? false : null) : null;
+  const deltaUnit = kpi.deltaUnit ?? '%';
+  const deltaLabel = kpi.deltaLabel ?? 'vs previous period';
+  const deltaValueText = hasDelta ? `${formatKpiValue(deltaRaw, true, kpi.deltaDecimals)}${deltaUnit}` : '';
+  const deltaLabelText = hasDelta && deltaLabel ? deltaLabel : '';
+  const deltaText = hasDelta ? `${deltaValueText}${deltaLabel ? ` ${deltaLabel}` : ''}`.trim() : '';
+
+  let captionText = '';
+  if (kpi.captionTemplate) {
+    const valueField = kpi.captionField || '';
+    const capVal = valueField ? formatKpiValue(row[valueField]) : '';
+    captionText = interpolateKpiText(kpi.captionTemplate, row, capVal);
+  } else if (kpi.caption) {
+    captionText = kpi.caption;
+  }
+  if (kpi.valueTemplate) {
+    const tplVal = interpolateKpiText(kpi.valueTemplate, row, valueText);
+    return {
+      hasValue: !!tplVal, valueText: tplVal || '-', unit: '',
+      hasDelta, deltaText, deltaValueText, deltaLabelText, deltaUp,
+      hasCaption: !!captionText, captionText,
+    };
+  }
+  return {
+    hasValue: rawValue !== undefined && rawValue !== null && rawValue !== '',
+    valueText: rawValue !== undefined && rawValue !== null && rawValue !== '' ? valueText : '-',
+    unit: valueText !== '-' ? unit : '',
+    hasDelta, deltaText, deltaValueText, deltaLabelText, deltaUp,
+    hasCaption: !!captionText, captionText,
+  };
+}
+
+export type BadgeTone = 'blue' | 'green' | 'amber' | 'red' | 'purple' | 'slate';
+/** 业务语义档位别名（success/warn/bad/neutral 语义 → 令牌色档），未知值不猜色 */
+const BADGE_TONE_ALIAS: Record<string, BadgeTone> = { good: 'green', warn: 'amber', bad: 'red', neutral: 'slate' };
+const canonicalBadgeToneKey = (tone: unknown): unknown =>
+  (typeof tone === 'string' && tone in BADGE_TONE_ALIAS ? BADGE_TONE_ALIAS[tone] : tone);
+const BADGE_TONE_TOKENS: Record<BadgeTone, string> = {
+  blue: '--primary',
+  green: '--chart-2',
+  amber: '--chart-3',
+  red: '--destructive',
+  purple: '--chart-5',
+  slate: '--muted-foreground',
+};
+
+/** 徽标配色：统一取 CSS 主题变量（不写死 hex），浅底/边框用 alpha 派生 */
+export function badgeToneStyle(tone: unknown): { color: string; background: string; borderColor: string } {
+  const token = BADGE_TONE_TOKENS[(typeof tone === 'string' ? tone : '') as BadgeTone] || BADGE_TONE_TOKENS.slate;
+  return {
+    color: `hsl(var(${token}))`,
+    background: `hsl(var(${token}) / 0.12)`,
+    borderColor: `hsl(var(${token}) / 0.35)`,
+  };
+}
+
+/** 字体旋钮 → CSS font-family：`'display'` / `'sans'` 引用外壳变量，让 shell.vars 改字体即时联动到图表标题与 KPI 值 */
+export function fontFamilyValue(v: unknown): string | undefined {
+  if (typeof v !== 'string' || !v.trim()) return undefined;
+  const s = v.trim();
+  if (s === 'display') return "var(--font-display, Sora, 'IBM Plex Sans', ui-sans-serif, sans-serif)";
+  if (s === 'sans') return "var(--font-sans, 'IBM Plex Sans', ui-sans-serif, system-ui, sans-serif)";
+  if (s === 'mono') return 'var(--font-mono, monospace)';
+  return safeString(s) && s.length <= 200 ? s : undefined;
+}
+
+/** 药丸徽标配色（参考站 Badge tone 语义）：green=success/15、amber=warning/20+warning-foreground、red=destructive/10、slate=muted */
+export function badgePillToneStyle(tone: unknown): { color: string; background: string; borderColor: string } {
+  switch (canonicalBadgeToneKey(tone)) {
+    case 'green':
+      return { color: 'hsl(var(--success, 157 84% 26%))', background: 'hsl(var(--success, 157 84% 26%) / 0.15)', borderColor: 'transparent' };
+    case 'amber':
+      return { color: 'hsl(var(--warning-foreground, 35 76% 32%))', background: 'hsl(var(--warning, 38 84% 57%) / 0.2)', borderColor: 'transparent' };
+    case 'red':
+      return { color: 'hsl(var(--destructive))', background: 'hsl(var(--destructive) / 0.1)', borderColor: 'transparent' };
+    case 'blue':
+      return { color: 'hsl(var(--primary))', background: 'hsl(var(--primary) / 0.12)', borderColor: 'transparent' };
+    case 'purple':
+      return { color: 'hsl(var(--chart-5))', background: 'hsl(var(--chart-5) / 0.14)', borderColor: 'transparent' };
+    case 'slate':
+    default:
+      return { color: 'hsl(var(--muted-foreground))', background: 'hsl(var(--muted))', borderColor: 'transparent' };
+  }
+}
+
+const cleanColName = (v: unknown): string =>
+  typeof v === 'string' && v.trim() && v.length <= 128 && !/[<>;]/.test(v) ? v.trim() : '';
+
+export function hiddenColumnsOf(config: any): string[] {
+  const raw = config?.hiddenColumns;
+  if (!Array.isArray(raw)) return [];
+  return Array.from(new Set(raw.map(cleanColName).filter(Boolean)));
+}
+
+/** 表值图可见列：过滤 hiddenColumns；若全部列被隐藏则回退全量，避免渲染一张 0 列空表 */
+export function visibleTableColumns(columns: string[], config: any): string[] {
+  const hidden = new Set(hiddenColumnsOf(config));
+  if (!hidden.size) return columns;
+  const visible = columns.filter(c => !hidden.has(c));
+  return visible.length ? visible : columns;
+}
+
+export interface BadgeFlagRule {
+  field: string; label: string; tone: BadgeTone; targetField?: string;
+}
+export interface CellBadgeRule {
+  field: string; value: string; label: string; tone: BadgeTone;
+  /** 前缀匹配（如 'Offline'）：存在时忽略 value 精确相等，徽标可配 useCellValue 显示原单元格文本 */
+  prefix?: string;
+  /** 动态色档列名：从同行另一列读色档名（good/warn/bad/neutral 或 blue/green/...），未知落 slate */
+  toneField?: string;
+  /** true 时徽标文本取格式化后的单元格值而非静态 label（用于带日期的动态状态文本） */
+  useCellValue?: boolean;
+}
+
+const cleanTone = (t: unknown): BadgeTone => {
+  const key = canonicalBadgeToneKey(t);
+  return (typeof key === 'string' && key in BADGE_TONE_TOKENS ? key : 'blue') as BadgeTone;
+};
+
+/** 动态色档列取值：认别名与标准色档，未识别值落 slate（中性灰），不误染成主色 */
+export function badgeToneOf(t: unknown): BadgeTone {
+  const key = canonicalBadgeToneKey(t);
+  return (typeof key === 'string' && key in BADGE_TONE_TOKENS ? key : 'slate') as BadgeTone;
+}
+
+export function badgeFlagRulesOf(config: any): BadgeFlagRule[] {
+  const raw = config?.badgeFlagColumns;
+  if (!Array.isArray(raw)) return [];
+  const out: BadgeFlagRule[] = [];
+  for (const r of raw.slice(0, 32)) {
+    if (!r || typeof r !== 'object') continue;
+    const field = cleanColName(r.field);
+    const label = typeof r.label === 'string' ? r.label.trim().slice(0, 40) : '';
+    if (!field || !label) continue;
+    const targetField = cleanColName(r.targetField);
+    out.push({ field, label, tone: cleanTone(r.tone), ...(targetField ? { targetField } : {}) });
+  }
+  return out;
+}
+
+export function cellBadgeRulesOf(config: any): CellBadgeRule[] {
+  const raw = config?.cellBadges;
+  if (!Array.isArray(raw)) return [];
+  const out: CellBadgeRule[] = [];
+  for (const r of raw.slice(0, 64)) {
+    if (!r || typeof r !== 'object') continue;
+    const field = cleanColName(r.field);
+    if (!field) continue;
+    const prefix = typeof r.prefix === 'string' && r.prefix.length > 0 && r.prefix.length <= 128 && !/[<>;]/.test(r.prefix) ? r.prefix : '';
+    if (r.value === undefined || r.value === null) {
+      if (!prefix) continue;
+    }
+    const value = r.value === undefined || r.value === null ? '' : String(r.value);
+    const label = typeof r.label === 'string' && r.label.trim() ? r.label.trim().slice(0, 80) : value;
+    const toneField = cleanColName(r.toneField);
+    out.push({
+      field, value, label, tone: cleanTone(r.tone),
+      ...(prefix ? { prefix } : {}),
+      ...(toneField ? { toneField } : {}),
+      ...(r.useCellValue === true ? { useCellValue: true } : {}),
+    });
+  }
+  return out;
+}
+
+/** 画布内页头（标题 + 导语）净化：仅纯文本，禁 HTML/脚本/超长文本 */
+export function sanitizePageHeader(raw: any): { title?: string; intro?: string } | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out: { title?: string; intro?: string } = {};
+  if (typeof raw.title === 'string' && safeString(raw.title) && raw.title.trim()) out.title = raw.title.trim().slice(0, 200);
+  if (typeof raw.intro === 'string' && safeString(raw.intro) && raw.intro.trim()) out.intro = raw.intro.trim().slice(0, 500);
+  return out.title || out.intro ? out : null;
+}
+
+/** 标记列真值判定：1 / true / '1' / 'true' 为真，0 / false / 空为假 */
+export function isFlagOn(v: unknown): boolean {
+  if (v === true || v === 1) return true;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    return s === '1' || s === 'true';
+  }
+  return false;
+}
+
+export interface TableRowFilterRule {
+  field: string;
+  op: 'eq' | 'neq';
+  value: string;
+}
+
+export function tableRowFiltersOf(config: any): TableRowFilterRule[] {
+  const raw = config?.filters;
+  if (!Array.isArray(raw)) return [];
+  const out: TableRowFilterRule[] = [];
+  for (const r of raw.slice(0, 32)) {
+    if (!r || typeof r !== 'object') continue;
+    const field = cleanColName(r.field);
+    if (!field || r.value === undefined || r.value === null || r.value === '') continue;
+    out.push({ field, op: r.op === 'neq' ? 'neq' : 'eq', value: String(r.value) });
+  }
+  return out;
+}
+
+/** 表值图行过滤（规则写在 config.filters，与列隐藏/徽标同处消费；字符串化后比较，兼容数值 1 与 '1'） */
+export function filterTableRows(rows: any[], config: any): any[] {
+  const rules = tableRowFiltersOf(config);
+  if (!rules.length || !Array.isArray(rows)) return rows;
+  return rows.filter(row => rules.every(r => {
+    const cell = row?.[r.field];
+    const eq = cell !== undefined && cell !== null && String(cell) === r.value;
+    return r.op === 'eq' ? eq : !eq;
+  }));
+}
+
 const intersects = (a: Rect, b: Rect) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
 export function applyLayout(charts: DashboardChart[], style: any, canvas: { width: number; height: number }) {
   const grid = sanitizeStyle(style).grid || {};

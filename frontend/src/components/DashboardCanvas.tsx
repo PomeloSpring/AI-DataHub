@@ -4,7 +4,10 @@ import DashboardChart from './DashboardChart';
 import { useDashboardStore, type Dashboard, type DashboardChart as ChartModel } from '@/stores/dashboardStore';
 import type { VisComponent } from '@/api/visLibrary';
 import { useThemeStore } from '@/stores/themeStore';
-import { chartData, chartRect, chartZIndex, getCanvas, isChartHidden, resolveChartDesign, resolveDashboardDesign, visualConfig, legacyCanvasFilters, type Rect } from '@/lib/dashboardDesign';
+import { chartData, chartRect, chartZIndex, fontFamilyValue, getCanvas, isChartHidden, pageSizeOf, resolveChartDesign, resolveDashboardDesign, sanitizePageHeader, visualConfig, chartCanvasBackground, legacyCanvasFilters, type Rect } from '@/lib/dashboardDesign';
+import { DashboardRenderModeContext } from '@/lib/dashboardRenderMode';
+import { Button } from '@/components/ui/button';
+import { RotateCcw } from 'lucide-react';
 import { paramBusinessName, paramDiagnosticHint } from '@/lib/dashboardParamAssembly';
 import { PAGE_COLUMNS, PAGE_ROW, pageBreakpoint, pageGap, pageGapsOf, pagePixelRect, resolvePageLayout, type PageBreakpoint, type PageItem } from '@/lib/dashboardPageLayout';
 import { thumbnailGeometry } from '@/lib/dashboardThumbnail';
@@ -24,13 +27,15 @@ function hasParamValue(value: unknown): boolean {
   return true;
 }
 
-export const DashboardChartCard = memo(function DashboardChartCard({ chart, design, items, actions, draft = false, interactive, demoBadge, dashboardId, motionAnimate }: {
+export const DashboardChartCard = memo(function DashboardChartCard({ chart, design, items, actions, draft = false, interactive, demoBadge, dashboardId, motionAnimate, variant = 'default' }: {
   chart: ChartModel; design: ReturnType<typeof resolveDashboardDesign>; items: VisComponent[];
   actions?: ReactNode; draft?: boolean; interactive?: boolean; demoBadge?: boolean;
   /** 所属看板：刷新/查询按钮按它发起重查询；缺省时回退图表自带的 dashboard_id */
   dashboardId?: number;
   /** 图表入场动画（板上动效预设的 chart 段）；缺省 = 不写 animate 键，与改造前逐字节相同 */
   motionAnimate?: Record<string, any> | false;
+  /** embed = 嵌入卡片：无右上角动作与内部悬浮刷新，骨架屏 + 完整错因 + 卡内重试 */
+  variant?: 'default' | 'embed';
 }) {
   const { t } = useTranslation(['dashboard']);
   const resolved = resolveChartDesign(chart.config, design, items, chart.chart_type);
@@ -44,6 +49,10 @@ export const DashboardChartCard = memo(function DashboardChartCard({ chart, desi
   const paramValues = useDashboardStore(s => s.paramValues);
   const pageParamValues = useDashboardStore(s => s.pageParamValues);
   const dashboard = useDashboardStore(s => s.dashboards.find(d => d.id === (dashboardId ?? s.currentId)));
+  const isEmbed = variant === 'embed';
+  const chartRefreshing = useDashboardStore(s => s.refreshingChartIds.has(chart.id));
+  const boardRefreshing = useDashboardStore(s => s.refreshingBoardIds.has(dashboardId ?? s.currentId ?? 0));
+  const boardChartRefreshed = useDashboardStore(s => s.boardRefreshedIds.has(chart.id));
   const cfg = visualConfig(resolved.config);
   const widget = chart.chart_type.startsWith('widget_');
   const ws = resolved.config.widgetStyle || {};
@@ -64,7 +73,16 @@ export const DashboardChartCard = memo(function DashboardChartCard({ chart, desi
       nameOf: u => paramBusinessName(u, { charts: dashboard?.charts, params }),
     });
   }, [widget, paramDiag, paramValues, pageParamValues, dashboard]);
-  return <div className="adh-chart-card relative flex h-full min-h-0 w-full flex-col overflow-hidden rounded-lg border" style={{
+  const description = !widget && typeof resolved.config.description === 'string' ? resolved.config.description.trim() : '';
+  const showSkeleton = isEmbed && !widget && !paramDiag?.notice
+    && (chartRefreshing || (boardRefreshing && !boardChartRefreshed) || (!liveCache && !chart.data_cache && !draft));
+  const handleRetry = () => {
+    void useDashboardStore.getState().refreshSingleChart(chart.id, {
+      dashboardId: dashboardId ?? chart.dashboard_id, chartName: chart.name,
+      ...(chart.chart_type === 'table_value' ? { page_size: pageSizeOf(resolved.config), page_num: 1 } : {}),
+    });
+  };
+  return <div className="adh-chart-card relative flex h-full min-h-0 w-full flex-col overflow-hidden rounded-lg border" data-variant={variant} style={{
     height: '100%', minHeight: 0, boxSizing: 'border-box',
     background: (widget ? ws.backgroundColor : undefined) || cfg.cardBg || base,
     border: cfg.cardBorder || cfg.borderStyle,
@@ -73,42 +91,101 @@ export const DashboardChartCard = memo(function DashboardChartCard({ chart, desi
     color: cfg.labelColor || resolved.visual.textColor || (dark ? '#e2e8f0' : '#111827'),
     ...(widget ? { borderColor: ws.borderColor, borderWidth: ws.borderWidth, opacity: ws.opacity } : {}),
   }}>
-    {!widget && <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-2 text-sm" style={{
+    {!widget && isEmbed && (
+      <div className="shrink-0 px-3 pb-1 pt-2.5" style={{ background: cfg.titleBarBg, color: cfg.titleColor || cfg.labelColor }}>
+        <div className="flex min-w-0 items-center gap-1.5 text-sm">
+          <span className="truncate font-semibold" style={{ fontSize: cfg.titleFontSize, fontWeight: cfg.titleFontWeight }}>{chart.name}</span>
+          {demoBadge && chart.config?.[TEMPLATE_DEMO_KEY] === true && <span
+            title={t('canvas.demoHint')}
+            className="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-1 text-[10px] font-normal leading-4 text-amber-600">{t('canvas.demoBadge')}</span>}
+        </div>
+        {description && <p className="mt-0.5 line-clamp-1 text-xs" title={description} style={{ color: resolved.visual.subTextColor || undefined }}>{description}</p>}
+      </div>
+    )}
+    {!widget && !isEmbed && !cfg.kpiBareCard && <div className={`flex shrink-0 flex-col text-sm ${cfg.headerPadding !== undefined ? '' : 'px-3 py-2'}`} style={{
       background: cfg.titleBarBg, color: cfg.titleColor || cfg.labelColor,
-            fontSize: cfg.titleFontSize, fontWeight: cfg.titleFontWeight,
+      fontSize: cfg.titleFontSize, fontWeight: cfg.titleFontWeight, fontFamily: fontFamilyValue(cfg.titleFontFamily),
+      padding: cfg.headerPadding !== undefined ? cfg.headerPadding : undefined,
+      marginBottom: cfg.headerMarginBottom !== undefined ? Number(cfg.headerMarginBottom) : undefined,
       borderBottom: cfg.showUnderline ? `1px solid ${cfg.underlineColor || 'hsl(var(--border))'}` : undefined,
     }}>
-      <span className="flex min-w-0 items-center gap-1.5">
-        <span className="truncate font-medium">{chart.name}</span>
-        {demoBadge && chart.config?.[TEMPLATE_DEMO_KEY] === true && <span
-          title={t('canvas.demoHint')}
-          className="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-1 text-[10px] font-normal leading-4 text-amber-600">{t('canvas.demoBadge')}</span>}
-        {paramHint && <span
-          title={paramHint.title}
-          className="shrink-0 rounded border border-orange-500/40 bg-orange-500/10 px-1 text-[10px] font-normal leading-4 text-orange-700">{paramHint.text}</span>}
-        {/* 本次取数未完成（数据源并发排队超限 / 超时 / 被拒）：卡片上留着可见标记 + 完整原因，
-            不得只靠一次就消失的 toast 把“在排队”说成“没变化”（no-silent-degradation） */}
-        {paramDiag?.notice && <span
-          title={t('canvas.fetchIncompleteTitle', { notice: paramDiag.notice })}
-          className="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-1 text-[10px] font-normal leading-4 text-amber-600">{t('canvas.fetchIncomplete')}</span>}
-      </span>
-      {actions}
+      <div className="flex items-center justify-between gap-2">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate font-medium" style={{ lineHeight: cfg.headerPadding !== undefined ? '24px' : undefined, fontWeight: cfg.titleFontWeight !== undefined ? Number(cfg.titleFontWeight) : 600 }}>{chart.name}</span>
+          {demoBadge && chart.config?.[TEMPLATE_DEMO_KEY] === true && <span
+            title={t('canvas.demoHint')}
+            className="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-1 text-[10px] font-normal leading-4 text-amber-600">{t('canvas.demoBadge')}</span>}
+          {paramHint && <span
+            title={paramHint.title}
+            className="shrink-0 rounded border border-orange-500/40 bg-orange-500/10 px-1 text-[10px] font-normal leading-4 text-orange-700">{paramHint.text}</span>}
+          {/* 本次取数未完成（数据源并发排队超限 / 超时 / 被拒）：卡片上留着可见标记 + 完整原因，
+              不得只靠一次就消失的 toast 把“在排队”说成“没变化”（no-silent-degradation） */}
+          {paramDiag?.notice && <span
+            title={t('canvas.fetchIncompleteTitle', { notice: paramDiag.notice })}
+            className="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-1 text-[10px] font-normal leading-4 text-amber-600">{t('canvas.fetchIncomplete')}</span>}
+        </span>
+        {actions}
+      </div>
+      {cfg.showDescription && description && (
+        <p className="mt-0.5 line-clamp-2 font-normal" style={{ fontSize: 12, lineHeight: '16px', color: resolved.visual.subTextColor || undefined }} title={description}>{description}</p>
+      )}
     </div>}
-    {widget && actions && <div className="absolute right-0 top-0 z-20">{actions}</div>}
+    {!isEmbed && widget && actions && <div className="absolute right-0 top-0 z-20">{actions}</div>}
     {resolved.missing.length > 0 && <span className="px-2 text-xs text-amber-600" title={resolved.missing.join(', ')}>{t('canvas.missingCard')}</span>}
-    <div {...(inertWidget ? { inert: '' } as any : {})} className="relative min-h-0 flex-1 overflow-hidden" style={{ padding: widget ? ws.padding : 4, color: ws.textColor, fontSize: ws.fontSize }}>
-      <DashboardChart chartType={chart.chart_type} data={chartData(liveCache ? { ...chart, data_cache: liveCache } : chart)} config={resolved.config}
-        visual={{ ...resolved.visual, viewBg: cfg.cardBg || resolved.visual.viewBg }} chartId={draft ? undefined : chart.id}
-        dashboardId={dashboardId ?? chart.dashboard_id} chartName={chart.name} draft={draft} motionAnimate={motionAnimate} />
+    <div {...(inertWidget ? { inert: '' } as any : {})} className="relative min-h-0 flex-1 overflow-hidden" style={{ padding: widget && !isEmbed ? ws.padding : isEmbed ? 8 : 0, color: ws.textColor, fontSize: ws.fontSize }}>
+      {isEmbed && paramDiag?.notice ? (
+        <div role="alert" data-testid="embed-chart-error" className="flex h-full w-full flex-col items-start justify-center gap-2 overflow-auto rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs">
+          <div className="whitespace-pre-wrap break-words text-foreground">{paramDiag.notice}</div>
+          <Button type="button" size="sm" variant="outline" className="h-7 shrink-0 text-xs" onClick={handleRetry}>
+            <RotateCcw className="mr-1 h-3 w-3" />重试
+          </Button>
+        </div>
+      ) : showSkeleton ? (
+        <div data-testid="embed-chart-skeleton" aria-busy="true" className="flex h-full w-full animate-pulse flex-col justify-center gap-3 p-2">
+          <div className="h-6 w-2/3 rounded bg-muted/60" />
+          <div className="h-16 w-full rounded bg-muted/60" />
+          <div className="h-3 w-1/2 rounded bg-muted/60" />
+        </div>
+      ) : (
+        <div style={widget && !isEmbed ? { position: 'relative', width: '100%', height: '100%' } : { position: 'absolute', inset: isEmbed ? 0 : (cfg.cardPadding !== undefined ? cfg.cardPadding : 0) }}>
+          <DashboardRenderModeContext.Provider value={isEmbed ? 'embed' : 'default'}>
+            <DashboardChart chartType={chart.chart_type} data={chartData(liveCache ? { ...chart, data_cache: liveCache } : chart)} config={resolved.config}
+              visual={{ ...resolved.visual, viewBg: chartCanvasBackground(cfg.cardBg, resolved.visual.viewBg) }} chartId={draft ? undefined : chart.id}
+              dashboardId={dashboardId ?? chart.dashboard_id} chartName={chart.name} draft={draft} motionAnimate={motionAnimate} hideRefreshButton={isEmbed}
+              labelMap={chart.label_map} />
+          </DashboardRenderModeContext.Provider>
+        </div>
+      )}
     </div>
     {cfg.showCornerBrackets && ['left-0 top-0 border-l-2 border-t-2', 'right-0 top-0 border-r-2 border-t-2',
       'left-0 bottom-0 border-l-2 border-b-2', 'right-0 bottom-0 border-r-2 border-b-2'].map(c =>
       <i key={c} className={`pointer-events-none absolute h-3 w-3 ${c}`} style={{ borderColor: cfg.cornerAccent }} />)}
   </div>;
 });
+type I18nDashboardFields = Pick<Dashboard, 'i18n_fallback_fields' | 'label_map_error'>;
+
+/** 非默认语言下存在未译文案或字典映射加载失败时显示可见提示条（中文界面恒不渲染，零布局变化）。 */
+export function I18nFallbackNotice({ dashboard }: { dashboard: I18nDashboardFields & { charts?: ChartModel[] } }) {
+  const { i18n } = useTranslation();
+  const lang = i18n.resolvedLanguage || i18n.language || 'zh-CN';
+  if (lang.startsWith('zh')) return null;
+  const dashMissing = dashboard.i18n_fallback_fields || [];
+  const chartMissingCount = (dashboard.charts || []).reduce((acc, c) => acc + (c.i18n_fallback_fields?.length || 0), 0);
+  const labelError = dashboard.label_map_error || (dashboard.charts || []).map(c => c.label_map_error || '').find(Boolean) || '';
+  const total = dashMissing.length + chartMissingCount;
+  if (!total && !labelError) return null;
+  return (
+    <div role="status" data-testid="i18n-fallback-notice"
+      className="mb-2 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700">
+      {total > 0 ? `部分文案暂未配置英文翻译，已按中文显示（${total} 项）。` : ''}
+      {labelError ? ` ${labelError}` : ''}
+    </div>
+  );
+}
+
 interface CanvasProps {
   /** id = 所属看板：刷新/查询按钮按它发起重查询（缩略图/纯预览面可缺省，卡片会回退图表自带的 dashboard_id） */
-  dashboard: Pick<Dashboard, 'filters' | 'charts'> & { id?: number }; items?: VisComponent[];
+  dashboard: Pick<Dashboard, 'filters' | 'charts' | 'i18n_fallback_fields' | 'label_map_error'> & { id?: number }; items?: VisComponent[];
   style?: CSSProperties; children?: ReactNode; showGrid?: boolean; draft?: boolean;
   interactive?: boolean;
   /** 示例数据角标：真实渲染面（编辑/大屏/页面）默认开启，缩略图/预览卡不走本组件所以不会贴标签 */
@@ -126,6 +203,8 @@ interface CanvasProps {
    * 不重挂图表）。与预览色块同源：都吃 enterClass(motion.enter) + 同一套 CSS 变量。
    */
   entranceReplay?: number;
+  /** 渲染形态：embed 用于独立嵌入页（卡片无右上角按钮，骨架/错因/重试内联呈现） */
+  variant?: 'default' | 'embed';
 }
 
 /** 入场顺序按画布位置排（左上→右下），DOM 顺序保持原样：
@@ -167,7 +246,7 @@ function useReplayWindow(nonce: number | undefined, totalMs: number): boolean {
   return on;
 }
 export const DashboardCanvas = forwardRef<HTMLDivElement, CanvasProps>(function DashboardCanvas({
-  dashboard, items = [], style, children, showGrid, draft, interactive, demoBadge = true, renderChart, entrance, entranceReplay,
+  dashboard, items = [], style, children, showGrid, draft, interactive, demoBadge = true, renderChart, entrance, entranceReplay, variant = 'default',
 }, ref) {
   const { t } = useTranslation(['dashboard']);
   const theme = useThemeStore(s => s.theme);
@@ -184,28 +263,31 @@ export const DashboardCanvas = forwardRef<HTMLDivElement, CanvasProps>(function 
   const chartRefs = (draft ? dashboard.charts : dashboard.charts.filter(c => !isChartHidden(c)))
     .slice().sort((a, b) => chartZIndex(a) - chartZIndex(b) || a.id - b.id);
   const ranks = useMemo(() => entranceRanks(chartRefs.map(c => ({ id: c.id, rect: chartRect(c) }))), [chartRefs]);
-  return <div ref={ref} className="adh-canvas relative shrink-0 overflow-hidden" style={{
-    width: canvas.width, height: canvas.height,
-    backgroundColor: bg.backgroundColor || design.visual.viewBg || 'hsl(var(--muted))',
-    backgroundImage: bg.backgroundImage, backgroundSize: bg.backgroundSize,
-    boxShadow: '0 0 0 1px hsl(var(--border)), 0 10px 34px rgba(0,0,0,0.16)', ...cssVars, ...style,
-  }}>
-    {bg.overlay && <div className="pointer-events-none absolute inset-0" style={{ backgroundImage: bg.overlay }} />}
-    {showGrid && <div className="pointer-events-none absolute inset-0" style={gridBackgroundStyle(canvas.gridSize, canvas.gridSize)} />}
-    {design.missing.length > 0 && <div className="absolute right-2 top-1 z-10 text-xs text-amber-600">{t('canvas.missingBoard')}</div>}
-    {chartRefs.map(chart => {
-      const card = <DashboardChartCard chart={chart} items={items} design={design} draft={draft} interactive={interactive} demoBadge={demoBadge} dashboardId={dashboard.id} motionAnimate={chartAnimate} />;
-      // 编辑器用 renderChart 自己套定位 wrapper（transform 定位），入场 class 传出让它挂到内层内容 div。
-      // 不能挂到定位外层：入场关键帧动 transform，会覆盖外层 translate3d(x,y) 把卡片抽到左上角。
-      if (renderChart) return renderChart(chart, card, enterFor(chart));
-      const p = chartRect(chart);
-      return <div key={chart.id} className={cn('absolute min-h-0', enterFor(chart))} style={{
-        left: p.x, top: p.y, width: p.w, height: p.h, zIndex: chartZIndex(chart) || undefined,
-        ...enterStaggerStyle(ranks.get(chart.id) ?? 0, motion.enter),
-      }}>{card}</div>;
-    })}
-    {children}
-  </div>;
+  return <DashboardRenderModeContext.Provider value={variant === 'embed' ? 'embed' : 'default'}>
+    <div ref={ref} className="adh-canvas relative shrink-0 overflow-hidden" style={{
+      width: canvas.width, height: canvas.height,
+      backgroundColor: bg.backgroundColor || design.visual.viewBg || 'hsl(var(--muted))',
+      backgroundImage: bg.backgroundImage, backgroundSize: bg.backgroundSize,
+      boxShadow: '0 0 0 1px hsl(var(--border)), 0 10px 34px rgba(0,0,0,0.16)', ...cssVars, ...style,
+    }}>
+      {bg.overlay && <div className="pointer-events-none absolute inset-0" style={{ backgroundImage: bg.overlay }} />}
+      {showGrid && <div className="pointer-events-none absolute inset-0" style={gridBackgroundStyle(canvas.gridSize, canvas.gridSize)} />}
+      {design.missing.length > 0 && <div className="absolute right-2 top-1 z-10 text-xs text-amber-600">{t('canvas.missingBoard')}</div>}
+      <div className="pointer-events-none absolute left-2 top-1 z-20 max-w-[80%]"><I18nFallbackNotice dashboard={dashboard} /></div>
+      {chartRefs.map(chart => {
+        const card = <DashboardChartCard chart={chart} items={items} design={design} draft={draft} interactive={interactive} demoBadge={demoBadge} dashboardId={dashboard.id} motionAnimate={chartAnimate} variant={variant} />;
+        // 编辑器用 renderChart 自己套定位 wrapper（transform 定位），入场 class 传出让它挂到内层内容 div。
+        // 不能挂到定位外层：入场关键帧动 transform，会覆盖外层 translate3d(x,y) 把卡片抽到左上角。
+        if (renderChart) return renderChart(chart, card, enterFor(chart));
+        const p = chartRect(chart);
+        return <div key={chart.id} className={cn('absolute min-h-0', enterFor(chart))} style={{
+          left: p.x, top: p.y, width: p.w, height: p.h, zIndex: chartZIndex(chart) || undefined,
+          ...enterStaggerStyle(ranks.get(chart.id) ?? 0, motion.enter),
+        }}>{card}</div>;
+      })}
+      {children}
+    </div>
+  </DashboardRenderModeContext.Provider>;
 });
 export function FittedDashboardCanvas(props: CanvasProps) {
   const ref = useRef<HTMLDivElement>(null);
@@ -223,7 +305,7 @@ export function FittedDashboardCanvas(props: CanvasProps) {
       transform: `translate(-50%, -50%) scale(${scale})`, transformOrigin: 'center', ...props.style }} />
   </div>;
 }
-export function ResponsiveDashboardCanvas({ dashboard, items = [], draft, interactive, demoBadge = true, breakpoint, renderItem, layout, onWidth, entrance, entranceReplay }: CanvasProps & {
+export function ResponsiveDashboardCanvas({ dashboard, items = [], draft, interactive, demoBadge = true, breakpoint, renderItem, layout, onWidth, entrance, entranceReplay, variant = 'default' }: CanvasProps & {
   breakpoint?: PageBreakpoint; layout?: PageItem[]; onWidth?: (width: number) => void;
   renderItem?: (item: PageItem, card: ReactNode, style: CSSProperties, enter: string) => ReactNode;
 }) {
@@ -254,27 +336,46 @@ export function ResponsiveDashboardCanvas({ dashboard, items = [], draft, intera
   // 否则 CSS 行间距会叠加到 gridAutoRows 上，一改间距就把所有卡片高度拉扇。
   const gap = pageGap(bp, pageGapsOf(dashboard.filters));
   const ranks = useMemo(() => entranceRanks(result.items.map(i => ({ id: i.chart.id, rect: i.rect }))), [result.items]);
-  return <div ref={ref} className="adh-page-canvas min-w-0 w-full" data-breakpoint={bp} style={{
-    backgroundColor: design.background.backgroundColor || design.visual.viewBg,
-    backgroundImage: design.background.backgroundImage, backgroundSize: design.background.backgroundSize,
-    ...cssVars,
-  }}>
-    {result.error ? <p role="alert" className="p-6 text-destructive">{result.error}</p> : !shown.length ? <p className="p-12 text-center text-muted-foreground">{t('canvas.noCharts')}</p> :
-      <div className="grid min-w-0" style={{
-        gridTemplateColumns: `repeat(${PAGE_COLUMNS[bp]}, minmax(0, 1fr))`, gridAutoRows: PAGE_ROW,
-        columnGap: gap, rowGap: 0,
-      }}>
-        {shown.map(item => {
-          const { chart, rect } = item;
-          const style = { gridColumn: `${rect.x + 1} / span ${rect.w}`, gridRow: `${rect.y + 1} / span ${rect.h}` };
-          const card = <DashboardChartCard chart={chart} design={design} items={items} draft={draft} interactive={interactive} demoBadge={demoBadge} dashboardId={dashboard.id} motionAnimate={chartAnimate} />;
-          const motionStyle = { ...style, ...enterStaggerStyle(ranks.get(chart.id) ?? 0, motion.enter) };
-          // renderItem 自己套 wrapper（拖拽/缩放需要），入场 class 作为第 4 参传出，不丢给内置 wrapper
-          return renderItem ? renderItem(item, card, motionStyle, enterFor(chart))
-            : <div key={chart.id} data-chart-id={chart.id} data-enter={enterFor(chart) || undefined} className={cn('min-h-0 min-w-0', enterFor(chart))} style={motionStyle}>{card}</div>;
-        })}
-      </div>}
-  </div>;
+  const pageHeader = variant === 'embed' ? null : sanitizePageHeader(dashboard.filters?.design?.pageHeader);
+  const pageMaxWidth = Number(dashboard.filters?.design?.page?.maxWidth);
+  return <DashboardRenderModeContext.Provider value={variant === 'embed' ? 'embed' : 'default'}>
+    <div ref={ref} className="adh-page-canvas min-w-0 w-full" data-breakpoint={bp} style={{
+      backgroundColor: design.background.backgroundColor || design.visual.viewBg,
+      backgroundImage: design.background.backgroundImage, backgroundSize: design.background.backgroundSize,
+      ...(pageMaxWidth > 0 ? { maxWidth: pageMaxWidth, marginLeft: 'auto', marginRight: 'auto' } : {}),
+      ...cssVars,
+    }}>
+      <I18nFallbackNotice dashboard={dashboard} />
+      {pageHeader && (
+        <div data-testid="dashboard-page-header" style={{ marginBottom: 20 }}>
+          {pageHeader.title && <h1 style={{
+            margin: 0, fontFamily: fontFamilyValue('display'), fontSize: bp === 'mobile' ? 24 : 30,
+            lineHeight: bp === 'mobile' ? '32px' : '36px', fontWeight: 600, letterSpacing: '-0.025em',
+            color: design.visual.textColor || 'hsl(var(--foreground))',
+          }}>{pageHeader.title}</h1>}
+          {pageHeader.intro && <p style={{
+            margin: '4px 0 0', fontSize: 14, lineHeight: '20px',
+            color: design.visual.subTextColor || 'hsl(var(--muted-foreground))',
+          }}>{pageHeader.intro}</p>}
+        </div>
+      )}
+      {result.error ? <p role="alert" className="p-6 text-destructive">{result.error}</p> : !shown.length ? <p className="p-12 text-center text-muted-foreground">{t('canvas.noCharts')}</p> :
+        <div className="grid min-w-0" style={{
+          gridTemplateColumns: `repeat(${PAGE_COLUMNS[bp]}, minmax(0, 1fr))`, gridAutoRows: PAGE_ROW,
+          columnGap: gap, rowGap: 0,
+        }}>
+          {shown.map(item => {
+            const { chart, rect } = item;
+            const style = { gridColumn: `${rect.x + 1} / span ${rect.w}`, gridRow: `${rect.y + 1} / span ${rect.h}` };
+            const card = <DashboardChartCard chart={chart} design={design} items={items} draft={draft} interactive={interactive} demoBadge={demoBadge} dashboardId={dashboard.id} motionAnimate={chartAnimate} variant={variant} />;
+            const motionStyle = { ...style, ...enterStaggerStyle(ranks.get(chart.id) ?? 0, motion.enter) };
+            // renderItem 自己套 wrapper（拖拽/缩放需要），入场 class 作为第 4 参传出，不丢给内置 wrapper
+            return renderItem ? renderItem(item, card, motionStyle, enterFor(chart))
+              : <div key={chart.id} data-chart-id={chart.id} data-enter={enterFor(chart) || undefined} className={cn('min-h-0 min-w-0', enterFor(chart))} style={motionStyle}>{card}</div>;
+          })}
+        </div>}
+    </div>
+  </DashboardRenderModeContext.Provider>;
 }
 
 export function CanvasRulers({ canvas, scale, pan, active, visible = true }: {

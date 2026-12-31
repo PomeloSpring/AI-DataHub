@@ -22,6 +22,7 @@ describe('themeStore', () => {
       expect(IS_DARK.light).toBe(false)
       expect(IS_DARK.bento).toBe(false)
       expect(IS_DARK.medical).toBe(false)
+      expect(IS_DARK.executive).toBe(false)
     })
 
     it('covers all 8 themes', () => {
@@ -126,6 +127,17 @@ describe('applyTheme', () => {
     applyTheme('dark')
     expect(document.documentElement.classList.contains('glass')).toBe(false)
     expect(document.documentElement.classList.contains('dark')).toBe(false)
+  })
+
+  it('executive 主题：isDark=false，挂 executive 类且切换后清理干净', () => {
+    useThemeStore.getState().setTheme('executive')
+    expect(useThemeStore.getState().isDark).toBe(false)
+    applyTheme('light')
+    applyTheme('executive')
+    expect(document.documentElement.classList.contains('light')).toBe(false)
+    expect(document.documentElement.classList.contains('executive')).toBe(true)
+    applyTheme('dark')
+    expect(document.documentElement.classList.contains('executive')).toBe(false)
   })
 
   it('handles all 8 themes', () => {

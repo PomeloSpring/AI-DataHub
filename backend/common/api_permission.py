@@ -45,7 +45,36 @@ _PUBLIC_ROUTES = {
     # `location.href = '/login'`，而此刻已在 /login —— 变成整页重载循环。
     # 返回体只有展示层文案与 logo data URL，不含任何内部标识；写接口(PUT)仍按码门控。
     ("GET", "/api/admin/brand"),
+    # 看板嵌入令牌签发/刷新：凭 body 中的 App Key / embed_refresh token 鉴权（服务端 bcrypt/JWT 校验），
+    # 不依赖 Bearer；运行时数据端点仍需 embed_access Bearer 走嵌入专用白名单。
+    ("POST", "/api/embed/auth/verify"),
+    ("POST", "/api/embed/auth/refresh"),
+    # 后端 HMAC 签名换按次授权令牌 / 令牌自省（路由内自行做 HMAC + 防重放校验），公钥 JWKS 公开可拉取
+    ("POST", "/api/embed/auth/token"),
+    ("POST", "/api/embed/auth/introspect"),
+    ("GET", "/api/embed/auth/jwks"),
 }
+# 嵌入访问令牌（typ=embed_access）允许访问的最小运行时接口集合：其它一切接口（含 /api/auth/me、
+# 管理写接口、options 下拉、其它未授权看板/数据集）一律 403。看板/数据集白名单与绑定用户可见性由路由层二次校验。
+_EMBED_ACCESS_ROUTES = re.compile(
+    r"^/api/embed/dashboards(?:/\d+)?$"
+    r"|^/api/embed/datasets$"
+    r"|^/api/vis-library/(?:components|categories)(?:/\d+)?$"
+)
+_EMBED_ACCESS_REFRESH_RE = re.compile(r"^/api/embed/dashboards/\d+/charts/\d+/refresh$")
+_EMBED_ACCESS_DATASET_QUERY_RE = re.compile(r"^/api/embed/datasets/\d+/query$")
+
+
+def is_embed_access_route_allowed(method: str, path: str) -> bool:
+    """嵌入令牌运行时路由白名单（纯函数，供中间件与回归测试共用）。"""
+    m, p = method.upper(), path.rstrip("/")
+    if m == "GET":
+        return bool(_EMBED_ACCESS_ROUTES.fullmatch(p))
+    if m == "POST":
+        return bool(_EMBED_ACCESS_REFRESH_RE.fullmatch(p) or _EMBED_ACCESS_DATASET_QUERY_RE.fullmatch(p))
+    return False
+
+
 _SELF_ROUTES = {
     ("GET", "/api/auth/me"),
     ("GET", "/api/roles/current/permissions"),
@@ -250,6 +279,8 @@ _AUDIT_SKIP_PREFIXES = (
     "/api/chat", "/api/pipeline", "/api/execution", "/api/agent",
     "/api/query", "/api/playground", "/api/history", "/api/semantic",
     "/api/component-data",
+        # 嵌入认证与嵌入取数：认证落 adh_embed_logs，取数落业务权限/查询审计，不重复记配置变更
+        "/api/embed/auth", "/api/embed/dashboards", "/api/embed/datasets",
 )
 
 # target_type → 审计页的模块下拉（对齐 AuditLog.tsx 的 MODULE_OPTIONS）
@@ -406,7 +437,26 @@ def add_api_permission_middleware(app: FastAPI):
         try:
             header = request.headers.get("Authorization", "")
             if header.startswith("Bearer "):
-                user = await run_in_threadpool(auth.resolve_current_user, header[7:])
+                raw_token = header[7:].strip()
+                from backend.common import embed_auth
+                if embed_auth.peek_token_typ(raw_token) in (
+                        embed_auth.EMBED_ACCESS_TYP, embed_auth.EMBED_REFRESH_TYP):
+                    # 嵌入令牌分支：严格验签 typ=embed_access + live active 用户 + 应用启用，
+                    # 身份写 request.state.current_user 供路由 Depends(get_current_user) 读取。
+                    try:
+                        user = await run_in_threadpool(
+                            embed_auth.resolve_embed_access_user, raw_token)
+                    except embed_auth.EmbedTokenError as exc:
+                        return JSONResponse(
+                            status_code=exc.status_code,
+                            content={"detail": exc.message, "code": exc.code})
+                    request.state.current_user = user
+                    if not is_embed_access_route_allowed(request.method, path):
+                        return JSONResponse(
+                            status_code=403,
+                            content={"detail": "嵌入令牌无权访问该接口", "code": "forbidden"})
+                    return await call_next(request)
+                user = await run_in_threadpool(auth.resolve_current_user, raw_token)
                 request.state.current_user = user
             elif request.method == "GET" and _REPORT_SHARE.fullmatch(path):
                 return await call_next(request)

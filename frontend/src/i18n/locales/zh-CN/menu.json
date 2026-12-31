@@ -78,8 +78,10 @@
     "knowledgeBase": "知识库",
     "dashboards": "看板管理",
     "visLibrary": "UI 字模库",
+    "i18n": "多语言管理",
     "reportTemplates": "模板中心",
     "notificationChannels": "通知渠道",
+    "embedBoards": "看板嵌入",
     "users": "用户管理",
     "workspaces": "工作空间管理",
     "roles": "角色权限",
@@ -113,7 +115,8 @@
     "bento": { "label": "Bento Grid", "desc": "柔和圆角卡片，彩色区块布局" },
     "glass": { "label": "玻璃拟态", "desc": "深色半透明毛玻璃质感" },
     "ainative": { "label": "AI-Native", "desc": "深空神经网络，动态光效边框" },
-    "medical": { "label": "医疗平台", "desc": "清爽蓝绿，专业可信" }
+    "medical": { "label": "医疗平台", "desc": "清爽蓝绿，专业可信" },
+    "executive": { "label": "Executive 运营", "desc": "浅色运营底，蓝色主调与清晰卡片层级" }
   },
   "switcher": {
     "trigger": "切换模块",

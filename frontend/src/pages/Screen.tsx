@@ -41,7 +41,7 @@ export default function Screen() {
   return <ScreenPlayer key={scope ?? 0} />;
 }
 function ScreenPlayer() {
-  const { t } = useTranslation(['ui', 'dashboard']);
+  const { t, i18n } = useTranslation(['ui', 'dashboard']);
   const { dashboardId } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
@@ -83,6 +83,18 @@ function ScreenPlayer() {
     setDetail(data);
     useDashboardStore.getState().adoptDashboard(data);
   }, []);
+  const currentIdRef = useRef<number | undefined>(undefined);
+  currentIdRef.current = detail?.id;
+  // 切换语言：重拉看板详情（带新 Accept-Language）并刷新组目录名；失败显式置 error 提供重试，不静默展示旧语言。
+  useEffect(() => {
+    const onLanguageChanged = () => {
+      setRetry(r => r + 1);
+      const id = currentIdRef.current;
+      if (id) void reloadDetail(id).catch(() => setError(tr('k_0da4300f53')));
+    };
+    i18n.on('languageChanged', onLanguageChanged);
+    return () => { i18n.off('languageChanged', onLanguageChanged); };
+  }, [i18n, reloadDetail]);
   const [detailLoading, setDetailLoading] = useState(false);
   // 切板转场：板上挂载的动效预设 > 个人偏好 > 默认档（默认 transition=none，硬切如旧）
   const { motion, cssVars: motionCss, reason: motionReason } = useMotion({ board: boardMotionRef(detail?.filters) });
@@ -158,7 +170,7 @@ function ScreenPlayer() {
       </>} />
       {/* 入口存在与否 = 面板里真的能改东西（与 DashboardRuntimeParams 同判据）：
           只看 uncontrolledParams 全量的话，只剩只读常数的看板会渲出一个点开是空的按钮 */}
-      {!!editableParamRows(uncontrolledParams(detail, detail.charts || [])).length && <DropdownMenu><DropdownMenuTrigger asChild><Button size="icon" variant="ghost" title={t("k_e9d5ab4d74")} aria-label={t("k_e9d5ab4d74")}><SlidersHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end" className="w-80"><DashboardRuntimeParams dashboard={detail} /></DropdownMenuContent></DropdownMenu>}
+      {!!editableParamRows(uncontrolledParams(detail, detail.charts || [])).length && <DropdownMenu><DropdownMenuTrigger asChild><Button size="icon" variant="ghost" title={t("k_e9d5ab4d74")} aria-label={t("k_e9d5ab4d74")}><SlidersHorizontal className="h-4 w-4" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end" className="w-80"><DashboardRuntimeParams dashboard={detail} container="dropdown" /></DropdownMenuContent></DropdownMenu>}
       <Button size="icon" variant="ghost" title={t("k_93c44f6b1b")} aria-label={t("k_f989477f06")} onClick={toggleFullscreen}>{fullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}</Button>
       {!fromWorkspace && (user?.role === 'admin' || user?.id === detail.owner_id) && <Button size="icon" variant="ghost" aria-label={t("k_61d5fcf98e")} title={t("k_61d5fcf98e")} onClick={() => navigate(`/dashboard/editor/${detail.id}`, { state: { from: location.pathname + location.search } })}><Edit className="h-4 w-4" /></Button>}
     </header>

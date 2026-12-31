@@ -5,7 +5,7 @@ import { minReadableWidth, naturalSizeOf, type Rect } from '@/lib/dashboardDesig
 import { TEMPLATE_DEMO_KEY } from '@/lib/dashboardDemo';
 import { t } from '@/i18n/runtime';
 import {
-  Settings, BarChart3, Move, Paintbrush, Monitor, Grid3x3, Palette, PanelRightClose,
+  Settings, BarChart3, Move, Paintbrush, Monitor, Grid3x3, Palette, PanelRightClose, SlidersHorizontal,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -17,14 +17,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Slider } from '@/components/ui/slider';
 import { Switch } from '@/components/ui/switch';
 import { CHART_TYPES, ChartIcon } from '../DashboardChart';
+import { configTextEn, enValue, mergeI18n, zhValue } from '@/lib/i18nValue';
 import DecisionWidgetConfig from '../decision/DecisionWidgetConfig';
 import BoardMotionSection from './BoardMotionSection';
+import FilterBarSettings from './FilterBarSettings';
 import { ParamNameSelect, WidgetOptionsEditor } from './ParamSelect';
 import { CUSTOM_PRESET, DEFAULT_TIME_PRESET_KEYS, TIME_PRESETS, needsTime, presetLabel } from '@/lib/timePresets';
-import type { PageParam } from '@/stores/dashboardStore';
+import type { DashboardParam, PageParam } from '@/stores/dashboardStore';
 import { DEFAULT_CHART_SIZE, CANVAS_WIDTH, CANVAS_HEIGHT } from '../../hooks/useCanvasInteraction';
 
-type ElementType = 'chart' | 'control' | 'canvas';
+type ElementType = 'chart' | 'control' | 'canvas' | 'filterBar';
 const PROPERTY_TABS: [string, string][] = [['appearance', '外观'], ['data', '数据'], ['position', '位置']];
 
 interface Props {
@@ -50,9 +52,11 @@ interface Props {
   isNewChart: (id: number) => boolean;
   onPropertyChange: (chartId: number, field: string, value: any) => void;
   onPositionChange: (chartId: number, axis: 'x' | 'y' | 'w' | 'h', value: number) => void;
-  onWidgetConfigChange: (chartId: number, key: string, value: any) => void;
-  /** 双语：写 chart.i18n.config['en-US'][key]（覆盖层，供 widget_label 等控件的英文输入位使用） */
+  onWidgetConfigChange: (chartId: number, key: string | Record<string, any>, value?: any) => void;
+  /** 双语：写 chart.i18n.config['en-US'][key]（覆盖层，供 widget_label / 控件 label 等英文输入位使用） */
   onWidgetI18nChange?: (chartId: number, key: string, enValue: string) => void;
+  /** 双语：写 chart.i18n.name['en-US']（画布卡片标题渲染 chart.name） */
+  onNameI18nChange?: (chartId: number, enValue: string) => void;
   onDelete: (chart: any) => void;
   onChartConfig: (chart: any) => void;
   tab: string;
@@ -69,15 +73,22 @@ interface Props {
   onFiltersChange?: (filters: any) => void;
   /** 「重新播放」：让主画布也临时播一次入场（不只预览色块） */
   onReplayMotion?: () => void;
+  /** 顶部筛选栏选中态专用：参数清单、参数改名写回与参数管理弹窗入口 */
+  dashboardParams?: DashboardParam[];
+  onDashboardParamsChange?: (next: { params: DashboardParam[]; page_params: PageParam[] }) => void;
+  onOpenParamsManager?: () => void;
+  /** 画布/页面属性分支顶部的「顶部筛选栏设置」快捷入口 */
+  onSelectFilterBar?: () => void;
 }
 
 export default function PropertyPanel({
   isOpen, onClose, selectedChart, selectedElementType,
   canvasSize, setCanvasSize, canvasBgColor, setCanvasBgColor,
   gridSize, setGridSize, scale, setScale, allCharts,
-  isNewChart, onPropertyChange, onPositionChange, onWidgetConfigChange, onWidgetI18nChange,
+  isNewChart, onPropertyChange, onPositionChange, onWidgetConfigChange, onWidgetI18nChange, onNameI18nChange,
   onDelete, onChartConfig, pageBreakpoint, pageRect, pageGaps, onPageGapChange, onResetPage, tab, onTab, pageParams, onCreatePageParam,
   widgetStyleBase, widgetVisName, filters, onFiltersChange, onReplayMotion,
+  dashboardParams, onDashboardParamsChange, onOpenParamsManager, onSelectFilterBar,
 }: Props) {
   const [narrow, setNarrow] = useState(() => window.innerWidth < 1024);
   useEffect(() => {
@@ -101,7 +112,9 @@ export default function PropertyPanel({
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background">
       <div className="flex items-center justify-between p-3 border-b">
         <h3 className="font-semibold text-sm flex items-center gap-2">
-          {selectedElementType === 'canvas' ? (
+          {selectedElementType === 'filterBar' ? (
+            <><SlidersHorizontal className="h-4 w-4" />顶部筛选栏</>
+          ) : selectedElementType === 'canvas' ? (
             <><Monitor className="h-4 w-4" />{pageBreakpoint ? '页面属性' : '画布属性'}</>
           ) : selectedElementType === 'control' ? (
             <><Settings className="h-4 w-4" />{t("k_75633debeb")}</>
@@ -114,15 +127,21 @@ export default function PropertyPanel({
         </Button>
       </div>
 
-      <div className="flex border-b p-1" role="tablist" aria-label={t("k_b7a98781fb")} onKeyDown={moveTab}>
-        {PROPERTY_TABS.map(([key, label]) =>
-          <Button key={key} id={`property-tab-${key}`} role="tab" aria-selected={tab === key}
-            aria-controls="property-tabpanel" tabIndex={tab === key ? 0 : -1}
-            size="sm" variant={tab === key ? 'secondary' : 'ghost'} onClick={() => onTab(key)} className="flex-1">{label}</Button>)}
-      </div>
+      {selectedElementType !== 'filterBar' && (
+        <div className="flex border-b p-1" role="tablist" aria-label={t("k_b7a98781fb")} onKeyDown={moveTab}>
+          {PROPERTY_TABS.map(([key, label]) =>
+            <Button key={key} id={`property-tab-${key}`} role="tab" aria-selected={tab === key}
+              aria-controls="property-tabpanel" tabIndex={tab === key ? 0 : -1}
+              size="sm" variant={tab === key ? 'secondary' : 'ghost'} onClick={() => onTab(key)} className="flex-1">{label}</Button>)}
+        </div>
+      )}
       <ScrollArea className="flex-1 min-h-0 p-3">
-        <div id="property-tabpanel" role="tabpanel" aria-labelledby={`property-tab-${tab}`} tabIndex={-1}>
-        {selectedChart && selectedElementType !== 'canvas' ? (
+        <div id="property-tabpanel" role="tabpanel" aria-labelledby={selectedElementType === 'filterBar' ? undefined : `property-tab-${tab}`} tabIndex={-1}>
+        {selectedElementType === 'filterBar' ? (
+          <FilterBarSettings filters={filters || {}} onFiltersChange={onFiltersChange || (() => {})}
+            dashboardParams={dashboardParams || []} pageParams={pageParams || []} allCharts={allCharts}
+            onParamsChange={onDashboardParamsChange} onOpenParamsManager={onOpenParamsManager} />
+        ) : selectedChart && selectedElementType !== 'canvas' ? (
           <div className="space-y-4">
             {/* Type badge */}
             <div className="flex items-center gap-2">
@@ -140,8 +159,21 @@ export default function PropertyPanel({
               <div className="space-y-2">
                 <Label className="text-xs">{t("k_1be7ae4fc2")}</Label>
                 <Input className="h-7 text-xs"
-                  value={selectedChart.name || ''}
+                  value={zhValue(selectedChart, 'name')}
                   onChange={e => onPropertyChange(selectedChart.id, 'name', e.target.value)} />
+              </div>
+              <div className="space-y-2">
+                <Label className="text-xs">英文名称 / Name (EN)</Label>
+                <Input className="h-7 text-xs"
+                  placeholder="Card title on English UI (optional)"
+                  aria-label="英文名称"
+                  data-testid="chart-name-en"
+                  value={enValue(selectedChart, 'name')}
+                  onChange={e => {
+                    if (onNameI18nChange) onNameI18nChange(selectedChart.id, e.target.value);
+                    else onPropertyChange(selectedChart.id, 'i18n', mergeI18n(selectedChart.i18n, 'name', e.target.value));
+                  }} />
+                <p className="text-[10px] text-muted-foreground">英文界面卡片标题取此处；留空回落中文名称。</p>
               </div>
               <div className="space-y-2">
                 <Label className="text-xs">{t("k_e4e46c7235")}</Label>
@@ -229,12 +261,9 @@ export default function PropertyPanel({
             {/* Style settings */}
             {tab === 'appearance' && (selectedChart.chart_type?.startsWith('widget_') ? <StyleSettings
               chart={selectedChart} onWidgetConfigChange={onWidgetConfigChange} base={widgetStyleBase} visName={widgetVisName}
-            /> : <div className="space-y-3">
-              <p className="text-xs text-muted-foreground">{t("k_b4c2d88ecc")}</p>
-              {[['cardBg', '卡片背景'], ['titleColor', '标题颜色'], ['valueColor', '指标颜色'], ['labelColor', '标签颜色']].map(([key, label]) =>
-                <label key={key} className="block space-y-1 text-xs">{label}<Input value={selectedChart.config?.[key] || ''} placeholder={t("k_40bb65de1c")} onChange={e => onWidgetConfigChange(selectedChart.id, key, e.target.value)} /></label>)}
-              <label className="block space-y-1 text-xs">{t("k_27e056d686")}<Input value={(selectedChart.config?.colorScheme || []).join(', ')} placeholder={t("k_40bb65de1c")} onChange={e => onWidgetConfigChange(selectedChart.id, 'colorScheme', e.target.value.split(',').map(s => s.trim()).filter(Boolean))} /></label>
-            </div>)}
+            /> : <ChartCardAppearance
+              chart={selectedChart} onWidgetConfigChange={onWidgetConfigChange}
+            />)}
 
             {/* Chart-specific: SQL info */}
             {tab === 'data' && !selectedChart.chart_type?.startsWith('widget_') && <div className="space-y-3 text-xs">
@@ -248,6 +277,11 @@ export default function PropertyPanel({
             <div className="h-2" />
           </div>
         ) : pageBreakpoint ? <div className="space-y-3 text-sm">
+          {onSelectFilterBar && (
+            <Button type="button" variant="outline" size="sm" className="h-7 w-full justify-start text-xs" onClick={onSelectFilterBar}>
+              <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />顶部筛选栏设置
+            </Button>
+          )}
           <p>{PAGE_LABELS[pageBreakpoint]} · {PAGE_COLUMNS[pageBreakpoint]} 列 · 列宽 ≈ {Math.round(pageColumnPx(pageBreakpoint, pageGaps))}px</p>
           {/* 间距从“只读文本”变成真控件：滑杆粗调 + 数字框精调（0–64px，1px 一档） */}
           <div className="space-y-1">
@@ -271,6 +305,13 @@ export default function PropertyPanel({
         </div> : (
           /* Canvas Properties */
           <>
+          {onSelectFilterBar && (
+            <div className="mb-4">
+              <Button type="button" variant="outline" size="sm" className="h-7 w-full justify-start text-xs" onClick={onSelectFilterBar}>
+                <SlidersHorizontal className="mr-1.5 h-3.5 w-3.5" />顶部筛选栏设置
+              </Button>
+            </div>
+          )}
           <CanvasProperties
             canvasSize={canvasSize}
             setCanvasSize={setCanvasSize}
@@ -290,7 +331,7 @@ export default function PropertyPanel({
       </ScrollArea>
 
       {/* Fixed footer */}
-      {selectedChart && selectedElementType !== 'canvas' && (
+      {selectedChart && selectedElementType !== 'canvas' && selectedElementType !== 'filterBar' && (
         <div className="flex-shrink-0 border-t p-3 space-y-2 bg-background">
           {!selectedChart.chart_type?.startsWith('widget_') && (
             <Button className="w-full" size="sm" variant="outline" onClick={() => onChartConfig(selectedChart)}>
@@ -341,7 +382,7 @@ function WidgetConfig({ chart, allCharts, pageParams, onCreatePageParam, onWidge
           <Label className="text-xs">{t("k_102d692a3b")}</Label>
           <textarea
             className="w-full text-xs rounded-md border border-input bg-background px-2 py-1.5 min-h-[60px] resize-y"
-            value={chart.config?.content || ''}
+            value={chart.config_zh?.content ?? chart.config?.content ?? ''}
             onChange={e => onWidgetConfigChange(chart.id, 'content', e.target.value)}
             placeholder={t("k_eabd27384f")}
           />
@@ -349,7 +390,7 @@ function WidgetConfig({ chart, allCharts, pageParams, onCreatePageParam, onWidge
           <Label className="text-xs text-muted-foreground">{t('k_5dc39da8cf')}</Label>
           <textarea
             className="w-full text-xs rounded-md border border-input bg-background px-2 py-1.5 min-h-[60px] resize-y"
-            value={String(chart.i18n?.config?.['en-US']?.content || '')}
+            value={configTextEn(chart, 'content')}
             onChange={e => onWidgetI18nChange?.(chart.id, 'content', e.target.value)}
             placeholder="Note body shown on the English UI (optional)"
             aria-label={t('k_5dc39da8cf')}
@@ -376,8 +417,15 @@ function WidgetConfig({ chart, allCharts, pageParams, onCreatePageParam, onWidge
           {isButton ? '按钮文字' : isLabel ? '名称' : '标签文字'}
         </Label>
         <Input className="h-7 text-xs"
-          value={chart.config?.label || ''}
+          value={chart.config_zh?.label ?? chart.config?.label ?? ''}
           onChange={e => onWidgetConfigChange(chart.id, 'label', e.target.value)} />
+        <Label className="text-xs text-muted-foreground">英文标签 / Label (EN)</Label>
+        <Input className="h-7 text-xs"
+          placeholder="English label (optional)"
+          aria-label="英文标签"
+          data-testid="widget-label-en"
+          value={configTextEn(chart, 'label')}
+          onChange={e => onWidgetI18nChange?.(chart.id, 'label', e.target.value)} />
       </div>
       )}
 
@@ -403,8 +451,15 @@ function WidgetConfig({ chart, allCharts, pageParams, onCreatePageParam, onWidge
           <div className="space-y-2">
             <Label className="text-xs">{t("k_fe838cb782")}</Label>
             <Input className="h-7 text-xs"
-              value={chart.config?.placeholder || ''}
+              value={chart.config_zh?.placeholder ?? chart.config?.placeholder ?? ''}
               onChange={e => onWidgetConfigChange(chart.id, 'placeholder', e.target.value)} />
+            <Label className="text-xs text-muted-foreground">英文占位提示 / Placeholder (EN)</Label>
+            <Input className="h-7 text-xs"
+              placeholder="English placeholder (optional)"
+              aria-label="英文占位提示"
+              data-testid="widget-placeholder-en"
+              value={configTextEn(chart, 'placeholder')}
+              onChange={e => onWidgetI18nChange?.(chart.id, 'placeholder', e.target.value)} />
           </div>
           {/* 日期范围的默认值由下方「默认选项」控制（不预设 = 默认空值，由用户自己选），
               这里的 defaultValue 对 daterange 无消费方，渲染出来就是“存了不生效”的假旋钮 */}
@@ -534,6 +589,114 @@ function WidgetConfig({ chart, allCharts, pageParams, onCreatePageParam, onWidge
   );
 }
 
+// 单图背景预设（只写本图 config 覆盖，渲染仍走 resolveChartDesign/useChartDesign 管线）：
+// 浅纯色只改 cardBg；深色系/渐变主卡成套写入白字搭配（按钮文案明示「白字」），避免深底深字看不清。
+const CARD_BG_SOLID_PRESETS = [
+  { label: '纯白', value: '#ffffff' }, { label: '浅灰', value: '#f8fafc' },
+  { label: '淡蓝', value: '#eff6ff' }, { label: '淡青', value: '#ecfeff' },
+  { label: '淡绿', value: '#ecfdf5' }, { label: '淡琥珀', value: '#fffbeb' },
+  { label: '淡紫', value: '#f5f3ff' }, { label: '暖粉', value: '#fdf2f8' },
+];
+const CARD_BG_DARK_PRESETS = [
+  { label: '深海蓝白字', cardBg: 'linear-gradient(135deg, #2563eb 0%, #1e3a8a 100%)', titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#dbeafe' },
+  { label: '晴空蓝白字', cardBg: 'linear-gradient(135deg, #3b82f6 0%, #1d4ed8 100%)', titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#dbeafe' },
+  { label: '墨玉绿白字', cardBg: 'linear-gradient(135deg, #10b981 0%, #065f46 100%)', titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#d1fae5' },
+  { label: '曜石黑底白字', cardBg: '#111827', titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#d1d5db' },
+  { label: '深紫白字', cardBg: 'linear-gradient(135deg, #6366f1 0%, #3730a3 100%)', titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#e0e7ff' },
+];
+
+function hexColorOf(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const v = value.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(v)) return v;
+  if (/^#[0-9a-fA-F]{3}$/.test(v)) return '#' + v.slice(1).split('').map(ch => ch + ch).join('');
+  return fallback;
+}
+
+/** 非控件图表的外观设置：单图背景色（取色器/色板/渐变主卡预设/自定义 CSS）+ 文字配色 + 恢复字模默认 */
+function ChartCardAppearance({ chart, onWidgetConfigChange }: {
+  chart: any; onWidgetConfigChange: (id: number, key: string | Record<string, any>, value?: any) => void;
+}) {
+  const cfg = chart.config || {};
+  const setOne = (key: string, value: string) => onWidgetConfigChange(chart.id, key, value);
+  const patch = (values: Record<string, string>) => onWidgetConfigChange(chart.id, values);
+  const textFields: Array<[string, string]> = [['titleColor', '标题颜色'], ['valueColor', '指标颜色'], ['labelColor', '标签颜色']];
+  return (
+    <div className="space-y-4">
+      <p className="text-xs text-muted-foreground">{t("k_b4c2d88ecc")}</p>
+
+      <div className="space-y-2">
+        <div className="flex items-center justify-between">
+          <Label className="text-xs">卡片背景色</Label>
+          <Button type="button" variant="link" size="sm" className="h-auto p-0 text-[11px]"
+            disabled={!cfg.cardBg} onClick={() => setOne('cardBg', '')}>恢复默认背景</Button>
+        </div>
+        <div className="flex items-center gap-2">
+          <input type="color" aria-label="卡片背景取色器" className="h-8 w-8 shrink-0 cursor-pointer rounded border"
+            value={hexColorOf(cfg.cardBg, '#ffffff')} onChange={e => setOne('cardBg', e.target.value)} />
+          <Input aria-label="卡片背景色值" className="h-8 flex-1 font-mono text-xs"
+            value={cfg.cardBg || ''} placeholder={t("k_40bb65de1c")}
+            onChange={e => setOne('cardBg', e.target.value)} />
+        </div>
+        <div className="space-y-1.5">
+          <p className="text-[11px] text-muted-foreground">纯色背景（只改背景，不动文字色）</p>
+          <div className="grid grid-cols-8 gap-1.5">
+            {CARD_BG_SOLID_PRESETS.map(p => (
+              <button key={p.value} type="button" title={p.label} aria-label={`背景色 ${p.label}`}
+                onClick={() => setOne('cardBg', p.value)}
+                className={`h-6 rounded border ${cfg.cardBg === p.value ? 'ring-2 ring-primary ring-offset-1' : ''}`}
+                style={{ background: p.value }} />
+            ))}
+          </div>
+        </div>
+        <div className="space-y-1.5">
+          <p className="text-[11px] text-muted-foreground">渐变/深底主卡（自动配白字，其它图表不受影响）</p>
+          <div className="grid grid-cols-3 gap-1.5">
+            {CARD_BG_DARK_PRESETS.map(p => (
+              <button key={p.label} type="button" aria-label={`背景预设 ${p.label}`}
+                onClick={() => patch({ cardBg: p.cardBg, titleColor: p.titleColor, valueColor: p.valueColor, labelColor: p.labelColor })}
+                className={`overflow-hidden rounded-md border text-center ${cfg.cardBg === p.cardBg ? 'ring-2 ring-primary ring-offset-1' : ''}`}>
+                <span className="block h-7 w-full" style={{ background: p.cardBg }} />
+                <span className="block bg-background py-0.5 text-[10px] leading-4 text-foreground">{p.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="space-y-2 border-t pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-1">
+          <Label className="text-xs">文字配色（本图覆盖）</Label>
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-[11px]"
+              onClick={() => patch({ titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#e2e8f0' })}>深底一键白字</Button>
+            <Button type="button" variant="link" size="sm" className="h-auto p-0 text-[11px]"
+              onClick={() => patch({ titleColor: '', valueColor: '', labelColor: '' })}>全部沿用字模</Button>
+          </div>
+        </div>
+        {textFields.map(([key, label]) => (
+          <div key={key} className="space-y-1">
+            <div className="flex items-center justify-between">
+              <Label className="text-[11px] font-normal">{label}</Label>
+              <button type="button" aria-label={`清除${label}`} disabled={!cfg[key]}
+                onClick={() => setOne(key, '')}
+                className="text-[10px] text-muted-foreground hover:text-foreground disabled:opacity-40">清除</button>
+            </div>
+            <div className="flex items-center gap-2">
+              <input type="color" aria-label={`${label}取色器`} className="h-7 w-7 shrink-0 cursor-pointer rounded border"
+                value={hexColorOf(cfg[key], '#111827')} onChange={e => setOne(key, e.target.value)} />
+              <Input aria-label={label} className="h-7 flex-1 font-mono text-xs"
+                value={cfg[key] || ''} placeholder={t("k_40bb65de1c")} onChange={e => setOne(key, e.target.value)} />
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <label className="block space-y-1 text-xs">{t("k_27e056d686")}<Input value={(cfg.colorScheme || []).join(', ')} placeholder={t("k_40bb65de1c")} onChange={e => onWidgetConfigChange(chart.id, 'colorScheme', e.target.value.split(',').map(s => s.trim()).filter(Boolean))} /></label>
+    </div>
+  );
+}
+
 /**
  * 控件样式面板。以前只读 `chart.config.widgetStyle`，两个后果：
  *  1. 面板显示的是“写死的回退值”（圆角 8 / 字号 14），与画布上字模的真实生效值不一致；
@@ -541,7 +704,7 @@ function WidgetConfig({ chart, allCharts, pageParams, onCreatePageParam, onWidge
  * 现在按「生效值 + 来源」展示，被本图钉住的键可逐项/一键释放回跟随字模。
  */
 function StyleSettings({ chart, onWidgetConfigChange, base, visName }: {
-  chart: any; onWidgetConfigChange: (id: number, key: string, value: any) => void;
+  chart: any; onWidgetConfigChange: (id: number, key: string | Record<string, any>, value?: any) => void;
   /** 字模/主题包基线（不含本图覆盖）= resolveChartDesign().widget */
   base?: Record<string, any>; visName?: string;
 }) {

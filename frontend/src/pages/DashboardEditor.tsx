@@ -19,6 +19,7 @@ import CanvasHint from '@/components/editor/CanvasHint';
 import DatasetParamAssemblyDialog from '@/components/editor/DatasetParamAssemblyDialog';
 import DashboardSourceSwitchDialog from '@/components/editor/DashboardSourceSwitchDialog';
 import DashboardParamsManager, { controlOfShape } from '@/components/editor/DashboardParamsManager';
+import { DashboardRuntimeParams } from '@/components/DashboardParams';
 import { boundParamKeys, buildAssemblyPlan, EMPTY_ASSEMBLY_PLAN, suggestControlPositions, type AssemblyPlan } from '@/lib/dashboardParamAssembly';
 import { useViewportSize } from '@/hooks/useOverlayPosition';
 import { CANVAS_COLORS, backdropStyle, canvasRectToScreen, dotBackgroundStyle } from '@/lib/canvasTheme';
@@ -33,7 +34,7 @@ import { useThemeStore } from '@/stores/themeStore';
 import { createVisComponent, VIS_CATEGORIES, type VisCategory, type VisComponent } from '@/api/visLibrary';
 import { applyChartComponent, applyScreenComponent, applyLayout, chartRect, chartZIndex, clampPosition, compatible, getCanvas, minSizeOf, naturalSizeOf,
   resolveChartDesign, resolveDashboardDesign, sanitizeStyle, sanitizePack, screenToCanvas, visualConfig, legacyCanvasFilters,
-  clearChartVisualOverrides, libraryThemeFilters, themePackFor } from '@/lib/dashboardDesign';
+  clearChartVisualOverrides, libraryThemeFilters, themePackFor, filterBarConfigOf } from '@/lib/dashboardDesign';
 import { useTranslation } from 'react-i18next';
 import { t as tr } from '@/i18n/runtime';
 
@@ -97,6 +98,10 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
   const [propertyTab, setPropertyTab] = useState('appearance');
   const [libraryTab, setLibraryTab] = useState('vis');
   const [preview, setPreview] = useState(false);
+  // 紧凑筛选栏画布预览的本地值：只存用户改过的覆盖值，未改的回落参数 default；不碰运行态 store
+  const [previewParamValues, setPreviewParamValues] = useState<Record<string, any>>({});
+  // 顶部筛选栏选中态：与画布卡片选中互斥，选中时右侧 PropertyPanel 切到「顶部筛选栏」面板
+  const [filterBarSelected, setFilterBarSelected] = useState(false);
   // 属性面板「重新播放」的信号：递增一下让主画布临时播一次入场（draft 态平时不开）
   const [motionReplay, setMotionReplay] = useState(0);
   // 引入数据集时的参数装配确认：计划先算好、弹窗列清楚，确认后才写草稿（不静默改画布）
@@ -113,7 +118,7 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
   }, [draftDashboard?.filters, allCharts, breakpoint]);
   const viewportSize = layoutMode === 'page' ? pageCanvasSize(pageLayout.items, breakpoint) : dimensions;
   const canvas = useCanvasInteraction({ allCharts, onDragEnd: charts.handleDragEnd, onResizeEnd: charts.handleResizeEnd,
-    onSelectElement: chart => charts.handleSelectElement(chart), autoFit: !!current, panMode, interactionLocked: saving || preview,
+    onSelectElement: (chart, e) => { setFilterBarSelected(false); charts.handleSelectElement(chart, e); }, autoFit: !!current, panMode, interactionLocked: saving || preview,
     viewportKey: `${dashboardId}:${layoutMode}:${breakpoint}`, viewportSize });
   // 破坏性操作统一走应用内 Dialog（与整体设计一致）；离开页面的拦截仍用原生 confirm，
   // 因为 popstate 必须同步判定，改成异步会丢失「阻止导航」能力。
@@ -175,6 +180,7 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
   useEffect(() => { void store.loadDashboards(0); }, []);
   useEffect(() => { if (current) store.setCurrent(dashboardId); }, [current?.id, dashboardId]);
   useEffect(() => { canvas.setGridSize(dimensions.gridSize); }, [dimensions.gridSize]);
+  useEffect(() => { if (selectedChart) setFilterBarSelected(false); }, [selectedChart]);
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       const editing = e.target instanceof Element && e.target.closest('input,textarea,select,[contenteditable="true"],.cm-editor');
@@ -205,7 +211,7 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
       if (key === 'i') { e.preventDefault(); charts.setInteractionMode(interactive ? 'select' : 'interact'); }
       if (key === 'g') setShowGrid(value => !value);
       if (key === 'r') setShowRulers(value => !value);
-      if (key === 'escape') charts.handleSelectElement(null);
+      if (key === 'escape') { setFilterBarSelected(false); charts.handleSelectElement(null); }
     };
     window.addEventListener('keydown', handler); return () => window.removeEventListener('keydown', handler);
   }, [saving, selectedChart, charts.handleDeleteSelected, charts.undo, charts.redo, canvas.resetZoom, canvas.zoomIn, canvas.zoomOut, canvas.isInteracting, interactive]);
@@ -493,6 +499,23 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
   const drivenKeys = boundParamKeys(allCharts);
   const paramsUncontrolled = [...(draftDashboard.params || []), ...(draftDashboard.page_params || [])]
     .filter(p => !drivenKeys.includes(p.name)).length;
+  // 预览复用 DashboardRuntimeParams 同一分支，保证「画布上看到的 = 保存后查看页/嵌入页看到的」；
+  // container='dropdown' 关掉吸顶，避免在弹窗滚动容器里吸顶压住画布。
+  const selectFilterBar = () => {
+    charts.setSelection([]);
+    setFilterBarSelected(true);
+    setRightOpen(true);
+    setPropertyTab('appearance');
+  };
+  const filterBarPreview = draftDashboard ? (
+    <DashboardRuntimeParams dashboard={draftDashboard} container="dropdown"
+      preview={{ values: previewParamValues, onChange: setPreviewParamValues, selected: filterBarSelected, onSelect: selectFilterBar }} />
+  ) : null;
+  // 预览弹窗里的筛选栏不挂选中态与点选回调（避免弹窗里出编辑选中框）
+  const filterBarModalPreview = draftDashboard ? (
+    <DashboardRuntimeParams dashboard={draftDashboard} container="dropdown"
+      preview={{ values: previewParamValues, onChange: setPreviewParamValues }} />
+  ) : null;
   return <div className="flex h-screen flex-col overflow-hidden bg-background">
     <EditorToolbar dashboardName={draftDashboard.name} scale={canvas.scale} canvasSize={dimensions}
       layoutMode={layoutMode} onLayoutMode={setLayoutMode} breakpoint={breakpoint} onBreakpoint={setBreakpoint} onResetPage={resetPage} onCapturePage={capturePage}
@@ -517,7 +540,7 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
       <ComponentLibrary design={design} allCharts={allCharts} selectedChart={selectedChart} isOpen={leftOpen} onClose={() => setLeftOpen(false)}
         tab={libraryTab} onTab={setLibraryTab}
         onAddItem={(item, component) => addItem({ item, component }, null)}
-        onSelectChart={charts.handleSelectElement} onApplyVis={applyVis} layoutMode={layoutMode} dirtyIds={charts.dirtyIds} onLayerAction={layerAction}
+        onSelectChart={chart => { setFilterBarSelected(false); charts.handleSelectElement(chart); }} onApplyVis={applyVis} layoutMode={layoutMode} dirtyIds={charts.dirtyIds} onLayerAction={layerAction}
         onAddFromDataset={(ds) => {
           // 从数据集引入: 放在现有图表下方, 预设随数据集 chart_preset 搬入
           const added = charts.handleAddFromDataset(ds, { x: 0, y: allCharts.reduce((bottom, c) => Math.max(bottom, chartRect(c).y + chartRect(c).h), 0) + 16 });
@@ -527,13 +550,16 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
         <div className="px-4 py-2 text-xs text-muted-foreground border-b" role="status">
           {!draftDashboard.filters?.design?.page ? tr('k_891c392c30') : pageLayout.items.some(item => item.automatic) ? tr('k_9250ab6061', { p0: PAGE_LABELS[breakpoint] }) : tr('k_e04e2b74b7', { p0: PAGE_LABELS[breakpoint] })}
           {' '}{tr('k_058241f4f7')}{' '}{PAGE_WIDTHS[breakpoint]}{tr('k_3acd2547ff')}</div>
+        {filterBarPreview}
         <PageLayoutEditor key={`${dashboardId}:${breakpoint}`} dashboard={draftDashboard} items={library.items} breakpoint={breakpoint} selectedIds={charts.selectedIds} canvas={canvas} showGrid={showGrid} panMode={panMode} interactive={interactive}
           entranceReplay={motionReplay}
           showRulers={showRulers} onInsertFromLibrary={openInsertGuide} onOpenTemplates={() => charts.setTemplatesOpen(true)}
           dropRef={canvasDropRef} dropGhost={dropGhost?.mode === 'page' ? dropGhost : null}
-          onSelect={charts.handleSelectElement} onConfig={openConfig} onDelete={charts.handleDeleteSelected}
+          onSelect={(chart, e) => { setFilterBarSelected(false); charts.handleSelectElement(chart, e); }} onConfig={openConfig} onDelete={charts.handleDeleteSelected}
           onChange={items => charts.updatePageLayout(breakpoint, items)} />
-      </div> : <div ref={canvasDropRef} className="adh-canvas-viewport relative min-h-0 min-w-0 flex-1 overflow-hidden"
+      </div> : <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {filterBarPreview}
+      <div ref={canvasDropRef} className="adh-canvas-viewport relative min-h-0 min-w-0 flex-1 overflow-hidden"
         data-panning={panMode || canvas.spaceHeld || undefined} data-drag-over={overCanvas || undefined}
         style={{ touchAction: 'none', userSelect: 'none', ...backdropStyle(), ...dotBackgroundStyle(dimensions.gridSize) }}
         onPointerDownCapture={canvas.handlePanStart}>
@@ -588,10 +614,11 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
         <CanvasHint
           text={activeRect ? `X ${Math.round(activeRect.x)} · Y ${Math.round(activeRect.y)} · W ${Math.round(activeRect.w)} · H ${Math.round(activeRect.h)}` : tr('k_a0def04e43')}
           extra={canvas.snapEnabled ? tr('k_84ab309a76', { p0: dimensions.gridSize }) : tr('k_abc753e9d4')} />
-      </div>}
+      </div></div>}
       <PropertyPanel pageBreakpoint={layoutMode === 'page' ? breakpoint : undefined} pageRect={pageLayout.items.find(item => item.chart.id === selectedChart?.id)?.rect} pageGaps={pageLayout.gaps}
         onPageGapChange={gapValue => charts.updatePage({ gap: { ...pageLayout.gaps, [breakpoint]: gapValue } })}
-        onResetPage={resetPage} isOpen={rightOpen} onClose={() => setRightOpen(false)} selectedChart={selectedChart} selectedElementType={selectedElementType}
+        onResetPage={resetPage} isOpen={rightOpen} onClose={() => setRightOpen(false)} selectedChart={filterBarSelected ? null : selectedChart}
+        selectedElementType={filterBarSelected ? 'filterBar' : selectedElementType}
         canvasSize={dimensions} setCanvasSize={size => charts.updateCanvas(size)} canvasBgColor={design.background.backgroundColor || ''}
         setCanvasBgColor={color => charts.updateCanvas({ backgroundColor: color })} gridSize={dimensions.gridSize} setGridSize={gridSize => charts.updateCanvas({ gridSize })}
         scale={canvas.scale} setScale={canvas.zoomTo} allCharts={allCharts} isNewChart={charts.isNewChart}
@@ -600,6 +627,7 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
           const item = pageLayout.items.find(item => item.chart.id === id);
           if (item && Number.isFinite(value)) charts.updatePageLayout(breakpoint, movePageItem(pageLayout.items, id, { ...item.rect, [axis]: value }, breakpoint, pageLayout.gaps));
         }} onWidgetConfigChange={charts.handleWidgetConfigChange} onWidgetI18nChange={charts.handleWidgetI18nChange}
+        onNameI18nChange={charts.handleChartNameI18nChange}
         onDelete={charts.handleDeleteSelected} onChartConfig={openConfig} tab={propertyTab} onTab={setPropertyTab}
         pageParams={draftDashboard.page_params || []}
         widgetStyleBase={selectedWidgetBase} widgetVisName={selectedWidgetVisName}
@@ -609,7 +637,11 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
         /* 板级动效挂载：与左侧字模库拖放同一个 updateMetadata(filters) 通道，不另起一套写入口 */
         filters={draftDashboard.filters}
         onReplayMotion={() => setMotionReplay(n => n + 1)}
-        onFiltersChange={nextFilters => charts.updateMetadata({ filters: nextFilters })} />
+        onFiltersChange={nextFilters => charts.updateMetadata({ filters: nextFilters })}
+        dashboardParams={draftDashboard.params || []}
+        onDashboardParamsChange={next => charts.updateMetadata(next)}
+        onOpenParamsManager={() => setParamsOpen(true)}
+        onSelectFilterBar={selectFilterBar} />
     </div>
     {/* dropAnimation={null}：这是「松手即新建」而不是「换位」，留着默认落点动画会看起来像弹回库里 */}
     <DragOverlay dropAnimation={null}>{libraryDrag && <div className="rounded-md border bg-background px-2 py-1 text-xs shadow-lg">{libraryDrag.item.label}</div>}</DragOverlay>
@@ -625,7 +657,9 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
         <DialogHeader><DialogTitle>{t("k_9c967cfb7e")}</DialogTitle>
           <DialogDescription>{t("k_2811e04279")}</DialogDescription></DialogHeader>
         <DashboardParamsManager params={draftDashboard.params || []} pageParams={draftDashboard.page_params || []}
-          charts={allCharts} onChange={next => charts.updateMetadata(next)} onConvertToControl={convertLegacyParamToControl} />
+          charts={allCharts} onChange={next => charts.updateMetadata(next)} onConvertToControl={convertLegacyParamToControl}
+          filterBar={filterBarConfigOf(draftDashboard.filters)}
+          onFilterBarChange={fb => charts.updateMetadata({ filters: { ...draftDashboard.filters, filterBar: fb } })} />
         <DialogFooter><Button size="sm" variant="outline" onClick={() => setParamsOpen(false)}>{t("k_6c14bd7f6f")}</Button>
           <Button size="sm" onClick={() => { setParamsOpen(false); void charts.saveAllChanges(); }}>{t("k_3fab71cb32")}</Button></DialogFooter>
       </DialogContent>
@@ -646,6 +680,7 @@ function EditorWorkspace({ dashboardId }: { dashboardId: number }) {
         <select aria-label={t("k_af09ea30be")} className="rounded border bg-background p-1" value={layoutMode} onChange={e => setLayoutMode(e.target.value as 'page' | 'screen')}><option value="page">{t("k_56cb71ddba")}</option><option value="screen">{t("k_a20fe87020")}</option></select>
         {layoutMode === 'page' && <select aria-label={t("k_4a577b96e0")} className="rounded border bg-background p-1" value={breakpoint} onChange={e => setBreakpoint(e.target.value as PageBreakpoint)}>{Object.entries(PAGE_LABELS).map(([bp, label]) => <option value={bp} key={bp}>{label} · {PAGE_WIDTHS[bp as PageBreakpoint]}px</option>)}</select>}
       </div>
+      {filterBarModalPreview}
       <div className="min-h-0 min-w-0 flex-1 overflow-auto">{layoutMode === 'page' ? <div className="mx-auto" style={{ width: PAGE_WIDTHS[breakpoint] }}><ResponsiveDashboardCanvas dashboard={draftDashboard} items={library.items} draft breakpoint={breakpoint} /></div> : <FittedDashboardCanvas dashboard={draftDashboard} items={library.items} draft />}</div></DialogContent></Dialog>
     <Dialog open={!!pack || followTheme} onOpenChange={() => { setPack(null); setFollowTheme(false); }}><DialogContent><DialogHeader><DialogTitle>{pack ? tr('k_1dbb485d58', { p0: pack.name }) : tr('k_910ab1f2c2')}</DialogTitle><DialogDescription>{tr('k_ab2f79f781')}{followTheme ? tr('k_986fbd8741') : ''}{tr('k_a327418ce0')}</DialogDescription></DialogHeader>
       {packPreview && <DashboardThumbnail dashboard={packPreview} items={library.items} />}

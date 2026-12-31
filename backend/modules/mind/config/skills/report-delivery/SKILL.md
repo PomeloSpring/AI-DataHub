@@ -109,8 +109,9 @@ description_en: "Produce, save and publish HTML reports (Jinja2 templates, spec 
 {"type": "html", "filename": "案例订单分析报告.html", "path": "案例订单分析报告.html", "theme": "datafoundry", "description": "一句话说明该产物内容"}
 ```
 - `type`: excel / html / md / pdf / csv / png / jpg（xlsx 归为 excel）。
-- `path`: 你写入会话工作区 `/workspace/<文件名>` 的相对文件名（可带 `/workspace/` 前缀）。
+- `path`: 你写入会话工作区 `/workspace/` 下的相对路径（可带 `data/` 等子目录前缀或 `/workspace/` 前缀）。
 - 先真正把文件写入 `/workspace/`，再输出本块；前端渲染为下载卡片，html/png/jpg 会内联预览。
+- **查询结果导出为下载明细（工具清单里有 `export_query_file` 时）**：本技能的交付格式口径是——用户要 Excel 用 `format="xlsx"`（`type` 用 `excel`，单表 ≤ 1,048,575 数据行），要 CSV 用 `format="csv"`（`type` 用 `csv`，UTF-8 带 BOM），把返回的 `path`（如 `data/订单明细.xlsx`）填进本块 `path`、`filename` 用用户可读的文件名；`file_written=false`（超预算未产文件）时先分批/收窄或如实说明，禁止填不存在的 `path`。`export_query_file` 还支持 `format="json"`（UTF-8 JSON 对象数组）与 `jsonl`/`parquet` 一起作为分析加工或中间交换格式；`parquet`/`jsonl`/`json` **都不作为**用户交付卡的 `artifact` 类型（交付卡片 `type` 只支持上面列出的值，不支持 parquet/jsonl/json）。若已导出的中间文件（或用户上传的工作区 JSON）需要换成下载格式，清单里有 `convert_workspace_file` 时可先转成 `xlsx` 或 `csv`（`convert_workspace_file` 也可做 `json`↔`parquet` 等五种格式互转，超预算不产文件），复杂嵌套或超预算文件则用沙箱 Python/DuckDB 脚本在本地转换，确认目标文件真实生成后再输出交付卡。
 - 报告主体不要走本形态：把报告降成一个“去文件清单里找的文件”是倒退（本形态只给数据文件与显式下载需求）。
 
 ## 八、硬约束 / 禁止项

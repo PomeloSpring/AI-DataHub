@@ -2867,6 +2867,7 @@
   "k_3780e310b0": "Governed nl2sql path: check_sql pre-check + read-only execute_sql (both pass permission/RLS/audit)",
   "k_bd59c7eebb": "SQL check",
   "k_a8c191126e": "Execute SQL",
+  "k_d24fa394d2": "Export File",
   "k_fe556348c9": "Ontology modelling and metadata tools (AS-BOT only)",
   "k_6a22ed2882": "Search ontology",
   "k_3388316fef": "Model details",
@@ -5351,6 +5352,8 @@
   "k_3bf6f8e1f1": "90 days",
   "k_496a7c3050": "365 days",
   "k_0070ca2601": "Never expires",
+  "k_bc737d4e": "Source AS-BOTs (union)",
+  "k_2a855f3f": "Knowledge bases (union)",
   "k_14d2922eaf": "Preview callable tools",
   "k_e480114579": "Issue",
   "k_0c33eaabc4": "This identity can call {{p0}} tools",
@@ -5496,5 +5499,7 @@
   "k_5acec76f6a": "Included {{p0}} business file(s); follow progress in the AS-BOT sidebar — you can leave this page",
   "k_bf8a530966": "Included {{p0}} business file(s) and {{p1}} reference knowledge base(s); follow progress in the AS-BOT sidebar — you can leave this page",
   "k_5d0ae7b4c1": "No data source (business description only)",
-  "k_c2a7d19f3e": "Without a data source, provide at least one of: business materials, additional instructions, or a reference knowledge base"
+  "k_c2a7d19f3e": "Without a data source, provide at least one of: business materials, additional instructions, or a reference knowledge base",
+  "k_556f68e3c5": "Lakehouse Catalog",
+  "k_dcbcf3163d": "Convert Workspace File"
 }

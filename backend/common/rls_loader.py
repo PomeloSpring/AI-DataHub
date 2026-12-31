@@ -39,28 +39,20 @@ def invalidate_rls_cache():
 
 
 def _resolve_table_refs(tables: list[str], datasource_id: int) -> list[tuple[str, int, str]]:
-    """限定名归一 → [(匹配键(与 SQL 引用一致), 所属源 id, 策略裸表名)]。
+    """限定名归一 → [(匹配键(与 SQL 引用一致), 所属源 id, 策略 table_name)]。
 
-    三段 `ds.db.t`（跨源联邦）按 adh_datasources.name 解析所属源，未命中
-    fail-closed 拒绝（不猜源）；双段/裸表归当前源。匹配键保留原始引用，
-    供 DataEngine RLS 施加时对齐（护栏 §10：匹配键按解析后的 (源, 表) 归一）。
+    解析规则与 `enforcer._resolve_table_ref` 同源（`table_ref.resolve_table_ref`）：
+    Doris 湖表 `catalog.db.table` 归当前 Doris 源、策略键为 `catalog.db.table` 小写；
+    普通表/非 Doris 跨源表策略键为裸表名。匹配键保留原始引用（`table_key` 形态），
+    供执行引擎 RLS 二次注入时对齐 `inject_filters` 的表键（护栏 §10）。
+    `strict_namespace=False` 保持本加载器旧有的「非 Doris 双段不强校 namespace」宽容度，
+    严格绑定校验已在 enforcer 首次 `enforce_sql` 把关。
     """
-    from backend.common.db.datasource_db import get_datasource_by_name
+    from backend.core.table_ref import resolve_table_ref
     resolved: list[tuple[str, int, str]] = []
     for t in tables:
-        parts = t.split(".")
-        if len(parts) == 1:
-            resolved.append((t, datasource_id, t))
-        elif len(parts) in (2, 3):
-            ds_id = datasource_id
-            if len(parts) == 3:
-                source = get_datasource_by_name(parts[0])
-                if not source:
-                    raise PermissionError("限定表引用的数据源无法解析，已拒绝执行")
-                ds_id = int(source.get("id") or 0)
-            resolved.append((t, ds_id, parts[-1]))
-        else:
-            raise PermissionError("限定表引用格式不受支持，已拒绝执行")
+        policy_table, ds_id = resolve_table_ref(t, datasource_id, strict_namespace=False)
+        resolved.append((t, int(ds_id or 0), str(policy_table).strip().lower()))
     return resolved
 
 
@@ -148,6 +140,17 @@ def _load_user_attributes(cur, user_id: int, workspace_id: int) -> dict:
     """
     if not user_id:
         return {}
+    from backend.core.role_service import current_bound_role_id
+    bound_rid = current_bound_role_id()
+    if bound_rid is not None:
+        cur.execute(
+            "SELECT DISTINCT ra.attr_key AS attribute_name, ra.attr_value AS attribute_value "
+            "FROM adh_role_attributes ra "
+            "JOIN adh_roles r ON r.id = ra.role_id AND r.is_active = 1 "
+            "WHERE ra.role_id = %s AND (ra.workspace_id = %s OR ra.workspace_id = 0)",
+            (int(bound_rid), workspace_id),
+        )
+        return {row["attribute_name"]: row["attribute_value"] for row in cur.fetchall()}
     cur.execute(
         "SELECT DISTINCT ra.attr_key AS attribute_name, ra.attr_value AS attribute_value "
         "FROM adh_role_attributes ra "
@@ -230,13 +233,21 @@ def _load_column_policies(
 
     # 2. From adh_role_column_access (role-based)
     try:
-        # Get user's roles
-        cur.execute(
-            "SELECT r.id FROM adh_user_roles ur "
-            "JOIN adh_roles r ON ur.role_id = r.id "
-            "WHERE ur.user_id = %s",
-            (user_id,),
-        )
+        # Get user's roles（嵌入绑定角色上下文内只取该绑定角色）
+        from backend.core.role_service import current_bound_role_id
+        bound_rid = current_bound_role_id()
+        if bound_rid is not None:
+            cur.execute(
+                "SELECT id FROM adh_roles WHERE id = %s AND is_active = 1",
+                (int(bound_rid),),
+            )
+        else:
+            cur.execute(
+                "SELECT r.id FROM adh_user_roles ur "
+                "JOIN adh_roles r ON ur.role_id = r.id AND r.is_active = 1 "
+                "WHERE ur.user_id = %s",
+                (user_id,),
+            )
         role_ids = [r["id"] for r in cur.fetchall()]
 
         if role_ids:
@@ -268,20 +279,21 @@ def _merge_policies(
 ) -> list[dict]:
     """Merge row and column policies into DataEngine format.
 
-    resolved: [(匹配键, 所属源 id, 裸表名)] —— 按 (源, 裸表) 匹配策略，
-    输出的 tables 用匹配键（与 SQL 引用一致），跨库同名表不串味。
+    resolved: [(匹配键, 所属源 id, 策略 table_name)] —— 按 (源, 策略 table_name 小写) 匹配策略，
+    输出的 tables 用匹配键（与 SQL 引用一致），跨库/跨 catalog 同名表不串味。
     Returns list of RLSPolicy dicts grouped by table ref.
     """
-    # Group row filters by (source, bare table)
+    # Group row filters by (source, policy table_name.lower())
     row_filters: dict[tuple, list[str]] = {}
     for rp in row_policies:
-        row_filters.setdefault((rp.get("_ds_id"), rp["table_name"]), []).append(rp["filter_expr"])
+        scope_key = str(rp.get("table_name") or "").strip().lower()
+        row_filters.setdefault((rp.get("_ds_id"), scope_key), []).append(rp["filter_expr"])
 
-    # Group column policies by (source, bare table)
+    # Group column policies by (source, policy table_name.lower())
     hidden: dict[tuple, list[str]] = {}
     masked: dict[tuple, dict[str, str]] = {}
     for cp in column_policies:
-        scope = (cp.get("_ds_id"), cp["table_name"])
+        scope = (cp.get("_ds_id"), str(cp.get("table_name") or "").strip().lower())
         col = cp["column_name"]
         access = cp["access_type"]
 
@@ -292,8 +304,8 @@ def _merge_policies(
 
     # Build combined policy per table reference
     result = []
-    for match_key, ds_id, bare in resolved:
-        scope = (ds_id, bare)
+    for match_key, ds_id, policy_table in resolved:
+        scope = (ds_id, str(policy_table or "").strip().lower())
         filters = row_filters.get(scope, [])
         hide_cols = hidden.get(scope, [])
         mask_cols = masked.get(scope, {})

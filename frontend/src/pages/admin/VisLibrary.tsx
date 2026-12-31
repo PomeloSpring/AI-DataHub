@@ -19,6 +19,7 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
 import { toast } from '@/lib/toast';
+import { refreshVisLibrary } from '@/hooks/useVisLibrary';
 import { Plus, Edit, Trash2, Ban, Power, RefreshCw, Lock, LayoutTemplate, Palette, Image, Gauge, Grid3x3, Frame, BarChart3, Layers, FileText, Map, Search, TextCursorInput, Activity, type LucideIcon } from 'lucide-react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
@@ -159,7 +160,8 @@ export default function VisLibrary() {
       if (edit) await client.put(`/vis-library/components/${edit.id}`, payload);
       else await client.post('/vis-library/components', payload);
       toast.success(edit ? t('k_5e1bb6e4bd') : t('k_fa9b62a11f'));
-      setFormOpen(false); load();
+      // 同步刷新全局字模缓存：主题包 shell / card / charts 保存后系统主题与看板立即换装，无需刷新浏览器
+      setFormOpen(false); load(); void refreshVisLibrary();
     } catch (e: any) {
       toast.error(e?.response?.data?.detail || t('k_6de920b4e4'));
     } finally { setSaving(false); }
@@ -174,7 +176,7 @@ export default function VisLibrary() {
       toast.success(enabled
         ? t('k_a9367f7079', { p0: c.name })
         : theme ? t('k_8bd83771d4', { p0: c.name, p1: themeLabel(theme.id) }) : t('k_437144b1f5', { p0: c.name }));
-      setDisableTarget(null); load();
+      setDisableTarget(null); load(); void refreshVisLibrary();
     } catch (e: any) {
       toast.error(e?.response?.data?.detail || t('k_bdf3369bc6'));
     }
@@ -183,7 +185,7 @@ export default function VisLibrary() {
   const remove = async (c: VisComponent) => {
     try {
       await client.delete(`/vis-library/components/${c.id}`);
-      toast.success(t('k_b71e95b4b1')); setDeleteTarget(null); load();
+      toast.success(t('k_b71e95b4b1')); setDeleteTarget(null); load(); void refreshVisLibrary();
     } catch (e: any) {
       toast.error(e?.response?.data?.detail || t('k_acf0664a54'));
     }
@@ -391,6 +393,11 @@ export default function VisLibrary() {
             <div className="space-y-1.5">
               <Label>{t('k_b24e9592f6')}</Label>
               <Textarea value={styleConfig} onChange={e => setStyleConfig(e.target.value)} rows={8} className="font-mono text-xs" />
+              {category === 'theme_pack' && (
+                <p className="text-[11px] leading-4 text-muted-foreground">
+                  主题包可携带 shell 段调整系统外壳：colors 写主题变量（hex 或 HSL 三元组，如 sidebar/primary/background），vars 写 CSS 变量（--font-sans、--font-display、--radius 等），fontUrl 写 https 字体样式表地址。保存后当前主题立即生效，切换到其它主题自动还原。
+                </p>
+              )}
             </div>
             {category === 'report_template' && (
               <div className="space-y-1.5">

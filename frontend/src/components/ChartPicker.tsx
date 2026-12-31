@@ -13,6 +13,7 @@ import MapHeatmap, { detectGeoColumns } from './MapHeatmap';
 import SqlCard from './SqlCard';
 import { useVisLibrary } from '@/hooks/useVisLibrary';
 import { useChartDesign } from '@/hooks/useChartDesign';
+import { visualConfig } from '@/lib/dashboardDesign';
 import { useMotion } from '@/hooks/useMotion';
 import { g2Animate } from '@/lib/motion';
 import { inferChartFields, type ChartFieldHints } from '@/lib/chartFields';
@@ -508,7 +509,7 @@ export default function ChartPicker({ data, defaultType, sql, fieldHints, onDril
           <>
             {controlsBlock}
             <div className="relative mt-3" ref={chartContainerRef}>
-              <div className="h-[360px]" style={cssVars}>
+              <div className="h-[360px]" style={{ ...cssVars, background: visualConfig(styled.config).cardBg || undefined }}>
                 <DashboardChart chartType={chartType} data={{ columns, rows: filteredRows }} config={styled.config} visual={styled.visual} onDrill={onDrill ? onChartDrill : undefined} motionAnimate={motionAnimate} />
               </div>
               <Button
@@ -562,7 +563,7 @@ export default function ChartPicker({ data, defaultType, sql, fieldHints, onDril
             ) : (
               <>
                 {controlsBlock}
-                <div className="relative flex-1 mt-3 min-h-0" style={cssVars}>
+                <div className="relative flex-1 mt-3 min-h-0" style={{ ...cssVars, background: visualConfig(styled.config).cardBg || undefined }}>
                   <DashboardChart chartType={chartType} data={{ columns, rows: filteredRows }} config={styled.config} visual={styled.visual} onDrill={onDrill ? onChartDrill : undefined} motionAnimate={motionAnimate} />
                 </div>
               </>

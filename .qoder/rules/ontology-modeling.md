@@ -101,6 +101,7 @@ description: 本体建模规范（Ontology Modeling Spec）。本体是唯一语
 | 定时任务/同步任务启停 | `scheduled:manage` / `sync:manage` | PATCH `/api/scheduled-tasks/tasks/*/toggle`、PATCH `/api/sync/tasks/*/toggle` |
 | 站点清单 / 可查站点 | `datasource:read`、`datasource:manage`（清单）/ `chat:use`（`authorized-sites` 派生视图） | GET/POST/DELETE `/api/datasources/sites*`、GET `/api/datasources/authorized-sites` |
 | 个人资产（列表/下载/归档） | **无域码**：中间件 `_SELF_ROUTE_PATTERNS` 按属主放行；菜单显隐用 `asset:read` | `/api/assets*` |
+| 技能查询 / 技能维护（AI 与网页同码；执行期 `require_write_perm` + 写前守卫 + 快照回滚） | `skill:read` / `skill:manage` | GET `/api/admin/skills*` / POST,PUT,DELETE `/api/admin/skills*`；AI 动作 `list_skills`/`get_skill`（读）与 `create_skill`/`update_skill`/`rollback_skill`（写，菜单 `system:skills`） |
 
 ### 9.3 纪律（新增/改本体能力必须同批完成）
 1. `api_pattern` / `api_method` 登记：子路径用**字面量后缀**锚定（如 `.../models/*/publish`），**禁用 `/models*` 这类宽模式兜**——一行的方法集是跨 pattern 求笛卡尔积，宽模式会把同前缀的其它动作一起放行；

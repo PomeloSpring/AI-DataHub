@@ -218,6 +218,7 @@ _TOOL_GROUP_META = {
 }
 _TOOL_LABELS = {
     "search_metadata": "元数据搜索", "get_table_schema": "表结构", "list_datasources": "数据源列表",
+    "explore_lakehouse": "湖仓目录浏览",
     "knowledge_search": "知识检索", "get_metrics": "指标", "get_glossary": "术语",
     "query_by_tags": "标签查询", "run_semantic_query": "语义查询",
     # 多跳业务网络：与知识检索/语义查询同卡（category 跟组=data），不归 _TOOL_CATEGORY_OVERRIDES
@@ -229,7 +230,8 @@ _TOOL_LABELS = {
     "probe_object_scale": "数据量级探量",
     # 分析场景按需检索（只读）：与触发词自动注入同门控，只是把“按域检一下”交给模型按需发起
     "search_analysis_scenarios": "分析场景检索",
-    "check_sql": "SQL 校验", "execute_sql": "执行 SQL",
+    "check_sql": "SQL 校验", "execute_sql": "执行 SQL", "export_query_file": "导出文件",
+    "convert_workspace_file": "工作区文件转换",
     "search_ontology": "搜索本体", "get_ontology_model": "模型详情", "list_ontology_models": "模型列表",
     "get_metadata_summary": "元数据摘要", "generate_ontology_draft": "取归纳素材", "save_ontology_draft": "提交草案*",
     "save_ontology_model": "保存模型*", "activate_ontology_model": "激活模型*", "import_ontology_yaml": "导入YAML*",

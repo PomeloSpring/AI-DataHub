@@ -222,6 +222,74 @@
     --kibana-danger: 338 78% 48%;
   }
 
+  /* Executive theme — 浅色运营数据页：与主题包 tp_executive（mode=light）及参考站色板同源的外壳令牌 */
+  .executive {
+    --background: 210 56% 96%;
+    --foreground: 222 61% 14%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 222 61% 14%;
+
+    --popover: 0 0% 100%;
+    --popover-foreground: 222 61% 14%;
+
+    --primary: 222 100% 39%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 203 50% 93%;
+    --secondary-foreground: 222 61% 14%;
+
+    --muted: 206 44% 94%;
+    --muted-foreground: 216 20% 41%;
+
+    --accent: 206 60% 93%;
+    --accent-foreground: 222 100% 39%;
+
+    --destructive: 0 65% 51%;
+    --destructive-foreground: 0 0% 100%;
+
+    --success: 161 78% 30%;
+    --success-foreground: 0 0% 100%;
+    --warning: 39 86% 57%;
+    --warning-foreground: 39 100% 27%;
+
+    --border: 210 33% 89%;
+    --input: 213 41% 89%;
+    --ring: 214 81% 54%;
+
+    --radius: 0.625rem;
+
+    --sidebar: 224 78% 13%;
+    --sidebar-foreground: 205 60% 96%;
+    --sidebar-border: 0 0% 100% / 0.1;
+    --sidebar-accent: 222 70% 24%;
+    --sidebar-accent-foreground: 0 0% 100%;
+    --sidebar-primary: 181 64% 54%;
+    --sidebar-primary-foreground: 224 78% 13%;
+
+    --chart-1: 222 100% 39%;
+    --chart-2: 209 97% 53%;
+    --chart-3: 181 64% 54%;
+    --chart-4: 240 40% 25%;
+    --chart-5: 39 86% 57%;
+    --chart-6: 210 31% 66%;
+    --chart-7: 210 31% 66%;
+    --chart-8: 39 86% 57%;
+    --chart-9: 222 100% 39%;
+    --chart-10: 181 64% 54%;
+
+    --kibana-bg: 210 56% 96%;
+    --kibana-surface: 0 0% 100%;
+    --kibana-surface-hover: 206 44% 94%;
+    --kibana-border: 210 33% 89%;
+    --kibana-text: 222 61% 14%;
+    --kibana-text-secondary: 216 20% 41%;
+    --kibana-accent: 222 100% 39%;
+    --kibana-success: 161 78% 30%;
+    --kibana-warning: 39 86% 57%;
+    --kibana-danger: 0 65% 51%;
+  }
+
   /* Tech theme — 科技风: deep blue-black, cyan/electric blue primary, neon accents */
   .tech {
     --background: 220 30% 5%;
@@ -690,7 +758,7 @@
   body {
     @apply bg-background text-foreground;
     margin: 0;
-    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    font-family: var(--font-sans, 'Inter', system-ui, -apple-system, sans-serif);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }

@@ -24,7 +24,7 @@ import DashboardTemplates from '@/components/DashboardTemplates';
 import DashboardParamsManager from '@/components/editor/DashboardParamsManager';
 import { useVisLibrary } from '@/hooks/useVisLibrary';
 import { useThemeStore } from '@/stores/themeStore';
-import { applyScreenComponent, themePackExact } from '@/lib/dashboardDesign';
+import { applyScreenComponent, filterBarConfigOf, themePackExact, type FilterBarConfig } from '@/lib/dashboardDesign';
 import { useTranslation } from 'react-i18next';
 import { t , t as tr } from '@/i18n/runtime';
 
@@ -310,6 +310,7 @@ function DashboardSettings({ dashboard, allTags, onClose }: { dashboard: Dashboa
   const [status, setStatus] = useState<DashboardStatus>(dashboard.status || 'designing');
   const [params, setParams] = useState<DashboardParam[]>(() => structuredClone(dashboard.params || []));
   const [pageParams, setPageParams] = useState<PageParam[]>(() => structuredClone(dashboard.page_params || []));
+  const [filterBar, setFilterBar] = useState<FilterBarConfig>(() => filterBarConfigOf(dashboard.filters));
   const [tags, setTags] = useState<string[]>(() => (dashboard.tags ? [...dashboard.tags] : []));
   const [tagDraft, setTagDraft] = useState('');
   const [saving, setSaving] = useState(false);
@@ -331,7 +332,7 @@ function DashboardSettings({ dashboard, allTags, onClose }: { dashboard: Dashboa
     lock.current = true; setSaving(true);
     // 轮播间隔设置项随看板管理页的轮播入口一并移除：该值已无消费方（大屏页的间隔在播放菜单里即时选），
     // 留着就是“能填但不起作用”的死输入口；carousel_interval 字段本身仍在库/接口里，不写即保持原值。
-    try { await updateDashboard(dashboard.id, { status, params, page_params: pageParams, tags }); toast.success(tr('k_669e3a20e8')); onClose(); }
+    try { await updateDashboard(dashboard.id, { status, params, page_params: pageParams, filters: { ...dashboard.filters, filterBar }, tags }); toast.success(tr('k_669e3a20e8')); onClose(); }
     catch { toast.error(tr('k_15ce5a022b')); } finally { lock.current = false; setSaving(false); }
   };
   return <div className="space-y-5"><p className="text-xs text-muted-foreground">{t("k_5461571ecc")}</p>
@@ -373,7 +374,8 @@ function DashboardSettings({ dashboard, allTags, onClose }: { dashboard: Dashboa
       ) : <p className="text-xs text-muted-foreground">{t("k_08e4211e7a")}</p>}
     </div>
     <DashboardParamsManager params={params} pageParams={pageParams} charts={dashboard.charts || []}
-      onChange={next => { setParams(next.params); setPageParams(next.page_params); }} />
+      onChange={next => { setParams(next.params); setPageParams(next.page_params); }}
+      filterBar={filterBar} onFilterBarChange={setFilterBar} />
     <Button disabled={saving} onClick={save}>{saving ? tr('k_6644f06197') : tr('k_4323be7239')}</Button>
   </div>;
 }

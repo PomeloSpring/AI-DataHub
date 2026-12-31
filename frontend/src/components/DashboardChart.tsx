@@ -1,4 +1,4 @@
-import { memo, useRef, useEffect, useMemo, useState } from 'react';
+import { memo, lazy, Suspense, useRef, useEffect, useMemo, useState } from 'react';
 import { Chart } from '@antv/g2';
 import { toast } from '@/lib/toast';
 import * as topojson from 'topojson-client';
@@ -7,15 +7,19 @@ import {
   Type, Table, Hash, Gauge, LineChart, BarChart, AreaChart, Calendar,
   Grid3x3, Box, Aperture, ArrowRightLeft, GitBranch, LayoutGrid,
   Flower2, Target, Cloud, Map, List, ListChecks, Sliders,
-  Search, RotateCcw, Download, Trophy, Play, Pause,
+  Search, RotateCcw, Download, Trophy, Play, Pause, ArrowUpRight, ArrowDownRight,
 } from 'lucide-react';
 import { useEffectiveTheme, IS_DARK } from '../stores/themeStore';
 import { Label } from '@/components/ui/label';
 import { useDashboardStore } from '../stores/dashboardStore';
-import ModalPage from './ModalPage';
 import AnimatedTimeChart from './AnimatedTimeChart';
 import DecisionWidget from './decision/DecisionWidget';
-import { chartDataKey, pageSizeOf, type LocalVisual } from '@/lib/dashboardDesign';
+import {
+  badgeFlagRulesOf, badgePillToneStyle, badgeToneOf, badgeToneStyle, cellBadgeRulesOf, chartDataKey, filterTableRows,
+  fontFamilyValue, isFlagOn, kpiCardModel, kpiConfigOf, pageSizeOf, tableRowFiltersOf,
+  visibleTableColumns, chartCanvasBackground, type LocalVisual,
+} from '@/lib/dashboardDesign';
+import { useDashboardRenderMode } from '@/lib/dashboardRenderMode';
 import { applyG2Animate } from '@/lib/motion';
 import { applyFieldFormats } from '@/lib/fieldFormat';
 import { placeholderOfShape, shapeOfControl } from '@/lib/dashboardParamAssembly';
@@ -28,6 +32,9 @@ import {
 } from '@/lib/timePresets';
 import { useTranslation } from 'react-i18next';
 import { isTimeColumn } from '@/lib/chartFields';
+
+// 钻取弹窗页仅点击下钻时才打开：按需加载，避免把弹窗页及其编辑器/路由依赖拖进首屏静态图。
+const ModalPage = lazy(() => import('./ModalPage'));
 
 // 时间列判定与字段推断共用一份实现（lib/chartFields）：渲染侧与推断侧口径分裂时，
 // 会出现"字段推断觉得不是时间列、渲染又当时间轴处理"的错位。
@@ -69,6 +76,88 @@ export interface ChartPaging {
    * ES 游标通道恒为 true（`_doc` 全序 tiebreaker）。缺省按 true 处理（旧结果无此键）。
    */
   stable_order?: boolean;
+}
+
+export interface ChartLabelMap {
+  columns?: Record<string, string>;
+  values?: Record<string, string>;
+}
+
+/** 归一 label_map（兼容后端偶发下发 JSON 字符串），无有效内容返回 null。 */
+export function normalizeLabelMap(raw: unknown): ChartLabelMap | null {
+  let cur: unknown = raw;
+  if (typeof cur === 'string') {
+    try { cur = JSON.parse(cur); } catch { return null; }
+  }
+  if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return null;
+  const o = cur as Record<string, any>;
+  const columns = o.columns && typeof o.columns === 'object' && !Array.isArray(o.columns) ? o.columns : undefined;
+  const values = o.values && typeof o.values === 'object' && !Array.isArray(o.values) ? o.values : undefined;
+  if (!columns && !values) return null;
+  return { columns, values };
+}
+
+/** 表值单元格/类目轴显示映射：只映射非空字符串键（绝不把数值 1 映射成枚举标签）。 */
+export function mapDisplayText(val: unknown, labelMap?: ChartLabelMap | null): string {
+  const s = val == null ? '' : String(val);
+  if (typeof val === 'string' && labelMap?.values && Object.prototype.hasOwnProperty.call(labelMap.values, val)) {
+    const hit = labelMap.values[val];
+    if (typeof hit === 'string' && hit) return hit;
+  }
+  return s;
+}
+
+function mapLegendText(val: unknown, labelMap?: ChartLabelMap | null): string {
+  if (typeof val === 'string') {
+    const v = labelMap?.values?.[val];
+    if (typeof v === 'string' && v) return v;
+    const c = labelMap?.columns?.[val];
+    if (typeof c === 'string' && c) return c;
+  }
+  return val == null ? '' : String(val);
+}
+
+const isPlainObj = (v: unknown): v is Record<string, any> => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * B1 显示层映射：只包 `axis.x.labelFormatter`（类目轴）与 `legend` 的颜色图例 formatter，并递归子 view。
+ * - 不改 datum/row 原值（tooltip/下钻/筛选仍拿原始值），先映射再调原 formatter（保留截断逻辑）；
+ * - **不动 `axis.y`**（数值刻度 1/0 不能被枚举标签污染）；
+ * - 无 label_map 时原样返回入参 spec（引用不变，零变化）。
+ */
+export function applyLabelMapToG2Spec(spec: any, labelMap?: ChartLabelMap | null): any {
+  if (!spec || typeof spec !== 'object' || !labelMap) return spec;
+  if (!Object.keys(labelMap.columns || {}).length && !Object.keys(labelMap.values || {}).length) return spec;
+
+  const wrapAxis = (prev: unknown) => (v: any) => {
+    // x 轴刻度可能是枚举 code/中文标签（values），也可能是多指标转置后的列名/中文列头（columns）
+    const mapped = typeof v === 'string' ? mapLegendText(v, labelMap) : v;
+    return typeof prev === 'function' ? (prev as (x: unknown) => string)(mapped) : mapped;
+  };
+  const wrapLegend = (prev: unknown) => (v: any) => {
+    const mapped = mapLegendText(v, labelMap);
+    return typeof prev === 'function' ? (prev as (x: unknown) => string)(mapped) : mapped;
+  };
+
+  const visit = (node: any): any => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return node;
+    const next: any = { ...node };
+    if (isPlainObj(node.axis) && isPlainObj(node.axis.x)) {
+      next.axis = { ...node.axis, x: { ...node.axis.x, labelFormatter: wrapAxis(node.axis.x.labelFormatter) } };
+    }
+    if (isPlainObj(node.legend)) {
+      const lg: any = { ...node.legend };
+      if (isPlainObj(lg.color)) {
+        lg.color = { ...lg.color, labelFormatter: wrapLegend(lg.color.labelFormatter) };
+      } else if (lg.color !== false) {
+        lg.labelFormatter = wrapLegend(lg.labelFormatter);
+      }
+      next.legend = lg;
+    }
+    if (Array.isArray(node.children)) next.children = node.children.map(visit);
+    return next;
+  };
+  return visit(spec);
 }
 
 interface Props {
@@ -119,6 +208,10 @@ interface Props {
    * - 对象 = `{ enter: { type, duration, easing } }`（type 取 @antv/g2 注册表名）。
    */
   motionAnimate?: Record<string, any> | false;
+  /** 嵌入形态隐藏卡片内右上/悬浮刷新按钮（保留 chartId 供分页与首屏补齐逻辑使用） */
+  hideRefreshButton?: boolean;
+  /** B1 展示层映射（后端非默认语言随看板下发）：只改显示标签，不改原始数据与下钻参数 */
+  labelMap?: ChartLabelMap | Record<string, any> | string | null;
 }
 
 // Map data URLs
@@ -133,7 +226,11 @@ const MAP_URLS = {
 
 // Helper: check if data has group column for multi-series
 export function detectGroupColumn(columns: string[], rows: any[], config: Record<string, any>): string | null {
-  if (config?.groupCol) return config.groupCol;
+  // 显式传空串 = 用户明确选择「不分组」，不得再自动探测把别的字符串列拉成分组；未传该键才自动探测
+  if (config && config.groupCol !== undefined && config.groupCol !== null) {
+    const s = String(config.groupCol).trim();
+    return s ? String(config.groupCol) : null;
+  }
 
   const xCol = config?.xCol || columns.find(c => typeof rows[0]?.[c] === 'string') || columns[0];
   const yCol = config?.yCol || columns.find(c => typeof rows[0]?.[c] === 'number') || columns[1];
@@ -679,7 +776,7 @@ export function resolveYAxisLabelLayout(
 const NO_X_LABEL_LAYOUT_TYPES = new Set([
   'pie', 'rose', 'gauge', 'funnel', 'word_cloud', 'tree', 'treemap', 'sankey',
   'text_display', 'big_number_trend', 'table_value', 'china_map', 'world_map',
-  'radar', 'radial_bar', 'widget_decision',
+  'radar', 'radial_bar', 'widget_decision', 'donut', 'progress_rank',
 ]);
 
 /** 饼图外围标签单条最大宽度：超出截断（完整名仍在 tooltip/图例里）。
@@ -806,7 +903,7 @@ function assertValueColumn(chartType: string, columns: string[], rows: any[], co
   if (columns.some(c => typeof head[c] === 'number')) return;    // 有数字列 → 交给各分支自己取
   // 用户显式绑了数值列（且该列真实存在）：尊重显式选择，不替人改口径
   const explicit = ['yCol', 'valCol', 'valueCol', 'dataCol']
-    .map(k => config?.[k])
+    .map(k => k === 'yCol' ? (config?.kpi?.valueField || config?.[k]) : config?.[k])
     .find(c => typeof c === 'string' && columns.includes(c as string));
   if (explicit) return;
   const typeName = CHART_TYPES.find(c => c.value === chartType)?.label || chartType;
@@ -868,6 +965,116 @@ export function coerceNumericColumns(
 }
 
 // Build G2 spec based on chart type
+export interface ComboSeriesItem {
+  key: string;
+  name: string;
+  field: string;
+  kind: 'bar' | 'line' | 'area';
+  color: string;
+  right: boolean;
+  data: Array<{ __x: string; __y: number; __s: string }>;
+}
+
+/**
+ * 柱线组合系列归一（显式 series / seriesField 长表 / 宽表数值列三种声明方式）：
+ * - 显式 `config.series` 优先（每项 `{ key, name, field, kind, color, right }`，right=true 走右轴独立刻度）；
+ * - `config.seriesField` 长表按系列列分组（key = 分组值，值列取 `field || yCol || valCol`）；
+ * - 都未配时退化为宽表：除 xCol 外所有数值列各成一个系列。
+ * 同一 x 多行按数值求和，并按 xDomain 首现顺序对齐（缺类目补 0，不打乱时间轴）。
+ */
+export function comboSeriesSpec(
+  config: Record<string, any>,
+  columns: string[],
+  rows: any[],
+  palette: string[],
+): { xDomain: string[]; series: ComboSeriesItem[] } {
+  const list = Array.isArray(rows) ? rows : [];
+  const xCol = config?.xCol || columns.find(c => list.some(r => typeof r?.[c] === 'string')) || columns[0] || '';
+  const seenX = new Set<string>();
+  const xDomain: string[] = [];
+  for (const r of list) {
+    const x = String(r?.[xCol] ?? '');
+    if (!seenX.has(x)) { seenX.add(x); xDomain.push(x); }
+  }
+  const numCol = config?.yCol || config?.valCol || columns.find(c => list.some(r => typeof r?.[c] === 'number')) || '';
+  const colorAt = (i: number) => (palette?.length ? palette[i % palette.length] : '#003ac5');
+  const kindOf = (k: unknown, dflt: string): 'bar' | 'line' | 'area' =>
+    k === 'bar' || k === 'line' || k === 'area' ? k : (dflt === 'line' || dflt === 'area' ? dflt : 'bar');
+
+  type RawDef = { key: string; name?: string; field?: string; kind?: string; color?: string; right?: boolean };
+  let defs: RawDef[] = [];
+  let longField = '';
+  if (Array.isArray(config?.series) && config.series.length) {
+    defs = config.series
+      .filter((s: any) => s && typeof s === 'object' && (s.key || s.field))
+      .map((s: any) => ({ ...s, key: String(s.key || s.field) }));
+    if (config?.seriesField || config?.groupCol) longField = String(config.seriesField || config.groupCol);
+  } else if ((config?.seriesField || config?.groupCol) && columns.includes(config.seriesField || config.groupCol)) {
+    longField = String(config.seriesField || config.groupCol);
+    const groups: string[] = [];
+    for (const r of list) {
+      const g = String(r?.[longField] ?? '');
+      if (g && !groups.includes(g)) groups.push(g);
+    }
+    defs = groups.map(g => ({ key: g, name: g, field: numCol, kind: config?.defaultKind }));
+  } else {
+    const valueCols = columns.filter(c => c !== xCol && list.some(r => typeof r?.[c] === 'number'));
+    defs = valueCols.map(c => ({ key: c, name: c, field: c, kind: config?.defaultKind }));
+  }
+
+  const out: ComboSeriesItem[] = [];
+  const pushDef = (d: RawDef, idx: number) => {
+    const name = String(d.name || d.key);
+    const field = String(d.field || numCol || d.key);
+    const acc = new globalThis.Map<string, number>();
+    for (const r of list) {
+      if (longField && String(r?.[longField] ?? '') !== d.key) continue;
+      const x = String(r?.[xCol] ?? '');
+      const v = Number(r?.[field]);
+      if (!Number.isFinite(v)) continue;
+      acc.set(x, (acc.get(x) || 0) + v);
+    }
+    out.push({
+      key: d.key,
+      name,
+      field,
+      kind: kindOf(d.kind, String(config?.defaultKind || 'bar')),
+      color: d.color || colorAt(idx),
+      right: !!d.right,
+      data: xDomain.map(x => ({ __x: x, __y: acc.get(x) ?? 0, __s: name })),
+    });
+  };
+  defs.forEach(pushDef);
+
+  // seriesField 长表：显式 series 未覆盖到的分组值追加在尾部，不静默丢数据
+  if (longField) {
+    const known = new Set(out.map(s => s.key));
+    const extras: string[] = [];
+    for (const r of list) {
+      const g = String(r?.[longField] ?? '');
+      if (g && !known.has(g) && !extras.includes(g)) extras.push(g);
+    }
+    extras.forEach(g => pushDef({ key: g, name: g, field: numCol, kind: config?.defaultKind }, out.length));
+  }
+  return { xDomain, series: out };
+}
+
+/** 圆环扇区 SVG path（外弧顺时针 + 内弧逆时针闭合；满圆留 1e-4 弧度缝隙避免起止重合不渲染） */
+export function donutArcPath(cx: number, cy: number, rOuter: number, rInner: number, startAngle: number, endAngle: number): string {
+  const span = endAngle - startAngle;
+  if (!(span > 0)) return '';
+  const end = span >= Math.PI * 2 - 1e-6 ? startAngle + Math.PI * 2 - 1e-4 : endAngle;
+  const polar = (r: number, a: number) => `${(cx + r * Math.cos(a)).toFixed(3)} ${(cy + r * Math.sin(a)).toFixed(3)}`;
+  const large = end - startAngle > Math.PI ? 1 : 0;
+  return [
+    `M ${polar(rOuter, startAngle)}`,
+    `A ${rOuter} ${rOuter} 0 ${large} 1 ${polar(rOuter, end)}`,
+    `L ${polar(rInner, end)}`,
+    `A ${rInner} ${rInner} 0 ${large} 0 ${polar(rInner, startAngle)}`,
+    'Z',
+  ].join(' ');
+}
+
 export function buildG2Spec(chartType: string, columns: string[], rows: any[], config: Record<string, any>, isDark: boolean, width: number, height: number, visual?: LocalVisual) {
   isDark = visual?.mode ? visual.mode === 'dark' : isDark;
   // 图表配色运行时读取主题令牌(--chart-*/--foreground/--card),随 9 套主题联动;
@@ -876,9 +1083,11 @@ export function buildG2Spec(chartType: string, columns: string[], rows: any[], c
   const local = !!visual?.mode;
   const textColor = visual?.textColor || (local ? (isDark ? '#e2e8f0' : '#111827') : readToken('--foreground', isDark ? '#f0f0f0' : '#333'));
   const subTextColor = visual?.subTextColor || (local ? (isDark ? '#94a3b8' : '#6b7280') : readToken('--muted-foreground', isDark ? '#aaa' : '#555'));
-  const bgColor = visual?.viewBg || (local ? (isDark ? '#0f172a' : '#ffffff') : readToken('--card', isDark ? '#1f1f3a' : '#ffffff'));
+  // 渐变卡片底时画布透明透出外层 CSS 渐变；tooltip 不能跟着变透明
+  const bgColor = chartCanvasBackground(visual?.viewBg, local ? (isDark ? '#0f172a' : '#ffffff') : readToken('--card', isDark ? '#1f1f3a' : '#ffffff'));
+  const surfaceBg = bgColor === 'transparent' ? (isDark ? '#0f172a' : '#ffffff') : bgColor;
   const borderColor = config?.axisStyle?.gridColor || config?.gridColor || visual?.gridColor || (local ? (isDark ? '#334155' : '#e5e7eb') : readToken('--border', isDark ? '#444' : '#e5e7eb'));
-  const tooltipBg = visual?.popoverBg || (local ? bgColor : readToken('--popover', bgColor));
+  const tooltipBg = visual?.popoverBg || (local ? surfaceBg : readToken('--popover', surfaceBg));
   const tooltipText = local ? textColor : readToken('--popover-foreground', textColor);
   // Axis label styling — brighter, larger, bolder on dark backgrounds
   // 字模轴字号: 素材 chartTypography.axisLabelSize / legendSize 均 12px, 主题包给了就按它走(未给维持原明暗自适应 11/12)
@@ -895,13 +1104,27 @@ export function buildG2Spec(chartType: string, columns: string[], rows: any[], c
   // 0 = 自动（由 resolveXAxisLabelLayout 按标签宽/类目数裁决），>0 = 用户指定的固定角度。
   const rotate = Math.max(0, Math.min(90, Number(config?.xAxisLabelRotate) || 0));
   const axisGrid = config?.showGrid === false ? { grid: false } : {};
+  // X 向网格独立旋钮：只想要横向参考线时 xGrid=false，未配时沿用 showGrid
+  const xAxisGrid = config?.showGrid === false || config?.xGrid === false ? { grid: false } : {};
+  const axisChromeOff = config?.axisLine === false || config?.axisTick === false
+    || (config?.axisLabelWeight !== undefined && config?.axisLabelWeight !== '');
+  const styledAxisLabel = (base: Record<string, any>) => axisChromeOff
+    ? {
+        ...base,
+        ...(config?.axisLine === false ? { lineStrokeOpacity: 0 } : {}),
+        ...(config?.axisTick === false ? { tickOpacity: 0 } : {}),
+        ...(config?.axisLabelWeight !== undefined && config?.axisLabelWeight !== '' ? { labelFontWeight: config.axisLabelWeight } : {}),
+      }
+    : base;
   // y 轴不渲染标题：G2 的 y 轴标题默认竖排（theme.axisLeft.titleDirection='vertical' + rotate(-90)），
   // 小字号旋转后贴左边缘糊成一排，用户读不出（反馈“左侧字看不清”），而原文又是物理列名；
   // 但用户显式写了「Y轴名称」时照他说的渲染（显式覆盖优先于默认）。
   const yAxis: any = config?.showYAxis === false ? false : {
     title: typeof config?.yAxisName === 'string' && config.yAxisName.trim() ? config.yAxisName.trim() : false,
     ...axisGrid,
-    style: axisLabelStyle,
+    ...(config?.axisLine === false ? { line: false } : {}),
+    ...(config?.axisTick === false ? { tick: false } : {}),
+    style: styledAxisLabel(axisLabelStyle),
   };
 
   const xCol = config?.xCol || columns.find(c => typeof rows[0]?.[c] === 'string') || columns[0];
@@ -1034,8 +1257,10 @@ export function buildG2Spec(chartType: string, columns: string[], rows: any[], c
     ...(xLayout.truncate
       ? { labelFormatter: (v: any) => truncateToWidth(String(v), xLayout.maxLabelWidth, xLabelFontSize) }
       : {}),
-    ...axisGrid,
-    style: axisLabelStyle,
+    ...xAxisGrid,
+    ...(config?.axisLine === false ? { line: false } : {}),
+    ...(config?.axisTick === false ? { tick: false } : {}),
+    style: styledAxisLabel(axisLabelStyle),
   };
 
   // Build spec based on chart type
@@ -1095,6 +1320,98 @@ export function buildG2Spec(chartType: string, columns: string[], rows: any[], c
   const xScaleDomain = xDomain && xDomain.length ? { x: { domain: xDomain } } : {};
 
   switch (chartType) {
+    case 'combo': {
+      const combo = comboSeriesSpec(config, columns, rows, colors);
+      const names = combo.series.map(s => s.name);
+      const paletteRange = combo.series.map(s => s.color);
+      const legendPos = ['top', 'bottom', 'left', 'right'].includes(String(config?.legend)) ? String(config.legend) : 'top';
+      const legendOff = config?.legend === false || config?.htmlLegend === true;
+      const legendBand = !legendOff && (legendPos === 'top' || legendPos === 'bottom')
+        ? Math.max(28, Math.min(resolveLegendBandHeight(names, { width, fontSize: 12 }) + LEGEND_CROSS_PADDING, Math.round(height * 0.3)))
+        : 0;
+      const leftVals = combo.series.filter(s => !s.right).flatMap(s => s.data.map(d => d.__y));
+      const rightVals = combo.series.filter(s => s.right).flatMap(s => s.data.map(d => d.__y));
+      const leftPad = leftVals.length ? resolveYAxisLabelLayout(leftVals, { width, fontSize: xLabelFontSize }).leftPadding : XAXIS_SIDE_PADDING;
+      const rightPad = rightVals.length ? resolveYAxisLabelLayout(rightVals, { width, fontSize: xLabelFontSize }).leftPadding : XAXIS_SIDE_PADDING;
+      const comboLeftAxis = config?.showYAxis === false ? false : { ...yAxis, labelFormatter: (v: any) => formatAxisNumber(v) };
+      const rightAxis: any = {
+        position: 'right', title: false, grid: false, line: false, tick: false,
+        labelFormatter: (v: any) => formatAxisNumber(v),
+        style: { ...axisLabelStyle, lineStrokeOpacity: 0, tickOpacity: 0 },
+      };
+      const barCount = combo.series.filter(s => s.kind === 'bar').length;
+      const barMaxWidth = Number(config.barMaxWidth) > 0 ? Number(config.barMaxWidth) : 36;
+      const lineWidth = Number(config.lineWidth) > 0 ? Number(config.lineWidth) : 2.5;
+      const areaLineWidth = Number(config.areaStrokeWidth) > 0 ? Number(config.areaStrokeWidth) : 2;
+      const children: any[] = [];
+      for (const s of combo.series) {
+        const rightOpts: any = s.right
+          ? { scale: { y: { independent: true } }, axis: { y: rightAxis } }
+          : {};
+        const tip = { items: [{ field: '__y', name: s.name }] };
+        if (s.kind === 'bar') {
+          children.push({
+            type: 'interval',
+            data: s.data,
+            encode: { x: '__x', y: '__y', color: '__s' },
+            style: { ...barBodyStyle(config, [s.color], s.data, '__s'), maxWidth: barMaxWidth },
+            tooltip: tip,
+            ...(barCount > 1 ? { transform: [{ type: 'dodgeX' }] } : {}),
+            ...rightOpts,
+          });
+        } else if (s.kind === 'area') {
+          // 面积铺底（出色块图例）+ 同色描边线（出 tooltip）：与 case 'line' areaFill 同口径，悬浮不重复两行
+          children.push({
+            type: 'area',
+            data: s.data,
+            encode: { x: '__x', y: '__y', color: '__s', shape: config.smooth === false ? 'area' : 'smooth' },
+            style: { fillOpacity: config.areaOpacity ?? 0.12 },
+            tooltip: false,
+            ...rightOpts,
+          });
+          children.push({
+            type: 'line',
+            data: s.data,
+            encode: { x: '__x', y: '__y' },
+            style: { stroke: s.color, lineWidth: areaLineWidth },
+            tooltip: tip,
+            legend: { color: false },
+            ...rightOpts,
+          });
+        } else {
+          children.push({
+            type: 'line',
+            data: s.data,
+            encode: { x: '__x', y: '__y', color: '__s', shape: config.smooth === false ? 'line' : 'smooth' },
+            style: { lineWidth },
+            tooltip: tip,
+            ...rightOpts,
+          });
+        }
+      }
+      return {
+        ...baseSpec,
+        type: 'view',
+        padding: [
+          config?.htmlLegend === true ? 4 : (legendPos === 'top' && !legendOff ? Math.max(28, legendBand) : 12),
+          rightPad,
+          legendPos === 'bottom' && !legendOff ? Math.max(xLayout.bottomPadding, legendBand) : xLayout.bottomPadding,
+          leftPad,
+        ],
+        scale: { x: { type: 'band', domain: combo.xDomain }, color: { domain: names, range: paletteRange } },
+        axis: { x: xAxis, y: comboLeftAxis },
+        legend: legendOff ? false : {
+          color: {
+            position: legendPos, title: false, itemMarker: 'square', itemMarkerSize: 10,
+            itemLabelStyle: { ...legendLabelStyle, fontSize: 12 },
+            ...(legendBand ? { size: legendBand } : {}),
+          },
+        },
+        interaction: { tooltip: { shared: true } },
+        children,
+      };
+    }
+
     case 'bar': {
       const barSpec: any = {
         ...baseSpec,
@@ -1987,8 +2304,10 @@ function reasonOf(e: unknown): string {
   return msg.trim() || '图表渲染失败（未给出原因）';
 }
 
-function DashboardChartInner({ chartType, data, config, style, loading, chartId, dashboardId, chartName, visual, draft = false, onDrill, motionAnimate }: Props) {
+function DashboardChartInner({ chartType, data, config, style, loading, chartId, dashboardId, chartName, visual, draft = false, onDrill, motionAnimate, hideRefreshButton, labelMap }: Props) {
   const { t } = useTranslation('ui');
+  const renderMode = useDashboardRenderMode();
+  const hideRefresh = hideRefreshButton || renderMode === 'embed';
   // 依赖 theme(主题 id)而非 isDark: 同明暗主题切换(dark→tech)也需重建图表以读取新令牌色
   // 读**生效主题**而非用户保存的主题: Studio 等模式整页临时换肤时，图表明暗/令牌色必须跟页面一致
   const theme = useEffectiveTheme();
@@ -2078,10 +2397,13 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
     });
   }, [chartId, dashboardId, draft]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const configKey = JSON.stringify({ config: cfg, visual });
+  const normalizedLabelMap = useMemo(() => normalizeLabelMap(labelMap), [labelMap]);
+  const configKey = JSON.stringify({ config: cfg, visual, labelMap: normalizedLabelMap });
   // 预设切换（包括从默认档换成有动画的档）要让图表重建一次才能吃到新 animate；
   // 序列化后比较，避免引用变化把没动的图表全重建一遍
   const motionAnimateKey = JSON.stringify(motionAnimate ?? null);
+
+  const comboHtmlLegendOn = chartType === 'combo' && cfg?.htmlLegend === true && cfg?.legend !== false;
 
   // Measure container dimensions
   useEffect(() => {
@@ -2110,7 +2432,7 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
       window.removeEventListener('resize', measure);
       if (observer) observer.disconnect();
     };
-  }, [chartType, !!view.columns?.length, !!view.rows?.length, !!mapData]);
+  }, [chartType, !!view.columns?.length, !!view.rows?.length, !!mapData, comboHtmlLegendOn]);
 
   // Fetch map data for map charts
   useEffect(() => {
@@ -2140,8 +2462,21 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
       });
   }, [chartType]);
 
+  // 显式配置 config.kpi 的大数字/文本展示走 HTML KPI 卡（主值 + 环比 + 副行说明，G2 两行版式装不下副行）
+  const kpiDisplay = kpiConfigOf(cfg);
+  const kpiViewActive = !!kpiDisplay && (chartType === 'big_number_trend' || chartType === 'text_display');
+  // 纯 HTML/SVG 渲染的图型（HTML KPI、圆环、进度排行）：跳过 G2 挂载并销毁残留实例
+  const htmlOnlyChart = kpiViewActive || chartType === 'donut' || chartType === 'progress_rank';
+
   // Build and render chart
   useEffect(() => {
+    if (htmlOnlyChart) {
+      if (chartRef.current) {
+        chartRef.current.destroy();
+        chartRef.current = null;
+      }
+      return;
+    }
     if (!containerRef.current || dimensions.width === 0 || dimensions.height === 0) return;
     if (!view.columns?.length || !view.rows?.length) return;
 
@@ -2159,10 +2494,10 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
 
       try {
         // 动效只在显式给了预设时写进 spec（undefined 时原样返回），保证默认档零变化
-        const spec = applyG2Animate(buildG2Spec(
+        const spec = applyLabelMapToG2Spec(applyG2Animate(buildG2Spec(
           chartType, view.columns, renderRows, cfg, isDark,
           dimensions.width, dimensions.height, visual
-        ), motionAnimate);
+        ), motionAnimate), normalizedLabelMap);
         setRenderError('');
 
         // Handle map charts
@@ -2264,7 +2599,7 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
         chartRef.current = null;
       }
     };
-  }, [chartType, dataKey, configKey, dimensions.width, dimensions.height, mapData, theme, motionAnimateKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [chartType, dataKey, configKey, dimensions.width, dimensions.height, mapData, theme, motionAnimateKey, htmlOnlyChart]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 时间动画图表(竞速条形图/时序播放) — 独立播放器组件,G2 实例常驻 + changeData 过渡动画
   const ANIMATED_TYPES = ['bar_race', 'timeline_play'];
@@ -2681,13 +3016,18 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
         className="chart-cell"
         style={{ position: 'absolute', inset: 0, overflow: 'hidden', ...style }}
       >
-        <div style={{
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-          position: 'absolute', inset: 0, color: '#999',
-        }}>
-          暂无数据
+        <div style={cfg?.emptyDashed === true
+          ? { display: 'flex', alignItems: 'flex-start', justifyContent: 'center', position: 'absolute', inset: 0 }
+          : { display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'absolute', inset: 0, color: '#999' }}>
+          {cfg?.emptyDashed === true ? (
+            <div data-testid="empty-dashed" style={{
+              width: '100%', borderWidth: 1, borderStyle: 'dashed', borderColor: 'hsl(var(--border))', borderRadius: 8,
+              padding: 24, textAlign: 'center', fontSize: 14, lineHeight: '20px',
+              color: visual?.subTextColor || 'hsl(var(--muted-foreground))',
+            }}>{cfg?.emptyText || '暂无数据'}</div>
+          ) : (cfg?.emptyText || '暂无数据')}
         </div>
-        {chartId != null && !emptyIsWidget && (
+        {chartId != null && !emptyIsWidget && !hideRefresh && (
           <button
             className={`chart-refresh-btn${isLoading ? ' is-active' : ''}`}
             onClick={(e) => {
@@ -2723,6 +3063,261 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
     );
   }
 
+  // KPI 卡片（显式 config.kpi）：主值 + 单位、环比行（deltaField）、副行说明（captionTemplate / caption）
+  if (kpiViewActive && kpiDisplay) {
+    const model = kpiCardModel(renderRows, kpiDisplay, cfg.yCol || cfg.valCol || '');
+    const valueColor = cfg.valueColor || visual?.textColor || 'inherit';
+    const subColor = cfg.kpiCaptionColor || visual?.subTextColor || 'hsl(var(--muted-foreground))';
+    const deltaColor = cfg.kpiDeltaColor !== undefined
+      ? (cfg.kpiDeltaColor === 'muted' ? subColor : cfg.kpiDeltaColor)
+      : (model.deltaUp === null ? subColor : model.deltaUp ? 'hsl(var(--chart-2))' : 'hsl(var(--destructive))');
+    // kpiDeltaStyle='arrow' 显式启用图标版式（图标 + 半粗数值 + 说明）；默认 text 保持存量 ↑/↓ 文本版式
+    const arrowDelta = cfg.kpiDeltaStyle === 'arrow';
+    const baseSize = Number(cfg.valueFontSize) > 0 ? Number(cfg.valueFontSize) : (model.hasCaption || model.hasDelta ? 32 : 38);
+    const subMarginTop = cfg.kpiSubMarginTop !== undefined ? Number(cfg.kpiSubMarginTop)
+      : (cfg.kpiGap !== undefined ? Number(cfg.kpiGap) : 6);
+    // valueLineHeight 支持 px 数值（如 36 / 60 → '36px' / '60px'，避免数字被 CSS 当成行高倍数）与无单位倍数（如 1 / 1.2）
+    const valueLineHeight = (() => {
+      const raw = cfg.valueLineHeight;
+      if (raw === undefined || raw === null || raw === '') return 1.15;
+      const n = Number(raw);
+      if (Number.isFinite(n)) return n > 4 ? `${n}px` : n;
+      return String(raw);
+    })();
+    return (
+      <div className="chart-cell" data-testid="kpi-card" style={{
+        position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
+        justifyContent: cfg.kpiJustify || 'center', alignItems: 'flex-start',
+        gap: 0,
+        padding: cfg.cardPadding !== undefined ? 0 : '12px 16px', overflow: 'hidden', color: valueColor, ...style,
+      }}>
+        {isLoading && (
+          <div style={{
+            position: 'absolute', inset: 0, zIndex: 10,
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            background: isDark ? 'rgba(0,0,0,0.4)' : 'rgba(255,255,255,0.6)', backdropFilter: 'blur(2px)',
+          }}>
+            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" style={{ animation: 'spin 1s linear infinite' }}>
+              <circle cx="12" cy="12" r="10" stroke={isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.1)'} strokeWidth="3" />
+              <path d="M12 2a10 10 0 0 1 10 10" stroke="hsl(var(--primary))" strokeWidth="3" strokeLinecap="round" />
+            </svg>
+          </div>
+        )}
+        {cfg.kpiShowLabel === true && (
+          <div data-testid="kpi-label" style={{
+            fontSize: Number(cfg.kpiLabelFontSize) || 12, fontWeight: 500,
+            lineHeight: Number(cfg.kpiLabelFontSize) === 14 ? '20px' : '16px',
+            color: cfg.kpiLabelColor || subColor,
+            maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+          }}>{cfg.kpiLabel || chartName || ''}</div>
+        )}
+        <div style={{
+          width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'flex-start',
+          marginTop: cfg.kpiValueOffset !== undefined ? Number(cfg.kpiValueOffset) : (cfg.kpiShowLabel === true ? subMarginTop : 0),
+        }}>
+          <div style={{
+            fontSize: baseSize, fontWeight: cfg.valueFontWeight || 700,
+            fontFamily: fontFamilyValue(cfg.valueFontFamily),
+            fontVariantNumeric: 'tabular-nums',
+            lineHeight: valueLineHeight,
+            whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis',
+          }}>
+            <span data-testid="kpi-value">{model.valueText}</span>
+            {model.unit && <span style={{ fontSize: Math.max(13, Math.round(baseSize * 0.45)), fontWeight: 500, marginLeft: 4 }}>{model.unit}</span>}
+          </div>
+          {model.hasDelta && (arrowDelta ? (
+            <div data-testid="kpi-delta" style={{
+              marginTop: subMarginTop,
+              fontSize: 12, lineHeight: (() => {
+                const raw = cfg.kpiDeltaLineHeight;
+                if (raw === undefined || raw === null || raw === '') return '16px';
+                const n = Number(raw);
+                return Number.isFinite(n) && n > 0 ? `${n}px` : String(raw);
+              })(), color: deltaColor,
+              display: 'flex', alignItems: 'center',
+              whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden',
+            }}>
+              {model.deltaUp === true && <ArrowUpRight size={14} style={{ flexShrink: 0, marginRight: 4 }} />}
+              {model.deltaUp === false && <ArrowDownRight size={14} style={{ flexShrink: 0, marginRight: 4 }} />}
+              <span style={{ fontWeight: 600 }}>{model.deltaValueText}</span>
+              {model.deltaLabelText && <span style={{ opacity: 0.7, marginLeft: 4 }}>{model.deltaLabelText}</span>}
+            </div>
+          ) : (
+            <div data-testid="kpi-delta" style={{
+              marginTop: subMarginTop,
+              fontSize: 12, color: deltaColor, lineHeight: cfg.kpiSubMarginTop !== undefined ? '16px' : 1.4,
+              whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis',
+            }}>
+              {model.deltaUp === true ? '↑ ' : model.deltaUp === false ? '↓ ' : ''}{model.deltaText}
+            </div>
+          ))}
+          {!model.hasDelta && cfg.noDeltaText && (
+            <div data-testid="kpi-delta" style={{
+              marginTop: subMarginTop,
+              fontSize: 12, lineHeight: '16px', color: valueColor, opacity: 0.7,
+              whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis',
+            }}>{cfg.noDeltaText}</div>
+          )}
+          {model.hasCaption && (
+            <div data-testid="kpi-caption" style={{
+              marginTop: subMarginTop,
+              fontSize: 12, color: subColor, lineHeight: '16px',
+              whiteSpace: 'nowrap', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis',
+            }}>
+              {model.captionText}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // 圆环图（donut）：SVG 扇环 + 中心合计/caption + 右侧数值与占比图例（纯 SVG/文本渲染，数据来自标准 xCol/yCol 列绑定）
+  if (chartType === 'donut') {
+    const htmlPalette = cfg.colorScheme?.length ? cfg.colorScheme : visual?.palette?.length ? visual.palette : readChartPalette(isDark);
+    const labelCol = cfg.xCol || cfg.nameCol || view.columns.find((c: string) => typeof renderRows[0]?.[c] === 'string') || view.columns[0];
+    const valCol = cfg.yCol || cfg.valCol || view.columns.find((c: string) => typeof renderRows[0]?.[c] === 'number') || view.columns[1];
+    let items = renderRows
+      .map((r: any) => ({ label: String(r?.[labelCol] ?? ''), value: Number(r?.[valCol]) }))
+      .filter((it: { value: number }) => Number.isFinite(it.value) && it.value > 0);
+    const maxItems = Number(cfg.maxItems);
+    if (maxItems > 0) items = items.slice(0, maxItems);
+    const total = items.reduce((s: number, it: { value: number }) => s + it.value, 0);
+    const totalDec = cfg.donutTotalDecimals !== undefined ? Number(cfg.donutTotalDecimals) : undefined;
+    const totalText = total.toLocaleString('en-US', totalDec !== undefined && Number.isFinite(totalDec)
+      ? { minimumFractionDigits: totalDec, maximumFractionDigits: totalDec }
+      : { maximumFractionDigits: 0 });
+    if (!items.length || total <= 0) {
+      return (
+        <div className="chart-cell" style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'hsl(var(--muted-foreground))', fontSize: 13, ...style }}>
+          {cfg.emptyText || 'No data'}
+        </div>
+      );
+    }
+    const size = Number(cfg.donutSize) > 0 ? Number(cfg.donutSize) : 176;
+    const rOuter = size / 2 - 2;
+    const innerRatio = Number(cfg.innerRadius) > 0 && Number(cfg.innerRadius) < 1
+      ? Number(cfg.innerRadius)
+      : (Number(cfg.donutInnerRatio) > 0 && Number(cfg.donutInnerRatio) < 1 ? Number(cfg.donutInnerRatio) : 0.7);
+    const rInner = rOuter * innerRatio;
+    const padRad = (cfg.donutPadAngle !== undefined ? Number(cfg.donutPadAngle) : 1.5) * Math.PI / 180;
+    let cursor = -Math.PI / 2;
+    const slices = items.map((it: { label: string; value: number }, i: number) => {
+      const sweep = (it.value / total) * Math.PI * 2;
+      let a0 = cursor + padRad / 2;
+      let a1 = cursor + sweep - padRad / 2;
+      if (a1 <= a0) { a0 = cursor; a1 = cursor + sweep; }
+      cursor += sweep;
+      return { ...it, color: htmlPalette[i % htmlPalette.length], d: donutArcPath(size / 2, size / 2, rOuter, rInner, a0, a1) };
+    });
+    const legendSwatchRadius = cfg.legendSwatchRadius !== undefined && cfg.legendSwatchRadius !== null && cfg.legendSwatchRadius !== ''
+      && Number.isFinite(Number(cfg.legendSwatchRadius)) && Number(cfg.legendSwatchRadius) >= 0
+      ? Number(cfg.legendSwatchRadius) : 2;
+    const donutBody = (
+      <>
+        <div style={{ position: 'relative', width: size, height: size, flexShrink: 0 }}>
+          <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} role="img" aria-label={chartName || 'donut'}>
+            {slices.map((s: any, i: number) => <path key={i} data-testid="donut-slice" d={s.d} fill={s.color} />)}
+          </svg>
+          <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', pointerEvents: 'none' }}>
+            <span data-testid="donut-total" style={{ fontFamily: fontFamilyValue('display'), fontSize: Number(cfg.donutTotalFontSize) || 20, fontWeight: 600, lineHeight: '28px', color: visual?.textColor || 'hsl(var(--foreground))' }}>{totalText}</span>
+            {cfg.donutCaption && <span style={{ fontSize: 12, lineHeight: '16px', color: visual?.subTextColor || 'hsl(var(--muted-foreground))' }}>{cfg.donutCaption}</span>}
+          </div>
+        </div>
+        <ul data-testid="donut-legend" style={{ minWidth: 192, flex: 1, margin: 0, padding: 0, listStyle: 'none', fontSize: Number(cfg.donutLegendFontSize) || 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {slices.map((s: any, i: number) => (
+            <li key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, lineHeight: '20px', color: visual?.textColor || 'hsl(var(--foreground))' }}>
+              <span style={{ width: 10, height: 10, borderRadius: legendSwatchRadius, background: s.color, flexShrink: 0 }} />
+              <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={s.label}>{s.label}</span>
+              <span style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{s.value.toLocaleString('en-US', { maximumFractionDigits: 0 })}</span>
+              <span style={{ width: 40, textAlign: 'right', color: visual?.subTextColor || 'hsl(var(--muted-foreground))', fontVariantNumeric: 'tabular-nums' }}>{Math.round(s.value / total * 100)}%</span>
+            </li>
+          ))}
+        </ul>
+      </>
+    );
+    // 通用旋钮 donutVAlign（如 'flex-start'）：圆环与图例组成的整体靠上对齐（内层行内仍互相垂直居中）；未配置保持原整体居中布局
+    if (typeof cfg.donutVAlign === 'string' && cfg.donutVAlign.trim()) {
+      return (
+        <div className="chart-cell" data-testid="donut-chart" style={{
+          position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
+          justifyContent: cfg.donutVAlign.trim(), overflow: 'auto', ...style,
+        }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: 24, flexShrink: 0 }}>
+            {donutBody}
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="chart-cell" data-testid="donut-chart" style={{
+        position: 'absolute', inset: 0, display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center',
+        gap: 24, overflow: 'auto', ...style,
+      }}>
+        {donutBody}
+      </div>
+    );
+  }
+
+  // 进度排行（progress_rank）：标签 + 右对齐千分位值/占比 + 进度轨道条（保持数据集返回顺序，条宽相对最大值归一）
+  if (chartType === 'progress_rank') {
+    const htmlPalette = cfg.colorScheme?.length ? cfg.colorScheme : visual?.palette?.length ? visual.palette : readChartPalette(isDark);
+    const labelCol = cfg.xCol || cfg.nameCol || view.columns.find((c: string) => typeof renderRows[0]?.[c] === 'string') || view.columns[0];
+    const valCol = cfg.yCol || cfg.valCol || view.columns.find((c: string) => typeof renderRows[0]?.[c] === 'number') || view.columns[1];
+    let items = renderRows.map((r: any) => ({ label: String(r?.[labelCol] ?? ''), value: Number(r?.[valCol]) || 0, raw: r }));
+    const maxItems = Number(cfg.maxItems);
+    if (maxItems > 0) items = items.slice(0, maxItems);
+    if (!items.length) {
+      return (
+        <div className="chart-cell" style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'hsl(var(--muted-foreground))', fontSize: 13, ...style }}>
+          {cfg.emptyText || 'No records'}
+        </div>
+      );
+    }
+    const maxVal = Math.max(1, ...items.map((it: { value: number }) => it.value));
+    const sumVal = items.reduce((s: number, it: { value: number }) => s + Math.max(0, it.value), 0);
+    const barHeight = Number(cfg.barHeight) > 0 ? Number(cfg.barHeight) : 6;
+    const barGap = cfg.barGap !== undefined ? Number(cfg.barGap) : 12;
+    const labelFs = Number(cfg.barLabelFontSize) || 14;
+    const valueFs = Number(cfg.barValueFontSize) || 14;
+    const pctField = typeof cfg.percentField === 'string' && cfg.percentField ? cfg.percentField : '';
+    const suffixText = typeof cfg.percentSuffix === 'string' ? cfg.percentSuffix : '%';
+    const pctOf = (it: { value: number; raw: any }): string => {
+      if (pctField && it.raw && it.raw[pctField] !== undefined && it.raw[pctField] !== null && it.raw[pctField] !== '') {
+        const n = Number(it.raw[pctField]);
+        return Number.isFinite(n) ? `${Math.round(n)}${suffixText}` : '';
+      }
+      return cfg.showPercent === true ? `${Math.round(it.value / Math.max(1, sumVal) * 100)}${suffixText}` : '';
+    };
+    return (
+      <div className="chart-cell" data-testid="progress-rank" style={{
+        position: 'absolute', inset: 0, overflowY: 'auto', overflowX: 'hidden',
+        display: 'flex', flexDirection: 'column', alignContent: 'flex-start', gap: barGap, ...style,
+      }}>
+        {items.map((it: { label: string; value: number; raw: any }, i: number) => {
+          const pct = pctOf(it);
+          return (
+            <div key={i} data-testid="progress-rank-row" style={{ flexShrink: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 12, fontSize: labelFs, lineHeight: '20px', color: visual?.textColor || 'hsl(var(--foreground))' }}>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}>{cfg.labelPrefix ? `${cfg.labelPrefix}${it.label}` : it.label}</span>
+                <span style={{ flexShrink: 0, fontWeight: 600, fontVariantNumeric: 'tabular-nums', fontSize: valueFs }}>
+                  {it.value.toLocaleString('en-US', { maximumFractionDigits: Number(cfg.barValueDecimals ?? 0) })}
+                  {pct && <span data-testid="progress-rank-pct" style={{ marginLeft: 6, fontWeight: 400, color: visual?.subTextColor || 'hsl(var(--muted-foreground))' }}>{pct}</span>}
+                </span>
+              </div>
+              <div style={{ marginTop: 6, height: barHeight, borderRadius: 999, background: cfg.barTrackColor || 'hsl(var(--muted))', overflow: 'hidden' }}>
+                <div data-testid="progress-rank-bar" style={{
+                  height: '100%', width: `${Math.max(0, Math.min(100, it.value / maxVal * 100)).toFixed(1)}%`,
+                  borderRadius: 999, background: cfg.barFill || htmlPalette[0],
+                }} />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
   // table_value: HTML 表格 + 真分页（服务端按 page_size/page_num 取数，前端不再切片全量）
   if (chartType === 'table_value') {
     const showIndex = cfg?.showIndex !== false;
@@ -2731,7 +3326,10 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
     // 页大小以服务端回显为准（它可能把越界请求收到 100），前端只看配置算会错位
     const pageSize = paging?.page_size || pageSizeOf(cfg);
     const serverPaged = !!paging;
+    // config.filters 行过滤规则在本分支真实消费（此前只写进 config 无人读，子集表会静默显示全量）
+    const rowFilters = tableRowFiltersOf(cfg);
     const allRows = renderRows;
+    const filteredRows = filterTableRows(allRows, cfg);
 
     // Drill-through link config
     const links: Array<{
@@ -2768,17 +3366,17 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
     // · 服务端分页（数据集声明了支持分页）—— rows 就是本次那一页，总数来自服务端；
     // · 无分页事实（统计展示型数据集整页返回 / 设计预览 / 对话结果卡）—— 本地切片，
     //   此时“共 N 行”说的是本次查询返回的全部行，不是“拉了多少算多少”。
-    const totalRows = serverPaged ? (paging.total ?? allRows.length) : allRows.length;
+    const totalRows = serverPaged ? (paging.total ?? filteredRows.length) : filteredRows.length;
     // 服务端真分页时分页条恒显示：拿 enablePagination 关掉它，用户就只看得到首页
     // 且不知道后面还有多少页 —— 与“共 20 行”冒充全量是同一类空承诺
     const enablePagination = serverPaged
-      || (cfg?.enablePagination !== false && allRows.length > pageSize);
+      || (cfg?.enablePagination !== false && filteredRows.length > pageSize);
     const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
     // 当前页以服务端回显为准：改参数后整板重查会回到首页，只跟本地 state 会显错页
     const currentPage = Math.min(Math.max(1, serverPaged ? (paging.page_num || 1) : page), totalPages);
     const rows = serverPaged
-      ? allRows
-      : (enablePagination ? allRows.slice((currentPage - 1) * pageSize, currentPage * pageSize) : allRows);
+      ? filteredRows
+      : (enablePagination ? filteredRows.slice((currentPage - 1) * pageSize, currentPage * pageSize) : filteredRows);
     const startIndex = enablePagination ? (currentPage - 1) * pageSize : 0;
     // ES 游标式分页（集群无 PIT）只能从上一页往后走：随机跳页会被服务端拒，按钮就不给
     const canJump = serverPaged ? paging.can_jump !== false : true;
@@ -2821,7 +3419,7 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
       opacity: disabled ? 0.5 : 1,
     });
 
-    const showRefreshBtn = chartId != null;
+    const showRefreshBtn = chartId != null && !hideRefresh;
     const tableText = visual?.textColor || (isDark ? '#e2e8f0' : '#111827');
     const tableMuted = visual?.subTextColor || (isDark ? '#94a3b8' : '#475569');
     const tableBorder = visual?.gridColor || (isDark ? '#334155' : '#e2e8f0');
@@ -2832,13 +3430,68 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
     const tableZebraBg = cfg?.zebraBg || (isDark ? '#ffffff0a' : '#00000005');
     const tableFontSize = Number(cfg?.tableFontSize) || 12;
     const tableRowHeight = Number(cfg?.rowHeight) || 0;
+    // 行高旋钮与 KPI valueLineHeight 同口径：数字 >4 视为 px，<=4 为无单位倍数，其余字符串原样；未配时继承默认 1.5
+    const cssLineHeight = (raw: unknown): string | number | undefined => {
+      if (raw === undefined || raw === null || raw === '') return undefined;
+      const n = Number(raw);
+      if (Number.isFinite(n)) return n > 4 ? `${n}px` : n;
+      return String(raw);
+    };
+    const tableLineHeight = cssLineHeight(cfg?.tableLineHeight) ?? 1.5;
+    const headerLineHeight = cssLineHeight(cfg?.headerLineHeight);
     // 列级对齐口径：数值列整列右对齐，表头与单元格同侧（null/'-' 也跟随列口径）。
     // 以前表头恒左、单元格逐格判型 —— 数值贴右、表头居左视觉错位，null 行还会破坏同列数轴。
+    const visibleColumns = visibleTableColumns(view.columns, cfg);
     const numCols = new Set<string>();
-    view.columns.forEach((col: string) => {
+    visibleColumns.forEach((col: string) => {
       if (allRows.some((row: any) => row && typeof row[col] === 'number')) numCols.add(col);
     });
-    const alignOf = (col: string): 'left' | 'right' => (numCols.has(col) ? 'right' : 'left');
+    const rightExtra = new Set<string>(Array.isArray(cfg.rightAlignColumns) ? cfg.rightAlignColumns : []);
+    const leftExtra = new Set<string>(Array.isArray(cfg.leftAlignColumns) ? cfg.leftAlignColumns : []);
+    const percentCols = new Set<string>(Array.isArray(cfg.percentColumns) ? cfg.percentColumns : []);
+    const alignOf = (col: string): 'left' | 'right' => leftExtra.has(col) ? 'left' : (numCols.has(col) || rightExtra.has(col) ? 'right' : 'left');
+    const colMap: Record<string, string> = cfg.columnLabels || {};
+    const decMap: Record<string, number> = cfg.columnDecimals || {};
+    const suffixMap: Record<string, string> = cfg.columnSuffix || {};
+    const prefixMap: Record<string, string> = cfg.columnPrefix || {};
+    const boldCols = new Set<string>(Array.isArray(cfg.boldColumns) ? cfg.boldColumns : []);
+    const orderKeys = [...(showIndex ? ['__index__'] : []), ...visibleColumns];
+    const firstKey = orderKeys[0];
+    const lastKey = orderKeys[orderKeys.length - 1];
+    const formatCell = (val: any, col: string): string => {
+      if (val === null || val === undefined || val === '') return '-';
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        const scaled = percentCols.has(col) ? val * 100 : val;
+        const autoPctSuffix = percentCols.has(col) && !suffixMap[col] ? '%' : '';
+        const dec = decMap[col];
+        const txt = dec !== undefined
+          ? scaled.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })
+          : cfg.numberThousands || percentCols.has(col)
+            ? scaled.toLocaleString('en-US', { minimumFractionDigits: percentCols.has(col) ? 1 : 0, maximumFractionDigits: Number.isInteger(scaled) ? (percentCols.has(col) && dec === undefined ? 1 : 0) : 2 })
+            : String(scaled);
+        return `${prefixMap[col] || ''}${txt}${suffixMap[col] || autoPctSuffix}`;
+      }
+      return mapDisplayText(val, normalizedLabelMap);
+    };
+    const badgeSpanStyle = (tone: unknown): React.CSSProperties => cfg.badgePill
+      ? { ...badgePillToneStyle(tone), border: '0px solid transparent', borderRadius: 999, padding: '2px 8px', fontSize: 12, fontWeight: 600, lineHeight: '16px' }
+      : { ...badgeToneStyle(tone), border: '1px solid', borderRadius: 4, padding: '1px 6px', fontSize: 11, fontWeight: 500, lineHeight: 1.5 };
+    const cellBadges = cellBadgeRulesOf(cfg);
+    const badgeFlags = badgeFlagRulesOf(cfg);
+    const headerStickyBg = tableHeaderBg || (visual?.viewBg && visual.viewBg !== 'transparent' ? visual.viewBg : undefined) || (isDark ? '#0f172a' : '#ffffff');
+
+    if (!rows.length) {
+      return (
+        <div className="chart-cell" style={{ width: '100%', height: '100%', position: 'relative', display: 'flex', flexDirection: 'column', color: tableText, ...style }}>
+          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 8 }}>
+            <div data-testid="table-empty" style={{
+              width: '100%', borderWidth: 1, borderStyle: 'dashed', borderColor: 'hsl(var(--border))', borderRadius: 8,
+              padding: 24, textAlign: 'center', fontSize: 14, lineHeight: '20px', color: tableMuted,
+            }}>{cfg?.emptyText || '暂无数据'}</div>
+          </div>
+        </div>
+      );
+    }
 
     return (
       <div className="chart-cell" style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', position: 'relative', color: tableText, ...style }}>
@@ -2876,53 +3529,86 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
         <div style={{ flex: 1, overflow: 'auto', minHeight: 0 }}>
           <table style={{
             width: '100%', borderCollapse: 'collapse',
-            fontSize: tableFontSize, lineHeight: 1.5,
+            fontSize: tableFontSize, lineHeight: tableLineHeight,
           }}>
             <thead>
-              <tr style={{ borderBottom: `2px solid ${tableBorder}`, position: 'sticky', top: 0, background: tableHeaderBg || visual?.viewBg || (isDark ? '#0f172a' : '#ffffff'), zIndex: 1, height: tableRowHeight || undefined }}>
-                {showIndex && <th style={{ padding: '6px 8px', textAlign: 'left', fontWeight: 500, color: tableHeaderColor, width: 40 }}>#</th>}
-                {view.columns.map(col => (
-                  <th key={col} style={{ padding: '6px 8px', textAlign: alignOf(col), fontWeight: 500, color: tableHeaderColor, whiteSpace: 'nowrap' }}>{col}</th>
+              <tr style={{ borderBottom: `${Number(cfg.tableBorderWidth) || 2}px solid ${tableBorder}`, position: 'sticky', top: 0, background: tableHeaderBg || (visual?.viewBg && visual.viewBg !== 'transparent' ? visual.viewBg : undefined) || (isDark ? '#0f172a' : '#ffffff'), zIndex: 1, height: tableRowHeight || undefined }}>
+                {showIndex && <th style={{
+                  padding: cfg.headerCellPadding || '6px 8px', textAlign: 'left',
+                  fontWeight: cfg.headerFontWeight !== undefined ? Number(cfg.headerFontWeight) : 500,
+                  fontSize: cfg.headerFontSize !== undefined ? Number(cfg.headerFontSize) : undefined,
+                  color: tableHeaderColor, width: 40,
+                  position: 'sticky', top: 0, background: headerStickyBg, zIndex: 2,
+                  ...(headerLineHeight !== undefined ? { lineHeight: headerLineHeight } : {}),
+                  ...(cfg.tableFlushEdges ? { paddingLeft: 0 } : {}),
+                }}>{cfg.indexLabel || '#'}</th>}
+                {visibleColumns.map(col => (
+                  <th key={col} style={{
+                    padding: cfg.headerCellPadding || '6px 8px', textAlign: alignOf(col),
+                    fontWeight: cfg.headerFontWeight !== undefined ? Number(cfg.headerFontWeight) : 500,
+                    fontSize: cfg.headerFontSize !== undefined ? Number(cfg.headerFontSize) : undefined,
+                    color: tableHeaderColor, whiteSpace: 'nowrap',
+                    position: 'sticky', top: 0, background: headerStickyBg, zIndex: 2,
+                    ...(headerLineHeight !== undefined ? { lineHeight: headerLineHeight } : {}),
+                    ...(cfg.tableFlushEdges && col === firstKey ? { paddingLeft: 0 } : {}),
+                    ...(cfg.tableFlushEdges && col === lastKey ? { paddingRight: 0 } : {}),
+                  }}>{normalizedLabelMap?.columns?.[col] || (colMap[col] && normalizedLabelMap?.columns?.[colMap[col]]) || colMap[col] || col}</th>
                 ))}
               </tr>
             </thead>
             <tbody>
               {rows.map((row, i) => (
                 <tr key={i} style={{
-                  borderBottom: `1px solid ${tableBorder}`,
+                  borderBottom: cfg.tableLastRowBorder === false && i === rows.length - 1 ? '0px solid transparent' : `1px solid ${tableBorder}`,
                   height: tableRowHeight || undefined,
                   background: striped && i % 2 === 1 ? tableZebraBg : 'transparent',
                 }}>
-                  {showIndex && <td style={{ padding: '4px 8px', color: 'hsl(var(--muted-foreground))', fontSize: 11 }}>{startIndex + i + 1}</td>}
-                  {view.columns.map(col => {
+                  {showIndex && <td style={{
+                    padding: cfg.cellPadding || '4px 8px', color: tableMuted, fontSize: tableFontSize, textAlign: 'left', fontVariantNumeric: 'tabular-nums',
+                    ...(cfg.tableFlushEdges && firstKey === '__index__' ? { paddingLeft: 0 } : {}),
+                  }}>{startIndex + i + 1}</td>}
+                  {visibleColumns.map(col => {
                     const val = row[col];
                     const isNum = numCols.has(col);
                     const linkDef = links.find(l => l.column === col);
                     const isLink = !!linkDef;
+                    const cellBadge = cellBadges.find(b => b.field === col && (b.prefix !== undefined ? String(row[b.field] ?? '').startsWith(b.prefix) : String(row[b.field] ?? '') === b.value));
+                    const flags = badgeFlags.filter(b => (b.targetField || b.field) === col && isFlagOn(row[b.field]));
                     return (
                       <td key={col} style={{
-                        padding: '4px 8px',
+                        padding: cfg.cellPadding || '4px 8px',
                         textAlign: alignOf(col),
-                        fontFamily: isNum ? 'var(--font-mono, monospace)' : undefined,
+                        fontFamily: isNum && cfg.tableMonoNumbers !== false ? 'var(--font-mono, monospace)' : undefined,
+                        fontVariantNumeric: (isNum || rightExtra.has(col)) ? 'tabular-nums' : undefined,
+                        fontWeight: (cfg.boldFirstColumn && col === visibleColumns[0]) || boldCols.has(col) ? 600 : undefined,
                         whiteSpace: 'nowrap',
+                        ...(cfg.tableFlushEdges && col === firstKey ? { paddingLeft: 0 } : {}),
+                        ...(cfg.tableFlushEdges && col === lastKey ? { paddingRight: 0 } : {}),
                       }}>
-                        {isLink ? (
-                          <span
-                            onClick={(e) => { e.stopPropagation(); handleCellClick(col, row); }}
-                            style={{
-                              color: 'hsl(210, 100%, 56%)',
-                              cursor: 'pointer',
-                              textDecoration: 'underline',
-                              textUnderlineOffset: 2,
-                            }}
-                            onMouseOver={(e) => { (e.currentTarget as HTMLElement).style.color = 'hsl(210, 100%, 46%)'; }}
-                            onMouseOut={(e) => { (e.currentTarget as HTMLElement).style.color = 'hsl(210, 100%, 56%)'; }}
-                          >
-                            {val != null ? String(val) : '-'}
-                          </span>
-                        ) : (
-                          val != null ? String(val) : '-'
-                        )}
+                        <span className="inline-flex items-center" style={{ gap: cfg.badgeGap !== undefined ? Number(cfg.badgeGap) : 6 }}>
+                          {cellBadge ? (
+                          <span data-testid="cell-badge" style={badgeSpanStyle(cellBadge.toneField ? badgeToneOf(row[cellBadge.toneField]) : cellBadge.tone)}>{cellBadge.useCellValue ? formatCell(val, col) : cellBadge.label}</span>
+                          ) : isLink ? (
+                            <span
+                              onClick={(e) => { e.stopPropagation(); handleCellClick(col, row); }}
+                              style={{
+                                color: 'hsl(210, 100%, 56%)',
+                                cursor: 'pointer',
+                                textDecoration: 'underline',
+                                textUnderlineOffset: 2,
+                              }}
+                              onMouseOver={(e) => { (e.currentTarget as HTMLElement).style.color = 'hsl(210, 100%, 46%)'; }}
+                              onMouseOut={(e) => { (e.currentTarget as HTMLElement).style.color = 'hsl(210, 100%, 56%)'; }}
+                            >
+                              {val != null ? mapDisplayText(val, normalizedLabelMap) : '-'}
+                            </span>
+                          ) : (
+                            formatCell(val, col)
+                          )}
+                          {flags.map((f, fi) => (
+                          <span key={`${f.field}:${fi}`} data-testid="flag-badge" style={badgeSpanStyle(f.tone)}>{f.label}</span>
+                          ))}
+                        </span>
                       </td>
                     );
                   })}
@@ -2932,20 +3618,19 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
           </table>
         </div>
 
-        {/* 行序不确定（正文没顶层 ORDER BY）：翻页会重行/漏行——分页参数没错，
-            错在集合本身没有可翻的顺序，得说出来而不是让用户拿到两张一样的页 */}
-        {serverPaged && paging.stable_order === false && (
+        {renderMode !== 'embed' && serverPaged && rowFilters.length > 0 && (
           <div role="alert" style={{
             padding: '3px 8px', borderTop: '1px solid hsl(var(--border))',
             flexShrink: 0, fontSize: 11, color: '#b45309',
             background: 'rgba(245, 158, 11, 0.08)',
           }}>
-            该数据集正文没有排序（ORDER BY），翻页可能重复或漏行。请在数据集正文补上稳定排序。
+            本表配置了行过滤规则，但数据集走服务端分页：过滤只作用于当前页返回行，跨页子集请改用带筛选条件的数据集。
           </div>
         )}
 
+        {/* 分页区上方仅保留必要的截断/行过滤提示，ORDER BY 排序提醒按用户要求不再展示 */}
         {/* 行数撞到服务端上限：结果不是全量，必须说出来 —— 不得拿“共 N 行”冒充整张表 */}
-        {!serverPaged && data.truncated && (
+        {renderMode !== 'embed' && !serverPaged && data.truncated && (
           <div role="alert" style={{
             padding: '3px 8px', borderTop: '1px solid hsl(var(--border))',
             flexShrink: 0, fontSize: 11, color: '#b45309',
@@ -2993,12 +3678,14 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
 
         {/* Drill-through modal */}
         {modalState && (
-          <ModalPage
-            pageId={modalState.pageId}
-            params={modalState.params}
-            open={!!modalState}
-            onClose={() => setModalState(null)}
-          />
+          <Suspense fallback={null}>
+            <ModalPage
+              pageId={modalState.pageId}
+              params={modalState.params}
+              open={!!modalState}
+              onClose={() => setModalState(null)}
+            />
+          </Suspense>
         )}
       </div>
     );
@@ -3023,17 +3710,9 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
   }
 
   const isWidget = chartType.startsWith('widget_');
-
-  return (
-    <div
-      ref={containerRef}
-      className="chart-cell"
-      style={{
-        position: 'absolute', inset: 0,
-        overflow: 'hidden', ...style,
-      }}
-    >
-      {chartId != null && !isWidget && (
+  const chartOverlays = (
+    <>
+      {chartId != null && !isWidget && !hideRefresh && (
         <button
           className={`chart-refresh-btn${isLoading ? ' is-active' : ''}`}
           onClick={(e) => {
@@ -3066,7 +3745,7 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
         </div>
       )}
       {/* 数值列是字符串形态被解析出来的：显式告知 + 给可行动下一步（no-silent-degradation） */}
-      {numeric.coerced.length > 0 && !renderError && (
+      {renderMode !== 'embed' && numeric.coerced.length > 0 && !renderError && (
         <div style={{
           position: 'absolute', left: 8, right: 8, bottom: 4, zIndex: 12,
           fontSize: 10, lineHeight: 1.4, textAlign: 'center', pointerEvents: 'none',
@@ -3087,6 +3766,44 @@ function DashboardChartInner({ chartType, data, config, style, loading, chartId,
           <span style={{ color: '#999' }}>{t("k_f3286ee9f5")}</span>
         </div>
       )}
+    </>
+  );
+
+  if (comboHtmlLegendOn) {
+    const legendPalette = cfg?.colorScheme?.length ? cfg.colorScheme : visual?.palette?.length ? visual.palette : readChartPalette(isDark);
+    const legendItems = comboSeriesSpec(cfg, view.columns || [], renderRows || [], legendPalette).series
+      .map((s: any) => ({ key: s.key, name: s.name, color: s.color }));
+    return (
+      <div className="chart-cell" style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', ...style }}>
+        <div data-testid="combo-html-legend" style={{
+          display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 16, rowGap: 4,
+          marginBottom: 12, fontSize: 12, lineHeight: '16px', flexShrink: 0,
+          color: visual?.subTextColor || 'hsl(var(--muted-foreground))',
+        }}>
+          {legendItems.map((it: { key: string; name: string; color: string }, i: number) => (
+            <span key={`${it.key}:${i}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}>
+              <span data-testid="combo-legend-swatch" style={{ width: 10, height: 10, borderRadius: cfg.legendSwatchRadius !== undefined && cfg.legendSwatchRadius !== null && cfg.legendSwatchRadius !== '' && Number.isFinite(Number(cfg.legendSwatchRadius)) && Number(cfg.legendSwatchRadius) >= 0 ? Number(cfg.legendSwatchRadius) : 2, background: it.color, flexShrink: 0 }} />
+              {mapLegendText(it.name, normalizedLabelMap)}
+            </span>
+          ))}
+        </div>
+        <div ref={containerRef} className="chart-cell" style={{ position: 'relative', flex: 1, minHeight: 0, width: '100%', overflow: 'hidden' }}>
+          {chartOverlays}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={containerRef}
+      className="chart-cell"
+      style={{
+        position: 'absolute', inset: 0,
+        overflow: 'hidden', ...style,
+      }}
+    >
+      {chartOverlays}
     </div>
   );
 }
@@ -3103,8 +3820,10 @@ export interface ChartTypeItem {
 export const CHART_TYPES: ChartTypeItem[] = [
   // 基础图表
   { value: 'bar', label: '柱状图', icon: 'BarChart3', category: 'basic' },
+  { value: 'combo', label: '柱线组合图', icon: 'BarChart3', category: 'basic' },
   { value: 'line', label: '折线图', icon: 'TrendingUp', category: 'basic' },
   { value: 'pie', label: '饼图', icon: 'PieChart', category: 'basic' },
+  { value: 'donut', label: '环形图', icon: 'PieChart', category: 'basic' },
   { value: 'area', label: '面积图', icon: 'Activity', category: 'basic' },
   { value: 'scatter', label: '散点图', icon: 'Circle', category: 'basic' },
   { value: 'radar', label: '雷达图', icon: 'Webhook', category: 'basic' },
@@ -3114,6 +3833,7 @@ export const CHART_TYPES: ChartTypeItem[] = [
   { value: 'text_display', label: '文本展示', icon: 'Type', category: 'stat' },
   { value: 'table_value', label: '表值图', icon: 'Table', category: 'stat' },
   { value: 'big_number_trend', label: '趋势大数字', icon: 'Hash', category: 'stat' },
+  { value: 'progress_rank', label: '进度排行', icon: 'BarChart', category: 'stat' },
   { value: 'gauge', label: '仪表盘', icon: 'Gauge', category: 'stat' },
   // 时间序列
   { value: 'timeseries_line', label: '时序折线图', icon: 'LineChart', category: 'timeseries' },

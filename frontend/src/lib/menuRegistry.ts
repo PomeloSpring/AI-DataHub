@@ -88,8 +88,10 @@ export const SYSTEM_MENU_ENTRIES: readonly GlobalMenuEntry[] = [
   { menuKey: 'system:knowledge-base', path: '/system/knowledge-base' },
   { menuKey: 'system:dashboards', path: '/system/dashboards' },
   { menuKey: 'system:vis-library', path: '/system/vis-library' },
+  { menuKey: 'system:i18n', path: '/system/i18n' },
   { menuKey: 'system:report-templates', path: '/system/report-templates' },
   { menuKey: 'system:notification-channels', path: '/system/notification-channels' },
+  { menuKey: 'system:embeds', path: '/system/embeds' },
   { menuKey: 'system:users', path: '/system/users' },
   { menuKey: 'system:workspaces', path: '/system/workspaces' },
   { menuKey: 'system:roles', path: '/system/roles' },
@@ -102,6 +104,20 @@ export const SYSTEM_MENU_ENTRIES: readonly GlobalMenuEntry[] = [
   { menuKey: 'system:release-notes', path: '/system/release-notes' },
   { menuKey: 'system:settings', path: '/system/settings' },
 ];
+
+/**
+ * 非 admin 角色允许进入的系统配置子路由白名单（SystemLayout 侧栏过滤/路由守卫与 SectionSwitcher 共用）。
+ * 注意：仅表示「非 admin 可进」，菜单是否可见仍须 `menuAccess.allowed(menuKey)` 按权限码反查放行。
+ */
+export const NON_ADMIN_SYSTEM_ROUTES: readonly string[] = ['/system/embeds', '/system/i18n'];
+
+/** 非 admin 是否能看到「系统配置」一级模块入口：白名单内任一路由对应的菜单项有权限即可 */
+export function hasNonAdminSystemEntry(allowed: (menuKey: string) => boolean): boolean {
+  return NON_ADMIN_SYSTEM_ROUTES.some(path => {
+    const entry = SYSTEM_MENU_ENTRIES.find(e => e.path === path);
+    return entry ? allowed(entry.menuKey) : false;
+  });
+}
 
 /** 跨模块的完整顺序：工作空间 → 数据中台 → 本体平台 → 内容中心 → 系统配置 */
 export const GLOBAL_MENU_ENTRIES: readonly GlobalMenuEntry[] = [

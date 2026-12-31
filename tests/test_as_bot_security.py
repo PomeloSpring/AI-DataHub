@@ -35,11 +35,18 @@ def test_query_group_is_as_bot_authorizable():
     p = policies.compile_policy({"as_bot_key": "test", "tools": {"groups": ["query"]}})
     # ask_user 是**机制组**（有工具面就自动接入），不属于本例的“逐工具授权”断言范围，
     # 所以从集合里摘掉它再比 —— 断言仍然锁住“除机制工具外不得多授权一个”。
+    # export_query_file 同属 query 组，且 handler 内部仍强制校验 sql 分支需 execute_sql、
+    # intent_json 分支需 run_semantic_query 子授权，不因组展开而放大权限。
+    # convert_workspace_file 只转换会话工作区已有文件（不访问数据源），随导出文件同组授权。
     assert p.allowed - {ASK_QUALIFIED} == {"mcp__datahub_query__check_sql",
-                                           "mcp__datahub_query__execute_sql"}
+                                           "mcp__datahub_query__execute_sql",
+                                           "mcp__datahub_query__export_query_file",
+                                           "mcp__datahub_query__convert_workspace_file"}
     # 未勾选 query 组的 as_bot 不会拿到 execute_sql，二者由 as_bot 职责分离
     semantic_only = policies.compile_policy({"as_bot_key": "test", "tools": {"groups": ["semantic"]}})
     assert not any(n.endswith("execute_sql") for n in semantic_only.allowed)
+    assert "mcp__datahub_query__export_query_file" not in semantic_only.allowed
+    assert "mcp__datahub_query__convert_workspace_file" not in semantic_only.allowed
 
 
 @pytest.mark.parametrize("a,b,expected", [(None, None, None), (None, [], []), ([], ["read"], []),

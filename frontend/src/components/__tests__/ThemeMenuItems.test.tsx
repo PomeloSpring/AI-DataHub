@@ -70,6 +70,19 @@ describe('系统主题菜单跟随 UI 字模库禁用态', () => {
   it('主题包编码可反查系统主题（管理页提示连带影响用）', () => {
     expect(themeOfPackCode('tp_finance')?.label).toBe('金融风');
     expect(themeOfPackCode('tp_as')).toBeUndefined();
+    expect(themeOfPackCode('tp_executive')?.id).toBe('executive');
+  });
+
+  it('executive 主题在系统主题下拉可选；tp_executive 禁用后从菜单摘除', () => {
+    renderMenu(allPacks());
+    fireEvent.click(screen.getByRole('menuitem', { name: /Executive/ }));
+    expect(useThemeStore.getState().theme).toBe('executive');
+    expect(useThemeStore.getState().isDark).toBe(false);
+
+    cleanup();
+    renderMenu(allPacks().map(c => (c.code === 'tp_executive' ? { ...c, is_enabled: 0 } : c)));
+    expect(screen.queryByRole('menuitem', { name: /Executive/ })).toBeNull();
+    expect(screen.getAllByRole('menuitem')).toHaveLength(THEMES.length - 1);
   });
 });
 

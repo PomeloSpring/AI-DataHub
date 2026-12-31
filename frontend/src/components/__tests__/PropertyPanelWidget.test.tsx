@@ -194,6 +194,68 @@ describe('控件样式面板 — 生效值与来源', () => {
   });
 });
 
+describe('单图卡片背景设置面板（非控件图表）', () => {
+  const chartOf = (config: Record<string, any> = {}) => ({ ...bar, id: 7, config });
+  const renderPanel = (chart: any, onWidgetConfigChange = vi.fn()) => {
+    render(<PropertyPanel {...panelProps(chart)} selectedElementType="chart" tab="appearance"
+      onWidgetConfigChange={onWidgetConfigChange} />);
+    return onWidgetConfigChange;
+  };
+
+  it('深海蓝渐变预设一次批量写出 cardBg + 白字搭配，只触发一次回调', () => {
+    const onCfg = renderPanel(chartOf());
+    fireEvent.click(screen.getByRole('button', { name: '背景预设 深海蓝白字' }));
+    expect(onCfg).toHaveBeenCalledTimes(1);
+    expect(onCfg).toHaveBeenCalledWith(7, {
+      cardBg: 'linear-gradient(135deg, #2563eb 0%, #1e3a8a 100%)',
+      titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#dbeafe',
+    });
+  });
+
+  it('浅纯色预设只改 cardBg 不动文字色；取色器与自定义色值输入写入 cardBg', () => {
+    const onCfg = renderPanel(chartOf({ cardBg: '#ffffff', titleColor: '#111111' }));
+    fireEvent.click(screen.getByRole('button', { name: '背景色 淡蓝' }));
+    expect(onCfg).toHaveBeenLastCalledWith(7, 'cardBg', '#eff6ff');
+    fireEvent.change(screen.getByLabelText('卡片背景取色器'), { target: { value: '#123456' } });
+    expect(onCfg).toHaveBeenLastCalledWith(7, 'cardBg', '#123456');
+    fireEvent.change(screen.getByLabelText('卡片背景色值'), { target: { value: 'linear-gradient(90deg, #111, #333)' } });
+    expect(onCfg).toHaveBeenLastCalledWith(7, 'cardBg', 'linear-gradient(90deg, #111, #333)');
+  });
+
+  it('恢复默认背景与清除文字色写空串释放覆盖；深底一键白字批量写白', () => {
+    const onCfg = renderPanel(chartOf({ cardBg: '#111827', titleColor: '#ffffff' }));
+    fireEvent.click(screen.getByRole('button', { name: '恢复默认背景' }));
+    expect(onCfg).toHaveBeenLastCalledWith(7, 'cardBg', '');
+    fireEvent.click(screen.getByRole('button', { name: '清除标题颜色' }));
+    expect(onCfg).toHaveBeenLastCalledWith(7, 'titleColor', '');
+    fireEvent.click(screen.getByRole('button', { name: '深底一键白字' }));
+    expect(onCfg).toHaveBeenLastCalledWith(7, { titleColor: '#ffffff', valueColor: '#ffffff', labelColor: '#e2e8f0' });
+  });
+
+  it('未覆盖背景时「恢复默认背景」禁用，不会把控件样式分支误套到普通图表', () => {
+    renderPanel(chartOf());
+    expect((screen.getByRole('button', { name: '恢复默认背景' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('useEditorCharts.handleWidgetConfigChange 对象补丁一次合并多键且保留原查询字段', () => {
+    const prevDash = useDashboardStore.getState().dashboards;
+    const prevCurrent = useDashboardStore.getState().currentId;
+    useDashboardStore.setState({ currentId: 1, dashboards: [{ id: 1, name: 'd', filters: {}, charts: [bar] } as unknown as Dashboard] });
+    try {
+      const { result } = renderHook(() => useEditorCharts(1));
+      act(() => {
+        result.current.handleWidgetConfigChange(7, { cardBg: '#1e3a8a', titleColor: '#ffffff', valueColor: '#ffffff' });
+      });
+      const cfg = result.current.allCharts.find(c => c.id === 7)?.config as Record<string, any>;
+      expect(cfg.cardBg).toBe('#1e3a8a');
+      expect(cfg.titleColor).toBe('#ffffff');
+      expect(cfg.valueColor).toBe('#ffffff');
+    } finally {
+      useDashboardStore.setState({ dashboards: prevDash, currentId: prevCurrent });
+    }
+  });
+});
+
 describe('控件样式旋钮被真实消费（挂了字模要看得见）', () => {
   const styleOf = (el: HTMLElement) => el.getAttribute('style') || '';
   it('描边/圆角/字号落在控件内联样式上', () => {

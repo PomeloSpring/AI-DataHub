@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
-import DecisionAdvicePanel from '@/components/decision/DecisionAdvicePanel';
 import { decisionsApi, type DecisionOutcomeView, type DecisionParamBinding } from '@/api/decisions';
+
+// 结论面板内部用到 <Link>（react-router-dom）且只在拿到服务端结论后才渲染：
+// 按需加载可让纯看板/嵌入首屏不加载 react-router-dom 与面板代码，控件外壳仍同步渲染。
+const DecisionAdvicePanel = lazy(() => import('@/components/decision/DecisionAdvicePanel'));
 
 /**
  * 看板「决策建议」控件（计划 §四出口 4）。
@@ -127,7 +130,9 @@ export default function DecisionWidget({
         <span role="alert" className="text-xs">{error}</span>
       )}
       {outcome && (
-        <DecisionAdvicePanel advice={outcome} />
+        <Suspense fallback={<div className="h-12 w-full animate-pulse rounded bg-muted/40" />}>
+          <DecisionAdvicePanel advice={outcome} />
+        </Suspense>
       )}
     </div>
   );

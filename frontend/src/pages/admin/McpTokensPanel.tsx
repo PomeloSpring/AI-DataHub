@@ -68,6 +68,9 @@ interface UnavailableBot { as_bot_key: string; name: string; reason: string }
 
 interface PreviewResult {
   as_bot_key: string;
+  as_bot_name?: string;
+  union_as_bots?: Array<{ as_bot_key: string; name: string; grant_source?: string }>;
+  knowledge_base_names?: string[];
   user_role: string;
   site_labels: string[];
   tools: Array<{ name: string; description?: string }>;
@@ -196,7 +199,7 @@ export default function McpTokensPanel() {
     .map((w) => ({ value: String(w.id), label: w.name, description: w.owner_name })),
   [workspaces, form.userId]);
 
-  // 「按角色默认」只在存在角色绑定项时给：无绑定项时留空会在签发时被 resolve_profile 拒。
+  // 「按角色默认」在存在任一可达 AS-BOT 时给：MCP 能力面取角色可达 bot 并集，不再被单 bot 收窄。
   const botOptions = useMemo(() => [
     ...(roleDefaultAvailable ? [{ value: AS_BOT_DEFAULT, label: t('k_42d81abbeb') }] : []),
     ...bots.map((b) => ({ value: b.as_bot_key, label: b.name || b.as_bot_key })),
@@ -235,6 +238,9 @@ export default function McpTokensPanel() {
       const { data } = await client.post('/admin/mcp-tokens/preview', identityPayload());
       setPreview({
         as_bot_key: data?.as_bot_key || '',
+        as_bot_name: data?.as_bot_name || '',
+        union_as_bots: Array.isArray(data?.union_as_bots) ? data.union_as_bots : [],
+        knowledge_base_names: Array.isArray(data?.knowledge_base_names) ? data.knowledge_base_names : [],
         user_role: data?.user_role || '',
         site_labels: Array.isArray(data?.site_labels) ? data.site_labels : [],
         tools: Array.isArray(data?.tools) ? data.tools : [],
@@ -505,9 +511,19 @@ export default function McpTokensPanel() {
               <div className="border rounded-md p-3 space-y-2 bg-muted/30">
                 <p className="text-sm font-medium">{t('k_0c33eaabc4', { p0: preview.tools.length })}</p>
                 <p className="text-xs text-muted-foreground">
-                  {t('k_1513dcccf1')}：{preview.as_bot_key || t('k_42d81abbeb')} ·{' '}
+                  {t('k_1513dcccf1')}：{preview.as_bot_name || preview.as_bot_key || t('k_42d81abbeb')} ·{' '}
                   {t('k_6b26695e4d')}：{preview.user_role || t('k_1622dc9b6b')}
                 </p>
+                {(preview.union_as_bots?.length ?? 0) > 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    {t('k_bc737d4e')}：{(preview.union_as_bots || []).map((b) => b.name).filter(Boolean).join('、')}
+                  </p>
+                )}
+                {(preview.knowledge_base_names?.length ?? 0) > 0 && (
+                  <p className="text-xs text-muted-foreground">
+                    {t('k_2a855f3f')}：{(preview.knowledge_base_names || []).join('、')}
+                  </p>
+                )}
                 {preview.site_labels.length > 0 && (
                   <p className="text-xs text-muted-foreground">
                     {t('k_e59494c68a')}：{preview.site_labels.join('、')}

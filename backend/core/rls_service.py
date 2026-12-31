@@ -46,22 +46,34 @@ _VALID_COLUMN_ACCESS = frozenset({"hidden", "masked"})
 
 
 def _es_policy_table(datasource_id, table_name: str) -> str:
-    """ES 型数据源的策略表名：归一到索引别名 + 未登记即报错（其余类型原样返回）。
+    """ES / Doris 数据源的策略表名归一与校验（其余类型原样返回）。
 
     为什么在**保存时**把关而不是等取数：行级策略的命中靠 `table_name` 与正文 FROM 引用对齐，
     拼错的键永远命不中，而命不中在取数侧只能报“策略没套用到这张表”——管理员看到的是
     “我配了策略为什么没效果”，排查成本极高（计划设计决定 5/6）。登记入口有数据源上下文，
     此时报错最便宜、也最接近错因。
 
-    归一方向：`t-别名*` 模式写法在落库时收成别名（取数侧 `es_alias_of` 同口径），
-    避开“同一张表两种键并存 → 命中哪条看正文写法”的键空间漂移。
-    报错文案只给别名清单（业务名），不含地址/凭据（护栏 §7）。
+    归一方向：`t-别名*` 模式写法在落库时收成别名（取数侧 `es_alias_of` 同口径）；
+    Doris 源带 `.` 的限定表名归一为取数侧 `_resolve_table_ref` 同口径的策略键
+    （湖表 `catalog.db.table` 小写；默认库内 `db.t` → 裸表 `t`；非默认库 → `db.table` 小写）。
+    报错文案只给业务名/可用清单，不含地址/凭据（护栏 §7）。
     """
     from backend.common.db import get_datasource_by_id
     from backend.semantics.dialect import is_es_db_type
 
     row = get_datasource_by_id(int(datasource_id or 0)) or {}
     if not is_es_db_type(row.get("db_type")):
+        if str(row.get("db_type") or "").strip().lower() == "doris" and "." in str(table_name or ""):
+            from backend.core.table_ref import resolve_table_ref
+            try:
+                policy_table, _owner = resolve_table_ref(str(table_name), int(datasource_id or 0))
+            except PermissionError as exc:
+                raise ValueError(
+                    f"Doris 表引用「{table_name}」无法解析为当前源的湖表 Catalog 或库表："
+                    "三段名首段必须是 Doris 已有 Catalog（可用 SHOW CATALOGS 核对），"
+                    "两段名须为合法库表名"
+                ) from exc
+            return policy_table
         return table_name
 
     from backend.core import es_client

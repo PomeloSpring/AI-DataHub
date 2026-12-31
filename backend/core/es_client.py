@@ -27,7 +27,7 @@ import logging
 import re
 import threading
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -35,6 +35,7 @@ from requests.adapters import HTTPAdapter
 logger = logging.getLogger(__name__)
 
 _SQL_PATH = "/_sql"
+_SQL_CLOSE_PATH = "/_sql/close"
 _SQL_TRANSLATE_PATH = "/_sql/translate"
 _FIELD_CAPS_PATH = "/_field_caps"
 # ES `index.max_result_window` 默认值：from/size 只能翻到第 1 万行，超出后 ES 要么报错
@@ -55,10 +56,11 @@ DEFAULT_MAX_ROWS = 1000
 _ES_TYPE_HINTS: dict[str, str] = {
     "parsing_exception": (
         "语法不被 Elasticsearch SQL 支持：本通道无派生表/窗口函数/OFFSET，"
-        "且标识符要按 ES SQL 写法引号包裹；请把聚合直接写进正文。"),
+        "且标识符要按 ES SQL 写法用双引号包裹（不要用单引号包字段/索引名）；"
+        "请把聚合直接写进正文，子串函数写三参 SUBSTRING(x, start, len)。"),
     "sql_parse_exception": (
         "SQL 解析失败：本通道无派生表/窗口函数/OFFSET，函数写法以 ES SQL 为准"
-        "（如取尾用 RIGHT、月度桶用 SUBSTRING）。"),
+        "（如取尾用 RIGHT、子串用三参 SUBSTRING(x, start, len)）。"),
     "verification_exception": (
         "字段或索引在目标里不存在/类型不匹配：请核对字段名（文本字段分组应用 .keyword）"
         "与索引是否在开放范围内。"),
@@ -311,14 +313,29 @@ def _request(method: str, path: str, *, params: dict | None = None,
         # 不悄悄关闭证书校验重试（那等于把 TLS 降级藏进兜底路径），只给可操作原因。
         logger.warning("[es] TLS 校验失败: %s", exc)
         raise EsError("Elasticsearch 证书校验失败：请核对集群证书，或在配置中显式声明自签证书") from exc
+    except requests.exceptions.ConnectTimeout as exc:
+        # ConnectTimeout 同时是 Timeout 与 ConnectionError 的子类，必须先于 Timeout 捕获：
+        # 握手都没完成就报“查询扫描量过大”，会让模型去改 SQL 而真因是网络/服务不可达。
+        logger.warning("[es] 连接超时（握手 >%ss）: %s", ctx.timeout_sec, exc)
+        err = EsError(
+            f"Elasticsearch 连接超时（建立连接超过 {ctx.timeout_sec}s 未完成）：属于网络或服务可达性问题，"
+            "不是查询扫描量问题。请稍后重试或检查该数据源服务状态，不要只靠收窄查询条件反复重试")
+        err.exec_category = "connectivity"  # type: ignore[attr-defined]
+        raise err from exc
     except requests.exceptions.Timeout as exc:
-        # 超时必须与“连不上”分开报：前者是**这条查询太贵**（收窄时间窗/降低分组基数/提高预算），
-        # 后者是**服务或凭据有问题**。把超时说成不可达是误导向的错因（no-silent-degradation）。
-        # 不降级重试、不截断结果：超预算就是没算出来，不能拿部分结果当答案。
-        logger.warning("[es] 查询超时（>%ss）: %s", ctx.timeout_sec, exc)
-        raise EsError(
-            f"Elasticsearch 查询超时（超过 {ctx.timeout_sec}s）：该查询扫描量/分组基数过大。"
-            "请收窄时间窗与过滤条件、降低分组基数，或调高该数据源的 timeout_sec") from exc
+        # 读超时才是“查询跑得太慢/太重”（收窄时间窗/降低分组基数/提高预算）。
+        # 不降级重试、不拿部分结果当答案：没算完就是没算完。
+        logger.warning("[es] 查询读取超时（>%ss）: %s", ctx.timeout_sec, exc)
+        err = EsError(
+            f"Elasticsearch 查询读取超时（超过 {ctx.timeout_sec}s 未返回结果）：可能是扫描量/分组基数过大或集群繁忙。"
+            "请收窄时间窗与过滤条件、降低分组基数后重试，或由管理员评估调高该数据源的 timeout_sec")
+        err.exec_category = "query_timeout"  # type: ignore[attr-defined]
+        raise err from exc
+    except requests.exceptions.ConnectionError as exc:
+        logger.warning("[es] 连接失败: %s", exc)
+        err = EsError("Elasticsearch 连接失败/服务不可达：请检查服务网络可达性或稍后重试（非查询语法问题）")
+        err.exec_category = "connectivity"  # type: ignore[attr-defined]
+        raise err from exc
     except requests.exceptions.RequestException as exc:
         logger.warning("[es] 请求异常: %s", exc)
         raise EsError("Elasticsearch 服务不可达，请检查服务配置或稍后重试") from exc
@@ -381,10 +398,11 @@ def allowed_patterns(ctx: Optional[EsCtx] = None) -> tuple[str, ...]:
 
 
 def _norm_index(name: Any) -> str:
-    """去 ES SQL 的标识符引号与空白，得到可比对的索引/模式名。"""
+    """去 ES SQL 的标识符引号（双引号/反引号）与空白，得到可比对的索引/模式名。"""
     text = str(name or "").strip()
-    if len(text) >= 2 and text[0] == text[-1] == '"':
-        text = text[1:-1].strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "`"):
+        quote = text[0]
+        text = text[1:-1].replace(quote * 2, quote).strip()
     return text
 
 
@@ -439,34 +457,355 @@ _FORBIDDEN_STATEMENT_HEADS = re.compile(
 # 出现在 SELECT 正文中间也只可能是写操作的高危词（不包含可当函数名的 REPLACE/SET）
 _FORBIDDEN_INLINE_KEYWORDS = re.compile(
     r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE)\b", re.IGNORECASE)
-# 单引号字符串字面量。**不**包含 `''` 转义分支：那个分支会让贪婪匹配跨过闭合引号，
-# 把 `'a;b' LIMIT 10` 整段吞成 `''`，导致 LIMIT 检测误判为“缺 LIMIT”（已踩）。
-# 剥得不完美只会留下更多文本 → 分号/关键字判定更严，不会造成误放行。
-_STRING_LITERAL = re.compile(r"'(?:[^'\\]|\\.)*'")
-_FROM_REF = re.compile(r"\bFROM\s+([^\s,;()]+)", re.IGNORECASE)
-_LIMIT_CLAUSE = re.compile(r"\bLIMIT\s+(\d+)\b", re.IGNORECASE)
-# FROM 目标后紧跟逗号 = 多表（隐式交叉连接）。实机校准 ES 会拒
-# （"Queries with multiple indices are not supported"），但 `_FROM_REF` 只取逗号前那段，
-# 后半截不会被白名单检查到 —— 与其让 ES 回一句模型看不懂的 400，不如在这里
-# 明确拒并说明原因（白名单判定不能依赖下游报错兜底）。
-# 必须紧锚在目标后面：写成 `[^,;()]+,` 会把 `FROM t GROUP BY a, b` 误判成多表。
-_MULTI_INDEX_FROM = re.compile(r"\bFROM\s+(\"[^\"]*\"|[^\s,;()\"]+)\s*,", re.IGNORECASE)
 _JOIN_REF = re.compile(r"\bJOIN\b", re.IGNORECASE)
+# 顶层 FROM 目标（含可选别名）之后的合法子句起始词；不在此列且非逗号/分号即判异常形状。
+_FROM_CLAUSE_END = frozenset({
+    "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION",
+    "INTERSECT", "EXCEPT", "FOR", "PIVOT", "QUALIFY", "WINDOW",
+})
 
 
-def _strip_literals(sql: str) -> str:
-    """剥单引号字符串字面量（双引号标识符保留，供 FROM 引用提取）。"""
-    return _STRING_LITERAL.sub("''", sql)
+class _Tok(NamedTuple):
+    kind: str      # word / number / string / qident / btick / bracket / sym
+    text: str
+    start: int
+    end: int
+
+
+def _strip_comments(sql: str) -> str:
+    """状态机剥离 `--` 与 `/* */` 注释（字符串/双引号/反引号内的 `--` 不动；`''`/`""` 转义安全跳过）。
+
+    旧写法 `re.sub(r"--[^\n]*", ...)` 会把 `'a--b'` 字符串里的后半截当注释切掉，造成静默改查询条件。
+    引号或块注释未闭合时显式抛 EsError（fail-closed），不带着半截状态猜语句边界。
+    """
+    s = str(sql or "")
+    out: list[str] = []
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            closed = False
+            while i < n:
+                c = s[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(s[i])
+                    i += 1
+                    continue
+                if c == quote:
+                    if i < n and s[i] == quote:
+                        out.append(s[i])
+                        i += 1
+                        continue
+                    closed = True
+                    break
+            if not closed:
+                raise EsError("SQL 中存在未闭合的引号，请检查字符串或标识符写法")
+            continue
+        if ch == "-" and i + 1 < n and s[i + 1] == "-":
+            while i < n and s[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and s[i + 1] == "*":
+            end = s.find("*/", i + 2)
+            if end < 0:
+                raise EsError("SQL 中存在未闭合的块注释（/* 缺少 */），无法确认语句边界")
+            out.append(" ")
+            i = end + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _lex_sql(text: str) -> list[_Tok]:
+    """把已剥注释的 SQL 切成非空白 token（引号/方括号整体成 token，不再被内部空格/关键字切开）。"""
+    toks: list[_Tok] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        start = i
+        if ch in ("'", '"', "`"):
+            kind = {"'": "string", '"': "qident", "`": "btick"}[ch]
+            quote = ch
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == quote:
+                    if i + 1 < n and text[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            toks.append(_Tok(kind, text[start:i], start, i))
+            continue
+        if ch == "[":
+            # ES SQL 的 [field.path] 字段引用：到最近的 ] 为止
+            end = text.find("]", i + 1)
+            if end >= 0:
+                i = end + 1
+                toks.append(_Tok("bracket", text[start:i], start, i))
+                continue
+        if ch.isalpha() or ch == "_":
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] in "_$"):
+                i += 1
+            toks.append(_Tok("word", text[start:i], start, i))
+            continue
+        if ch.isdigit():
+            i += 1
+            while i < n and text[i].isdigit():
+                i += 1
+            toks.append(_Tok("number", text[start:i], start, i))
+            continue
+        i += 1
+        toks.append(_Tok("sym", ch, start, i))
+    return toks
+
+
+def _depths(toks: list[_Tok]) -> list[int]:
+    """每个 token 之前的圆括号嵌套深度（`(` 记当前深度后 +1，`)` 先 -1 再记）。"""
+    out: list[int] = []
+    depth = 0
+    for t in toks:
+        if t.kind == "sym" and t.text == ")":
+            depth = max(0, depth - 1)
+        out.append(depth)
+        if t.kind == "sym" and t.text == "(":
+            depth += 1
+    return out
+
+
+def _paren_stacks(toks: list[_Tok]) -> list[list[bool]]:
+    """每个 token 处的未闭合 `(` 栈（True = 该括号属于 SUBSTRING(...) 调用，其内部允许 FROM 子语法）。"""
+    out: list[list[bool]] = []
+    stack: list[bool] = []
+    for i, t in enumerate(toks):
+        if t.kind == "sym" and t.text == ")" and stack:
+            stack.pop()
+        out.append(list(stack))
+        if t.kind == "sym" and t.text == "(":
+            prev = toks[i - 1] if i > 0 else None
+            stack.append(bool(prev and prev.kind == "word" and prev.text.upper() == "SUBSTRING"))
+    return out
+
+
+def _skeleton(text: str, toks: list[_Tok]) -> str:
+    """关键字扫描骨架：字符串与引号标识符内容整体掩码，避免 `"join"`/`'delete'` 误伤或内部分号误判。"""
+    parts: list[str] = []
+    for t in toks:
+        if t.kind == "string":
+            parts.append("''")
+        elif t.kind in ("qident", "btick"):
+            parts.append('""')
+        elif t.kind == "bracket":
+            parts.append("[]")
+        else:
+            parts.append(t.text)
+    return " ".join(parts)
+
+
+def _try_parse_limit_at(toks: list[_Tok], idx: int) -> Optional[tuple[int, int, int, int]]:
+    """解析 `LIMIT n` / `LIMIT offset, n` / `LIMIT n OFFSET m` → (起点, 终点, limit, offset)。"""
+    t = toks[idx]
+    if idx + 1 >= len(toks):
+        return None
+    n1_tok = toks[idx + 1]
+    if n1_tok.kind != "number" or not n1_tok.text.isdigit():
+        return None
+    n1 = int(n1_tok.text)
+    if (idx + 2 < len(toks) and toks[idx + 2].kind == "sym" and toks[idx + 2].text == "."
+            and n1_tok.end == toks[idx + 2].start):
+        return None
+    ls = t.start
+    if idx + 2 < len(toks) and toks[idx + 2].kind == "sym" and toks[idx + 2].text == ",":
+        if idx + 3 >= len(toks):
+            return None
+        n2_tok = toks[idx + 3]
+        if n2_tok.kind != "number" or not n2_tok.text.isdigit():
+            return None
+        return (ls, n2_tok.end, int(n2_tok.text), n1)
+    if idx + 2 < len(toks) and toks[idx + 2].kind == "word" and toks[idx + 2].text.upper() == "OFFSET":
+        if idx + 3 >= len(toks):
+            return None
+        n2_tok = toks[idx + 3]
+        if n2_tok.kind != "number" or not n2_tok.text.isdigit():
+            return None
+        return (ls, n2_tok.end, n1, int(n2_tok.text))
+    return (ls, n1_tok.end, n1, 0)
+
+
+def normalize_es_sql(sql: str) -> str:
+    """ES SQL 入口词法归一（只做语义完全等价的改写，不改变查询结果）：
+
+    - 剥注释（字符串内的 `--`/`/*` 不动）；
+    - 反引号标识符 `` `x` `` → 双引号 `"x"`（模型按 MySQL 习惯写反引号不再炸 sqlglot `es` 方言）；
+    - 顶层 `LIMIT 0, n` / `LIMIT n OFFSET 0` → `LIMIT n`（offset=0 语义逐字等价；
+      `offset>0` 不在此静默丢弃，留给 `parse_select` 显式拒并给替代写法）。
+    在 `enforce_sql` 的 ES 分支与 `es_client` 执行/投影解析前统一调用，保证治理改写与下发同源。
+    """
+    text = _strip_comments(str(sql or "")).strip()
+    if not text:
+        return ""
+    toks = _lex_sql(text)
+    depths = _depths(toks)
+    repls: list[tuple[int, int, str]] = []
+    for t in toks:
+        if t.kind == "btick":
+            inner = t.text[1:-1] if len(t.text) >= 2 and t.text.endswith("`") else t.text[1:]
+            inner = inner.replace("``", "`").replace("\\`", "`")
+            repls.append((t.start, t.end, '"' + inner.replace('"', '""') + '"'))
+    for idx, t in enumerate(toks):
+        if depths[idx] == 0 and t.kind == "word" and t.text.upper() == "LIMIT":
+            parsed = _try_parse_limit_at(toks, idx)
+            if parsed is not None and parsed[3] == 0:
+                repls.append((parsed[0], parsed[1], f"LIMIT {parsed[2]}"))
+    for s, e, rep in sorted(repls, key=lambda r: r[0], reverse=True):
+        text = text[:s] + rep + text[e:]
+    return text.strip()
+
+
+def _extract_from_refs(text: str, toks: list[_Tok], depths: list[int]) -> list[str]:
+    """提取顶层 FROM 的索引引用（括号深度=0，故 `SUBSTRING(x FROM 1 FOR 7)` 里的 FROM 不会误当索引）。
+
+    遇到非 SUBSTRING 括号内的 `FROM`（子查询）或多表逗号/多段 FROM 直接抛 EsError。
+    """
+    stacks = _paren_stacks(toks)
+    refs: list[str] = []
+    for i, t in enumerate(toks):
+        if not (t.kind == "word" and t.text.upper() == "FROM"):
+            continue
+        if depths[i] > 0:
+            if stacks[i] and all(stacks[i]):
+                continue
+            raise EsError(
+                "查询含子查询/派生表 FROM：本通道仅支持单索引单层查询；"
+                "取子串请用 SUBSTRING(x, start, len) 三参形式")
+        j = i + 1
+        if j >= len(toks) or toks[j].text == "(":
+            raise EsError("不支持 FROM 子查询/派生表：请直接 FROM 已开放的索引模式，聚合写在同一层")
+        tj = toks[j]
+        if tj.kind in ("qident", "btick", "bracket"):
+            ref_end = tj.end
+            raw_ref = text[tj.start:ref_end]
+        else:
+            k = tj.start
+            while k < len(text) and not text[k].isspace() and text[k] not in ",;()":
+                k += 1
+            ref_end = k
+            raw_ref = text[tj.start:ref_end]
+        if not raw_ref:
+            raise EsError("FROM 后缺少有效索引名")
+        m = j
+        while m < len(toks) and toks[m].end <= ref_end:
+            m += 1
+        if m < len(toks) and depths[m] == 0 and toks[m].kind == "word":
+            up = toks[m].text.upper()
+            if up == "AS":
+                if m + 2 >= len(toks):
+                    raise EsError("FROM AS 后缺少有效别名")
+                m += 2
+            elif up not in _FROM_CLAUSE_END and up not in ("JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "FULL"):
+                m += 1
+        if m < len(toks) and depths[m] == 0:
+            tm = toks[m]
+            if tm.text == ",":
+                raise EsError("Elasticsearch SQL 不支持多表查询（FROM 只能有一个索引模式）")
+            if tm.kind == "word" and tm.text.upper() in ("JOIN", "INNER", "LEFT", "RIGHT", "CROSS", "FULL"):
+                raise EsError("Elasticsearch SQL 不支持 JOIN：请只对单个索引模式查询，或改走平台数据源 SQL 通道")
+            if not (tm.text == ";" or (tm.kind == "word" and tm.text.upper() in _FROM_CLAUSE_END)):
+                raise EsError("FROM 索引引用后存在无法识别的内容（索引名含连字符/点请用双引号包裹）")
+        refs.append(raw_ref)
+    return refs
 
 
 def from_indexes(sql: str) -> list[str]:
-    """提取 SQL 引用的索引名（**不做校验**，供审计与错误上下文使用）。
+    """提取 SQL 引用的索引名（**不做放行校验**，供审计与错误上下文使用）。
 
     解析不出时返回空列表 —— 这不是放行路径（执行前 `parse_select` 仍会硬拦），
     只影响审计条目能否带上索引名。
     """
-    body = _strip_literals(re.sub(r"--[^\n]*", "", str(sql or "")))
-    return [_norm_index(r) for r in _FROM_REF.findall(body) if r]
+    try:
+        text = normalize_es_sql(sql)
+        toks = _lex_sql(text)
+        refs = _extract_from_refs(text, toks, _depths(toks))
+        return [_norm_index(r) for r in refs if r]
+    except Exception as exc:  # noqa: BLE001 — 审计辅助函数契约：提不出返回 []
+        logger.debug("[es] from_indexes 解析失败: %s", exc)
+        return []
+
+
+def _validate_select(sql: str, ctx: Optional[EsCtx] = None) -> tuple[str, Optional[int], int]:
+    """返回 (规范化 SQL, 收紧后的 LIMIT, 原声明 LIMIT)；不合规则抛 EsError。"""
+    scope = _require_ctx(ctx)
+    text = normalize_es_sql(sql)
+    if not text:
+        raise EsError("查询不能为空")
+    toks = _lex_sql(text)
+    semis = [i for i, t in enumerate(toks) if t.kind == "sym" and t.text == ";"]
+    if semis:
+        if semis != [len(toks) - 1]:
+            raise EsError("仅允许单条查询语句")
+        text = text[:toks[-1].start].rstrip()
+        toks = _lex_sql(text)
+    depths = _depths(toks)
+    skel = _skeleton(text, toks)
+    if _JOIN_REF.search(skel):
+        raise EsError("Elasticsearch SQL 不支持 JOIN：请只对单个索引模式查询，或改走平台数据源 SQL 通道")
+
+    if not toks or toks[0].kind != "word" or toks[0].text.upper() != "SELECT":
+        raise EsError("仅允许 SELECT 查询")
+    if _FORBIDDEN_STATEMENT_HEADS.match(text):
+        raise EsError("仅允许只读查询，检测到写操作语句")
+    hit = _FORBIDDEN_INLINE_KEYWORDS.search(skel)
+    if hit:
+        raise EsError(f"仅允许只读查询，检测到不允许的关键字 {hit.group(1).upper()}")
+
+    limit_positions = [
+        idx for idx, t in enumerate(toks)
+        if depths[idx] == 0 and t.kind == "word" and t.text.upper() == "LIMIT"
+    ]
+    if not limit_positions:
+        # 缺 LIMIT 在 ES 上意味着按集群 max_size 取数，扫描规模由不得调用方含糊。
+        raise EsError("查询必须包含 LIMIT 子句（请显式指定返回行数上限）")
+    if len(limit_positions) > 1:
+        raise EsError("仅允许一个顶层 LIMIT 子句")
+    parsed_limit = _try_parse_limit_at(toks, limit_positions[0])
+    if parsed_limit is None:
+        raise EsError("LIMIT 必须是正整数（支持 LIMIT n 或 LIMIT 0, n）")
+    lim_s, lim_e, limit_value, offset_value = parsed_limit
+    if limit_value <= 0:
+        raise EsError("LIMIT 必须是正整数")
+    if offset_value > 0:
+        raise EsError(
+            f"Elasticsearch SQL 不支持 OFFSET / LIMIT offset,count 偏移分页（offset={offset_value} 会被引擎拒绝，"
+            "也不会被静默丢弃）：请改用 WHERE 时间窗或业务键范围条件分批缩小范围后取数；"
+            "看板/数据集翻页请使用平台的按页取数（search_after）接口")
+
+    refs = _extract_from_refs(text, toks, depths)
+    if not refs:
+        raise EsError("查询必须 FROM 一个已开放的索引模式（不接受无表的常量查询）")
+    if len(refs) > 1:
+        raise EsError("Elasticsearch SQL 不支持多表/多段 FROM 查询（FROM 只能有一个索引模式）")
+    for ref in refs:
+        target = require_index(ref, scope)
+        _assert_quotable_identifier(ref, target)
+
+    cap = min(limit_value, int(scope.max_rows or limit_value))
+    # 统一用收紧后的规范形 `LIMIT {cap}` 替换原 LIMIT 段（绝不动字符串或其他子句）。
+    text = (text[:lim_s] + f"LIMIT {cap}" + text[lim_e:]).strip()
+    return text, cap, limit_value
 
 
 def parse_select(sql: str, ctx: Optional[EsCtx] = None) -> tuple[str, Optional[int]]:
@@ -474,50 +813,8 @@ def parse_select(sql: str, ctx: Optional[EsCtx] = None) -> tuple[str, Optional[i
 
     判定失败一律拒绝执行，不做"解不动就当合法"的宽松回落。
     """
-    text = re.sub(r"--[^\n]*", "", str(sql or "")).strip()
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL).strip()
-    if not text:
-        raise EsError("查询不能为空")
-
-    body = _strip_literals(text)
-    if ";" in body.rstrip("; \t\r\n"):
-        raise EsError("仅允许单条查询语句")
-    if _MULTI_INDEX_FROM.search(body):
-        raise EsError("Elasticsearch SQL 不支持多表查询（FROM 只能有一个索引模式）")
-    if _JOIN_REF.search(body):
-        raise EsError("Elasticsearch SQL 不支持 JOIN：请只对单个索引模式查询，或改走平台数据源 SQL 通道")
-    text = text.rstrip(";").strip()
-
-    if not re.match(r"^SELECT\b", text, re.IGNORECASE):
-        raise EsError("仅允许 SELECT 查询")
-    if _FORBIDDEN_STATEMENT_HEADS.match(text):
-        raise EsError("仅允许只读查询，检测到写操作语句")
-    hit = _FORBIDDEN_INLINE_KEYWORDS.search(body)
-    if hit:
-        raise EsError(f"仅允许只读查询，检测到不允许的关键字 {hit.group(1).upper()}")
-
-    limit_match = _LIMIT_CLAUSE.search(body)
-    if limit_match is None:
-        # 缺 LIMIT 在 ES 上意味着按集群 max_size 取数，扫描规模由不得调用方含糊。
-        raise EsError("查询必须包含 LIMIT 子句（请显式指定返回行数上限）")
-    limit_value = int(limit_match.group(1))
-    if limit_value <= 0:
-        raise EsError("LIMIT 必须是正整数")
-
-    # FROM 引用从**原文**提取（body 已把单引号字面量换成 ''，但双引号标识符保留）：
-    # 这样 `FROM "idx-name"` 能拿到真实索引名去过白名单，而不是拿到带引号的串。
-    refs = _FROM_REF.findall(_strip_literals(text))
-    if not refs:
-        raise EsError("查询必须 FROM 一个已开放的索引模式（不接受无表的常量查询）")
-    for ref in refs:
-        target = require_index(ref, ctx)
-        _assert_quotable_identifier(ref, target)
-
-    cap = min(limit_value, int(_require_ctx(ctx).max_rows or limit_value))
-    if cap != limit_value:
-        # 收紧到配置上限：重写 LIMIT 而不是照发原值（ES 侧无治理层兜底）。
-        text = _LIMIT_CLAUSE.sub(f"LIMIT {cap}", text, count=1)
-    return text, cap
+    query, cap, _declared = _validate_select(sql, ctx)
+    return query, cap
 
 
 def _assert_quotable_identifier(raw_ref: str, target: str) -> None:
@@ -536,32 +833,66 @@ def _assert_quotable_identifier(raw_ref: str, target: str) -> None:
 # ── 对外能力 ─────────────────────────────────────────────────────────────
 
 def run_sql(sql: str, *, fetch_size: int = 0, ctx: Optional[EsCtx] = None) -> dict[str, Any]:
-    """执行只读 SQL，返回 {columns, rows, row_count, elapsed_hint}。
+    """执行只读 SQL，返回 {columns, rows, row_count, indexes, limit_applied, limit_capped, incomplete}。
 
     多值字段按 lenient 取（ES 默认对数组字段抛错，会让"查一条就 500"成为常态）；
-    行数按配置上限截断兜底（LIMIT 已在 parse_select 收紧）。
+    行数按配置上限截断兜底（LIMIT 已在 _validate_select 收紧，`limit_capped` 显式标注）。
 
-    `fetch_size` 缺省（0）= 按正文自己声明的 LIMIT 取满一屏：ES SQL 一次只回
-    `fetch_size` 行、剩下的要拿响应里的 cursor 续取，而本函数不续 cursor ——
-    拿固定小批次去取一条 `LIMIT 1000` 的正文会**静默只回前 N 行**（实机实测
-    governed 口 200/1000），这是少给行数的错数，不是“够用”。调用方显式给值时
-    仍按调用方要的行数收。
+    `fetch_size` 缺省（0）= 按正文收紧后的 LIMIT 取一屏；若 ES 返回 `cursor` 且尚未收满
+    `limit` 行，则持游标续取（续取请求只带 `cursor`，不混传 query/fetch_size），收满后或
+    异常退出时在 `finally` 里 best-effort 调 `/_sql/close` 释放服务端游标（关闭失败只记
+    服务端 warning，不覆盖主结果/主异常）。
+    游标重复或超过安全轮次上限仍未收满时置 `incomplete=True`（显式暴露不完整，不冒充全量）。
+    调用方显式传 `fetch_size` 时指首批批大小，仍按 `limit` 总量收口（语义与原先一致）。
     """
     scope = _require_ctx(ctx)
-    query, limit = parse_select(sql, scope)
+    query, limit, declared_limit = _validate_select(sql, scope)
+    first_size = max(1, min(int(fetch_size or 0) or int(limit or 200), limit or 200))
     payload = {
         "query": query,
-        "fetch_size": max(1, min(int(fetch_size or 0) or int(limit or 200), limit or 200)),
+        "fetch_size": first_size,
         "field_multi_value_leniency": True,
     }
-    data = _request("POST", _SQL_PATH, json_body=payload, ctx=scope)
-    columns = [{"name": c.get("name"), "type": c.get("type")}
-               for c in (data.get("columns") or [])]
-    rows = [list(r) for r in (data.get("rows") or [])]
-    if limit is not None:
-        rows = rows[:limit]
+    target_limit = int(limit or 0)
+    max_rounds = max(64, (max(1, target_limit) // max(1, first_size)) + 32)
+    seen_cursors: set[str] = set()
+    open_cursor: Optional[str] = None
+    incomplete = False
+    try:
+        data = _request("POST", _SQL_PATH, json_body=payload, ctx=scope)
+        columns = [{"name": c.get("name"), "type": c.get("type")}
+                   for c in (data.get("columns") or [])]
+        rows = [list(r) for r in (data.get("rows") or [])]
+        open_cursor = str(data.get("cursor") or "") or None
+        rounds = 1
+        while open_cursor and (target_limit <= 0 or len(rows) < target_limit):
+            if open_cursor in seen_cursors or rounds >= max_rounds:
+                incomplete = True
+                logger.warning("[es] 游标续取中止（重复游标或超安全轮次 %s）：已取 %s/%s 行",
+                               rounds, len(rows), target_limit)
+                break
+            seen_cursors.add(open_cursor)
+            page = _request("POST", _SQL_PATH, json_body={"cursor": open_cursor}, ctx=scope)
+            rows.extend(list(r) for r in (page.get("rows") or []))
+            open_cursor = str(page.get("cursor") or "") or None
+            rounds += 1
+            if not open_cursor and not (target_limit <= 0 or len(rows) >= target_limit):
+                # ES 返回空游标即代表已到末尾（即使不足 LIMIT 也是真实全量），不算 incomplete。
+                break
+        if limit is not None:
+            rows = rows[:limit]
+    finally:
+        if open_cursor:
+            try:
+                _request("POST", _SQL_CLOSE_PATH, json_body={"cursor": open_cursor}, ctx=scope)
+            except Exception as close_exc:  # noqa: BLE001 — 资源回收失败不掩盖主结果/主异常
+                logger.warning("[es] 关闭游标失败（ES 会按超时回收，不影响已返回结果）: %s", close_exc)
     return {"columns": columns, "rows": rows, "row_count": len(rows),
-            "indexes": from_indexes(query)}
+            "indexes": from_indexes(query),
+            "limit_applied": limit,
+            "declared_limit": declared_limit,
+            "limit_capped": bool(declared_limit and limit is not None and limit < declared_limit),
+            "incomplete": incomplete}
 
 
 # ── 分页：SQL → 检索 DSL → search_after 取一页 ────────────────────────────
@@ -572,47 +903,61 @@ def run_sql(sql: str, *, fetch_size: int = 0, ctx: Optional[EsCtx] = None) -> di
 # `/_sql/translate` 拿 DSL → `/_search` + `search_after`（tiebreaker 用 `_doc`）。
 # search_after 只能从上一页游标向后走，所以随机跳页不可得，调用方需持有游标。
 
-_SELECT_LIST_RE = re.compile(r"^\s*SELECT\s+(?P<items>.*?)\s+FROM\s+",
-                            re.IGNORECASE | re.DOTALL)
 # 纯字段引用：`"a.b"` / `[a.b]` / 裸名（含点与下划线）。带括号/运算符/星号的一律不当纯字段。
 _PLAIN_FIELD_RE = re.compile(r'^(?:"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][\w.]*))$')
 
 
 def _unwrap_token(token: str) -> str:
-    """去标识符包裹（双引号/方括号）与空白，得到可比的字段路径。"""
+    """去标识符包裹（双引号/反引号/方括号）与空白，得到可比的字段路径。"""
     text = str(token or "").strip()
-    if len(text) >= 2 and text[0] == text[-1] == '"':
-        return text[1:-1].strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "`"):
+        q = text[0]
+        return text[1:-1].replace(q * 2, q).strip()
     if text.startswith("[") and text.endswith("]"):
         return text[1:-1].strip()
     return text
 
 
 def _split_top_level(text: str) -> list[str]:
-    """按顶层逗号切分（引号/方括号/圆括号内的逗号不切）。"""
+    """按顶层逗号切分（引号/反引号/方括号/圆括号内的逗号不切；`""`/`''`/`` `` `` 转义不断开）。"""
+    s = str(text or "")
     parts: list[str] = []
     buf: list[str] = []
     depth = 0
-    quote = ""
-    for ch in str(text or ""):
-        if quote:
+    close_q = ""
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if close_q:
             buf.append(ch)
-            if ch == quote:
-                quote = ""
+            i += 1
+            if ch == "\\" and i < n:
+                buf.append(s[i])
+                i += 1
+                continue
+            if ch == close_q:
+                if close_q != "]" and i < n and s[i] == close_q:
+                    buf.append(s[i])
+                    i += 1
+                    continue
+                close_q = ""
             continue
-        if ch in "\"'":
-            quote = ch
+        if ch in ('"', "'", "`") or ch == "[":
+            close_q = "]" if ch == "[" else ch
             buf.append(ch)
+            i += 1
             continue
-        if ch in "([":
+        if ch == "(":
             depth += 1
-        elif ch in ")]":
+        elif ch == ")":
             depth -= 1
         if ch == "," and depth <= 0:
             parts.append("".join(buf))
             buf = []
+            i += 1
             continue
         buf.append(ch)
+        i += 1
     if buf:
         parts.append("".join(buf))
     return [p.strip() for p in parts if p.strip()]
@@ -626,12 +971,21 @@ def select_items(sql: str) -> list[tuple[str, str]]:
     ES 字段路径、没有 SQL 别名；只有投影是纯字段时，才能把字段路径与输出列名
     一一对上。拿位置盲猜 zipper 会出“列名与值错行”的错数，宁拒不错。
     """
-    text = re.sub(r"--[^\n]*", "", str(sql or ""))
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    m = _SELECT_LIST_RE.match(text.strip())
-    if not m:
+    try:
+        text = normalize_es_sql(sql)
+    except EsError as exc:
+        raise EsError("无法解析查询投影清单，不能按列映射分页结果") from exc
+    toks = _lex_sql(text)
+    depths = _depths(toks)
+    if not toks or toks[0].kind != "word" or toks[0].text.upper() != "SELECT":
         raise EsError("无法解析查询投影清单，不能按列映射分页结果")
-    items = _split_top_level(m.group("items"))
+    from_positions = [
+        i for i, t in enumerate(toks)
+        if depths[i] == 0 and t.kind == "word" and t.text.upper() == "FROM"
+    ]
+    if len(from_positions) != 1:
+        raise EsError("无法解析查询投影清单（需唯一顶层 FROM），不能按列映射分页结果")
+    items = _split_top_level(text[toks[0].end:toks[from_positions[0]].start])
     if not items:
         raise EsError("查询投影为空，不能分页")
     out: list[tuple[str, str]] = []
@@ -647,8 +1001,8 @@ def select_items(sql: str) -> list[tuple[str, str]]:
             field_token, alias = tokens[0], ""
         else:
             raise EsError(f"投影项「{item[:60]}」不是纯字段引用，无法映射分页列")
-        fm = _PLAIN_FIELD_RE.match(_unwrap_token(field_token) if field_token.startswith('"')
-                                   or field_token.startswith("[") else field_token.strip())
+        fm = _PLAIN_FIELD_RE.match(
+            _unwrap_token(field_token) if field_token[:1] in ('"', "`", "[") else field_token.strip())
         if not fm:
             raise EsError(f"投影项「{item[:60]}」不是纯字段引用，无法映射分页列")
         path = next(g for g in fm.groups() if g)
@@ -657,26 +1011,41 @@ def select_items(sql: str) -> list[tuple[str, str]]:
 
 
 def _split_tokens(item: str) -> list[str]:
-    """投影项按空白切 token，但双引号/方括号内的空白不切（`"a b"` 是一个标识符）。"""
+    """投影项按空白切 token，但引号/反引号/方括号内的空白不切（`"a b"` 是一个标识符）。"""
+    s = str(item or "")
     tokens: list[str] = []
     buf: list[str] = []
-    quote = ""
-    for ch in str(item or ""):
-        if quote:
+    close_q = ""
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if close_q:
             buf.append(ch)
-            if ch == quote:
-                quote = ""
+            i += 1
+            if ch == "\\" and i < n:
+                buf.append(s[i])
+                i += 1
+                continue
+            if ch == close_q:
+                if close_q != "]" and i < n and s[i] == close_q:
+                    buf.append(s[i])
+                    i += 1
+                    continue
+                close_q = ""
             continue
-        if ch in '"[':
-            quote = {"'": "'", '"': '"', "[": "]"}[ch]
+        if ch in ('"', "'", "`") or ch == "[":
+            close_q = "]" if ch == "[" else ch
             buf.append(ch)
+            i += 1
             continue
         if ch.isspace():
             if buf:
                 tokens.append("".join(buf))
                 buf = []
+            i += 1
             continue
         buf.append(ch)
+        i += 1
     if buf:
         tokens.append("".join(buf))
     return tokens

@@ -317,10 +317,27 @@ def resolve_policy(ctx, ceiling=None, inputs: dict | None = None, *,
     else:
         from backend.common.auth import resolve_execution_owner
         user = resolve_execution_owner(ctx.user_id, ctx.workspace_id)
-        key = (ctx.extra or {}).get("as_bot_key", "")
-        candidates = as_bots.resolve_as_bots(ctx.workspace_id, ctx.user_role, key, ctx.user_id,
-                                             use_cache=use_cache, live=live)
-        as_bot = as_bots.default_as_bot(candidates)
+        extra = ctx.extra or {}
+        if extra.get("external_mcp_union"):
+            # 外部 MCP 网关专属：能力面 = 角色可用 AS-BOT 并集（角色绑定 ∪ 额外授权），
+            # 不继承令牌单 bot 收窄；Chat 默认候选池不受此分支影响。合并逻辑放在
+            # resolve_policy 内（而非只改 profile.py），保证 check_tool 不带 inputs
+            # 重算 live policy 时 digest 与首次编译一致。
+            union_bots = as_bots.resolve_mcp_union_bots(
+                ctx.workspace_id, ctx.user_role, ctx.user_id, use_cache=use_cache, live=live)
+            token_key = str(extra.get("external_mcp_token_key") or extra.get("as_bot_key") or "")
+            as_bot = as_bots.merge_as_bots_for_mcp(union_bots, token_key)
+            ctx.extra["mcp_union_bots"] = [
+                {"as_bot_key": str(b.get("as_bot_key") or ""),
+                 "name": str(b.get("display_name") or b.get("name") or b.get("as_bot_key") or ""),
+                 "grant_source": str(b.get("grant_source") or "role")}
+                for b in union_bots
+            ]
+        else:
+            key = extra.get("as_bot_key", "")
+            candidates = as_bots.resolve_as_bots(ctx.workspace_id, ctx.user_role, key, ctx.user_id,
+                                                 use_cache=use_cache, live=live)
+            as_bot = as_bots.default_as_bot(candidates)
         # 功能能力从角色权限码继承。读取失败不静默当成"无权限"：
         # 直接抛错，让调用方看到工具不可用，而不是把功能悄悄少注册一批。
         role_perms = role_service.get_user_role_ai_perms(ctx.user_id, ctx.workspace_id,

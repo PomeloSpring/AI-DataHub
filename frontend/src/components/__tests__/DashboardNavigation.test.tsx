@@ -357,8 +357,20 @@ describe('工作空间数据看板 — 详情与仪表盘组维度', () => {
     // （本体平台按 ontology: 菜单码前缀反查、内容中心按 content: 菜单码反查，与其他模块同口径，不是硬编码“恒可见”）
     expect((await screen.findAllByRole('menuitem')).map(item => item.textContent))
       .toEqual(['首页', '工作空间', '数据中台', '本体平台', '内容中心', '系统配置']);
-    act(() => useAuthStore.setState({ user: { id: 2, username: 'test', role: 'user' } }));
-    expect(screen.queryByRole('menuitem', { name: '系统配置' })).not.toBeInTheDocument(); view.unmount();
+    // 切到非 admin 账号必须同步切权限 store（真实链路重新拉 /roles/current/permissions，unrestricted 归 false）
+    act(() => {
+      useAuthStore.setState({ user: { id: 2, username: 'test', role: 'user' } });
+      usePermissionStore.setState({ loaded: true, unrestricted: false, perms: ['chat:use'], allowedMenus: ['workspace:chat'] });
+    });
+    expect(screen.queryByRole('menuitem', { name: '系统配置' })).not.toBeInTheDocument();
+    // 非 admin 仅持其它 system:* 码（不在 NON_ADMIN_SYSTEM_ROUTES 放行清单内）也不显示系统配置入口
+    act(() => usePermissionStore.setState({ allowedMenus: ['workspace:chat', 'system:users'] }));
+    expect(screen.queryByRole('menuitem', { name: '系统配置' })).not.toBeInTheDocument();
+    // 非 admin 持有已放行的 system:i18n 菜单权限 → 显示系统配置入口（侧栏/路由守卫同步放行，不做死开关）
+    act(() => usePermissionStore.setState({ allowedMenus: ['workspace:chat', 'system:i18n'] }));
+    expect(screen.queryByRole('menuitem', { name: '系统配置' })).toBeInTheDocument();
+    view.unmount();
+    act(() => usePermissionStore.setState({ loaded: false, unrestricted: true, perms: null, allowedMenus: null }));
   });
   it('没有菜单权限就不显示对应一级模块入口', async () => {
     useAuthStore.setState({ user: { id: 2, username: 'bob', role: 'viewer' } });

@@ -9,7 +9,7 @@ export class ChatBIDashboard extends HTMLElement {
   private dashboards: any[] = [];
 
   static get observedAttributes() {
-    return ['host', 'api-key', 'user-id', 'user-name', 'theme', 'height', 'dashboard-id'];
+    return ['host', 'api-key', 'user-id', 'user-name', 'theme', 'height', 'dashboard-id', 'locale'];
   }
 
   constructor() {
@@ -64,7 +64,7 @@ export class ChatBIDashboard extends HTMLElement {
     this.style.display = 'block';
     this.style.height = height;
 
-    this.client = new ChatBIClient(host, apiKey, userId, userName);
+    this.client = new ChatBIClient(host, apiKey, userId, userName, this.getAttr('locale'));
     try {
       await this.client.init();
     } catch (e: any) {
@@ -190,7 +190,6 @@ export class ChatBIDashboard extends HTMLElement {
             <div style="font-size:13px;color:var(--chatbi-text-secondary);">
               图表类型: <span class="chatbi-badge chatbi-badge-info">${chart.chart_type}</span>
             </div>
-            ${chart.sql_query ? `<div class="chatbi-sql-block" style="margin-top:12px;">${this.escapeHtml(chart.sql_query)}</div>` : ''}
           </div>
         `).join('')}
         ${(!this.dashboard.charts || this.dashboard.charts.length === 0)

@@ -383,3 +383,25 @@ def test_screen_builder_refs_are_declared_and_fetchable():
     for ref in refs:
         assert skill_loader.read_skill_ref("screen-builder", ref["file"]), \
             f"{ref['key']} 声明了却读不到（死指针）"
+
+
+def test_all_shipped_skills_and_refs_pass_outbound_guard():
+    """load_skill_guide / MCP get_skill 返回值过出站守卫（compat.guarded）：
+
+    技能正文或共享 ref 里若写了命中守卫正则的 SQL 示例（如 `FROM user_events` 把下划线当
+    库表分隔符），模型主动取回这份技能时会被整条拒发。锁全部内置技能零命中。
+    """
+    from backend.modules.mind.execution import outbound_guard
+
+    for meta in skill_loader.list_skills():
+        name = meta["name"]
+        skill = skill_loader.load_skill(name) or {}
+        texts = [("body", skill.get("system_prompt") or ""),
+                 ("desc", skill.get("description") or "")]
+        for ref in skill.get("refs") or []:
+            content = skill_loader.read_skill_ref(name, ref["file"])
+            assert content, f"{name} ref {ref['key']} 读不到"
+            texts.append((f"ref:{ref['key']}", content))
+        for part, content in texts:
+            hits = outbound_guard.find_sensitive_hits(content)
+            assert not hits, f"{name} {part} 命中出站守卫 {hits}，主动取回会被拒发"

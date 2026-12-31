@@ -8,6 +8,7 @@ import { createRequire } from 'node:module'
 import { normalizeRows } from '../../lib/chartBlocks'
 import { applyTheme, IS_DARK, useThemeStore, type ThemeId } from '../../stores/themeStore'
 import { useDashboardStore } from '../../stores/dashboardStore'
+import { DashboardRenderModeContext } from '../../lib/dashboardRenderMode'
 import i18n from '../../i18n'
 import DashboardChart, {
   detectGroupColumn,
@@ -28,6 +29,15 @@ describe('detectGroupColumn', () => {
     const cols = ['date', 'value', 'region']
     const rows = [{ date: '2024-01-01', value: 10, region: 'East' }]
     expect(detectGroupColumn(cols, rows, { groupCol: 'region' })).toBe('region')
+  })
+
+  it('returns null for explicit empty groupCol (single-series charts must not auto-group)', () => {
+    const cols = ['date', 'value', 'region']
+    const rows = [
+      { date: '2024-01-01', value: 10, region: 'East' },
+      { date: '2024-01-02', value: 15, region: 'West' },
+    ]
+    expect(detectGroupColumn(cols, rows, { groupCol: '' })).toBeNull()
   })
 
   it('auto-detects group column with multiple unique string values', () => {
@@ -962,7 +972,7 @@ describe('表值图服务端真分页', () => {
     expect(screen.getByTitle('下一页')).toBeInTheDocument()
   })
 
-  it('行序不确定（正文无 ORDER BY）：显式说“翻页可能重行/漏行”', () => {
+  it('正文无 ORDER BY（stable_order=false）：任何形态都不再弹 ORDER BY 黄色提示，分页条保留', () => {
     render(createElement(DashboardChart, {
       chartType: 'table_value', chartId: 7, config: { pageSize: 20 },
       data: at({
@@ -971,8 +981,10 @@ describe('表值图服务端真分页', () => {
           stable_order: false },
       }),
     }))
-    // 分页参数没错，错在集合本身没有可翻的顺序：不给提醒用户只会拿到两张一样的页
-    expect(screen.getByRole('alert')).toHaveTextContent('翻页可能重复或漏行')
+    // 用户明确要求删除该提示（此前只隐藏了嵌入形态，查看页仍在弹）
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByText(/没有排序|ORDER BY/)).toBeNull()
+    expect(screen.getByText(`共 5000 行 · 第 2/${Math.ceil(5000 / 20)} 页`)).toBeInTheDocument()
   })
 
   it('行序确定时不弹排序提醒（已写 ORDER BY 的数据集不该被打扰）', () => {
@@ -985,6 +997,22 @@ describe('表值图服务端真分页', () => {
       }),
     }))
     expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('嵌入形态：不展示 ORDER BY / 行过滤 / 截断 / 字符串数值等编辑侧说明，但分页条保留', () => {
+    render(createElement(DashboardRenderModeContext.Provider, { value: 'embed' },
+      createElement(DashboardChart, {
+        chartType: 'table_value', chartId: 7,
+        config: { pageSize: 20, rowFilters: [{ field: 'a', op: '=', value: 1 }] },
+        data: at({
+          total: 5000, truncated: true,
+          paging: { mode: 'offset', page_size: 20, page_num: 1, total: 5000, can_jump: true,
+            stable_order: false },
+        }),
+      })))
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByText(/没有排序|行过滤规则|已达单次返回行数上限|字符串形态/)).toBeNull()
+    expect(screen.getByText(`共 5000 行 · 第 1/${Math.ceil(5000 / 20)} 页`)).toBeInTheDocument()
   })
 
   it('未开分页且行数撞上限：显式说“已达上限”，不拿“共 N 行”冒充整张表', () => {

@@ -152,4 +152,203 @@ describe('顶部参数带', () => {
     // 不显示 ≠ 不下发：取数仍按本看板的固定分析对象过滤
     expect(useDashboardStore.getState().pageParamValues.app_code).toBe('HeyGearsIntegration');
   });
+
+  it('紧凑筛选栏：查询/重置/全部选项/窗口预设/更新时间真实生效并回调参数快照', async () => {
+    const refresh = vi.spyOn(useDashboardStore.getState(), 'refreshCharts').mockResolvedValue(true);
+    refresh.mockClear();
+    const reset = vi.spyOn(useDashboardStore.getState(), 'resetParams').mockResolvedValue(true);
+    reset.mockClear();
+    const onParamsChange = vi.fn();
+    const dash = dashboard({
+      filters: { filterBar: { enabled: true, sticky: true, autoApply: false, subtitle: '数据每 15 分钟更新', showUpdatedAt: true } },
+      params: [{ name: 'clinic_region', label: '区域', type: 'select', default: '', options: ['华东', '华南'] }],
+      page_params: [{ name: 'time_window', label: '统计周期', type: 'date_range', default: '' }],
+    });
+    useDashboardStore.setState({ currentId: dash.id, dashboards: [dash] as any, paramValues: {}, pageParamValues: {} });
+    render(<DashboardRuntimeParams dashboard={dash} onParamsChange={onParamsChange} />);
+
+    expect(screen.getByTestId('dashboard-filter-bar')).toBeInTheDocument();
+    expect(screen.getByText('数据每 15 分钟更新')).toBeInTheDocument();
+
+    // 下拉含「全部」空值项且不会抛 Radix 空 value 错误
+    fireEvent.click(screen.getByLabelText('区域'));
+    expect(await screen.findByRole('option', { name: '全部' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('option', { name: '华东' }));
+    expect(useDashboardStore.getState().paramValues.clinic_region).toBe('华东');
+    expect(onParamsChange).toHaveBeenLastCalledWith(expect.objectContaining({ clinic_region: '华东' }));
+
+    // 窗口预设选近 30 天 → 只写 {days:30}；手改起始日期 → 纯 {start,end}
+    fireEvent.click(screen.getByLabelText('统计周期窗口预设'));
+    fireEvent.click(await screen.findByRole('option', { name: '近 30 天' }));
+    expect(useDashboardStore.getState().pageParamValues.time_window).toEqual({ days: 30 });
+    fireEvent.change(screen.getByLabelText('统计周期 起始日期'), { target: { value: '2026-11-01' } });
+    expect(useDashboardStore.getState().pageParamValues.time_window).toEqual({ start: '2026-11-01', end: '' });
+
+    fireEvent.click(screen.getByRole('button', { name: /查询/ }));
+    expect(await screen.findByTestId('filter-bar-updated-at')).toBeInTheDocument();
+    expect(refresh).toHaveBeenCalledWith(ID);
+
+    fireEvent.click(screen.getByRole('button', { name: /重置/ }));
+    expect(reset).toHaveBeenCalledWith(ID);
+    expect(onParamsChange).toHaveBeenCalled();
+  });
+
+  it('紧凑筛选栏 autoApply 防抖 400ms 只查一次；container=dropdown 不吸顶', () => {
+    vi.useFakeTimers();
+    try {
+      const refresh = vi.spyOn(useDashboardStore.getState(), 'refreshCharts').mockResolvedValue(true);
+      refresh.mockClear();
+      const dash = dashboard({
+        filters: { filterBar: { enabled: true, sticky: true, autoApply: true } },
+        params: [{ name: 'kw', label: '诊所编码', type: 'string', default: '' }],
+      });
+      useDashboardStore.setState({ currentId: dash.id, dashboards: [dash] as any, paramValues: {}, pageParamValues: {} });
+      render(<DashboardRuntimeParams dashboard={dash} container="dropdown" />);
+      const bar = screen.getByTestId('dashboard-filter-bar');
+      expect(bar.className).not.toContain('sticky');
+      fireEvent.change(screen.getByLabelText('诊所编码'), { target: { value: 'C0' } });
+      fireEvent.change(screen.getByLabelText('诊所编码'), { target: { value: 'C001' } });
+      vi.advanceTimersByTime(399);
+      expect(refresh).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(refresh).toHaveBeenCalledTimes(1);
+      expect(refresh).toHaveBeenCalledWith(ID);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('紧凑筛选栏 hiddenParams 只隐藏输入口不删参数，全隐藏时不渲染空壳栏', () => {
+    const dash = dashboard({
+      filters: { filterBar: { enabled: true, hiddenParams: ['region'], paramOrder: [] } },
+      params: [
+        { name: 'time_window', label: '统计周期', type: 'date', default: '2026-11-01' },
+        { name: 'region', label: '区域', type: 'string', default: '华东' },
+      ],
+    });
+    useDashboardStore.setState({ currentId: dash.id, dashboards: [dash] as any, paramValues: {}, pageParamValues: {} });
+    const { rerender } = render(<DashboardRuntimeParams dashboard={dash} />);
+    expect(screen.queryByLabelText('区域')).toBeNull();
+    expect(screen.getByLabelText('统计周期')).toBeInTheDocument();
+
+    const allHidden = { ...dash, filters: { filterBar: { enabled: true, hiddenParams: ['region', 'time_window'] } } };
+    rerender(<DashboardRuntimeParams dashboard={allHidden} />);
+    expect(screen.queryByTestId('dashboard-filter-bar')).toBeNull();
+  });
+
+  it('紧凑筛选栏 paramOrder 调整渲染顺序，未列入项保持原顺序排后', () => {
+    const dash = dashboard({
+      filters: { filterBar: { enabled: true, paramOrder: ['c'] } },
+      params: [
+        { name: 'a', label: '参数甲', type: 'string', default: '' },
+        { name: 'b', label: '参数乙', type: 'string', default: '' },
+        { name: 'c', label: '参数丙', type: 'string', default: '' },
+      ],
+    });
+    useDashboardStore.setState({ currentId: dash.id, dashboards: [dash] as any, paramValues: {}, pageParamValues: {} });
+    render(<DashboardRuntimeParams dashboard={dash} />);
+    const text = screen.getByTestId('dashboard-filter-bar').textContent || '';
+    expect(text.indexOf('参数丙')).toBeLessThan(text.indexOf('参数甲'));
+    expect(text.indexOf('参数甲')).toBeLessThan(text.indexOf('参数乙'));
+  });
+
+  it('preview 模式：不要求 currentId 匹配，改值/查询/重置只走 preview 回调不碰运行态 store 取数', async () => {
+    const refresh = vi.spyOn(useDashboardStore.getState(), 'refreshCharts');
+    const reset = vi.spyOn(useDashboardStore.getState(), 'resetParams');
+    refresh.mockClear();
+    reset.mockClear();
+    const dash = dashboard({
+      filters: { filterBar: { enabled: true, autoApply: false, subtitle: '预览测试', hiddenParams: [], paramOrder: [] } },
+      page_params: [{ name: 'region', label: '区域', type: 'string', default: '华北' }],
+    });
+    useDashboardStore.setState({ currentId: null, dashboards: [], paramValues: {}, pageParamValues: {} });
+    const onChange = vi.fn();
+    render(<DashboardRuntimeParams dashboard={dash} preview={{ values: {}, onChange }} />);
+
+    expect(screen.getByTestId('dashboard-filter-bar')).toBeInTheDocument();
+    expect(screen.getByTestId('filter-bar-preview-tag')).toHaveTextContent('预览（不取数）');
+
+    fireEvent.change(screen.getByLabelText('区域'), { target: { value: '华东' } });
+    expect(onChange).toHaveBeenLastCalledWith({ region: '华东' });
+    expect(useDashboardStore.getState().pageParamValues.region).toBeUndefined();
+
+    fireEvent.click(screen.getByRole('button', { name: /查询/ }));
+    expect(await screen.findByTestId('filter-bar-updated-at')).toBeInTheDocument();
+    expect(refresh).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: /重置/ }));
+    expect(onChange).toHaveBeenLastCalledWith({});
+    expect(reset).not.toHaveBeenCalled();
+  });
+
+  it('筛选栏样式/布局/按钮显隐与文案旋钮真实落到 DOM（紧凑与默认两分支同源）', () => {
+    const dash = dashboard({
+      filters: { filterBar: {
+        enabled: true, backgroundColor: '#0f2a5c', textColor: '#ffffff', labelColor: '#fde68a',
+        paddingX: 32, paddingY: 18, controlHeight: 40, controlWidth: 200, fontSize: 14, gap: 24,
+        align: 'center', wrap: 'nowrap', borderRadius: 12, showBorder: false,
+        showQueryButton: true, queryLabel: '立即统计', showResetButton: false,
+      } },
+      params: [{ name: 'region', label: '区域', type: 'select', default: '', options: ['华东'] }],
+    });
+    useDashboardStore.setState({ currentId: dash.id, dashboards: [dash] as any, paramValues: {}, pageParamValues: {} });
+    const { rerender } = render(<DashboardRuntimeParams dashboard={dash} />);
+
+    const bar = screen.getByTestId('dashboard-filter-bar');
+    expect(bar.style.background).toContain('15, 42, 92');
+    expect(bar.style.color).toContain('255, 255, 255');
+    expect(bar.style.paddingLeft).toBe('32px');
+    expect(bar.style.paddingTop).toBe('18px');
+    expect(bar.style.columnGap).toBe('24px');
+    expect(bar.style.borderRadius).toBe('12px');
+    expect(bar.style.borderBottomWidth).toBe('0px');
+    expect(bar.style.justifyContent).toBe('center');
+    expect(bar.className).toContain('flex-nowrap');
+
+    const labelSpan = screen.getByLabelText('区域').parentElement!.querySelector('span')!;
+    expect(labelSpan.style.color).toContain('253, 230, 138');
+    const trigger = screen.getByLabelText('区域') as HTMLElement;
+    expect(trigger.style.height).toBe('40px');
+    expect(trigger.style.width).toBe('200px');
+    expect(trigger.style.fontSize).toBe('14px');
+
+    expect(screen.getByRole('button', { name: '立即统计' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /重置/ })).toBeNull();
+
+    // 关闭紧凑开关走默认参数带，样式与按钮文案同样生效
+    const classic = { ...dash, filters: { filterBar: { ...dash.filters.filterBar, enabled: false } } };
+    rerender(<DashboardRuntimeParams dashboard={classic} />);
+    expect(screen.getByTestId('dashboard-param-bar')).toBeInTheDocument();
+    expect(screen.queryByTestId('dashboard-filter-bar')).toBeNull();
+    expect(screen.getByRole('button', { name: '立即统计' })).toBeInTheDocument();
+  });
+
+  it('visible=false 运行态隐藏、dropdown 浮层仍可用；编辑器 preview 给可点击占位与点选回调', () => {
+    const onSelect = vi.fn();
+    const dash = dashboard({
+      filters: { pageHeader: { subtitle: '页头副标题' }, filterBar: { enabled: true, subtitle: '', visible: false } },
+      params: [{ name: 'region', label: '区域', type: 'string', default: '' }],
+    });
+    useDashboardStore.setState({ currentId: dash.id, dashboards: [dash] as any, paramValues: {}, pageParamValues: {} });
+    render(<DashboardRuntimeParams dashboard={dash} />);
+    expect(screen.queryByTestId('dashboard-filter-bar')).toBeNull();
+
+    const { rerender } = render(<DashboardRuntimeParams dashboard={dash} container="dropdown" />);
+    expect(screen.getByTestId('dashboard-filter-bar')).toBeInTheDocument();
+    expect(screen.queryByText('页头副标题')).toBeNull();
+
+    rerender(<DashboardRuntimeParams dashboard={dash} preview={{ values: {}, onChange: () => {}, selected: true, onSelect }} />);
+    const placeholder = screen.getByTestId('dashboard-filter-bar-placeholder');
+    fireEvent.click(placeholder);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+
+    const visibleDash = { ...dash, filters: { pageHeader: { subtitle: '页头副标题' }, filterBar: { enabled: true, subtitle: '' } } };
+    rerender(<DashboardRuntimeParams dashboard={visibleDash} preview={{ values: {}, onChange: () => {}, selected: true, onSelect }} />);
+    const bar = screen.getByTestId('dashboard-filter-bar');
+    expect(bar.getAttribute('data-selected')).toBe('true');
+    expect(screen.getByTestId('filter-bar-selected-tag')).toBeInTheDocument();
+    expect(screen.queryByText('页头副标题')).toBeNull();
+    fireEvent.click(bar);
+    expect(onSelect).toHaveBeenCalledTimes(2);
+  });
 });

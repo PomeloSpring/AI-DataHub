@@ -3,7 +3,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import anyio
 from contextlib import aclosing
 from pathlib import Path
@@ -68,65 +67,6 @@ def resolve_access_token(env_map: dict | None = None) -> str:
     return (m.get("QODERCN_PERSONAL_ACCESS_TOKEN") or m.get("QODER_PERSONAL_ACCESS_TOKEN")
             or os.environ.get("QODERCN_PERSONAL_ACCESS_TOKEN")
             or os.environ.get("QODER_PERSONAL_ACCESS_TOKEN", ""))
-
-
-# ── 启动期 CLI 核验/预热（一次性，替代每轮重复探测）─────────────────────
-_CLI_VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
-
-
-def _sdk_minimum_runtime_version() -> tuple[int, int, int] | None:
-    """读 SDK 自身要求的最低运行时版本; 读不到返回 None(不编造版本号)."""
-    try:
-        from qodercn_agent_sdk._internal.transport.subprocess_cli import MINIMUM_RUNTIME_VERSION
-        match = _CLI_VERSION_RE.search(str(MINIMUM_RUNTIME_VERSION))
-        return tuple(int(x) for x in match.groups()) if match else None
-    except Exception:  # noqa: BLE001 — SDK 内部常量改名不属于致命错误, 由日志暴露
-        logger.warning("无法读取 SDK MINIMUM_RUNTIME_VERSION, 本次启动跳过版本下限比对")
-        return None
-
-
-def verify_runtime_cli(timeout: int = 30) -> dict:
-    """启动期核验并预热执行层 CLI; 成功后让 SDK 跳过**每轮**重复的版本探测.
-
-    为什么要前置: qodercn SDK 每次 connect 都会先 spawn 一次 `<cli> -v` 子进程
-    (实测 1.3~1.8s、~320MB RSS)，而它的结果只用于 `logger.warning` 且整段被
-    `except Exception: pass` 吞掉 —— 每轮付一次 node 冷启动的钱却买一个不会生效的
-    检查。CLI 路径本身已由 `_sdk_cli_path` 钉死在项目内置 wrapper，不会漂移。
-
-    口径（不做静默降级）:
-    - 核验通过 → 置 `QODER_SKIP_VERSION_CHECK`，运行期不再探测；这一次 spawn 顺带
-      把 node runtime 与 CLI bundle 读进 page cache（首轮不再承担全冷启动）。
-    - 核验不通过（CLI 缺失 / 非零退出 / 版本解析不出 / 低于 SDK 下限）→ **不置跳过
-      位**，保持与今天完全一致的每轮探测行为，并把原因回给调用方显式暴露（web 启动
-      ERROR 日志、worker 启动 WARNING）；不静默"当成没问题"。
-    """
-    import subprocess
-
-    cli = str(_RUNTIME_CLI)
-    if not _RUNTIME_CLI.is_file():
-        return {"ok": False, "cli_path": cli,
-                "reason": f"Harness CLI 缺失: {cli}，请先执行 bash runtime/qodercli/setup.sh"}
-    minimum = _sdk_minimum_runtime_version()
-    try:
-        proc = subprocess.run([cli, "-v"], capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "cli_path": cli, "reason": f"版本命令超时({timeout}s): {cli} -v"}
-    except OSError as exc:
-        return {"ok": False, "cli_path": cli, "reason": f"版本命令无法执行: {exc}"}
-    if proc.returncode != 0:
-        return {"ok": False, "cli_path": cli,
-                "reason": f"版本命令退出码 {proc.returncode}: {(proc.stderr or proc.stdout or '').strip()[:200]}"}
-    match = _CLI_VERSION_RE.search((proc.stdout or "") + (proc.stderr or ""))
-    if not match:
-        return {"ok": False, "cli_path": cli,
-                "reason": f"版本输出无法解析: {(proc.stdout or '').strip()[:120]!r}"}
-    version = ".".join(match.groups())
-    if minimum is not None and tuple(int(x) for x in match.groups()) < minimum:
-        return {"ok": False, "cli_path": cli, "version": version,
-                "reason": f"运行时版本 {version} 低于 SDK 要求 {'.'.join(map(str, minimum))}，"
-                          f"请重跑 bash runtime/qodercli/setup.sh"}
-    os.environ["QODER_SKIP_VERSION_CHECK"] = "1"
-    return {"ok": True, "cli_path": cli, "version": version, "reason": ""}
 
 
 def guard_denial_reason(exc: BaseException | None = None) -> str:

@@ -11,8 +11,8 @@ import { resolveGlobalMenuFallback } from '@/lib/menuRegistry';
  * 「用户有权限的菜单清单里的第一个」（跨模块，顺序与路由见 lib/menuRegistry.ts）。
  * 判定细节见 lib/menuUtils.ts 的 resolveMenuGuard。
  *
- * enabled=false 用于「该布局不走菜单裁决」的场景（如 WorkspaceLayout 的 ask 独立模式、
- * SystemLayout 的非 admin —— 那边已有既有的硬跳转，不与守卫抢路由）。
+ * enabled=false 用于「该布局不走菜单裁决」的场景（如 WorkspaceLayout 的 ask 独立模式）。
+ * SystemLayout 对非 admin 同样启用守卫（items 传 NON_ADMIN_SYSTEM_ROUTES 子集）。
  */
 export function useModuleMenuGuard<T extends GuardMenuItem>(opts: {
   items: readonly T[];

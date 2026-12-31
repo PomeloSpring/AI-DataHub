@@ -46,4 +46,4 @@ if ! ls "$DEST"/usr/local/bin/python* >/dev/null 2>&1 && [ ! -x "$DEST/usr/bin/p
 fi
 
 echo "[rootfs] 完成: $DEST"
-echo "[rootfs] 冒烟: bwrap --unshare-all --ro-bind $DEST / --proc /proc --dev /dev --tmpfs /tmp /usr/local/bin/python -I -c 'import pandas,numpy;print(pandas.__version__)'"
+echo "[rootfs] 冒烟: bwrap --unshare-all --ro-bind $DEST / --proc /proc --dev /dev --tmpfs /tmp /usr/local/bin/python -I -c 'import pandas,numpy,pyarrow,duckdb;print(pandas.__version__,duckdb.__version__)'"

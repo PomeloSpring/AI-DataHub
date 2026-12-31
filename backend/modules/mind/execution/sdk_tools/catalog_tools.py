@@ -263,3 +263,12 @@ def build_catalog_server(backend: str = "qoder", tool_names=None):
         for s in specs
     ]
     return make_server(backend, "datahub_catalog", tools)
+
+
+# 湖仓实时目录工具放在文件末尾挂载：lake_tools 复用本模块的 _text / MAX_TOOL_PAYLOAD_CHARS，
+# 避免顶层互相 import 时 _text 尚未定义。
+from backend.modules.mind.execution.sdk_tools.lake_tools import (  # noqa: E402
+    EXPLORE_TOOL_SPEC, explore_lakehouse,
+)
+
+TOOL_SPECS.append({**EXPLORE_TOOL_SPEC, "handler": explore_lakehouse})

@@ -203,33 +203,33 @@ MODES = [
     {
         "key": "rigorous",
         "label": "严谨",
-        "description": "准确度优先：口径/维度/时间窗不明确就先问清，不猜、不擅自补默认值（只走语义层取数）",
+        "description": "准确度优先：口径/关联不明确先问清不猜；取数走语义层治理链，可在沙箱自由写脚本核实、计算与产出文件",
         "skill": "data-analysis",
         "requires_tools": ["run_semantic_query"],
         "deny_tools": ["check_sql", "execute_sql"],
         "approval": "",
         "i18n": {
             "label": {"en-US": "Rigorous"},
-            "description": {"en-US": "Accuracy first: ask when metric/dimension/time window is unclear; no guessing, no silent defaults (semantic layer only)"},
+            "description": {"en-US": "Accuracy first: clarify ambiguous scope/joins before running; governed semantic fetch, sandbox scripts for verification and custom file tasks"},
         },
     },
     {
         "key": "explore",
         "label": "探索",
-        "description": "准确度与自由度均衡：仍是语义层取数，但可在真实候选里自主选最贴近的口径并回显假设，不为每个可推断项打断你",
+        "description": "均衡：可在真实候选推测口径并用脚本验证回显；取数走语义层治理链，可自主多轮写脚本做自定义计算与文件产出",
         "skill": "data-analysis",
         "requires_tools": ["run_semantic_query"],
         "deny_tools": ["check_sql", "execute_sql"],
         "approval": "",
         "i18n": {
             "label": {"en-US": "Explore"},
-            "description": {"en-US": "Balanced: still semantic-layer only, but picks the closest real candidate and states its assumptions instead of asking about every inferable detail"},
+            "description": {"en-US": "Balanced: picks a real candidate and verifies it with scripts; governed semantic fetch plus free multi-step sandbox scripts and files"},
         },
     },
     {
         "key": "solo",
         "label": "SOLO",
-        "description": "自由度优先：语义层覆盖不到的形状可写只读 SQL（需 SQL 与元数据工具全授权）；准确度由治理预检与你的审批兜底",
+        "description": "自由度优先：沙箱自定义脚本与文件任务全开，取数还可用受治理只读 SQL（需 SQL 与元数据工具全授权）；由预检与审批兜底",
         "skill": "pro-analysis",
         "requires_tools": ["execute_sql", "check_sql", "list_datasources",
                            "get_table_schema", "search_metadata"],
@@ -237,7 +237,7 @@ MODES = [
         "approval": APPROVAL_AUTO,
         "i18n": {
             "label": {"en-US": "SOLO"},
-            "description": {"en-US": "Freedom first: read-only SQL for shapes the semantic layer cannot express (requires all SQL + metadata tools); accuracy is backed by governance pre-checks and your approval"},
+            "description": {"en-US": "Freedom first: full sandbox custom scripts/files plus governed read-only SQL for data fetch (requires SQL + metadata tools); backed by pre-checks and approval"},
         },
     },
 ]
@@ -257,6 +257,10 @@ _MODE_DIRECTIVES = {
         "要求：\n"
         "- 若本轮主任务是查数分析：口径、维度、时间窗、站点任一缺失或多义，先用 ask_user "
         "一次问清（给 2~4 个真实候选），**不要先按某个默认值跑出结果再解释**；\n"
+        "- 严谨是不自行推测，不是只能用一种工具：先查 `get_metrics`/`search_ontology` 或单对象语义导出落盘用脚本核实字段与事实"
+        "（细则见技能正文）；核实后仍不确定的口径/关联键再问用户，不拿代理口径冒充原口径；\n"
+        "- 自定义脚本与文件任务放开（三档皆可）：可用沙箱自由写脚本、跑计算、写中间文件与生成产物；"
+        "严谨档要求自定义任务的目标、关键口径或交付形态有歧义时先与用户确认再执行，脚本里不夹带未确认的筛选假设（可先落小样本核实事实）；\n"
         "- 取数通道与本轮禁用工具以「本轮模式与能力边界」段为准；\n"
         "- 非查数任务（建大屏 / 改本体 / 写内容 / 知识问答）不受本模式约束，按各自剧本与权限码作业。"
     ),
@@ -265,6 +269,8 @@ _MODE_DIRECTIVES = {
         "要求：\n"
         "- 若本轮主任务是查数分析：可自主探索下钻，不必为每个可推断的项打断用户 —— 在**真实候选**里"
         "选最贴近的口径/维度/时间窗，先取数后**回显所用口径与假设**；\n"
+        "- 跨源/跨对象或语义层算不了时，可用已授权的语义明细导出分步落盘、写沙箱脚本验证关联与口径假设（细则见技能正文），"
+        "回显假设、匹配率与数据完整性；自定义清洗/推导/建模/文件生成任务可自主拆解为多步脚本与中间产物迭代完成；\n"
         "- 只有口径不存在、选错会使结论反向、站点未选或涉及破坏性动作时才 ask_user；\n"
         "- 红线不因模式放宽：不得编造不存在的对象/指标/维度名；名称解析失败或模糊时仍回抛候选，"
         "**绝不静默绑定**；\n"
@@ -276,6 +282,7 @@ _MODE_DIRECTIVES = {
         "要求：\n"
         "- 若本轮主任务是查数分析：语义层表达不了的形状（多表 JOIN、窗口函数、未建模对象）"
         "可写只读 SELECT/WITH，**必须先 check_sql 预检再 execute_sql**；\n"
+        "- 沙箱自定义脚本与文件任务同样放开：可把受治理 SQL 取数/导出与自定义脚本串成端到端流水线，自由产出中间文件与交付物；\n"
         "- 不绕过本体去查已治理对象；不得把裸 SQL 塞进语义 intent；\n"
         "- 审批档位以「本轮模式与能力边界」段为准：需要人工确认时 SQL 会挂起等用户批准，"
         "被拒要如实说明并换方案，**不得原样重试同一条 SQL**。"
@@ -304,14 +311,15 @@ _MODE_DISAMBIG = {
             "- 仍必须 `ask_user` 的只有四类：站点未选且多站可选；口径根本不存在（目录/字典/知识库里都没有"
             "那个概念）；两个候选方向相反、选错会让结论反向；任何破坏性动作。\n"
             "- 一次 `ask_user` 只问一个正交问题，不得把两个独立口径合成组合选项。\n"
-            "- **先查再问**：探索预算放宽为 2 次 `knowledge_search` + 3 次 `run_semantic_query`，并允许一次 "
-            "`get_metrics` 目录/枚举核对，用来自证「这个过滤口径到底存不存在」；没查过就不许把缺口抛给用户。"
-            "仍严禁循环试探物理结构（list_datasources / get_table_schema / search_metadata）与同一名目改词重试。\n"
+            "- **先查再问**：探索预算放宽为 2 次 `knowledge_search` + 3 次 `run_semantic_query`，并允许用 `get_metrics`、"
+            "`search_ontology(object_key=..., layers=[\"properties\"])` 核对目录与对象业务属性；跨源/跨对象算不了时允许用已授权的 "
+            "语义明细导出落盘、自主写沙箱脚本完成自定义计算并验证假设（细则见技能正文），自证「口径与关联是否成立」；"
+            "没查过就不许把缺口抛给用户。仍严禁循环试探物理结构（list_datasources / get_table_schema / search_metadata）与同一名目改词重试。\n"
             "- 红线不放宽：不得编造对象/指标/维度名；解析失败或模糊仍回抛候选，绝不静默绑定近似名。"
         ),
         # 收尾复述与回合提示词共用这一行：必须**自包含**（不写"见某段"这种在 --resume 回合语境里
         # 可能悬空的指路 —— 恢复会话不重新应用每轮新写的系统提示词）。
-        "tail": ("探索档消歧：多义先自选最贴近的真实候选并回显所用口径与假设；"
+        "tail": ("探索档消歧：多义先自选真实候选并回显假设；跨源/算不了可用已授权语义明细导出落盘+脚本验证关联与口径（按技能正文）；"
                  "只有站点未选、口径不存在、候选方向相反、破坏性动作这四类才 ask_user。"),
     },
 }
@@ -390,9 +398,11 @@ def deny_reason_for_tool(mode: str, tool_name: str) -> str:
     if suffix not in deny:
         return ""
     label = label_for_mode(mode)
-    return (f"本轮为「{label}」模式，只走语义层取数（run_semantic_query），因此 {suffix} 在本轮不可用。"
+    return (f"本轮为「{label}」模式，禁用自由 SQL 工具，因此 {suffix} 在本轮不可用。"
+            "直接查询用 run_semantic_query；若已授权 export_query_file，跨源/跨对象或语义层算不了时可用其 intent_json "
+            "语义导出落盘交沙箱脚本计算（勿用 sql 参数），并与用户协作确认关联与口径。"
             f"需要自由 SQL 请让用户把输入框的模式切到「{sql_mode_label()}」；"
-            "不要改用别的通道冒充已取数，也不要声称已执行过 SQL。")
+            "不要绕道冒充已取数，也不要声称已执行过 SQL。")
 
 
 def normalize_approval(mode: str, approval: str) -> str:

@@ -3,7 +3,9 @@ import { toast } from '@/lib/toast';
 import { Settings, Database, Link, Plus, Trash2, ExternalLink, AlertTriangle, Play } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { CHART_TYPES, ChartIcon } from './DashboardChart';
-import { TABLE_VALUE_PAGE_SIZES, pageSizeOf } from '@/lib/dashboardDesign';
+import {
+  TABLE_VALUE_PAGE_SIZES, hiddenColumnsOf, kpiConfigOf, pageSizeOf, type KpiDisplayConfig,
+} from '@/lib/dashboardDesign';
 import { isDemoChart } from '@/lib/dashboardDemo';
 import { applyFieldFormats } from '@/lib/fieldFormat';
 import { Button } from '@/components/ui/button';
@@ -22,6 +24,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import client from '../api/client';
 import { useTranslation } from 'react-i18next';
+import { configTextEn } from '@/lib/i18nValue';
 
 interface ChartConfigPanelProps {
   open: boolean;
@@ -32,6 +35,12 @@ interface ChartConfigPanelProps {
 
 /** 预览样本上限：看数用，不是导出；真取数仍走图表刷新（带看板参数与分页） */
 const PREVIEW_ROWS = 20;
+const NONE_COL = '__none__';
+const AUTO_COL = '__auto__';
+const TONE_OPTIONS = [
+  { value: 'blue', label: '蓝' }, { value: 'green', label: '绿' }, { value: 'amber', label: '琥珀' },
+  { value: 'red', label: '红' }, { value: 'purple', label: '紫' }, { value: 'slate', label: '灰' },
+];
 
 const CHART_COLORS = [
   '#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de',
@@ -42,8 +51,10 @@ const CHART_COLORS = [
 export default function ChartConfigPanel({ open, chart, onClose, onSave }: ChartConfigPanelProps) {
   const { t } = useTranslation(['ui', 'ui']);
   const [config, setConfig] = useState<any>({});
-  // 双语：只覆盖图表标题（英文界面的中文标题回落由后端 localize_display 处理，不静默换语言）
+  // 双语：config.title 英文覆盖（G2 内标题；画布卡片标题 chart.name 的英文在 PropertyPanel「英文名称」配）；
+  // 英文界面的中文标题回落由后端 localize_text_overlay 处理，不静默换语言。
   const [i18nTitleEn, setI18nTitleEn] = useState<string>('');
+  const [i18nDescEn, setI18nDescEn] = useState<string>('');
   const semantic = chart?.query_source === 'semantic' || !!chart?.semantic_query;
   const [saving, setSaving] = useState(false);
   const saveLock = useRef(false);
@@ -79,10 +90,12 @@ export default function ChartConfigPanel({ open, chart, onClose, onSave }: Chart
   // Load datasets and sync from chart prop on open
   useEffect(() => {
     if (open) {
-      const chartConfig = chart?.config || {};
+      // 英文界面下后端已把 config.title/description 覆盖成英文、原中文存 config_zh：
+      // 中文事实源输入框必须绑 config_zh，防止把英文保存回中文列。
+      const chartConfig = (chart?.config_zh && typeof chart.config_zh === 'object') ? chart.config_zh : (chart?.config || {});
       setConfig(chartConfig);
-      // 双语：读 chart.i18n.config.en-US.title（后端 localize_display 已展开 config 深合并覆盖层）
-      setI18nTitleEn(String(chart?.i18n?.config?.['en-US']?.title || ''));
+      setI18nTitleEn(configTextEn(chart, 'title'));
+      setI18nDescEn(configTextEn(chart, 'description'));
       setDatasetId(String(chart?.source_type) === 'dataset' ? Number(chart?.source_id || 0) : 0);
       // 上一张图的样本不能跟着面板“留着”，否则看起来像这张图的数据
       setPreview(null);
@@ -165,27 +178,45 @@ export default function ChartConfigPanel({ open, chart, onClose, onSave }: Chart
     saveLock.current = true; setSaving(true);
     try {
       const updates: any = { ...config, _chart_type: config.chartType || chart?.chart_type };
-      // 双语：把英文标题走 `_i18n` 顶层键上送（父层拼进 chart.i18n.config['en-US'].title，
-      // 与后端 `merge_overlay` 深合并契约一致；不动中文标题 config.title 事实源）
-      if (i18nTitleEn.trim()) {
-        updates._i18n = { config: { 'en-US': { title: i18nTitleEn.trim() } } };
-      } else {
-        updates._i18n = {};
-      }
+      // 双语：把 config 文案英文覆盖走 `_i18n` 局部 patch 上送（空串 = 显式删除该英文键），
+      // 父层合并进本地完整 chart.i18n，保存时转 diff patch 深合并落库，不动其它键。
+      updates._i18n = {
+        config: { 'en-US': { title: i18nTitleEn.trim(), description: i18nDescEn.trim() } },
+      };
       if (!semantic) updates._dataset_id = datasetId;
       await onSave(updates);
       onClose();
     } catch { toast.error('保存失败，配置已保留，请重试'); }
     finally { saveLock.current = false; setSaving(false); }
-  }, [config, i18nTitleEn, chart, semantic, datasetId, datasetsLoading, datasetsError, onSave, onClose]);
+  }, [config, i18nTitleEn, i18nDescEn, chart, semantic, datasetId, datasetsLoading, datasetsError, onSave, onClose]);
 
   const updateConfig = useCallback((key: string, value: any) => {
     setConfig((prev: any) => ({ ...prev, [key]: value }));
   }, []);
 
+  const updateKpi = (key: keyof KpiDisplayConfig, value: string | undefined) => {
+    const next: Record<string, any> = { ...(config.kpi || {}) };
+    if (value === undefined || value === '') delete next[key];
+    else next[key] = value;
+    updateConfig('kpi', Object.keys(next).length ? next : undefined);
+  };
+  const patchListItem = (key: string, list: any[], idx: number, patch: Record<string, any>) =>
+    updateConfig(key, list.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
+  // 编辑态映射原始数组（不预先用运行期净化器滤掉 field 尚未选的空行，否则点「添加」行会立刻消失）；
+  // 已选列不在当前候选清单时也补进下拉选项，避免下拉回显空白。
+  const rawList = (v: unknown): Record<string, any>[] => (Array.isArray(v) ? v : []);
+  const colOptionsWith = (extra: unknown): string[] => {
+    const name = typeof extra === 'string' ? extra.trim() : '';
+    return name && !columnOptions.includes(name) ? [...columnOptions, name] : columnOptions;
+  };
+  const rawCellBadges = rawList(config.cellBadges);
+  const rawBadgeFlags = rawList(config.badgeFlagColumns);
+  const rawRowFilters = rawList(config.filters);
+
   // 控件配置唯一入口在右侧属性面板（PropertyPanel），本面板只服务图表；
   // 两处各配一半曾经造成同一 config 的双口径混乱。
   const isWidget = chart?.chart_type?.startsWith('widget_');
+  const effectiveType = config.chartType || chart?.chart_type || '';
 
   if (!chart || isWidget) return null;
 
@@ -216,8 +247,8 @@ export default function ChartConfigPanel({ open, chart, onClose, onSave }: Chart
                   value={config.title || ''}
                   onChange={e => updateConfig('title', e.target.value)}
                 />
-                {/* 双语：English 输入位；留空 = 英文界面回落到中文标题（后端 localize_display 记 fallback） */}
-                <Label className="text-xs text-muted-foreground">{t('k_65ecec1953')}</Label>
+                {/* 双语：config.title 英文覆盖；留空 = 英文界面回落到中文（后端 localize_text_overlay 记 fallback） */}
+                <Label className="text-xs text-muted-foreground">{t('k_65ecec1953')}（config.title）</Label>
                 <Input
                   placeholder="Chart title in English (optional)"
                   value={i18nTitleEn}
@@ -227,9 +258,18 @@ export default function ChartConfigPanel({ open, chart, onClose, onSave }: Chart
                 />
                 {!i18nTitleEn && (
                   <p className="text-[11px] text-muted-foreground" data-testid="chart-title-en-empty">
-                    留空 = 英文界面回落中文；填写后英文界面看到的就是这一份。
+                    留空 = 英文界面回落中文；卡片顶部标题的英文名在右侧属性面板「英文名称」设置。
                   </p>
                 )}
+              </div>
+
+              <div className="space-y-2">
+                <Label>副标题 / 卡片说明</Label>
+                <Input aria-label="图表副标题" placeholder="显示在嵌入卡片标题下方的口径说明"
+                  value={config.description || ''} onChange={e => updateConfig('description', e.target.value)} />
+                <Label className="text-xs text-muted-foreground">英文副标题 / Subtitle (EN)</Label>
+                <Input aria-label="英文副标题" data-testid="chart-desc-en" placeholder="Subtitle in English (optional)"
+                  value={i18nDescEn} onChange={e => setI18nDescEn(e.target.value)} />
               </div>
 
               <div className="space-y-2">
@@ -357,6 +397,127 @@ export default function ChartConfigPanel({ open, chart, onClose, onSave }: Chart
                       只影响不支持分页的数据集（整页返回的统计结果）。明细表走服务端真分页时
                       分页条恒显示 —— 关掉它只会让用户看不到后面还有多少页。
                     </p>
+                    <Separator />
+                    <div className="space-y-2">
+                      <Label>隐藏列（勾选后表格不展示该列）</Label>
+                      <div className="flex flex-wrap gap-2">
+                        {columnOptions.map(col => {
+                          const hidden = hiddenColumnsOf(config).includes(col);
+                          return <label key={col} className={`flex items-center gap-1 rounded border px-2 py-1 text-xs ${hidden ? 'bg-muted text-muted-foreground line-through' : ''}`}>
+                            <input type="checkbox" className="h-3 w-3 accent-primary" aria-label={`隐藏列 ${col}`} checked={hidden}
+                              onChange={() => {
+                                const cur = hiddenColumnsOf(config);
+                                updateConfig('hiddenColumns', hidden ? cur.filter(c => c !== col) : [...cur, col]);
+                              }} />
+                            {col}
+                          </label>;
+                        })}
+                      </div>
+                    </div>
+                    <div className="space-y-2">
+                      <Label>取值徽标（单元格值等于指定值时渲染为徽标）</Label>
+                      {rawCellBadges.map((raw, idx) => {
+                        const rule = { field: '', value: '', label: '', tone: 'blue', ...raw };
+                        return (
+                        <div key={idx} className="space-y-2 rounded border p-2">
+                          <div className="flex items-center gap-2">
+                            <Select value={rule.field || undefined} onValueChange={v => patchListItem('cellBadges', rawCellBadges, idx, { field: v })}>
+                              <SelectTrigger aria-label={`徽标列 ${idx}`} className="h-8 flex-1 text-xs"><SelectValue placeholder="选择列" /></SelectTrigger>
+                              <SelectContent>{colOptionsWith(rule.field).map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
+                            </Select>
+                            <Select value={rule.tone || 'blue'} onValueChange={v => patchListItem('cellBadges', rawCellBadges, idx, { tone: v })}>
+                              <SelectTrigger aria-label={`徽标颜色 ${idx}`} className="h-8 w-24 text-xs"><SelectValue /></SelectTrigger>
+                              <SelectContent>{TONE_OPTIONS.map(t => <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>)}</SelectContent>
+                            </Select>
+                            <Button type="button" size="icon" variant="ghost" aria-label={`删除取值徽标 ${idx}`}
+                              onClick={() => updateConfig('cellBadges', rawCellBadges.filter((_, i) => i !== idx))}>
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <Input aria-label={`徽标值 ${idx}`} className="h-8 flex-1 text-xs" placeholder="匹配值，如 critical"
+                              value={String(rule.value ?? '')} onChange={e => patchListItem('cellBadges', rawCellBadges, idx, { value: e.target.value })} />
+                            <Input aria-label={`徽标文案 ${idx}`} className="h-8 flex-1 text-xs" placeholder="显示文案"
+                              value={String(rule.label ?? '')} onChange={e => patchListItem('cellBadges', rawCellBadges, idx, { label: e.target.value })} />
+                          </div>
+                        </div>
+                        );
+                      })}
+                      <Button type="button" variant="outline" size="sm" className="h-8 text-xs"
+                        onClick={() => updateConfig('cellBadges', [...rawCellBadges, { field: columnOptions[0] || '', value: '', label: '标签', tone: 'blue' }])}>
+                        <Plus className="mr-1 h-3.5 w-3.5" />添加取值徽标
+                      </Button>
+                    </div>
+                    <div className="space-y-2">
+                      <Label>标记列徽标（标记列为真时，在目标列旁附加徽标）</Label>
+                      {rawBadgeFlags.map((raw, idx) => {
+                        const rule: Record<string, any> = { field: '', label: '', tone: 'blue', targetField: '', ...raw };
+                        return (
+                        <div key={idx} className="space-y-2 rounded border p-2">
+                          <div className="flex items-center gap-2">
+                            <Select value={rule.field || undefined} onValueChange={v => patchListItem('badgeFlagColumns', rawBadgeFlags, idx, { field: v })}>
+                              <SelectTrigger aria-label={`标记列 ${idx}`} className="h-8 flex-1 text-xs"><SelectValue placeholder="标记列" /></SelectTrigger>
+                              <SelectContent>{colOptionsWith(rule.field).map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
+                            </Select>
+                            <Select value={rule.targetField || NONE_COL} onValueChange={v => patchListItem('badgeFlagColumns', rawBadgeFlags, idx, { targetField: v === NONE_COL ? undefined : v })}>
+                              <SelectTrigger aria-label={`标记目标列 ${idx}`} className="h-8 flex-1 text-xs"><SelectValue placeholder="附加到目标列" /></SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value={NONE_COL}>自身列</SelectItem>
+                                {colOptionsWith(rule.targetField).map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}
+                              </SelectContent>
+                            </Select>
+                            <Button type="button" size="icon" variant="ghost" aria-label={`删除标记徽标 ${idx}`}
+                              onClick={() => updateConfig('badgeFlagColumns', rawBadgeFlags.filter((_, i) => i !== idx))}>
+                              <Trash2 className="h-4 w-4" />
+                            </Button>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <Input aria-label={`标记文案 ${idx}`} className="h-8 flex-1 text-xs" placeholder="徽标文案，如 New"
+                              value={String(rule.label ?? '')} onChange={e => patchListItem('badgeFlagColumns', rawBadgeFlags, idx, { label: e.target.value })} />
+                            <Select value={rule.tone || 'blue'} onValueChange={v => patchListItem('badgeFlagColumns', rawBadgeFlags, idx, { tone: v })}>
+                              <SelectTrigger aria-label={`标记颜色 ${idx}`} className="h-8 w-24 text-xs"><SelectValue /></SelectTrigger>
+                              <SelectContent>{TONE_OPTIONS.map(t => <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>)}</SelectContent>
+                            </Select>
+                          </div>
+                        </div>
+                        );
+                      })}
+                      <Button type="button" variant="outline" size="sm" className="h-8 text-xs"
+                        onClick={() => updateConfig('badgeFlagColumns', [...rawBadgeFlags, { field: columnOptions[0] || '', label: 'New', tone: 'blue' }])}>
+                        <Plus className="mr-1 h-3.5 w-3.5" />添加标记徽标
+                      </Button>
+                    </div>
+                    <div className="space-y-2">
+                      <Label>行过滤规则（前端对已返回行过滤；跨页子集请建带条件的数据集）</Label>
+                      {rawRowFilters.map((raw, idx) => {
+                        const rule = { field: '', op: 'eq', value: '', ...raw };
+                        return (
+                        <div key={idx} className="flex items-center gap-2">
+                          <Select value={rule.field || undefined} onValueChange={v => patchListItem('filters', rawRowFilters, idx, { field: v })}>
+                            <SelectTrigger aria-label={`过滤列 ${idx}`} className="h-8 flex-1 text-xs"><SelectValue placeholder="过滤列" /></SelectTrigger>
+                            <SelectContent>{colOptionsWith(rule.field).map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}</SelectContent>
+                          </Select>
+                          <Select value={rule.op === 'neq' ? 'neq' : 'eq'} onValueChange={v => patchListItem('filters', rawRowFilters, idx, { op: v })}>
+                            <SelectTrigger aria-label={`过滤条件 ${idx}`} className="h-8 w-20 text-xs"><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="eq">等于</SelectItem>
+                              <SelectItem value="neq">不等于</SelectItem>
+                            </SelectContent>
+                          </Select>
+                          <Input aria-label={`过滤值 ${idx}`} className="h-8 w-28 text-xs" value={String(rule.value ?? '')}
+                            onChange={e => patchListItem('filters', rawRowFilters, idx, { value: e.target.value })} />
+                          <Button type="button" size="icon" variant="ghost" aria-label={`删除行过滤 ${idx}`}
+                            onClick={() => updateConfig('filters', rawRowFilters.filter((_, i) => i !== idx))}>
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        </div>
+                        );
+                      })}
+                      <Button type="button" variant="outline" size="sm" className="h-8 text-xs"
+                        onClick={() => updateConfig('filters', [...rawRowFilters, { field: columnOptions[0] || '', op: 'eq', value: '1' }])}>
+                        <Plus className="mr-1 h-3.5 w-3.5" />添加行过滤
+                      </Button>
+                    </div>
                   </div>
                 </>
               )}
@@ -590,6 +751,76 @@ export default function ChartConfigPanel({ open, chart, onClose, onSave }: Chart
                   </div>
                 </>
               )}
+
+              {(effectiveType === 'big_number_trend' || effectiveType === 'text_display') && (() => {
+                const kpi = kpiConfigOf(config);
+                return <>
+                  <Separator />
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Switch aria-label="开启 KPI 主副行卡片" checked={!!kpi}
+                        onCheckedChange={v => updateConfig('kpi', v
+                          ? { valueField: config.yCol || undefined, deltaLabel: 'vs previous period' }
+                          : undefined)} />
+                      <Label className="font-medium">KPI 卡片展示（主值 + 环比/副行说明）</Label>
+                    </div>
+                    {kpi && <div className="space-y-3 rounded border p-3">
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <Label className="text-xs">主值列</Label>
+                          <Select value={kpi.valueField || AUTO_COL} onValueChange={v => updateKpi('valueField', v === AUTO_COL ? undefined : v)}>
+                            <SelectTrigger aria-label="KPI主值列" className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value={AUTO_COL}>自动（数值映射列）</SelectItem>
+                              {columnOptions.map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-xs">主值单位后缀</Label>
+                          <Input aria-label="KPI单位" className="h-8 text-xs" placeholder="如 %、台、例" value={kpi.unit || ''}
+                            onChange={e => updateKpi('unit', e.target.value)} />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-xs">环比列（值为百分数，自动带正负号与 %）</Label>
+                          <Select value={kpi.deltaField || NONE_COL} onValueChange={v => updateKpi('deltaField', v === NONE_COL ? undefined : v)}>
+                            <SelectTrigger aria-label="KPI环比列" className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value={NONE_COL}>不显示环比</SelectItem>
+                              {columnOptions.map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-xs">环比说明文字</Label>
+                          <Input aria-label="KPI环比说明" className="h-8 text-xs" placeholder="如 vs previous period / 较上期"
+                            value={kpi.deltaLabel ?? ''} onChange={e => updateKpi('deltaLabel', e.target.value || undefined)} />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-xs">副行引用列（模板里 {'{value}'} 取它）</Label>
+                          <Select value={kpi.captionField || NONE_COL} onValueChange={v => updateKpi('captionField', v === NONE_COL ? undefined : v)}>
+                            <SelectTrigger aria-label="KPI副行列" className="h-8 text-xs"><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value={NONE_COL}>不引用列</SelectItem>
+                              {columnOptions.map(c => <SelectItem key={c} value={c}>{c}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-xs">副行模板（支持 {'{value}'} 与 {'{列名}'}）</Label>
+                          <Input aria-label="KPI副行模板" className="h-8 text-xs" placeholder="如：完成率 {value}%"
+                            value={kpi.captionTemplate || ''} onChange={e => updateKpi('captionTemplate', e.target.value)} />
+                        </div>
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs">静态副行文案（未填模板时生效）</Label>
+                        <Input aria-label="KPI静态副行" className="h-8 text-xs" placeholder="如：期内活跃设备均次"
+                          value={kpi.caption || ''} onChange={e => updateKpi('caption', e.target.value)} />
+                      </div>
+                    </div>}
+                  </div>
+                </>;
+              })()}
 
               <Separator />
 

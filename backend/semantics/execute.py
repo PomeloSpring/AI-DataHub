@@ -123,11 +123,12 @@ def _sql_audit(ctx: PolicyContext, sql: str, *, status: str, row_count: int = 0,
 
     口径：
     - 仅真实用户调用落审计行（`user_id=0` 的系统/内部调用与
-      `query_executor._log_permission_audit` 同口径不落）；
+      `query_executor._log_permission_audit` 同口径不落；负数 user_id 是嵌入按角色
+      绑定的合成身份，同样落审计以便追溯）；
     - 审计是**服务端留痕**，不构成对 LLM/前端的 SQL 下发（护栏 §7 不变）；
     - 审计写失败不阻断取数主链路，但必须可诊断（warning 日志带错因）。
     """
-    if int(ctx.user_id or 0) <= 0:
+    if int(ctx.user_id or 0) == 0:
         return
     try:
         from backend.core.query_executor import log_audit
@@ -375,11 +376,23 @@ def execute_sql(
     _shadow_check(sql, tag="execute_sql", columns=names, records_fn=lambda: records,
                   datasource_id=ctx.datasource_id)
     total = int(row_count or len(rows))
+    warnings: list[str] = []
+    attrs = getattr(df, "attrs", None) or {}
+    if attrs.get("es_limit_capped"):
+        warnings.append(
+            f"ES 数据源单次取数上限已将 LIMIT 收紧为 {attrs.get('es_limit_applied')} 行"
+            f"（SQL 原声明 {attrs.get('es_declared_limit')} 行）：返回行数受源侧预算约束，不是全量命中数；"
+            "不得把本批结果当作完整清单去做跨源排除或差集。")
+    if attrs.get("es_incomplete"):
+        warnings.append(
+            "ES 游标续取未能在安全轮次内收满 LIMIT（游标异常或超轮次上限），本批结果不完整，"
+            "不得当作全量清单使用；请收窄过滤条件后重试。")
     _sql_audit(ctx, sql, status="success", row_count=total,
                time_ms=int(exec_ms or ((time.monotonic() - t0) * 1000)))
     return SemanticResult(
         columns=[ResultColumn(name=n) for n in names],
         rows=rows,
         row_count=total,
+        warnings=warnings,
         elapsed_ms=int(exec_ms or ((time.monotonic() - t0) * 1000)),
     )

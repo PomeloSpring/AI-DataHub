@@ -4,14 +4,13 @@ Migrated from backend/api/embed.py.
 Tables: adh_applications, adh_embed_logs
 """
 
-import hashlib
 import json
 import logging
-import secrets
 import time as _time
 from datetime import datetime
 from typing import Optional, Tuple
 
+from backend.common import embed_auth
 from backend.common.db import DBConnection, execute_query, execute_insert, execute_write
 
 logger = logging.getLogger(__name__)
@@ -68,8 +67,8 @@ def create_application(
 ) -> Tuple[bool, str, int, str]:
     """Create a new embed application. Returns (ok, msg, app_id, api_key)."""
     now = _now()
-    app_key = secrets.token_hex(32)
-    app_key_hash = hashlib.sha256(app_key.encode()).hexdigest()
+    app_key = embed_auth.generate_api_key()
+    app_key_hash = embed_auth.hash_api_key(app_key)
 
     app_id = execute_insert(
         "INSERT INTO adh_applications "
@@ -129,8 +128,8 @@ def delete_application(app_id: int) -> Tuple[bool, str]:
 
 def rotate_api_key(app_id: int) -> Tuple[bool, str, str]:
     """Rotate API key for an application."""
-    new_key = secrets.token_hex(32)
-    new_hash = hashlib.sha256(new_key.encode()).hexdigest()
+    new_key = embed_auth.generate_api_key()
+    new_hash = embed_auth.hash_api_key(new_key)
     execute_write(
         "UPDATE adh_applications SET app_key_hash = %s WHERE id = %s",
         (new_hash, app_id),
@@ -139,12 +138,8 @@ def rotate_api_key(app_id: int) -> Tuple[bool, str, str]:
 
 
 def find_app_by_api_key(api_key: str) -> Optional[dict]:
-    """Find application by API key."""
-    key_hash = hashlib.sha256(api_key.encode()).hexdigest()
-    return execute_query(
-        "SELECT * FROM adh_applications WHERE app_key_hash = %s AND status = 'active'",
-        (key_hash,), fetchone=True,
-    )
+    """Find application by API key（与 embed_auth 同源 bcrypt 校验）。"""
+    return embed_auth.find_app_by_api_key(api_key)
 
 
 def update_last_used(app_id: int):

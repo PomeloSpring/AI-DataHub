@@ -488,6 +488,23 @@ http {
             try_files $uri =404;
         }
 
+        # 看板独立嵌入页：/embed 与 /embed/view/{id} 回退 embed.html（无登录外壳）。
+        # CSP frame-ancestors 默认 'self'；跨源 iframe 宿主请改为具体宿主 origin（WebView loadUrl 不受其限制）。
+        location /embed/ {
+            try_files $uri $uri/ /embed.html;
+            add_header Cache-Control "no-cache";
+            add_header Content-Security-Policy "frame-ancestors 'self'" always;
+        }
+        location = /embed {
+            try_files $uri /embed.html;
+            add_header Cache-Control "no-cache";
+            add_header Content-Security-Policy "frame-ancestors 'self'" always;
+        }
+        location = /embed.html {
+            add_header Cache-Control "no-cache";
+            add_header Content-Security-Policy "frame-ancestors 'self'" always;
+        }
+
         # SPA 回退：index.html 必须不缓存，否则发版后浏览器拿旧清单白屏
         location / {
             try_files $uri $uri/ /index.html;

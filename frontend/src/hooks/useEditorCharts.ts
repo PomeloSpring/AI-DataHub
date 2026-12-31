@@ -7,6 +7,7 @@ import { DEFAULT_CHART_SIZE } from './useCanvasInteraction';
 import { chartData, chartRect, getCanvas, naturalSizeOf } from '@/lib/dashboardDesign';
 import { TEMPLATE_DEMO_KEY } from '@/lib/dashboardDemo';
 import { withPageRect, PAGE_LAYOUT_VERSION, type PageBreakpoint, type PageItem } from '@/lib/dashboardPageLayout';
+import { diffI18nPatch, mergeI18nPatch, parseI18nBlob } from '@/lib/i18nValue';
 
 let tempIdCounter = -1;
 type ElementType = 'chart' | 'control' | 'canvas';
@@ -161,9 +162,15 @@ export function useEditorCharts(dashboardId: number | undefined) {
     const chart = allCharts.find(c => c.id === chartId);
     if (chart && Number.isFinite(value)) updateLocalChart(chartId, { position: chartRect({ ...chart, position: { ...chartRect(chart), [axis]: value } }) });
   };
-  const handleWidgetConfigChange = (chartId: number, key: string, value: any) => {
+  // key 支持传对象补丁：一次合并多个键并只调一次 updateLocalChart，
+  // 避免连续多次单键写入都基于同一闭包旧 chart.config 而互相覆盖。
+  const handleWidgetConfigChange = (chartId: number, key: string | Record<string, any>, value?: any) => {
     const chart = allCharts.find(c => c.id === chartId);
-    if (chart) updateLocalChart(chartId, { config: { ...chart.config, [key]: value } });
+    if (!chart) return;
+    const patch = typeof key === 'string' ? { [key]: value } : key;
+    // 英文界面下 chart.config 已被后端覆盖成英文文案，config_zh 才是完整中文事实源：
+    // 以它做合并底，避免改 label 时顺手把英文 content/placeholder 写回中文列。
+    updateLocalChart(chartId, { config: { ...(chart.config_zh || chart.config || {}), ...patch } });
   };
   const handleAddFromPanel = useCallback((item: ChartTypeItem, position: { x: number; y: number }, config: Record<string, any> = {}) => {
     if (savingLock.current) return;
@@ -207,22 +214,21 @@ export function useEditorCharts(dashboardId: number | undefined) {
     if (chart) updateLocalChart(chartId, { position: { ...chartRect(chart), ...position } });
   };
   const handleResizeEnd = (chartId: number, position: DashboardChart['position']) => updateLocalChart(chartId, { position });
-  /** 双语：写 chart.i18n.config['en-US'][key]（覆盖层），供 widget_label.content 与后续 config 深路径的英文输入位使用。
-   *  空值即清除该字段（后端 `merge_overlay` 只在有英时覆盖中文事实源，避免英文界面看到空标题）。*/
+  /** 双语：写 chart.i18n.config['en-US'][key]（覆盖层），供 widget_label.content、控件 label/placeholder 等英文输入位使用。
+   *  本地始终存「完整合并后的 i18n 对象」（预览即时生效 + 与基线 diff 时不丢同 blob 其它译文），
+   *  提交 batch 时由 `diffI18nPatch` 转成带 `""` 删除语义的最小 patch（后端深合并，双入口互不覆盖）。*/
   const handleWidgetI18nChange = (chartId: number, key: string, enValue: string) => {
     const chart = allCharts.find(c => c.id === chartId);
     if (!chart) return;
-    const i18n = { ...((chart as any).i18n || {}) };
-    const cfg = { ...(i18n.config || {}) };
-    const en = { ...(cfg['en-US'] || {}) };
-    const trimmed = (enValue || '').trim();
-    if (trimmed) en[key] = trimmed;
-    else delete en[key];
-    if (Object.keys(en).length) cfg['en-US'] = en;
-    else delete cfg['en-US'];
-    if (Object.keys(cfg).length) i18n.config = cfg;
-    else delete i18n.config;
-    updateLocalChart(chartId, { i18n } as any);
+    const i18n = mergeI18nPatch(parseI18nBlob(chart.i18n), { config: { 'en-US': { [key]: enValue || '' } } });
+    updateLocalChart(chartId, { i18n });
+  };
+  /** 双语：写 chart.i18n.name['en-US']（画布卡片标题读 chart.name，其英文覆盖即此键）。 */
+  const handleChartNameI18nChange = (chartId: number, enValue: string) => {
+    const chart = allCharts.find(c => c.id === chartId);
+    if (!chart) return;
+    const i18n = mergeI18nPatch(parseI18nBlob(chart.i18n), { name: { 'en-US': enValue || '' } });
+    updateLocalChart(chartId, { i18n });
   };
   /** 删除可撤销：接现有 undo 栈，避免“直接删了且不知道能不能回” */
   const notifyDeleted = useCallback((removed: DashboardChart[]) => {
@@ -263,9 +269,11 @@ export function useEditorCharts(dashboardId: number | undefined) {
     // 服务端据此清掉演示缓存（不能让用户绑完源还看着一屏假数）。
     if (preservedConfig[TEMPLATE_DEMO_KEY] === true && _dataset_id) preservedConfig[TEMPLATE_DEMO_KEY] = false;
     const updates: Partial<DashboardChart> = { config: preservedConfig };
-    // 双语：面板上送的 _i18n 直接落到 chart.i18n（后端 update_chart 白名单里有 i18n，深合并）。
-    // 空对象 = 用户显式清空英文标题（后端 _merge_patch 语义：整段替换，不留旧值）。
-    if (_i18n !== undefined) (updates as any).i18n = _i18n;
+    // 双语：面板上送的 _i18n 是面板负责字段的局部 patch（空串 = 清除该键），合并进本地完整 i18n；
+    // 保存到服务端时在 saveAllChanges 统一转 diff patch，绝不拿旧快照覆盖写库。
+    if (_i18n !== undefined) {
+      updates.i18n = mergeI18nPatch(parseI18nBlob(selectedChart.i18n), _i18n);
+    }
     if (_chart_type) updates.chart_type = _chart_type;
     if (selectedChart.query_source !== 'semantic' && !selectedChart.semantic_query && _dataset_id !== undefined) {
       // 图表不再携带 SQL：改数据只能改挂数据集（清单来自 /datasets/、服务端按角色裁决）
@@ -289,7 +297,17 @@ export function useEditorCharts(dashboardId: number | undefined) {
           const { id: tempId, created_at: _created, updated_at: _updated, data_cache: _cache, ...payload } = chart;
           return payload;
         }),
-        changed: Object.fromEntries(Object.entries(snapshot.changes).filter(([chartId]) => !snapshot.deleted.includes(Number(chartId)))),
+        changed: Object.fromEntries(
+          Object.entries(snapshot.changes)
+            .filter(([chartId]) => !snapshot.deleted.includes(Number(chartId)))
+            .map(([chartId, item]) => {
+              if (!item || item.i18n === undefined) return [chartId, item];
+              const { i18n: _localI18n, ...rest } = item;
+              const baseChart = current.charts.find(c => c.id === Number(chartId));
+              const patch = diffI18nPatch(baseChart?.i18n, _localI18n);
+              return [chartId, Object.keys(patch).length ? { ...rest, i18n: patch } : rest];
+            }),
+        ),
         deleted: snapshot.deleted,
       });
         // 逐条定位失败项，不再笼统报“保存未完成”让用户猜哪个图表没存上
@@ -352,7 +370,7 @@ export function useEditorCharts(dashboardId: number | undefined) {
     pendingNewCount: draft.added.length, draftMetadataKeys: Object.keys(draft.metadata),
     updateMetadata, updateCanvas, updatePage, updatePageLayout, getChartData: chartData, isNewChart: (chartId: number) => chartId < 0,
     dirtyIds: Object.keys(draft.changes).map(Number).filter(id => !draft.deleted.includes(id)),
-    updateLocalChart, handlePropertyChange, handlePositionChange, handleWidgetConfigChange, handleWidgetI18nChange, handleAddFromPanel,
+    updateLocalChart, handlePropertyChange, handlePositionChange, handleWidgetConfigChange, handleWidgetI18nChange, handleChartNameI18nChange, handleAddFromPanel,
     handleAddFromDataset,
     handleDragEnd, handleResizeEnd, handleDeleteSelected, handleDeleteMany, handleSaveChartConfig, saveAllChanges,
     createFromTemplate: store.createFromTemplate };

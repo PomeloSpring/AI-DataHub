@@ -176,20 +176,6 @@ def create_app() -> FastAPI:
             except Exception as e:  # noqa: BLE001 预热失败不阻服务，首轮请求会自己报错
                 logger.warning("会话工具沙箱预热失败（不阻启动，首轮请求会承担冷启动）: %s", e)
         asyncio.create_task(_prewarm_sandbox())
-        # mind: 执行层 CLI 核验 + 预热 —— 成功后 SDK 不再每轮重复 spawn `qodercli -v`
-        # （实测每轮 1.3~1.8s 的 node 冷启动，且其结果仅用于 warning 并被 SDK 吞掉）。
-        # 核验失败时不置跳过位（保持与改动前完全一致的每轮探测），仅把原因 ERROR 暴露；
-        # 不阻塞服务就绪（与沙箱预热同口径），首轮可能仍承担该成本。
-        async def _verify_execution_cli():
-            from backend.modules.mind.execution.secure_sdk import verify_runtime_cli
-            result = await asyncio.to_thread(verify_runtime_cli)
-            if result["ok"]:
-                logger.info("执行层 CLI 核验通过: %s (version=%s)，已关闭每轮重复版本探测",
-                            result["cli_path"], result["version"])
-            else:
-                logger.error("执行层 CLI 核验未通过: %s；保持每轮版本探测（每轮多付 ~1.5s 冷启动），"
-                             "请按提示修复 runtime 后重启", result["reason"])
-        asyncio.create_task(_verify_execution_cli())
         # mind: 对外 MCP 网关的会话管理器（自己的 task group；每次起停换新实例）
         from backend.modules.mind.execution import external_mcp as _external_mcp
         async with _external_mcp.lifespan():
@@ -389,6 +375,7 @@ def create_app() -> FastAPI:
     # sync_metadata（TODO 桩）已删，/api/admin/sync/metadata 由 catalog 真实现承载（裁决①）。
     from backend.modules.platform.api.mcp_servers import router as mcp_servers_router
     from backend.modules.platform.api.embed import router as embed_router
+    from backend.modules.platform.api.embed_runtime import router as embed_runtime_router
     from backend.modules.platform.api.model_train import router as model_train_router
     from backend.modules.platform.api.mcp_market import router as mcp_market_router
     from backend.modules.platform.api.model_config import router as platform_model_config_router
@@ -406,6 +393,7 @@ def create_app() -> FastAPI:
 
     mount("platform", mcp_servers_router, "/api/admin/mcp-servers", ["MCP Servers"])
     mount("platform", embed_router, "/api/embed", ["Embed"])
+    mount("platform", embed_runtime_router, "/api/embed", ["Embed Runtime"])
     mount("platform", model_train_router, "/api/model-train", ["Model Train"])
     mount("platform", mcp_market_router, "/api/mcp-market", ["MCP Market"])
     mount("platform", platform_model_config_router, "/api/admin/model-config", ["Model Config"])
@@ -446,6 +434,7 @@ def create_app() -> FastAPI:
     from backend.modules.viz.api.component_data import router as component_data_router
     from backend.modules.viz.api.vis_library import router as vis_library_router
     from backend.modules.viz.api.datasets import router as datasets_router
+    from backend.modules.viz.api.i18n_admin import router as i18n_admin_router
 
     mount("viz", dashboard_router, "/api/dashboard", ["dashboards"])
     mount("viz", chart_router, "/api/charts", ["charts"])
@@ -453,6 +442,7 @@ def create_app() -> FastAPI:
     mount("viz", component_data_router, "/api", ["component-data"])
     mount("viz", vis_library_router, "/api/vis-library", ["vis-library"])
     mount("viz", datasets_router, "/api/datasets", ["datasets"])
+    mount("viz", i18n_admin_router, "/api/i18n-admin", ["i18n-admin"])
 
     # ── 对外 MCP 网关（外部 Agent 客户端接入点）──────────────────────────
     # `/mcp` 不在 api_permission 中间件的 /api/ 覆盖内（它对非 /api/ 路径直接放行），

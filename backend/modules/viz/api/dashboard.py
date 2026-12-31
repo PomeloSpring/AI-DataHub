@@ -81,6 +81,7 @@ class DashboardCreate(BaseModel):
     is_default: bool = False
     carousel_interval: int = 0
     workspace_id: Optional[int] = 0
+    i18n: Optional[dict] = None
 
 
 class DashboardUpdate(BaseModel):
@@ -94,6 +95,7 @@ class DashboardUpdate(BaseModel):
     is_public: Optional[bool] = None
     is_default: Optional[bool] = None
     carousel_interval: Optional[int] = None
+    i18n: Optional[dict] = None
 
 
 class ChartCreate(BaseModel):

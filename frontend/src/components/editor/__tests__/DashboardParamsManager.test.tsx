@@ -138,4 +138,53 @@ describe('DashboardParamsManager', () => {
     expect(screen.getAllByLabelText(/固定为看板级常数/)).toHaveLength(1);
     expect(screen.getByLabelText('固定为看板级常数 app_code')).toBeInTheDocument();
   });
+
+  it('紧凑筛选栏设置区：仅在传 onFilterBarChange 时渲染，开关与旋钮如实回传', () => {
+    const { rerender } = render(<DashboardParamsManager params={[]} pageParams={[]} charts={[]} onChange={vi.fn()} />);
+    expect(screen.queryByLabelText('紧凑筛选栏设置')).toBeNull();
+
+    const onFilterBarChange = vi.fn();
+    rerender(<DashboardParamsManager params={[]} pageParams={[]} charts={[]} onChange={vi.fn()}
+      filterBar={{ enabled: false, sticky: true, autoApply: false, subtitle: '', showUpdatedAt: true, hiddenParams: [], paramOrder: [] }}
+      onFilterBarChange={onFilterBarChange} />);
+    expect(screen.getByLabelText('紧凑筛选栏设置')).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText('启用紧凑筛选栏'));
+    expect(onFilterBarChange).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: true }));
+
+    rerender(<DashboardParamsManager params={[]} pageParams={[]} charts={[]} onChange={vi.fn()}
+      filterBar={{ enabled: true, sticky: true, autoApply: false, subtitle: '', showUpdatedAt: true, hiddenParams: [], paramOrder: [] }}
+      onFilterBarChange={onFilterBarChange} />);
+    fireEvent.click(screen.getByLabelText('参数变更自动查询'));
+    expect(onFilterBarChange).toHaveBeenLastCalledWith(expect.objectContaining({ autoApply: true }));
+    fireEvent.change(screen.getByLabelText('筛选栏说明'), { target: { value: '每 15 分钟更新' } });
+    expect(onFilterBarChange).toHaveBeenLastCalledWith(expect.objectContaining({ subtitle: '每 15 分钟更新' }));
+  });
+
+  it('筛选栏项目支持显隐与上下移，只写 filterBar 不动参数定义与对象默认值', () => {
+    const params = [
+      { name: 'time_window', label: '统计周期', type: 'date_range' as const, default: { days: 30 } as any },
+      { name: 'region', label: '区域', type: 'string' as const, default: '' },
+      { name: 'site', label: '站点', type: 'string' as const, default: '' },
+    ];
+    const onChange = vi.fn();
+    const onFilterBarChange = vi.fn();
+    render(<DashboardParamsManager params={params} pageParams={[]} charts={[{ chart_type: 'widget_select', config: { paramKey: 'site' } }]} onChange={onChange}
+      filterBar={{ enabled: true, sticky: true, autoApply: false, subtitle: '', showUpdatedAt: true, hiddenParams: [], paramOrder: ['region', 'time_window', 'site'] }}
+      onFilterBarChange={onFilterBarChange} />);
+
+    // site 被画布控件驱动 → 不出现在筛选栏项目候选里（主区域仍可见画布控件已驱动标注）
+    expect(screen.queryByLabelText('筛选栏显示 site')).toBeNull();
+    expect(screen.getByLabelText('筛选栏显示 region')).toBeChecked();
+    expect(screen.getByLabelText('筛选栏显示 time_window')).toBeChecked();
+
+    fireEvent.click(screen.getByLabelText('筛选栏显示 time_window'));
+    expect(onFilterBarChange).toHaveBeenLastCalledWith(expect.objectContaining({ hiddenParams: ['time_window'] }));
+
+    // paramOrder 为 [region, time_window, site]，候选列表只剩 region / time_window：下移 region 后交换
+    fireEvent.click(screen.getByLabelText('下移 region'));
+    expect(onFilterBarChange).toHaveBeenLastCalledWith(expect.objectContaining({ paramOrder: ['time_window', 'region'] }));
+
+    // 显隐/排序绝不走 onChange 改参数行（否则 {days:30} 会被 defaultValue:string 模型毁掉）
+    expect(onChange).not.toHaveBeenCalled();
+  });
 });

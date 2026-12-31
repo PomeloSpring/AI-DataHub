@@ -421,7 +421,7 @@ _ACTION_DOMAINS: tuple[tuple[str, str], ...] = (
     ("decision.", "governance"), ("data_standard.", "governance"),
     ("scheduled.", "operations"), ("task.", "operations"), ("capability.", "operations"),
     ("scheduled_task.", "operations"),
-    ("system.", "system"), ("vis_component.", "system"),
+    ("system.", "system"), ("vis_component.", "system"), ("skill.", "system"),
 )
 
 

@@ -5,9 +5,11 @@ import {
   applyChartComponent, applyScreenComponent, applyLayout, chartDataKey, clampPosition, COMPONENT_SLOT,
   compatible, getCanvas, resolveChartDesign, resolveComponent, resolveDashboardDesign,
   sanitizeStyle, sanitizePack, screenToCanvas, snapshotComponent, themePackExact, themePackAvailability,
-  themePackFor, visualConfig,
+  themePackFor, visualConfig, chartCanvasBackground,
   legacyCanvasFilters, chartRect, minSizeOf, minReadableWidth, naturalSizeOf, snapCanvasRect, clearChartVisualOverrides, libraryThemeFilters, appliesToType,
   TABLE_VALUE_PAGE_SIZES, TABLE_VALUE_PAGE_SIZE_DEFAULT, TABLE_VALUE_PAGE_SIZE_MAX, pageSizeOf,
+  filterBarConfigOf, filterBarParamRows, filterBarCandidateNames, kpiConfigOf, kpiCardModel, badgeToneStyle, isFlagOn, hiddenColumnsOf,
+  visibleTableColumns, badgeFlagRulesOf, cellBadgeRulesOf, filterTableRows, applyLayout as applyBoardLayout,
 } from '../dashboardDesign';
 import { CHART_TYPES } from '../../components/DashboardChart';
 import { isVisUsable, validateVisResponse } from '../../api/visLibrary';
@@ -100,6 +102,30 @@ describe('整屏字模与兼容', () => {
   it('缺失字模记入 missing 但保留配置', () => {
     const design = resolveDashboardDesign({ components: { background: 'gone' } }, []);
     expect(design.missing).toContain('gone');
+  });
+});
+
+describe('单图卡片背景色（cardBg）', () => {
+  const pack = comp({ category: 'theme_pack', code: 'tp_t', style_config: {
+    mode: 'light', card: { cardBg: '#ffffff', titleColor: '#111111' }, charts: { default: {} },
+  } });
+  it('本图 cardBg（实色/渐变）覆盖主题卡片底且过白名单；空串释放覆盖回落主题底', () => {
+    const screen = resolveDashboardDesign({ design: { themePack: 'tp_t' } }, [pack], { theme: 'light' });
+    const grad = 'linear-gradient(135deg, #2563eb 0%, #1e3a8a 100%)';
+    const custom = resolveChartDesign({ cardBg: grad, titleColor: '#ffffff' }, screen, [pack], 'big_number_trend');
+    expect(custom.config.cardBg).toBe(grad);
+    expect(visualConfig(custom.config).cardBg).toBe(grad);
+    expect(sanitizeStyle({ config: { cardBg: grad } }).config.cardBg).toBe(grad);
+    // 未设置 cardBg 的另一张图不受影响
+    expect(resolveChartDesign({}, screen, [pack], 'bar').config.cardBg).toBe('#ffffff');
+    // '' 为显式清除协议：回落到主题包卡片底
+    expect(resolveChartDesign({ cardBg: '' }, screen, [pack], 'bar').config.cardBg).toBe('#ffffff');
+  });
+  it('chartCanvasBackground：实色进画布，CSS 渐变返回 transparent 交由外层 CSS background 承载', () => {
+    expect(chartCanvasBackground('#123456', '#fff')).toBe('#123456');
+    expect(chartCanvasBackground('linear-gradient(135deg, #2563eb, #1e3a8a)', '#fff')).toBe('transparent');
+    expect(chartCanvasBackground('', '#f5f7fa')).toBe('#f5f7fa');
+    expect(chartCanvasBackground(undefined, '#f5f7fa')).toBe('#f5f7fa');
   });
 });
 
@@ -623,5 +649,126 @@ describe('表值图分页档位', () => {
     const tpl = fs.readFileSync(path.resolve(__dirname, '..', 'dashboardTemplates.ts'), 'utf8');
     const whitelist = tpl.slice(tpl.indexOf('TEMPLATE_CONFIG_KEYS'), tpl.indexOf('REMOTE_ASSET_TYPES'));
     for (const key of retired) expect(whitelist, `模板白名单仍登记 ${key}`).not.toContain(key);
+  });
+});
+
+describe('数据页与嵌入增强配置（紧凑筛选栏 / KPI / 徽标 / 隐藏列 / 行过滤）', () => {
+  it('filterBar 默认关闭且存量 filters 不变；开启时读 subtitle 并回退 pageHeader.subtitle', () => {
+    const defaults = {
+      enabled: false, sticky: true, autoApply: false, subtitle: '', showUpdatedAt: true,
+      hiddenParams: [], paramOrder: [],
+      visible: true, backgroundColor: '', textColor: '', labelColor: '', borderColor: '',
+      showBorder: true, borderRadius: 0, paddingX: 16, controlHeight: 32, fontSize: 12, gap: 16,
+      align: 'between', wrap: 'wrap', showQueryButton: true, showResetButton: true, queryLabel: '', resetLabel: '',
+    };
+    expect(filterBarConfigOf(undefined)).toEqual(defaults);
+    expect(filterBarConfigOf({ pageHeader: { subtitle: '默认近 90 天' } })).toMatchObject({ enabled: false, subtitle: '默认近 90 天' });
+    const fb = filterBarConfigOf({ filterBar: { enabled: true, autoApply: true, sticky: false, subtitle: ' 执行概览 ', showUpdatedAt: false } });
+    expect(fb).toEqual({ ...defaults, enabled: true, autoApply: true, sticky: false, subtitle: '执行概览', showUpdatedAt: false });
+  });
+
+  it('filterBar 显式空 subtitle 不回退页头副标题；新样式字段净化越界与危险 CSS', () => {
+    expect(filterBarConfigOf({ pageHeader: { subtitle: '默认副标题' }, filterBar: { enabled: true, subtitle: '' } }).subtitle).toBe('');
+    const fb = filterBarConfigOf({ filterBar: {
+      enabled: true, backgroundColor: 'url(javascript:alert(1))', textColor: '#ffffff',
+      controlHeight: 999, fontSize: 2, paddingX: -5, align: 'bogus', wrap: 'nowrap',
+      showQueryButton: false, queryLabel: '执行',
+    } });
+    expect(fb.backgroundColor).toBe('');
+    expect(fb.textColor).toBe('#ffffff');
+    expect(fb.controlHeight).toBe(64);
+    expect(fb.fontSize).toBe(10);
+    expect(fb.paddingX).toBe(0);
+    expect(fb.align).toBe('between');
+    expect(fb.wrap).toBe('nowrap');
+    expect(fb.showQueryButton).toBe(false);
+    expect(fb.queryLabel).toBe('执行');
+  });
+
+  it('filterBarCandidateNames 剔除已驱动与重名、按 paramOrder 排序且保留隐藏项', () => {
+    expect(filterBarCandidateNames(['b', 'a', 'a', '', ' driven ', 'c'], ['driven'], ['c', 'a']))
+      .toEqual(['c', 'a', 'b']);
+  });
+
+  it('filterBar hiddenParams/paramOrder 去空去重净化，filterBarParamRows 过滤并稳定排序', () => {
+    const fb = filterBarConfigOf({
+      filterBar: { enabled: true, hiddenParams: [' region ', '', 'region', 123], paramOrder: [' time_window ', 'time_window', 'region'] },
+    });
+    expect(fb.hiddenParams).toEqual(['region']);
+    expect(fb.paramOrder).toEqual(['time_window', 'region']);
+
+    const rows = [{ param: { name: 'region' } }, { param: { name: 'clinic' } }, { param: { name: 'time_window' } }, { param: { name: 'grain' } }];
+    // region 被隐藏 → 不出现；time_window 提到最前；未列入 paramOrder 的 clinic/grain 保持原相对顺序排后
+    expect(filterBarParamRows(rows, fb).map(r => r.param.name)).toEqual(['time_window', 'clinic', 'grain']);
+    // 空顺序保持原数组顺序，不改入参
+    expect(filterBarParamRows(rows, { hiddenParams: [], paramOrder: [] }).map(r => r.param.name))
+      .toEqual(['region', 'clinic', 'time_window', 'grain']);
+    expect(rows[0].param.name).toBe('region');
+  });
+
+  it('kpiConfigOf 拒收脚本/标签注入但允许花括号模板；kpiCardModel 已百分数值不再乘 100', () => {
+    expect(kpiConfigOf({ kpi: { valueField: '总量', captionTemplate: '提交率 {value}%' } })).toEqual({
+      valueField: '总量', captionTemplate: '提交率 {value}%',
+    });
+    expect(kpiConfigOf({ kpi: { valueField: 'x', captionTemplate: '<script>alert(1)</script>' } })).toEqual({ valueField: 'x' });
+    const model = kpiCardModel([{ 总量: 12345, 环比: -3.25, 提交率: 92.5, 创建: 200 }], {
+      valueField: '总量', deltaField: '环比', captionField: '提交率',
+      captionTemplate: '提交率 {value}%（创建 {创建}）',
+    });
+    expect(model).toMatchObject({
+      hasValue: true, valueText: '12,345', hasDelta: true, deltaText: '-3.25% vs previous period', deltaUp: false,
+      hasCaption: true, captionText: '提交率 92.5%（创建 200）',
+    });
+    // 0 环比是中性（deltaUp=null），不得染成下跌红；静态 caption 兜底
+    const flat = kpiCardModel([{ v: 10, d: 0 }], { valueField: 'v', deltaField: 'd', caption: '占部署设备' }, 'v');
+    expect(flat.deltaUp).toBeNull();
+    expect(flat.captionText).toBe('占部署设备');
+    // 空行不伪造 0 值
+    expect(kpiCardModel([], { valueField: 'v' }).hasValue).toBe(false);
+  });
+
+  it('徽标颜色取 CSS 变量令牌；isFlagOn 只认真实真值', () => {
+    expect(badgeToneStyle('green').color).toBe('hsl(var(--chart-2))');
+    expect(badgeToneStyle('unknown').color).toBe('hsl(var(--muted-foreground))');
+    expect(badgeToneStyle('amber').background).toContain('hsl(var(--chart-3)');
+    expect([1, '1', true, 'true', ' TRUE '].every(isFlagOn)).toBe(true);
+    expect([0, '0', false, '', null, 'yes'].some(isFlagOn)).toBe(false);
+  });
+
+  it('徽标规则/隐藏列/行过滤白名单与多标记同格并存', () => {
+    const cfg = {
+      hiddenColumns: ['flag_new', 'flag_idle', 'flag_new'],
+      cellBadges: [{ field: 'level', value: 'high', label: 'High', tone: 'red' }],
+      badgeFlagColumns: [
+        { field: 'flag_new', label: 'New', tone: 'green', targetField: 'clinic_name' },
+        { field: 'flag_idle', label: 'No activity', tone: 'amber', targetField: 'clinic_name' },
+        { field: '', label: '坏规则' },
+      ],
+      filters: [{ field: 'flag_idle', op: 'eq', value: 1 }],
+    };
+    expect(hiddenColumnsOf(cfg)).toEqual(['flag_new', 'flag_idle']);
+    expect(visibleTableColumns(['clinic_name', 'flag_new', 'flag_idle'], cfg)).toEqual(['clinic_name']);
+    // 全被隐藏时回退全量列，绝不渲 0 列空表
+    expect(visibleTableColumns(['flag_new'], { hiddenColumns: ['flag_new'] })).toEqual(['flag_new']);
+    expect(cellBadgeRulesOf(cfg)).toHaveLength(1);
+    const flags = badgeFlagRulesOf(cfg);
+    expect(flags).toHaveLength(2);
+    expect(flags.filter(f => (f.targetField || f.field) === 'clinic_name')).toHaveLength(2);
+    expect(filterTableRows([{ n: 'A', flag_idle: 1 }, { n: 'B', flag_idle: 0 }], cfg)).toEqual([{ n: 'A', flag_idle: 1 }]);
+  });
+
+  it('layout_executive 合法 grid 走 KPI 行 + 多列网格，不误入两栏分支', () => {
+    const charts = [
+      { id: 1, chart_type: 'big_number_trend', config: {}, position: { x: 0, y: 0, w: 300, h: 100 } },
+      { id: 2, chart_type: 'bar', config: {}, position: { x: 0, y: 0, w: 300, h: 200 } },
+      { id: 3, chart_type: 'bar', config: {}, position: { x: 0, y: 0, w: 300, h: 200 } },
+      { id: 4, chart_type: 'bar', config: {}, position: { x: 0, y: 0, w: 300, h: 200 } },
+    ] as any;
+    const { positions } = applyBoardLayout(charts, {
+      grid: { canvasW: 1440, canvasH: 900, cols: 3, rows: 3, kpiRow: { height: 120, count: 4 } },
+    }, { width: 1440, height: 900 });
+    // 没有 columns 字段时，普通图按 3 列铺开（x 落在 3 个不同列起点上）
+    const restX = [2, 3, 4].map(id => positions[id].x);
+    expect(new Set(restX).size).toBe(3);
   });
 });

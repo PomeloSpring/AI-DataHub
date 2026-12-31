@@ -1579,6 +1579,295 @@ def _delete_analysis_scenario(args):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# 技能（SKILL.md）维护 —— 与技能管理页同源走 skill_loader 服务层，码 skill:read / skill:manage
+# ═════════════════════════════════════════════════════════════════════════════
+
+_SKILL_EDITABLE_TEXT_FIELDS = ("display_name", "description", "category", "body")
+
+
+def _skill_triggers(cfg: dict) -> list[str]:
+    raw = (cfg or {}).get("triggers") or []
+    if isinstance(raw, str):
+        return [t.strip() for t in raw.split(",") if t.strip()]
+    return [str(t) for t in raw] if isinstance(raw, list) else []
+
+
+def _skill_control_args(args: dict) -> dict:
+    """提取显式传入的装载控制键（None 视为未提供；清除请传空串或空数组）。"""
+    from backend.modules.mind.config import skill_loader
+
+    return {k: args[k] for k in skill_loader.SKILL_CONTROL_KEYS
+            if k in args and args.get(k) is not None}
+
+
+def _skill_write_guard(label: str) -> tuple[dict | None, dict | None]:
+    """技能写动作前置：可信身份 + 执行期 `skill:manage` 权限码（fail-closed）。"""
+    from backend.core.perm_link import require_write_perm
+    from backend.modules.mind.execution.sdk_tools.context import get_execution_context
+
+    ident = _identity()
+    ctx = get_execution_context()
+    if not ident or ctx is None:
+        return None, _text({"error": "无法确认调用者身份（技能维护需可信身份，身份由服务端注入）"},
+                           is_error=True)
+    try:
+        require_write_perm(int(ctx.user_id or 0), int(ctx.workspace_id or 0),
+                           "skill:manage", label)
+    except PermissionError as exc:
+        return None, _text({"error": _err(exc)}, is_error=True)
+    return ident, None
+
+
+def _skill_audit(action: str, name: str, detail: str, actor: dict | None) -> None:
+    """技能变更审计（旁路 best-effort：失败只记服务端日志，不影响主链路）。"""
+    try:
+        from backend.common.auth import log_audit
+
+        log_audit(int((actor or {}).get("user_id") or 0),
+                  str((actor or {}).get("username") or ""),
+                  action, target_type="skill", target_id=0,
+                  detail=detail, module="mind")
+    except Exception as exc:  # noqa: BLE001 — 审计是旁路
+        logger.warning("[skills] 审计写入失败（不影响技能保存）: %s", exc)
+
+
+def _skill_guard_precheck(label: str, *texts: str) -> str:
+    """下发前自检：命中出站守卫时给出可修正指引（不直接撞通用拒发文案）。"""
+    from backend.modules.mind.execution import outbound_guard
+
+    hits = sorted({h for t in texts for h in outbound_guard.find_sensitive_hits(t or "")})
+    if not hits:
+        return ""
+    return (f"{label}含出站守卫禁发形态（命中: {', '.join(hits)}），无法原样下发给模型。"
+            "请先用 update_skill 改写 body/description 或对应参考文件，去掉带库表名的 SQL 示例、"
+            "连接串或 password/token 赋值后再读取。")
+
+
+def _list_skills(args):
+    """技能清单（只读，不含正文）：供外部工作台与 Chat 查有哪些技能、按名取全文。"""
+    from backend.modules.mind.config import skill_loader
+
+    if not _identity():
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+    category = str(args.get("category") or "").strip()
+    keyword = str(args.get("keyword") or "").strip().lower()
+    try:
+        rows = skill_loader.list_skills(category=category or None)
+    except Exception as exc:  # noqa: BLE001
+        return _text({"error": _err(exc)}, is_error=True)
+    items = []
+    for s in rows or []:
+        cfg = s.get("skill_config") or {}
+        triggers = _skill_triggers(cfg)
+        intent = str(cfg.get("intent") or "")
+        if keyword:
+            hay = " ".join([str(s.get("name") or ""), str(s.get("display_name") or ""),
+                            str(s.get("description") or ""), intent, " ".join(triggers)]).lower()
+            if keyword not in hay:
+                continue
+        items.append({
+            "name": s.get("name"),
+            "display_name": s.get("display_name"),
+            "description": s.get("description"),
+            "category": s.get("category"),
+            "is_builtin": bool(s.get("is_builtin")),
+            "intent": intent,
+            "triggers": triggers,
+            "ref_keys": [r["key"] for r in (s.get("refs") or [])],
+        })
+    limit = _limit(args, default=50, cap=100)
+    offset = _offset(args)
+    page = items[offset:offset + limit]
+    bad = _skill_guard_precheck("技能元数据", *(str(p.get("description") or "") for p in page),
+                                *(str(p.get("intent") or "") for p in page))
+    if bad:
+        return _text({"error": bad}, is_error=True)
+    return _text({
+        "skills": page, **_page_meta(page, len(items), limit, offset),
+        "note": "只列元数据不列正文；看全文与参考文件清单用 get_skill（传 ref_key 读指定参考文件正文）。"
+                "新建/修改用 create_skill / update_skill（需 skill:manage 且角色开放写级）；"
+                "新建后须到 AS-BOT 配置给目标助手勾选才会注入该助手的会话。",
+    })
+
+
+def _get_skill(args):
+    """取单个技能全文与装载配置；传 ref_key 时改取该参考文件正文。"""
+    from backend.modules.mind.config import skill_loader
+
+    if not _identity():
+        return _text({"error": "无法确认调用者身份"}, is_error=True)
+    name = str(args.get("name") or "").strip()
+    if not name or not skill_loader.skill_exists(name):
+        return _text({"error": f"技能「{name}」不存在", "hint": "先用 list_skills 查看现有技能名"},
+                     is_error=True)
+    skill = skill_loader.load_skill(name) or {}
+    ref_key = str(args.get("ref_key") or "").strip()
+    refs = skill.get("refs") or []
+    if ref_key:
+        match = next((r for r in refs if r.get("key") == ref_key), None)
+        if not match:
+            return _text({"error": f"技能「{name}」下没有参考键 ref_key={ref_key!r}",
+                          "available_ref_keys": [r.get("key") for r in refs]}, is_error=True)
+        content = skill_loader.read_skill_ref(name, str(match.get("file") or ""))
+        if content is None:
+            return _text({"error": f"参考文件读取失败或不存在（key={ref_key}）：该引用当前不可读，"
+                                   "可用 update_skill 修正 refs 或补齐参考文件"}, is_error=True)
+        bad = _skill_guard_precheck(f"技能 {name} 参考文件 {ref_key}", content)
+        if bad:
+            return _text({"error": bad}, is_error=True)
+        return _text({"name": name, "ref_key": ref_key, "when": match.get("when") or "",
+                      "content": content})
+    body = str(skill.get("system_prompt") or "")
+    description = str(skill.get("description") or "")
+    bad = _skill_guard_precheck(f"技能 {name}", body, description)
+    if bad:
+        return _text({"error": bad}, is_error=True)
+    cfg = skill.get("skill_config") or {}
+    control = {k: cfg[k] for k in skill_loader.SKILL_CONTROL_KEYS
+               if k != "refs" and k in cfg and cfg[k] not in (None, "", [])}
+    control["refs"] = refs
+    versions = [{"version": v["version"], "size": v["size"]}
+                for v in skill_loader.list_skill_versions(name)]
+    return _text({
+        "name": name, "display_name": skill.get("display_name"),
+        "description": description, "category": skill.get("category"),
+        "is_builtin": bool(skill.get("is_builtin")), "body": body,
+        "control": control, "versions": versions,
+        "note": "update_skill 只改显式传入的字段；refs 里的 file 需真实存在（新文件用 ref_files 同次写入）。"
+                "参考文件正文用本工具传 ref_key 单独读取。",
+    })
+
+
+def _create_skill(args):
+    """新建自定义技能（SKILL.md + 可选参考文件），直写生效并立即可被 AS-BOT 挂载。"""
+    from backend.modules.mind.config import skill_loader
+
+    ident, denied = _skill_write_guard("新建技能")
+    if denied:
+        return denied
+    name = str(args.get("name") or "").strip()
+    if skill_loader.skill_exists(name):
+        return _text({"error": f"技能「{name}」已存在：修改请用 update_skill（若只是想复制后改，"
+                               "请换一个未占用的 name）"}, is_error=True)
+    try:
+        saved = skill_loader.upsert_skill_document(
+            name,
+            display_name=args.get("display_name"), description=args.get("description"),
+            category=args.get("category") or "custom", body=args.get("body"),
+            control_meta=_skill_control_args(args), ref_files=args.get("ref_files"),
+            custom=True, allow_builtin=False)
+    except (ValueError, PermissionError) as exc:
+        return _text({"error": _err(exc)}, is_error=True)
+    _skill_audit("skill.create", name, f"新建技能 {name}（custom）", ident)
+    return _text({
+        "created": True,
+        "skill": {k: v for k, v in saved.items() if k != "versions"},
+        "note": ("技能文件已落盘并清缓存（60s TTL 内全端可读）。注意：技能需被目标 AS-BOT 的 skills 绑定"
+                 "后才会注入它的会话——请到「AI 助手（AS-BOT）配置」为该助手勾选此技能；"
+                 "AS-BOT 绑定不对 AI 开放（asbot:manage 涉密硬上界），本工具不会替你改绑定。"),
+    })
+
+
+def _update_skill(args):
+    """修改既有技能：只改显式传入字段；内置技能保留内置标识并先快照旧版。"""
+    from backend.modules.mind.config import skill_loader
+
+    ident, denied = _skill_write_guard("修改技能")
+    if denied:
+        return denied
+    name = str(args.get("name") or "").strip()
+    if not name or not skill_loader.skill_exists(name):
+        return _text({"error": f"技能「{name}」不存在，不能更新；新建请用 create_skill"},
+                     is_error=True)
+    text_kwargs = {k: args[k] for k in _SKILL_EDITABLE_TEXT_FIELDS
+                   if k in args and args.get(k) is not None}
+    control_meta = _skill_control_args(args)
+    ref_files = args.get("ref_files")
+    if ref_files is not None and not isinstance(ref_files, dict):
+        return _text({"error": "ref_files 必须是对象映射（{\"references/x.md\": \"内容\"}）"},
+                     is_error=True)
+    if not text_kwargs and not control_meta and not ref_files:
+        return _text({"error": "没有要改的字段：请传 body / display_name / description / category、"
+                               "装载控制键或 ref_files 中至少一项（技能名不支持直接改）"},
+                     is_error=True)
+    existing = skill_loader.load_skill(name) or {}
+    is_builtin = bool(existing.get("is_builtin"))
+    try:
+        saved = skill_loader.upsert_skill_document(
+            name, **text_kwargs, control_meta=control_meta, ref_files=ref_files,
+            custom=not is_builtin, allow_builtin=True)
+    except (ValueError, PermissionError) as exc:
+        return _text({"error": _err(exc)}, is_error=True)
+    changed_keys = sorted(list(text_kwargs) + list(control_meta)
+                          + [f"ref_files:{k}" for k in (ref_files or {})])
+    _skill_audit("skill.update", name,
+                 f"更新技能 {name}（builtin={is_builtin}）字段：{', '.join(changed_keys)}", ident)
+    note = ("已保存并清缓存生效；未传字段与未列控制键保持原值。旧版 SKILL.md 已自动快照，"
+            "可用 rollback_skill 回滚（注意：版本快照与回滚只覆盖 SKILL.md，不含参考文件）。")
+    if is_builtin:
+        note += ("本次修改的是内置技能：已保留内置标识；若运行环境未给 config/skills 挂持久卷，"
+                 "镜像重建后内置文件会被镜像还原，长期定制建议复制为新技能或配置持久化。")
+    return _text({
+        "updated": True,
+        "skill": {k: v for k, v in saved.items() if k != "versions"},
+        "changed_fields": changed_keys, "note": note,
+    })
+
+
+def _rollback_skill(args):
+    """回滚技能 SKILL.md 到指定历史快照（先快照当前版，可逆）。"""
+    from backend.modules.mind.config import skill_loader
+
+    ident, denied = _skill_write_guard("回滚技能")
+    if denied:
+        return denied
+    name = str(args.get("name") or "").strip()
+    version = str(args.get("version") or "").strip()
+    if not name or not skill_loader.skill_exists(name):
+        return _text({"error": f"技能「{name}」不存在"}, is_error=True)
+    if not skill_loader.rollback_skill_version(name, version):
+        versions = [v["version"] for v in skill_loader.list_skill_versions(name)]
+        return _text({"error": f"回滚未执行：版本号 {version!r} 不存在或格式非法（形如 20261230-123045）。"
+                               f"当前可选版本（新→旧）：{versions[:20] or '（暂无快照，先 update_skill 一次才会生成）'}"},
+                     is_error=True)
+    _skill_audit("skill.rollback", name, f"回滚技能 {name} 到快照 {version}", ident)
+    skill = skill_loader.load_skill(name) or {}
+    warn = _skill_guard_precheck(f"回滚后技能 {name}", str(skill.get("system_prompt") or ""))
+    return _text({
+        "rolled_back": True, "name": name, "version": version,
+        "note": "已回滚 SKILL.md（当前版已先另存为新快照，可再次回滚撤销本次回滚）。",
+        **({"warning": warn} if warn else {}),
+    })
+
+
+_SKILL_ACTION_PROPS = {
+    "display_name": {"type": "string", "description": "显示名称（不传保持原值）"},
+    "description": {"type": "string", "description": "适用场景一句话描述（不传保持原值；传空串清空）"},
+    "category": {"type": "string", "description": "分类（如 analysis/report/content/custom；不传保持原值）"},
+    "body": {"type": "string", "description": "SKILL.md 正文（Markdown 作业细则，不含 frontmatter；空正文会被拒）"},
+    "intent": {"type": "string", "description": "技能意图说明（显式传空串清除该键）"},
+    "triggers": {"type": "array", "items": {"type": "string"},
+                 "description": "触发词列表（传了整体替换；空数组=清除）"},
+    "requires_any": {"type": "array", "items": {"type": "string"},
+                     "description": "工具条件：任一工具在本会话可用时技能才可展开（空数组=清除）"},
+    "attach_scope": {"type": "array", "items": {"type": "string"},
+                     "description": "作用域词列表：声明后只有用户问题命中其一才随工具附带正文（空数组=清除）"},
+    "exclusive_group": {"type": "string", "description": "互斥组名（同组只展开一个技能；传空串清除）"},
+    "starter": {"type": "string", "description": "Studio 空态技能卡片的预制对话起手模板（传空串清除）"},
+    "refs": {"type": "array",
+             "items": {"type": "object",
+                       "properties": {"key": {"type": "string"}, "file": {"type": "string"},
+                                      "when": {"type": "string"}},
+                       "required": ["key", "file"]},
+             "description": "参考剧本索引（传了整体替换，空数组=清空）：file 形如 references/xxx.md "
+                            "或 _shared/...；新文件须同次在 ref_files 给出内容，key 不可重复"},
+    "ref_files": {"type": "object", "additionalProperties": {"type": "string"},
+                  "description": "要写入的参考文件：{\"references/xxx.md\": \"Markdown 内容\"}"
+                                 "（仅 references/ 下 .md，单次≤20 个、单文件≤20 万字符）"},
+}
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # 惰性接入的两个壳工具 —— 按当前角色下发功能清单 / 派发到具体动作
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -1851,8 +2140,10 @@ def _list_platform_functions(args):
             "detail": "functions 是上述口径全放行的；unavailable 逐项给出被裁原因与 reason_code",
         },
         "note": "清单按你当前角色的权限码与菜单功能权限实时裁剪，按能力域分组："
-                "system=平台自身资源，data=数据分析取数，modeling=本体/字典建模，"
-                "content=内容/知识，governance=治理/进化/评测，operations=调度/流程。"
+                "system=平台自身资源（含技能维护 list_skills/get_skill/create_skill/update_skill/rollback_skill），"
+                "data=数据分析取数，modeling=本体/字典建模，"
+                "content=内容/知识与分析场景维护（*_analysis_scenario），"
+                "governance=治理/进化/评测，operations=调度/流程。"
                 "选工具先看 domain 与 scenarios，不要跨域误用（如拿平台功能答取数问题）；"
                 "rules_hint 是该功能的专属约束，调用前必须遵守。"
                 "unavailable 里的功能对本会话不可用，原因需原样告知用户；"
@@ -3191,6 +3482,72 @@ FUNCTION_ACTION_SPECS: dict[str, dict] = {
                         "description": "用户已确认删除才传 true（不传会被拒）"}},
             "required": ["title"]},
         "handler": _delete_analysis_scenario,
+    },
+    # ── 技能维护（与「系统配置 → 技能配置」同一 skill_loader 事实源；码 skill:read/skill:manage）──
+    "skill.list": {
+        "tool_name": "list_skills",
+        "label": "查看技能清单",
+        "description": "列出文件夹技能元数据（名称/显示名/描述/分类/是否内置/触发词/参考键，不含正文），"
+                       "支持 category 过滤与 keyword 模糊匹配（含触发词）。要看某技能完整正文与"
+                       "装载配置用 get_skill。按角色 skill:read 与菜单可见性裁决。",
+        "perm_code": "skill:read", "object_key": "skill", "read_only": True,
+        "schema": {"type": "object", "properties": {
+            "category": {"type": "string", "description": "按分类精确过滤（可选）"},
+            "keyword": {"type": "string", "description": "关键词，匹配名称/显示名/描述/意图/触发词（可选）"},
+            "limit": {"type": "integer", "description": "每页条数，默认 50，上限 100"},
+            "offset": {"type": "integer", "description": _OFFSET_DESC}},
+            "required": []},
+        "handler": _list_skills,
+    },
+    "skill.get": {
+        "tool_name": "get_skill",
+        "label": "查看技能详情",
+        "description": "按技能标识读取完整 SKILL.md 正文、装载控制配置（intent/triggers/refs 等）与历史快照版本列表。"
+                       "传 ref_key 时改为返回该参考文件的 Markdown 正文（参考文件较大时分次取）。改技能前先读。",
+        "perm_code": "skill:read", "object_key": "skill", "read_only": True,
+        "schema": {"type": "object", "properties": {
+            "name": {"type": "string", "description": "技能标识（list_skills 返回的 name）"},
+            "ref_key": {"type": "string", "description": "可选：只读取该参考键对应的参考文件正文"}},
+            "required": ["name"]},
+        "handler": _get_skill,
+    },
+    "skill.create": {
+        "tool_name": "create_skill",
+        "label": "新建技能",
+        "description": "新建一个自定义文件夹技能（写 config/skills/<name>/SKILL.md 及可选 references/ 参考文件），"
+                       "直写生效。name 不可与现有技能重复（改已有的用 update_skill）。正文与参考文件不得包含"
+                       "带库表名的 SQL 示例、连接串或凭据赋值（会被出站守卫拒发，写前显式拦截）。需 skill:manage。",
+        "perm_code": "skill:manage", "object_key": "skill", "read_only": False,
+        "schema": {"type": "object", "properties": {
+            "name": {"type": "string", "description": "新技能标识：字母/数字/下划线/连字符 1~64 位，不能下划线开头"},
+            **_SKILL_ACTION_PROPS},
+            "required": ["name", "body"]},
+        "handler": _create_skill,
+    },
+    "skill.update": {
+        "tool_name": "update_skill",
+        "label": "修改技能",
+        "description": "修改既有技能：只改显式传入的字段（未传保留原值，body 不能传空串）。支持改正文、展示字段、"
+                       "装载控制键与 references/*.md 参考文件；内置技能也可改但保留内置标识并自动快照旧版。"
+                       "不支持改名；恢复旧版用 rollback_skill。已绑定该技能的 AS-BOT 自动读到新版。需 skill:manage。",
+        "perm_code": "skill:manage", "object_key": "skill", "read_only": False,
+        "schema": {"type": "object", "properties": {
+            "name": {"type": "string", "description": "要修改的技能标识（list_skills/get_skill 的 name）"},
+            **_SKILL_ACTION_PROPS},
+            "required": ["name"]},
+        "handler": _update_skill,
+    },
+    "skill.rollback": {
+        "tool_name": "rollback_skill",
+        "label": "回滚技能版本",
+        "description": "把技能的 SKILL.md 回滚到 versions 列表里的某个历史快照（先把当前版另存快照，可逆）。"
+                       "version 取自 get_skill 返回的 versions[].version。参考文件不在快照范围内。需 skill:manage。",
+        "perm_code": "skill:manage", "object_key": "skill", "read_only": False,
+        "schema": {"type": "object", "properties": {
+            "name": {"type": "string", "description": "技能标识"},
+            "version": {"type": "string", "description": "快照版本号（UTC 时间戳，形如 20261230-123045）"}},
+            "required": ["name", "version"]},
+        "handler": _rollback_skill,
     },
     # ── 进化中心审批（双闸：evolution:manage + 各出口原本所属域码）──────────
     # 候选/提议是「对既有事实的确认」，处置落点仍是各域既有写入（本体草案 / 字典草稿 /

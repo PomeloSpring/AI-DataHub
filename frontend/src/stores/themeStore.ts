@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { applyDocumentBrand } from '../lib/brand';
 
-export type ThemeId = 'dark' | 'light' | 'tech' | 'finance' | 'bento' | 'glass' | 'ainative' | 'medical' | 'datafoundry';
+export type ThemeId = 'dark' | 'light' | 'tech' | 'finance' | 'bento' | 'glass' | 'ainative' | 'medical' | 'datafoundry' | 'executive';
 
 /**
  * 表面 id = 用户可选主题 + **模式专属外壳**。
@@ -22,6 +22,7 @@ export const IS_DARK: Record<SurfaceId, boolean> = {
   ainative: true,
   medical: false,
   datafoundry: false,
+  executive: false,
   studio: true,
 };
 
@@ -45,7 +46,7 @@ export const useThemeStore = create<ThemeState>()(
       theme: 'light',
       isDark: false,
       surfaceOverride: null,
-      setTheme: (t) => set({ theme: t, isDark: IS_DARK[t] }),
+      setTheme: (t) => set({ theme: t, isDark: IS_DARK[t] ?? false }),
       toggle: () => {
         const cur = get().theme;
         const next = cur === 'dark' ? 'light' : 'dark';
@@ -98,7 +99,7 @@ export function useEffectiveTheme(): SurfaceId {
 export function applyTheme(theme: ThemeId) {
   const root = document.documentElement;
   const effective = useThemeStore.getState().surfaceOverride ?? theme;
-  root.classList.remove('light', 'tech', 'finance', 'bento', 'glass', 'ainative', 'medical', 'datafoundry', 'studio');
+  root.classList.remove('light', 'tech', 'finance', 'bento', 'glass', 'ainative', 'medical', 'datafoundry', 'executive', 'studio');
   if (effective !== 'dark') {
     root.classList.add(effective);
   }

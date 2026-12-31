@@ -9,6 +9,8 @@ import re
 from typing import Annotated, Optional
 
 from backend.modules.mind.execution.sdk_tools.catalog_tools import _text
+from backend.modules.mind.execution.sdk_tools.file_convert import CONVERT_TOOL_SPEC, convert_workspace_file
+from backend.modules.mind.execution.sdk_tools.query_file_export import EXPORT_TOOL_SPEC, export_query_file
 from backend.semantics.contract import (SemanticError, classify_exec_failure,
                                         safe_governance_notes as _safe_governance_notes)
 
@@ -170,6 +172,8 @@ async def execute_sql(args):
     records = [dict(zip(names, row)) for row in result.rows[:MAX_ROWS]]
     payload = {
         "row_count": row_count,
+        "returned_rows": len(records),
+        "fetched_rows": row_count,
         "execution_ms": result.elapsed_ms,
         "truncated": truncated,
         "columns": names,
@@ -178,10 +182,18 @@ async def execute_sql(args):
         # 而不是拿到错数或错错就当成数据问题。
         "target": _target_echo(ds_id),
     }
-    # 默认窗静默截断必须显式提醒（no-silent-degradation）：行少不等于没数据。
+    if truncated:
+        payload["truncation_note"] = (
+            f"源侧本次拉回 {row_count} 行，工具单次最多下发 {MAX_ROWS} 行，实际只返回前 {len(records)} 行；"
+            "未出现的值不代表不存在。严禁拿这份截断清单去另一数据源做 IN 半连接或 NOT IN 差集排除；"
+            "跨源衔接请先在源侧按条件聚合过滤，或按时间窗/业务键区间分批取到 truncated=false 后再合并。")
+    # 默认窗静默截断/源侧收紧/游标不完整必须显式提醒（no-silent-degradation）：行少不等于没数据。
+    warnings = list(getattr(result, "warnings", None) or [])
     notice = _sls_time_window_notice(sql, ds_id)
     if notice:
-        payload["warnings"] = [notice]
+        warnings.append(notice)
+    if warnings:
+        payload["warnings"] = warnings
     # 无人值守采集点（与 run_semantic_query 同一入口）：定时任务的报告需要服务端
     # 受控结果与生效源来登记来源权限快照；交互链路没有 sink，本调用 no-op。
     from backend.modules.mind.execution.sdk_tools.context import record_unattended_query
@@ -351,15 +363,22 @@ async def _execute_sql_fanout(args, ctx, sql: str, sites: list, sources: list):
             return {"target": label, "error": hint, "failure_category": category}
         names = [c.name for c in result.columns]
         row_count = int(result.row_count)
+        records = [dict(zip(names, row)) for row in result.rows[:MAX_ROWS]]
         entry = {
             "target": label,
             "row_count": row_count,
+            "returned_rows": len(records),
+            "fetched_rows": row_count,
             "execution_ms": result.elapsed_ms,
             "truncated": row_count > MAX_ROWS,
             "columns": names,
-            "rows": [dict(zip(names, row)) for row in result.rows[:MAX_ROWS]],
+            "rows": records,
             "dialect": _datasource_db_type(ds_id),
         }
+        if entry["truncated"]:
+            entry["truncation_note"] = (
+                f"源侧本次拉回 {row_count} 行，仅下发前 {len(records)} 行；"
+                "截断清单不得作为全集用于跨源 IN/NOT IN 过滤，请先过滤或分批取全。")
         # 逐站扇出的每一站都是独立取数，无人值守报告需要逐站登记来源与快照。
         from backend.modules.mind.execution.sdk_tools.context import record_unattended_query
         from backend.modules.gov.services.sql_lineage import resolve_dialect
@@ -367,9 +386,12 @@ async def _execute_sql_fanout(args, ctx, sql: str, sites: list, sources: list):
                                 dialect=resolve_dialect(_datasource_db_type(ds_id)) or "mysql",
                                 columns=names, rows=entry["rows"], row_count=row_count,
                                 truncated=entry["truncated"], source=f"execute_sql:{label}")
+        warnings = list(getattr(result, "warnings", None) or [])
         notice = _sls_time_window_notice(sql, ds_id)
         if notice:
-            entry["warnings"] = [notice]
+            warnings.append(notice)
+        if warnings:
+            entry["warnings"] = warnings
         return entry
 
     results = await asyncio.gather(*[run_one(label, ds_id) for label, ds_id in targets])
@@ -549,6 +571,16 @@ def _governed_columns_in_scope(sql: str, datasource_id, tables: list) -> set[str
                         cols.add(str(r["column_name"]))
     except Exception as e:  # 元库不可用: 只少列不多列(更保守), 但留痕不静默
         logger.warning("[check_sql] 表列清单不可用，治理列提示退化为只认 SQL 点名的列: %s", e)
+    if datasource_id and _datasource_db_type(datasource_id) == "doris":
+        from backend.core import lake_catalog
+        for t in tables:
+            if "." in str(t or ""):
+                try:
+                    for c in lake_catalog.get_column_names(int(datasource_id), str(t)) or []:
+                        if c:
+                            cols.add(str(c))
+                except Exception as e:  # noqa: BLE001 — 预检提示辅助，不阻断
+                    logger.debug("[check_sql] Doris 湖表列清单获取跳过: %s", e)
     return cols
 
 
@@ -669,7 +701,8 @@ def _precheck_warnings(sql: str, ds_id) -> list[str]:
         known, has_list = _source_table_names(ds_id)
         if has_list:
             missing = [t for t in tables
-                       if t.split(".")[-1].strip('`"\'').lower() not in known]
+                       if not (dialect == "doris" and "." in t)
+                       and t.split(".")[-1].strip('`"\'').lower() not in known]
             if missing:
                 out.append(
                     f"目标源{('（' + dialect + '）') if dialect else ''}的元数据清单里没有这些表："
@@ -682,6 +715,10 @@ def _precheck_warnings(sql: str, ds_id) -> list[str]:
                    "表名/列名请用反引号或不加引号；重试不会好，需重写这条 SQL。")
     if dialect == "sls" and re.search(r"\b(?:FROM|JOIN)\s+`", sql or "", re.I):
         out.append("目标源是 SLS(Presto 系) 方言：标识符应用双引号而不是反引号；重试不会好，需重写这条 SQL。")
+    if dialect in ("es", "elasticsearch") and re.search(
+            r"\bOFFSET\b|\bLIMIT\s+\d+\s*,\s*(?:[1-9]\d*)", sql or "", re.I):
+        out.append("目标源是 Elasticsearch SQL：不支持 OFFSET / 非零偏移的 LIMIT offset,count 分页，"
+                   "执行会被拒绝；请改用 WHERE 时间窗或业务键范围条件分批缩小范围取数。")
     return out
 
 
@@ -781,7 +818,10 @@ TOOL_SPECS = [
             "Validates security (read-only SELECT/WITH, no DDL/DML/multi-statement, LIMIT, huge-table full scan) "
             "and previews permissions for the current identity across referenced tables "
             "(table access, hidden/masked columns, row-level RLS). Returns a verdict of ok/warn/blocked. "
-            "Always call this before execute_sql; it never returns data rows."
+            "Always call this before execute_sql; it never returns data rows. "
+            "Doris lakehouse / external catalog tables: reference them with three-part backtick-quoted "
+            "`catalog`.`db`.`table` names (discover catalogs, databases, tables and columns via explore_lakehouse) "
+            "and pass the Doris datasource business name via 'datasource'."
         ),
         "schema": {
             "sql": Annotated[str, "The SELECT SQL statement to validate"],
@@ -801,8 +841,20 @@ TOOL_SPECS = [
             "SLS datasources: without an explicit `__time__` comparison predicate the engine scans only its "
             "default window (measured ~last 15 minutes), so a small row_count does NOT mean 'no data' — add "
             "`__time__ >= to_unixtime(now()) - <seconds>` for any historical window. "
+            "Result fields: row_count/fetched_rows = rows fetched from the source under LIMIT (NOT total "
+            "matches in the index/table); returned_rows = rows actually delivered to you; at most "
+            "200 rows are delivered per target. When truncated=true or warnings report a capped/incomplete "
+            "fetch, treat the batch as a SUBSET — never feed its IDs into a cross-source IN / NOT IN filter; "
+            "filter/aggregate on the source or page by time/key ranges until truncated=false. "
+            "Elasticsearch sources: double-quote identifiers (backticks are normalized server-side), "
+            "write SUBSTRING(x, start, len) with 3 args and CONCAT(a, b) with 2 args, use .keyword subfields "
+            "for text equality/grouping (confirm via metadata first), and do NOT use OFFSET, JOIN, derived "
+            "tables or window functions — batch with WHERE time/key ranges instead. "
             "For the same SQL across several sites/sources pass 'sites' or 'datasources' (ONE call, "
-            "server-side concurrency) instead of calling this tool once per site."
+            "server-side concurrency) instead of calling this tool once per site. "
+            "Doris lakehouse tables in external catalogs: query them directly with three-part "
+            "`catalog`.`db`.`table` identifiers and 'datasource' set to the Doris datasource business name; "
+            "sensitive-column masking and row-level security are applied automatically."
         ),
         "schema": {
             "sql": Annotated[str, "The SELECT SQL statement to execute"],
@@ -813,6 +865,8 @@ TOOL_SPECS = [
         },
         "handler": execute_sql,
     },
+    {**EXPORT_TOOL_SPEC, "handler": export_query_file},
+    {**CONVERT_TOOL_SPEC, "handler": convert_workspace_file},
 ]
 
 READONLY_ANNOTATIONS = {"readOnlyHint": True}

@@ -1,4 +1,4 @@
-import { defineConfig, loadEnv } from 'vite'
+import { defineConfig, loadEnv, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'path'
 
@@ -35,6 +35,26 @@ function createProxyConfig() {
   }
 }
 
+// dev / preview 下把 /embed 与 /embed/view/{id} 交给独立 embed.html（浏览器 window.location 不变）。
+// 注意排除 /embed.html 本身（'.' 不在正则后缀字符集中），避免自循环。
+function embedHtmlRewrite(): Plugin {
+  return {
+    name: 'embed-html-rewrite',
+    configureServer(server) {
+      server.middlewares.use((req, _res, next) => {
+        if (req.url && /^\/embed(?:\/|\?|$)/.test(req.url)) req.url = '/embed.html'
+        next()
+      })
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use((req, _res, next) => {
+        if (req.url && /^\/embed(?:\/|\?|$)/.test(req.url)) req.url = '/embed.html'
+        next()
+      })
+    },
+  }
+}
+
 export default defineConfig(({ mode }) => {
   /**
    * 前端启动端口的唯一配置源 = 根目录 .env 的 FRONTEND_PORT（缺省 3000）。
@@ -59,7 +79,15 @@ export default defineConfig(({ mode }) => {
   const host = env.FRONTEND_HOST || '127.0.0.1'
 
   return {
-    plugins: [react()],
+    plugins: [react(), embedHtmlRewrite()],
+    build: {
+      rollupOptions: {
+        input: {
+          main: path.resolve(__dirname, 'index.html'),
+          embed: path.resolve(__dirname, 'embed.html'),
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, './src'),

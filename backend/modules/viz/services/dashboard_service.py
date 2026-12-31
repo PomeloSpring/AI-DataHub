@@ -17,6 +17,7 @@ import logging
 import math
 import re
 import time
+from contextlib import nullcontext
 from datetime import datetime, date, timedelta, timezone
 from decimal import Decimal
 from typing import Optional
@@ -151,18 +152,160 @@ def _normalize_chart(row: dict) -> dict:
 #: 缓存永不受某一请求语言污染。改写/回落行为与 `*_zh` 保留口径统一在 i18n.localize_display，
 #: 本模块只决定哪些字段需要本地化。
 _DASHBOARD_TEXT_FIELDS = ("name", "description")
-_DASHBOARD_OVERLAYS = ("params",)   # 参数 label 与选项显示名在 params JSON 里
 _CHART_TEXT_FIELDS = ("name",)      # 图表卡标题取 `name` 列（DashboardCanvas）
-_CHART_OVERLAYS = ("config",)       # title / 说明卡 content / 控件 label 在 config 深处
+#: config 覆盖白名单：只许文案键被英文替换，xCol/yCol/xField/series/paramKey 等绑定键一律不动
+#: （裸 merge_overlay 会把绑定键覆盖成英文导致取不到列）。
+_CONFIG_TEXT_KEYS = ("title", "description", "content", "label", "text", "placeholder", "yAxisName")
+
+# B1 展示层标签映射（列名/枚举值）：仅英文等非默认语言请求下发，不改 SQL/筛选/下钻原值。
+_LABEL_MAP_TTL = 30.0
+_label_map_cache: dict = {"ts": 0.0, "data": None}
+
+
+def _load_dictionary_label_maps() -> dict:
+    """从指标/维度字典读取英文展示名与英文枚举标签（30s 进程内缓存）。"""
+    now = time.time()
+    if _label_map_cache.get("data") is not None and now - _label_map_cache["ts"] < _LABEL_MAP_TTL:
+        return _label_map_cache["data"]
+    columns: dict = {}
+    values: dict = {}
+    metrics = execute_query("SELECT name, name_en, i18n FROM adh_metrics WHERE i18n IS NOT NULL") or []
+    for row in metrics:
+        blob = i18n.parse_i18n_blob(row.get(i18n.I18N_COLUMN))
+        en_name = str(((blob.get("name") or {}) if isinstance(blob.get("name"), dict) else {}).get("en-US") or "").strip()
+        if not en_name:
+            continue
+        for key in (row.get("name"), row.get("name_en")):
+            if key:
+                columns[str(key)] = en_name
+    dims = execute_query(
+        "SELECT name, name_en, value_labels, i18n FROM adh_dimensions WHERE i18n IS NOT NULL") or []
+    for row in dims:
+        blob = i18n.parse_i18n_blob(row.get(i18n.I18N_COLUMN))
+        en_name = str(((blob.get("name") or {}) if isinstance(blob.get("name"), dict) else {}).get("en-US") or "").strip()
+        if en_name:
+            for key in (row.get("name"), row.get("name_en")):
+                if key:
+                    columns[str(key)] = en_name
+        vl_zh = _json_loads_safe(row.get("value_labels"))
+        en_labels_entry = blob.get("value_labels")
+        vl_en = (en_labels_entry or {}).get("en-US") if isinstance(en_labels_entry, dict) else None
+        if not isinstance(vl_zh, dict) or not isinstance(vl_en, dict):
+            continue
+        for code, zh_label in vl_zh.items():
+            en_label = vl_en.get(str(code))
+            if isinstance(en_label, str) and en_label.strip():
+                values[str(code)] = en_label.strip()
+                if zh_label:
+                    values[str(zh_label)] = en_label.strip()
+    data = {"columns": columns, "values": values}
+    _label_map_cache.update({"ts": now, "data": data})
+    return data
+
+
+def _invalidate_label_map_cache() -> None:
+    _label_map_cache.update({"ts": 0.0, "data": None})
+
+
+def _localize_param_list(base_params, overlay_list, missing: list, prefix: str) -> list:
+    new_list, m = i18n.localize_named_list_overlay(
+        base_params, overlay_list, text_keys=("label",),
+        id_keys=("name", "key"), missing_prefix=prefix)
+    missing.extend(m)
+    return new_list
 
 
 def _localize_dashboard_row(dash: dict) -> None:
-    """一个看板（含其图表）的就地本地化 + 回落记账。"""
-    missing = i18n.localize_display(
-        dash, fields=_DASHBOARD_TEXT_FIELDS, overlays=_DASHBOARD_OVERLAYS)
+    """一个看板（含其图表）的就地本地化 + 白名单结构覆盖 + B1 label_map + 回落记账。
+
+    - params / filters.pageParams：按 name 对齐只改 label（filters 为 dict，绝不动 design）；
+    - config：只改白名单文案键 + options[].label（按 value 对齐只改 label）+ columnLabels 进 label_map；
+    - 非默认语言附带 label_map（字典英文列名/枚举标签），供前端渲染层显示映射（B1），不改数据原值。
+    """
+    dash[i18n.I18N_COLUMN] = i18n.parse_i18n_blob(dash.get(i18n.I18N_COLUMN))
+    for _c in dash.get("charts") or []:
+        _c[i18n.I18N_COLUMN] = i18n.parse_i18n_blob(_c.get(i18n.I18N_COLUMN))
+    lang = i18n.current_locale()
+    if lang == i18n.DEFAULT_LOCALE:
+        # 默认语言不改写任何字段、不产出回落清单（与 localize_display 契约一致）
+        return
+    missing = i18n.localize_display(dash, fields=_DASHBOARD_TEXT_FIELDS, overlays=())
+
+    shared_maps = None
+    label_map_error = ""
+    if lang != i18n.DEFAULT_LOCALE:
+        try:
+            shared_maps = _load_dictionary_label_maps()
+        except Exception as exc:  # noqa: BLE001 — 显式记到 payload 由前端提示，日志留细节
+            logger.warning("[i18n] 字典 label_map 加载失败（dashboard=%s）: %s", dash.get("id"), exc)
+            label_map_error = "英文列名/枚举标签映射加载失败，部分标签已按中文显示"
+            dash["label_map_error"] = label_map_error
+
+    blob = dash[i18n.I18N_COLUMN]
+
+    def _lang_overlay(b: dict, field: str):
+        entry = b.get(field)
+        return entry.get(lang) if isinstance(entry, dict) else None
+
+    # 看板级 params / filters.pageParams
+    base_params = _json_loads_safe(dash.get("params"))
+    if isinstance(base_params, list):
+        new_params = _localize_param_list(
+            base_params, _lang_overlay(blob, "params"), missing, "params")
+        if new_params != base_params:
+            dash["params_zh"] = base_params
+            dash["params"] = new_params
+
+    base_filters = _json_loads_safe(dash.get("filters"))
+    if isinstance(base_filters, dict) and isinstance(base_filters.get("pageParams"), list):
+        f_overlay = _lang_overlay(blob, "filters")
+        pp_overlay = f_overlay.get("pageParams") if isinstance(f_overlay, dict) else None
+        new_pp = _localize_param_list(
+            base_filters.get("pageParams"), pp_overlay, missing, "filters.pageParams")
+        if new_pp != base_filters.get("pageParams"):
+            dash["filters_zh"] = base_filters
+            dash["filters"] = {**base_filters, "pageParams": new_pp}
+
     for chart in dash.get("charts") or []:
-        cm = i18n.localize_display(
-            chart, fields=_CHART_TEXT_FIELDS, overlays=_CHART_OVERLAYS)
+        cblob = chart[i18n.I18N_COLUMN]
+        cm = i18n.localize_display(chart, fields=_CHART_TEXT_FIELDS, overlays=())
+        cfg = _json_loads_safe(chart.get("config"))
+        if isinstance(cfg, dict):
+            cov = _lang_overlay(cblob, "config")
+            new_cfg, cfg_missing = i18n.localize_text_overlay(
+                cfg, cov, _CONFIG_TEXT_KEYS, missing_prefix="config")
+            # options 显示标签：兼容稀疏 optionLabels 映射与稀疏 options 列表
+            opt_labels = (cov or {}).get("optionLabels") if isinstance(cov, dict) else None
+            if opt_labels is None and isinstance(cov, dict):
+                raw_opts = cov.get("options")
+                if isinstance(raw_opts, list):
+                    opt_labels = {str(o.get("value")): o.get("label") for o in raw_opts
+                                  if isinstance(o, dict) and o.get("value") is not None}
+            if isinstance(cfg.get("options"), list):
+                new_opts, opt_missing = i18n.localize_option_labels(cfg.get("options"), opt_labels)
+                if new_opts != cfg.get("options"):
+                    new_cfg["options"] = new_opts
+                cm.extend(opt_missing)
+            if new_cfg != cfg:
+                chart["config_zh"] = cfg
+                chart["config"] = new_cfg
+            cm.extend(cfg_missing)
+
+        if lang != i18n.DEFAULT_LOCALE:
+            cov = _lang_overlay(cblob, "config")
+            en_col_labels = (cov or {}).get("columnLabels") if isinstance(cov, dict) else None
+            base_col_labels = (cfg.get("columnLabels") or {}) if isinstance(cfg, dict) and isinstance(cfg.get("columnLabels"), dict) else {}
+            cols = dict((shared_maps or {}).get("columns") or {})
+            if isinstance(en_col_labels, dict):
+                for col_key, en_label in en_col_labels.items():
+                    if isinstance(en_label, str) and en_label.strip():
+                        cols[str(col_key)] = en_label.strip()
+                        zh_label = base_col_labels.get(col_key)
+                        if zh_label:
+                            cols[str(zh_label)] = en_label.strip()
+            vals = dict((shared_maps or {}).get("values") or {})
+            if cols or vals or label_map_error:
+                chart["label_map"] = {"columns": cols, "values": vals}
         if cm:
             chart["i18n_fallback_fields"] = cm
     if missing:
@@ -308,12 +451,18 @@ _SEMANTIC_UNPAGED_HINT = (
 
 
 def _execute_via_semantic(semantic_query: dict, params: dict, user_id,
-                          workspace_id, datasource_id: int, limit=None) -> dict:
+                          workspace_id, datasource_id: int, limit=None, *,
+                          role_id: int | None = None, user_role: str = "",
+                          username: str = "") -> dict:
     """声明式语义图表取数（与 ChatBI run_semantic_query 同源，经 /api/semantic/query）。
 
     这类图表不携带人写的 SQL：存的是 SemanticQuery，SQL 由语义层编译并过七闸门。
     将 columns(对象数组)+ rows(二维数组) 转成图表缓存惯用的（列名列表 + dict 行），
     与数据集通道保持同一前端契约。SemanticError 冒泡给调用方（不回退其他通道）。
+
+    role_id 非空（嵌入按角色绑定）时改为在当前取数 worker 进程内走同一套
+    intent → binding → plan → execute_semantic 七闸门链：HTTP SemanticClient 不会携带
+    绑定角色上下文，直接调它无法按绑定角色施加 RLS/脱敏。
     """
     from backend.common.semantic_client import SemanticClient
 
@@ -341,7 +490,49 @@ def _execute_via_semantic(semantic_query: dict, params: dict, user_id,
     if limit is not None:
         body["limit"] = int(limit)
 
-    res = SemanticClient().query(body)
+    if role_id:
+        from backend.core.role_service import role_service
+        from backend.semantics.binding_resolver import resolve_binding
+        from backend.semantics.gates import execute_semantic
+        from backend.semantics.intent import parse_intent
+        from backend.semantics.planner import plan
+
+        rid = int(role_id)
+        with role_service.bound_role_context(rid):
+            q, err, _notes = parse_intent(body)
+            if err:
+                raise ValueError(f"查询意图非法: {err}")
+            q.user_id = -rid
+            q.workspace_id = int(workspace_id or q.workspace_id or 0)
+            binding, bind_warnings = resolve_binding(q.object, datasource_id=q.datasource_id)
+            if binding is None:
+                raise ValueError(f"对象 '{q.object}' 未绑定到任何物理表，无法按角色权限取数")
+            p = plan(q, binding)
+            se = execute_semantic(q, binding, p, {
+                "user_id": -rid,
+                "username": username or f"嵌入角色:{user_role or rid}",
+                "role": user_role or "",
+                "workspace_id": q.workspace_id,
+            }, question="[embed] semantic chart")
+            sres = se.result or {}
+            scols = list(sres.get("columns") or [])
+            srows = list(sres.get("rows") or [])
+            if srows and isinstance(srows[0], dict):
+                srows = [[row.get(c) for c in scols] for row in srows]
+            warnings = list(p.warnings or []) + [f"binding: {w}" for w in bind_warnings]
+            if se.blocked_at:
+                warnings.append(f"blocked at gate '{se.blocked_at}': {se.reason}")
+            res = {
+                "columns": [{"name": c} for c in scols],
+                "rows": srows,
+                "row_count": sres.get("row_count", len(srows)),
+                "applied_rls": list(se.applied_rls or []),
+                "provenance": {**(se.provenance or {}), "allowed": se.allowed,
+                               "blocked_at": se.blocked_at},
+                "warnings": warnings,
+            }
+    else:
+        res = SemanticClient().query(body)
     cols = [c.get("name") for c in res.get("columns", [])]
     rows = [dict(zip(cols, r)) for r in res.get("rows", [])]
 
@@ -1463,34 +1654,45 @@ def set_group_roles(group_id: int, role_ids: list) -> int:
     return len(ids)
 
 
-def refresh_designed_chart(chart, user_id):
-    """设计图表不复用跨用户 data_cache；每次按查看者身份重新治理。"""
+def refresh_designed_chart(chart, user_id, *, role_id: int | None = None,
+                           user_role: str = "", username: str = ""):
+    """设计图表不复用跨用户 data_cache；每次按查看者身份重新治理。
+
+    role_id 非空（嵌入按角色绑定）时按绑定角色裁决可见性并以合成 uid=-role_id 取数。
+    """
     from backend.common.auth import resolve_execution_owner
     from backend.common.db import execute_query
+    from backend.core.role_service import role_service
     from backend.modules.viz.services.dashboard_design_service import compile_widget, validate_query_sources, decoded, DesignError
-    uid = int(user_id or 0)
+    uid = -int(role_id) if role_id else int(user_id or 0)
     if not uid:
         raise NoIdentityError("缺少可信身份")
-    dashboard = execute_query("SELECT owner_id,workspace_id,is_public FROM adh_dashboards WHERE id=%s",
-                              (chart["dashboard_id"],), fetchone=True)
-    if not dashboard or not check_dashboard_visible(
-            chart["dashboard_id"], uid, workspace_id=int(dashboard["workspace_id"] or 0)):
-        raise PermissionError("无权访问该仪表盘")
-    live = resolve_execution_owner(uid, int(dashboard["workspace_id"] or 0))
-    config = decoded(chart["config"], {})
-    ds = int(chart.get("source_id") or config.get("datasource_id") or 0)
-    if not ds:
-        raise DesignError("图表业务绑定已失效")
-    source = execute_query("SELECT db_type FROM adh_datasources WHERE id=%s", (ds,), fetchone=True)
-    if not source:
-        raise DesignError("图表业务域已失效")
-    scope = {"datasource_id": ds, "workspace": live["workspace_id"],
-             "dialect": "postgres" if source["db_type"] in ("postgres", "postgresql", "pg", "sls") else "mysql"}
-    widget = {"query_source": chart["query_source"], "query": decoded(chart.get("semantic_query"), {}),
-              "manual_sql": chart.get("sql_query")}
-    sql, _ = compile_widget(widget, scope)
-    validate_query_sources(sql, scope)
-    return governed_execute(sql, ds, uid, scope["workspace"], live["username"])
+    with (role_service.bound_role_context(int(role_id)) if role_id else nullcontext()):
+        dashboard = execute_query("SELECT owner_id,workspace_id,is_public FROM adh_dashboards WHERE id=%s",
+                                  (chart["dashboard_id"],), fetchone=True)
+        if not dashboard or not check_dashboard_visible(
+                chart["dashboard_id"], uid, "" if role_id else "",
+                workspace_id=int(dashboard["workspace_id"] or 0)):
+            raise PermissionError("无权访问该仪表盘")
+        ws = int(dashboard["workspace_id"] or 0)
+        if role_id:
+            live = {"workspace_id": ws, "username": username or f"嵌入角色:{user_role or role_id}"}
+        else:
+            live = resolve_execution_owner(uid, ws)
+        config = decoded(chart["config"], {})
+        ds = int(chart.get("source_id") or config.get("datasource_id") or 0)
+        if not ds:
+            raise DesignError("图表业务绑定已失效")
+        source = execute_query("SELECT db_type FROM adh_datasources WHERE id=%s", (ds,), fetchone=True)
+        if not source:
+            raise DesignError("图表业务域已失效")
+        scope = {"datasource_id": ds, "workspace": live["workspace_id"],
+                 "dialect": "postgres" if source["db_type"] in ("postgres", "postgresql", "pg", "sls") else "mysql"}
+        widget = {"query_source": chart["query_source"], "query": decoded(chart.get("semantic_query"), {}),
+                  "manual_sql": chart.get("sql_query")}
+        sql, _ = compile_widget(widget, scope)
+        validate_query_sources(sql, scope)
+        return governed_execute(sql, ds, uid, scope["workspace"], live["username"])
 
 
 # ── DashboardService ─────────────────────────────────────────────────────────
@@ -1745,6 +1947,23 @@ class DashboardService:
                                    workspace_id=int(result.get("workspace_id") or 0))
         return result
 
+    def get_dashboard_structure(self, dashboard_id: int) -> Optional[dict]:
+        """共享看板结构载荷（深拷贝 + 本地化），不做逐图刷新装饰（decorate_dashboard_payload）。
+
+        供已在调用前完成实时可见性/授权裁决的只读通道使用（如嵌入运行时：随后由
+        `_clean_dashboard_payload` 强制 `data_cache=None`、`can_refresh=True` 并剥除 SQL/内部标识，
+        且逐卡实时刷新不消费属主缓存）。可见性不进缓存；结构本身复用 DETAIL_KEY 共享缓存
+        （写路径 `_invalidate_dashboard_payload` 主动失效）。
+        """
+        payload = dashboard_cache.get_or_set(
+            DETAIL_KEY.format(int(dashboard_id)),
+            lambda: self._fetch_dashboard_payload(dashboard_id), ttl=PAYLOAD_TTL)
+        if not payload:
+            return None
+        result = copy.deepcopy(payload)  # 不外泄缓存本体
+        _localize_dashboard_row(result)
+        return result
+
     def create_dashboard(self, data: dict, user_id: int) -> int:
         """Create a new dashboard. Returns the new dashboard ID."""
         did = _ts_id()
@@ -1821,10 +2040,18 @@ class DashboardService:
                         updates.append(f"{col} = %s")
                         params.append(data[key])
 
-                for json_field in ("layout", "filters", "params", i18n.I18N_COLUMN):
+                for json_field in ("layout", "filters", "params"):
                     if json_field in data and data[json_field] is not None:
                         updates.append(f"`{json_field}` = %s")
                         params.append(json.dumps(data[json_field]))
+                if i18n.I18N_COLUMN in data and data[i18n.I18N_COLUMN] is not None:
+                    # i18n 深合并（带删除语义：空串/None 删键），避免只改英文标题把其它译文冲掉
+                    cur.execute("SELECT i18n FROM adh_dashboards WHERE id = %s", (dashboard_id,))
+                    cur_row = cur.fetchone() or {}
+                    merged_i18n = i18n.merge_i18n_patch(
+                        i18n.parse_i18n_blob(cur_row.get("i18n")), data[i18n.I18N_COLUMN])
+                    updates.append(f"`{i18n.I18N_COLUMN}` = %s")
+                    params.append(json.dumps(merged_i18n, ensure_ascii=False) if merged_i18n else None)
                 if "params" in data and data["params"] is not None:
                     # 默认参数是共享缓存的查询口径之一；改口径必须同批清缓存，不能等 TTL 兜底。
                     cur.execute(
@@ -2144,6 +2371,12 @@ class ChartService:
                     i18n.I18N_COLUMN,
                 )
                 sets, params = [], []
+                old_i18n_blob = None
+                if i18n.I18N_COLUMN in data and data[i18n.I18N_COLUMN] is not None:
+                    cur.execute("SELECT i18n FROM adh_charts WHERE id=%s AND dashboard_id=%s",
+                                (chart_id, dashboard_id))
+                    irow = cur.fetchone() or {}
+                    old_i18n_blob = i18n.parse_i18n_blob(irow.get("i18n"))
                 for field in allowed:
                     if field not in data:
                         continue
@@ -2158,7 +2391,13 @@ class ChartService:
                         raise ValueError(
                             "看板图表不再接受直接编写 SQL：取数口径请先到「数据集」页定义（或选用已有的数据集），"
                             "然后在图表配置里改挂数据集。")
-                    if field in ("config", "position", "semantic_query", i18n.I18N_COLUMN):
+                    if field == i18n.I18N_COLUMN:
+                        if value is None:
+                            value = None
+                        else:
+                            merged_i18n = i18n.merge_i18n_patch(old_i18n_blob or {}, value)
+                            value = json.dumps(merged_i18n, ensure_ascii=False) if merged_i18n else None
+                    elif field in ("config", "position", "semantic_query"):
                         value = json.dumps(value, ensure_ascii=False) if value is not None else None
                     sets.append(f"`{field}`=%s")
                     params.append(value)
@@ -2295,7 +2534,8 @@ class ChartService:
                                user_id: int, workspace_id: int, username: str,
                                *, page_size: int = None, page_num: int = None,
                                persist_cache: bool = True, cache_key: str | None = None,
-                               cache_scope: str = "", refresh_run_id: int | None = None) -> dict:
+                               cache_scope: str = "", refresh_run_id: int | None = None,
+                               role_id: int | None = None, user_role: str = "") -> dict:
         """数据集图表(source_type='dataset'): 统一经数据集治理入口取数.
 
         不把数据集 SQL 复制进图表行 —— 保持数据集单口径(数据集改了图表即生效);
@@ -2349,11 +2589,16 @@ class ChartService:
         pinned_source = str(cfg.get("datasource") or "").strip()
         if pinned_source:
             ds_params["datasource"] = pinned_source
-        # 行级 scope 按角色叠加, 角色由服务端解析(不信任请求体)
-        from backend.common import auth as _auth
-        live = _auth.get_user_by_id(user_id) or {}
-        identity = {"user_id": user_id, "username": username,
-                    "role": live.get("user_role") or "", "workspace_id": workspace_id}
+        # 行级 scope 按角色叠加；嵌入按角色绑定时直接以绑定角色身份构造，不回查 adh_users
+        if role_id:
+            identity = {"user_id": user_id, "username": username,
+                        "role": user_role or "", "role_id": int(role_id),
+                        "workspace_id": workspace_id}
+        else:
+            from backend.common import auth as _auth
+            live = _auth.get_user_by_id(user_id) or {}
+            identity = {"user_id": user_id, "username": username,
+                        "role": live.get("user_role") or "", "workspace_id": workspace_id}
         result = dataset_service.query_dataset(int(chart["source_id"]), ds_params, identity)
         # 完整性事实（truncated / unpaged）必须在这条白名单里：漏一项，前端就分不清
         # “缓存是完整结果”与“缓存是旧全量”，只能每次进看板都补一次重查
@@ -2395,7 +2640,8 @@ class ChartService:
                       user_id: int = 0,
                       workspace_id: int = 0, username: str = "", *,
                       persist_cache: bool = True, cache_key: str | None = None,
-                      cache_scope: str = "", refresh_run_id: int | None = None) -> dict:
+                      cache_scope: str = "", refresh_run_id: int | None = None,
+                      user_role: str = "", role_id: int | None = None) -> dict:
         """按查看者身份重查一个图表（取数通道唯一：数据集 / 声明式语义 / AS-BOT 设计）。
 
         2026-11-06 拍板后图表不再自带 SQL：旧的"执行图表 SQL + 客户端传 count_sql"
@@ -2403,40 +2649,51 @@ class ChartService:
         行级权限/敏感屏蔽/审计仍在 `governed_execute` 与七闸门里, 本次不收窄。
         分页只在数据集通道可用（行限/偏移/总数/游标全由服务端生成）；声明式语义图
         遇到翻页需求时显式报错，不开"看起来能翻页、其实拿的是同一页"的空承诺。
-        """
-        if not check_dashboard_visible(dashboard_id, user_id):
-            raise PermissionError("无权访问该仪表盘")
 
-        params = params or {}
-        # 读图配置用**短连接**：取数可能几十秒，取数期间不得持有元数据库连接
-        # （连接池 max 8 全应用共享，理由见 `_write_chart_cache`）。
-        conn = get_metadata_conn()
-        try:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT id,name,chart_type,dashboard_id,workspace_id,source_type,source_id,"
-                    "semantic_query,query_source,sql_query,config,data_cache FROM adh_charts "
-                    "WHERE id = %s AND dashboard_id = %s",
-                    (chart_id, dashboard_id),
-                )
-                chart = cur.fetchone()
-        finally:
-            conn.close()
-        if not chart:
-            raise ValueError("图表不存在")
-        if (_json_loads_safe(chart.get("config")) or {}).get("as_bot_design"):
-            return refresh_designed_chart(chart, user_id)
-        return self._refresh_by_channel(
-            chart, params, user_id, workspace_id, username, dashboard_id,
-            page_size=page_size, page_num=page_num,
-            persist_cache=persist_cache, cache_key=cache_key, cache_scope=cache_scope,
-            refresh_run_id=refresh_run_id)
+        role_id 非空（嵌入按角色绑定）时，在当前 worker 线程内激活绑定角色上下文，
+        且看板可见性严格按角色授权集裁决（不做 admin 旁路）。
+        """
+        from backend.core.role_service import role_service
+        with (role_service.bound_role_context(int(role_id)) if role_id else nullcontext()):
+            # role_service.get_user_allowed_dashboards 不按 workspace 过滤；传实值 workspace_id
+            # （默认 0）仅省去 check_dashboard_visible 内部重复查归属工作空间，裁决结果不变。
+            # 绑定角色模式下 user_role 传空，避免 _is_admin_user 因角色名为 admin 走旁路。
+            if not check_dashboard_visible(dashboard_id, user_id, "" if role_id else user_role,
+                                           workspace_id=int(workspace_id or 0)):
+                raise PermissionError("无权访问该仪表盘")
+
+            params = params or {}
+            # 读图配置用**短连接**：取数可能几十秒，取数期间不得持有元数据库连接
+            # （连接池 max 8 全应用共享，理由见 `_write_chart_cache`）。
+            conn = get_metadata_conn()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id,name,chart_type,dashboard_id,workspace_id,source_type,source_id,"
+                        "semantic_query,query_source,sql_query,config,data_cache FROM adh_charts "
+                        "WHERE id = %s AND dashboard_id = %s",
+                        (chart_id, dashboard_id),
+                    )
+                    chart = cur.fetchone()
+            finally:
+                conn.close()
+            if not chart:
+                raise ValueError("图表不存在")
+            if (_json_loads_safe(chart.get("config")) or {}).get("as_bot_design"):
+                return refresh_designed_chart(chart, user_id, role_id=role_id,
+                                              user_role=user_role, username=username)
+            return self._refresh_by_channel(
+                chart, params, user_id, workspace_id, username, dashboard_id,
+                page_size=page_size, page_num=page_num,
+                persist_cache=persist_cache, cache_key=cache_key, cache_scope=cache_scope,
+                refresh_run_id=refresh_run_id, role_id=role_id, user_role=user_role)
 
     def _refresh_by_channel(self, chart: dict, params: dict, user_id: int,
                             workspace_id: int, username: str, dashboard_id: int,
                             *, page_size: int = None, page_num: int = None,
                             persist_cache: bool = True, cache_key: str | None = None,
-                            cache_scope: str = "", refresh_run_id: int | None = None) -> dict:
+                            cache_scope: str = "", refresh_run_id: int | None = None,
+                            role_id: int | None = None, user_role: str = "") -> dict:
         """单图重查的通道分派（`refresh_chart` 与 `refresh_all_charts` 共用一份实现）。
 
         分派次序即口径优先级；任何一条都不回退到下一条（拿别通道的数据充数 = 错数）。
@@ -2456,7 +2713,7 @@ class ChartService:
                 chart, params, user_id, workspace_id, username,
                 page_size=page_size, page_num=page_num,
                 persist_cache=persist_cache, cache_key=cache_key, cache_scope=cache_scope,
-                refresh_run_id=refresh_run_id)
+                refresh_run_id=refresh_run_id, role_id=role_id, user_role=user_role)
         server_channel = _is_server_generated_channel(chart)
         intent = _semantic_intent(chart)
         if intent is not None:
@@ -2466,7 +2723,9 @@ class ChartService:
                 raise ValueError(_SEMANTIC_UNPAGED_HINT)
             result = _execute_via_semantic(intent, params, user_id,
                                            chart.get("workspace_id") or workspace_id,
-                                           _get_chart_datasource_id(chart), None)
+                                           _get_chart_datasource_id(chart), None,
+                                           role_id=role_id, user_role=user_role,
+                                           username=username)
             if persist_cache:
                 _cache_chart_result(chart, result, cache_key=cache_key, cache_scope=cache_scope,
                                     refresh_run_id=refresh_run_id)

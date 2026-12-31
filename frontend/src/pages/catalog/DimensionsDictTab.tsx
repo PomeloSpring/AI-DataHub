@@ -30,6 +30,7 @@ import {
   DICT_UNSET, dimensionCategoryLabel, objectLabel, withCount,
 } from '@/lib/dictLabels';
 import { useTranslation } from 'react-i18next';
+import { parseI18nBlob } from '@/lib/i18nValue';
 
 /** adh_dimensions 行（列表/编辑共用；导出供本体对象「引用」页签复用同一张表单） */
 export interface DictDimension {
@@ -49,6 +50,8 @@ export interface DictDimension {
   is_active: number;
   datasource_id: number;
   description: string;
+  /** 多语言覆盖层：英文展示名 i18n.name['en-US']、英文枚举 i18n.value_labels['en-US'][code] */
+  i18n?: string | Record<string, any> | null;
 }
 
 function parseJson<T>(v: unknown, fallback: T): T {
@@ -57,6 +60,73 @@ function parseJson<T>(v: unknown, fallback: T): T {
     try { return JSON.parse(v) as T; } catch { return fallback; }
   }
   return v as T;
+}
+
+/** 构造维度 i18n 单路径 patch：与多语言管理台写同一组路径（name / value_labels 下的 en-US）。
+ * 空串代表删除该英文覆盖（后端深合并回落中文），同时清理已删中文码残留的英文标签。 */
+export function buildDimensionI18nPatch(
+  prevI18n: unknown,
+  nameEn: string,
+  labels: Record<string, string>,
+  enLabels: Record<string, string>,
+): Record<string, any> {
+  const blob = parseI18nBlob(prevI18n);
+  const prevVlEn = blob?.value_labels?.['en-US'];
+  const vlPatch: Record<string, string> = {};
+  for (const code of Object.keys(labels)) {
+    vlPatch[code] = String(enLabels[code] ?? '').trim();
+  }
+  if (prevVlEn && typeof prevVlEn === 'object' && !Array.isArray(prevVlEn)) {
+    for (const code of Object.keys(prevVlEn)) {
+      if (!(code in labels)) vlPatch[code] = '';
+    }
+  }
+  return {
+    name: { 'en-US': nameEn.trim() },
+    value_labels: { 'en-US': vlPatch },
+  };
+}
+
+/** 英文枚举标签行内录入：code 与中文标签只读（禁止手输 code），只录英文显示文本。 */
+function DimensionEnValueLabelsEditor({
+  valueLabelsText, enLabels, onChange, testIdPrefix,
+}: {
+  valueLabelsText: string;
+  enLabels: Record<string, string>;
+  onChange: (next: Record<string, string>) => void;
+  testIdPrefix: string;
+}) {
+  const pairs: Array<[string, string]> = [];
+  const seen = new Set<string>();
+  for (const line of valueLabelsText.split('\n')) {
+    const s = line.trim();
+    if (!s) continue;
+    const i = s.indexOf('=');
+    if (i <= 0) continue; // 输入过程中的非法行由保存时统一严格拦截
+    const code = s.slice(0, i).trim();
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    pairs.push([code, s.slice(i + 1).trim()]);
+  }
+  if (!pairs.length) return null;
+  return (
+    <div className="space-y-2 rounded-md border bg-muted/20 p-3">
+      <div className="text-xs font-medium">英文枚举标签（只改图例/表头/下拉显示文字，不改 SQL 与下钻取值）</div>
+      {pairs.map(([code, zh]) => (
+        <div key={code} className="flex items-center gap-2">
+          <Badge variant="outline" className="font-mono text-[11px] shrink-0">{code}</Badge>
+          <span className="text-xs text-muted-foreground w-24 truncate shrink-0" title={zh}>{zh}</span>
+          <Input
+            className="h-8"
+            data-testid={`${testIdPrefix}-${code}`}
+            value={enLabels[code] || ''}
+            placeholder={`英文显示（留空回落「${zh}」）`}
+            onChange={(e) => onChange({ ...enLabels, [code]: e.target.value })}
+          />
+        </div>
+      ))}
+    </div>
+  );
 }
 
 const CATEGORIES = [
@@ -426,6 +496,8 @@ export function CreateDimensionDialog({
     target_table: '', target_column: '', aliases: '', value_labels: '', description: '',
   });
   const [saving, setSaving] = useState(false);
+  const [nameEn, setNameEn] = useState('');
+  const [enLabels, setEnLabels] = useState<Record<string, string>>({});
   const categoryChoices = useMemo(() => {
     const list = [...categories];
     if (form.category && !list.includes(form.category)) list.unshift(form.category);
@@ -458,6 +530,7 @@ export function CreateDimensionDialog({
         aliases: form.aliases.split(/[,，]/).map(x => x.trim()).filter(Boolean),
         value_labels: Object.keys(labels).length ? labels : null,
         description: form.description.trim(),
+        i18n: buildDimensionI18nPatch(null, nameEn, labels, enLabels),
       });
       toast.success(t('k_5ffa76ea3f'));
       onSaved();
@@ -518,6 +591,15 @@ export function CreateDimensionDialog({
             </div>
           </div>
           <div className="space-y-1.5">
+            <Label>英文展示名（en-US，只改英文界面显示）</Label>
+            <Input
+              data-testid="dim-create-name-en"
+              value={nameEn}
+              placeholder="留空则英文界面显示上方中文名称（不是上方 name_en 标识）"
+              onChange={(e) => setNameEn(e.target.value)}
+            />
+          </div>
+          <div className="space-y-1.5">
             <Label>{t("k_0bd97c46ad")}</Label>
             <Input value={form.aliases} placeholder={t('k_31dc3e30cb')}
               onChange={(e) => setForm({ ...form, aliases: e.target.value })} />
@@ -528,6 +610,12 @@ export function CreateDimensionDialog({
               placeholder={t('k_7d133568fd')}
               onChange={(e) => setForm({ ...form, value_labels: e.target.value })} />
           </div>
+          <DimensionEnValueLabelsEditor
+            valueLabelsText={form.value_labels}
+            enLabels={enLabels}
+            onChange={setEnLabels}
+            testIdPrefix="dim-create-vl-en"
+          />
           <div className="space-y-1.5">
             <Label>{t("k_412f54dc38")}</Label>
             <Input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
@@ -566,6 +654,14 @@ export function EditDimensionDialog({
     certified: dimension.certified ? 1 : 0,
     is_active: dimension.is_active === 0 ? 0 : 1,
   });
+  const [nameEn, setNameEn] = useState<string>(() => {
+    const v = parseI18nBlob(dimension.i18n)?.name?.['en-US'];
+    return typeof v === 'string' ? v : '';
+  });
+  const [enLabels, setEnLabels] = useState<Record<string, string>>(() => {
+    const vl = parseI18nBlob(dimension.i18n)?.value_labels?.['en-US'];
+    return vl && typeof vl === 'object' && !Array.isArray(vl) ? { ...vl } : {};
+  });
   const [saving, setSaving] = useState(false);
   // 当前值必须可渲染(不在候选里时补上)，避免编辑时把已有分类隐形成“选择空白”
   const categoryChoices = [...(categories?.length ? categories : CATEGORIES.map((c) => c.value))];
@@ -591,6 +687,7 @@ export function EditDimensionDialog({
         is_active: form.is_active,
         aliases: form.aliases.split(/[,，]/).map((x) => x.trim()).filter(Boolean),
         value_labels: labels,
+        i18n: buildDimensionI18nPatch(dimension.i18n, nameEn, labels, enLabels),
       });
       toast.success(t('k_c1c34736c9'));
       onSaved();
@@ -641,6 +738,21 @@ export function EditDimensionDialog({
               placeholder={t('k_7d133568fd')}
             />
           </div>
+          <div className="space-y-1.5">
+            <Label>英文展示名（en-US，只改英文界面显示）</Label>
+            <Input
+              data-testid="dim-name-en"
+              value={nameEn}
+              placeholder="留空则英文界面回落中文维度名（不修改上方英文标识 name_en）"
+              onChange={(e) => setNameEn(e.target.value)}
+            />
+          </div>
+          <DimensionEnValueLabelsEditor
+            valueLabelsText={form.value_labels}
+            enLabels={enLabels}
+            onChange={setEnLabels}
+            testIdPrefix="dim-vl-en"
+          />
           <div className="space-y-1.5">
             <Label>{t("k_412f54dc38")}</Label>
             <Input value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />

@@ -65,6 +65,25 @@ export function ShapePreview({ type, palette, cfg }: { type: string; palette: st
         <polygon points={`0,40 ${line} 100,40`} fill={areaPaint(0)} opacity={fade ? 1 : (cfg.areaOpacity || 0.25)} />
         <polyline points={line} fill="none" stroke={c(0)} strokeWidth={2} />
       </svg>;
+    case 'donut':
+      return <div data-preview-type="donut" className="mx-auto h-16 w-16 rounded-full" style={{
+        background: `conic-gradient(${palette.slice(0, 5).map((p, i, a) => `${p} ${i * (100 / Math.min(a.length, 5))}% ${(i + 1) * (100 / Math.min(a.length, 5))}%`).join(',')})`,
+        maskImage: `radial-gradient(circle, transparent ${(Number(cfg.donutInnerRatio ?? 0.698) * 100).toFixed(0)}%, #000 ${(Number(cfg.donutInnerRatio ?? 0.698) * 100 + 1).toFixed(0)}%)`,
+        WebkitMaskImage: `radial-gradient(circle, transparent ${(Number(cfg.donutInnerRatio ?? 0.698) * 100).toFixed(0)}%, #000 ${(Number(cfg.donutInnerRatio ?? 0.698) * 100 + 1).toFixed(0)}%)`,
+      }} />;
+    case 'combo':
+      return <svg data-preview-type="combo" viewBox="0 0 100 40" className="h-16 w-full">
+        {[16, 26, 20, 30, 24].map((h, i) => <rect key={i} x={6 + i * 19} y={38 - h} width="11" height={h} fill={c(0)} rx={cfg.borderRadius ?? 3} />)}
+        <polyline points="11,26 30,18 49,21 68,10 87,14" fill="none" stroke={c(1)} strokeWidth={cfg.lineWidth || 2.5} />
+      </svg>;
+    case 'progress_rank':
+      return <div data-preview-type="progress_rank" className="flex h-16 flex-col justify-center gap-1.5 px-2">
+        {[90, 72, 54, 38].map((w, i) => (
+          <div key={i} style={{ height: cfg.barHeight || 6, borderRadius: 999, background: cfg.barTrackColor || '#e2e8f0', overflow: 'hidden' }}>
+            <div style={{ width: `${w}%`, height: '100%', borderRadius: 999, background: cfg.barFill || c(i) }} />
+          </div>
+        ))}
+      </div>;
     case 'pie':
       return <div className="mx-auto h-16 w-16 rounded-full" style={{
         background: `conic-gradient(${palette.slice(0, 5).map((p, i, a) => `${p} ${i * (100 / Math.min(a.length, 5))}% ${(i + 1) * (100 / Math.min(a.length, 5))}%`).join(',')})`,

@@ -6,14 +6,26 @@ import { chartQueryPool } from '@/lib/chartQueryPool';
 import { templateChartPayload, isDemoChart } from '@/lib/dashboardDemo';
 import { pageSizeOf } from '@/lib/dashboardDesign';
 import { boundParamKeys } from '@/lib/dashboardParamAssembly';
+import { parseI18nBlob } from '@/lib/i18nValue';
 
 export interface DashboardChart {
   id: number;
   dashboard_id: number;
   name: string;
+  /** 双语：{field: {locale: text}}，i18n 覆盖层（含 config['en-US'].title/description/content/label 等） */
+  i18n?: Record<string, any> | string;
+  /** 非默认语言下后端本地化时备份的中文事实源 */
+  name_zh?: string;
+  config_zh?: Record<string, any>;
+  /** B1 展示层映射（仅非默认语言下发）：列名/枚举值 → 英文标签；SQL/筛选/下钻仍用原值 */
+  label_map?: { columns?: Record<string, string>; values?: Record<string, string> } | string;
+  i18n_fallback_fields?: string[];
+  label_map_error?: string;
   chart_type: string;
   /** 旧版残留（服务端可能仍读出）：图表不再携带口径，写入口已拒收 SQL，渲染不再依赖它 */
   sql_query?: string | null;
+  /** 嵌入详情剥除 sql_query 后由服务端显式标记可刷新（widget_* 与演示图仍在前置分支排除） */
+  can_refresh?: boolean;
   semantic_query?: Record<string, any> | null;
   query_source?: 'raw_sql' | 'semantic';
   config: Record<string, any>;
@@ -73,12 +85,15 @@ export interface Dashboard {
   /** 服务端裁决: 仅看板属主/管理员可写; 角色授予的可见权不含编辑权(缺省=不可写) */
   editable?: boolean;
   /** 双语：{field: {locale: text}}；编辑页 English 输入位绑这里，中文事实源仍走 name/description */
-  i18n?: Record<string, Record<string, string>>;
+  i18n?: Record<string, any> | string;
   /** 英文界面下后端把中文事实源挪到 *_zh，避免英文界面保存把英文写进中文列（不可逆污染） */
   name_zh?: string;
   description_zh?: string;
+  params_zh?: DashboardParam[];
+  filters_zh?: Record<string, any>;
   /** 英文界面下未命中的字段清单（编辑页据此标『待补英文』） */
   i18n_fallback_fields?: string[];
+  label_map_error?: string;
 }
 
 export const DASHBOARD_STATUS_MAP: Record<DashboardStatus, { label: string; color: string }> = {
@@ -96,13 +111,15 @@ export const DASHBOARD_STATUS_MAP: Record<DashboardStatus, { label: string; colo
  * - 模板样式示例图（未绑源）由服务端原样回读演示缓存，前端不发起无效查询。
  */
 export function isRefreshableDataChart(chart: {
-  chart_type?: string; sql_query?: string | null; semantic_query?: Record<string, any> | null;
+  chart_type?: string; sql_query?: string | null; can_refresh?: boolean;
+  semantic_query?: Record<string, any> | null;
   source_type?: string; source_id?: number | null; config?: Record<string, any>;
 }): boolean {
   if (!chart || String(chart.chart_type || '').startsWith('widget_')) return false;
   if (chart.source_type === 'dataset' && chart.source_id) return true;
   if (chart.config?.as_bot_design) return true;
   if (isDemoChart(chart) && !chart.source_id) return false;
+  if (chart.can_refresh === true) return true;
   return !!(chart.sql_query || chart.semantic_query);
 }
 
@@ -293,6 +310,51 @@ let loadVersion = 0;
 let pageVersion = 0;
 let sessionVersion = 0;
 const refreshVersions = new Map<number, number>();
+const inflightEmbedRefreshes = new Map<string, Promise<any>>();
+
+// 与后端 dashboard_service._QUERY_CONFIG_KEYS 同口径：只有这些 config 键参与取数口径，
+// yCol/标题/颜色等纯展示键不参与（同一数据集的多张 KPI 卡正是展示键不同、取数口径相同）。
+const DATASET_QUERY_CONFIG_KEYS = [
+  'pageSize', 'limit', 'filters', 'order', 'dimensions', 'measures', 'metrics',
+  'datasource', 'datasource_id', 'as_bot_design',
+  'time_window', 'time_column', 'time_grain', 'time_range', 'time_start', 'time_end',
+];
+
+function stableJsonOf(value: any): string {
+  if (value === undefined) return 'null';
+  if (Array.isArray(value)) return `[${value.map(stableJsonOf).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${stableJsonOf(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function isEmbedPageLocation(): boolean {
+  if (typeof window === 'undefined') return false;
+  const p = window.location.pathname || '';
+  return p === '/embed' || p === '/embed.html' || p.startsWith('/embed/');
+}
+
+/** 嵌入单图在飞合并键：只覆盖普通数据集图（排除演示图 / AS-BOT 设计图 / 非 dataset 源）。 */
+export function embedDatasetRefreshKey(
+  chart: DashboardChart, dashId: number, body: any, session: number,
+): string | null {
+  if (String(chart.source_type || '') !== 'dataset' || !chart.source_id || isDemoChart(chart)) return null;
+  const raw = chart.config as any;
+  let cfg: Record<string, any> = raw || {};
+  if (typeof raw === 'string') {
+    try { cfg = JSON.parse(raw) || {}; } catch { cfg = {}; }
+  }
+  if (cfg.as_bot_design) return null;
+  const cfgView: Record<string, any> = {};
+  for (const k of DATASET_QUERY_CONFIG_KEYS) if (cfg[k] !== undefined) cfgView[k] = cfg[k];
+  return stableJsonOf({
+    session, dashId: Number(dashId), sourceId: Number(chart.source_id),
+    chartType: chart.chart_type || '', querySource: chart.query_source || '',
+    semanticQuery: chart.semantic_query || null, sqlQuery: chart.sql_query || '',
+    cfg: cfgView, body: body || {},
+  });
+}
 
 /** 看板标签归一：后端新接口回数组，但旧进程/缓存/JSON 文本列可能回字符串（甚至 '[]'），
  *  在入 store 的唯一收口处统一成干净字符串数组——否则管理页 `.forEach/.includes/.slice` 直接崩。 */
@@ -309,7 +371,14 @@ const toTags = (value: unknown): string[] => {
 
 /** 接口返回的看板归一为 store 形状（历史字段 pageParams 藏在 filters 里，两处同一口径） */
 export const normalizeDashboard = (d: Dashboard): Dashboard => ({
-  ...d, filters: d.filters || {}, charts: d.charts || [],
+  ...d,
+  i18n: parseI18nBlob(d.i18n),
+  filters: d.filters || {},
+  charts: (d.charts || []).map(c => ({
+    ...c,
+    i18n: parseI18nBlob(c.i18n),
+    label_map: c.label_map && typeof c.label_map === 'object' ? c.label_map : undefined,
+  })),
   page_params: d.page_params || d.filters?.pageParams || [],
   tags: toTags(d.tags),
 });
@@ -355,6 +424,7 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
     // 登出 / 切换工作空间：先终止未完成的图表查询，再推进会话版本
     chartQueryPool.cancelAll();
     ++loadVersion; ++pageVersion; ++sessionVersion; refreshVersions.clear();
+    inflightEmbedRefreshes.clear();
     set({ dashboards: [], listMode: 'full', listTotal: 0, listPage: 1, listPageSize: DEFAULT_LIST_PAGE_SIZE,
       listFilters: {},
       currentId: null, currentWorkspaceId: 0, loading: false, error: null,
@@ -696,6 +766,7 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
     chartQueryPool.cancelAll();
     ++sessionVersion;
     refreshVersions.clear();
+    inflightEmbedRefreshes.clear();
     set({ refreshing: false, refreshingChartIds: new Set() });
   },
 
@@ -764,9 +835,30 @@ export const useDashboardStore = create<DashboardState>((set, get) => ({
       if (extra?.page_size != null) body.page_size = extra.page_size;
       if (extra?.page_num != null) body.page_num = extra.page_num;
 
-      // 走图表查询专用池：渐进式（30 个图表也只同时跑 4 个，其余排队）、有超时、可随页面退出中止
-      const result = await chartQueryPool.run(signal =>
+      // 走图表查询专用池：渐进式（30 个图表也只同时跑 4 个，其余排队）、有超时、可随页面退出中止。
+      // 嵌入页在进池前合并「同看板 + 同取数口径 + 同参数」的在飞请求（嵌入 persist_cache=False，
+      // 不写服务端按图缓存，各图共享同一行列结果无旁路）：若放进池内再合并，空闲 follower 会占住
+      // 前端 chartQueryPool 与后端 viz_query_pool 各 4 个 worker 空等，把其它数据集查询堵在队外。
+      // 合并不缓存结果（Promise 落定即摘除）；每张卡仍各自写覆盖层/诊断并清理自身骨架状态。
+      const runRequest = () => chartQueryPool.run(signal =>
         client.post(`/dashboard/${dashId}/charts/${chartId}/refresh`, body, { signal }).then(r => r.data));
+      const chartMeta = get().dashboards.find(d => d.id === dashId)?.charts?.find(c => c.id === chartId);
+      const dedupKey = (isEmbedPageLocation() && chartMeta)
+        ? embedDatasetRefreshKey(chartMeta, dashId, body, session) : null;
+      let result: any;
+      if (dedupKey) {
+        let shared = inflightEmbedRefreshes.get(dedupKey);
+        if (!shared) {
+          const tracked: Promise<any> = runRequest().finally(() => {
+            if (inflightEmbedRefreshes.get(dedupKey) === tracked) inflightEmbedRefreshes.delete(dedupKey);
+          });
+          inflightEmbedRefreshes.set(dedupKey, tracked);
+          shared = tracked;
+        }
+        result = await shared;
+      } else {
+        result = await runRequest();
+      }
       if (!result.ok) {
         if (result.reason === 'cancelled') return false; // 退出页面是预期行为，不弹错
         if (session === sessionVersion) {

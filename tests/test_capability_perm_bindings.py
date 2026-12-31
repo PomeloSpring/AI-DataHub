@@ -111,7 +111,7 @@ def test_new_codes_are_narrow_and_active(conn):
         "tags:read": ("/api/tags*", "GET"),
         "playground:manage": ("/api/playground/queries*", "PUT,DELETE"),
         "lineage:manage": ("/api/lineage*", "POST"),
-        "embed:read": ("/api/embed/applications*,/api/embed/logs", "GET"),
+        "embed:read": ("/api/embed/applications*,/api/embed/logs,/api/embed/options*", "GET"),
         "embed:manage": ("/api/embed/applications*", "POST,PUT,DELETE"),
     }
     for code, (pattern, method) in expected.items():

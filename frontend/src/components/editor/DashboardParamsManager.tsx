@@ -11,10 +11,12 @@
  * 因此这里给一份实现（编辑器与列表页弹窗共用），形状用 `PARAM_SHAPES` 统一词汇，
  * 并显式标出"画布控件已驱动"的键，让"要不要留这一条"成为看得见的决定。
  */
-import { Plus, Trash2, Wand2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Plus, Trash2, Wand2 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Switch } from '@/components/ui/switch';
+import { filterBarConfigOf, filterBarParamRows, type FilterBarConfig } from '@/lib/dashboardDesign';
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
@@ -79,9 +81,13 @@ export interface Props {
   onChange: (next: { params: DashboardParam[]; page_params: PageParam[] }) => void;
   /** 把遗留参数搬到看板参数并放一个控件到画布（只有编辑器有画布） */
   onConvertToControl?: (param: DashboardParam, shape: ParamShape) => void;
+  /** 紧凑筛选栏外观与联动配置（不传则不渲染该区，兼容纯参数编辑场景） */
+  filterBar?: FilterBarConfig;
+  onFilterBarChange?: (next: FilterBarConfig) => void;
 }
 
-export default function DashboardParamsManager({ params = [], pageParams = [], charts, onChange, onConvertToControl }: Props) {
+export default function DashboardParamsManager({ params = [], pageParams = [], charts, onChange, onConvertToControl, filterBar, onFilterBarChange }: Props) {
+  const fb = filterBarConfigOf({ filterBar });
   const { t } = useTranslation('ui');
   const rows = toParamRows(params, pageParams);
   const driven = charts ? boundParamKeys(charts) : [];
@@ -97,6 +103,34 @@ export default function DashboardParamsManager({ params = [], pageParams = [], c
   const add = (via: ParamRow['via']) => onChange(fromParamRows(
     [...rows, { via, index: rows.filter(r => r.via === via).length, name: '', label: '',
       shape: 'string', defaultValue: '', options: [], readonly: false }], params, pageParams));
+
+  // 筛选栏项目顺序：只列「真能出现在顶部筛选栏」的键（排除空名、重复名与画布控件已驱动的键），
+  // 排序算法与运行态 filterBarParamRows 同源；显隐/排序只写 filters.filterBar，不回写 params 行，
+  // 避免把对象形态的默认值（如 {days:30}）经文本框模型改写坏。
+  const barCandidates = (() => {
+    const seen = new Set<string>();
+    const list: { param: { name: string }; label: string }[] = [];
+    for (const r of rows) {
+      const name = r.name.trim();
+      if (!name || driven.includes(name) || seen.has(name)) continue;
+      seen.add(name);
+      list.push({ param: { name }, label: r.label.trim() || name });
+    }
+    return filterBarParamRows(list, { hiddenParams: [], paramOrder: fb.paramOrder });
+  })();
+  const moveBarItem = (index: number, delta: number) => {
+    const nextIdx = index + delta;
+    if (!onFilterBarChange || nextIdx < 0 || nextIdx >= barCandidates.length) return;
+    const names = barCandidates.map(i => i.param.name);
+    const [moved] = names.splice(index, 1);
+    names.splice(nextIdx, 0, moved);
+    onFilterBarChange({ ...fb, paramOrder: names });
+  };
+  const toggleBarItem = (name: string, visible: boolean) => {
+    if (!onFilterBarChange) return;
+    const next = visible ? fb.hiddenParams.filter(n => n !== name) : Array.from(new Set([...fb.hiddenParams, name]));
+    onFilterBarChange({ ...fb, hiddenParams: next });
+  };
 
   const section = (via: ParamRow['via'], title: string, hint: string) => {
     const items = rows.filter(r => r.via === via);
@@ -180,6 +214,69 @@ export default function DashboardParamsManager({ params = [], pageParams = [], c
     {dup && <p role="alert" className="text-xs text-destructive">
       参数名需唯一且只能由字母/数字/下划线组成（不能以数字开头），当前填写不合法，未写入。
     </p>}
+    {onFilterBarChange && <section className="space-y-3 rounded border p-3" aria-label="紧凑筛选栏设置">
+      <div className="flex items-center gap-3">
+        <h3 className="text-sm font-medium">紧凑筛选栏</h3>
+        <Switch aria-label="启用紧凑筛选栏" checked={fb.enabled}
+          onCheckedChange={v => onFilterBarChange({ ...fb, enabled: v })} />
+        <span className="text-xs text-muted-foreground">开启后顶部参数带改为横排紧凑筛选栏（预设时间窗、全部选项、查询/更新时间）</span>
+      </div>
+      {fb.enabled && <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-4 text-xs">
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" className="h-3.5 w-3.5 accent-primary" checked={fb.sticky}
+              aria-label="筛选栏吸顶显示"
+              onChange={e => onFilterBarChange({ ...fb, sticky: e.target.checked })} />
+            吸顶显示
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" className="h-3.5 w-3.5 accent-primary" checked={fb.autoApply}
+              aria-label="参数变更自动查询"
+              onChange={e => onFilterBarChange({ ...fb, autoApply: e.target.checked })} />
+            参数变更自动查询（防抖 400ms）
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" className="h-3.5 w-3.5 accent-primary" checked={fb.showUpdatedAt}
+              aria-label="显示最近更新时间"
+              onChange={e => onFilterBarChange({ ...fb, showUpdatedAt: e.target.checked })} />
+            显示更新时间
+          </label>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-muted-foreground">筛选栏说明</span>
+          <Input aria-label="筛选栏说明" className="h-8 max-w-md flex-1 text-xs" value={fb.subtitle}
+            placeholder="如：数据每 15 分钟更新，默认统计近 90 天"
+            onChange={e => onFilterBarChange({ ...fb, subtitle: e.target.value })} />
+        </div>
+        <div className="space-y-1.5 rounded border bg-muted/10 p-2.5" aria-label="紧凑筛选栏项目">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-medium">筛选栏项目（顺序与显示）</span>
+            <span className="text-[10px] text-muted-foreground">隐藏的参数仍随取数下发，只是不在顶部显示；画布控件驱动的键不重复列出</span>
+          </div>
+          {barCandidates.length === 0 ? (
+            <p className="text-xs text-muted-foreground">暂无可出现在筛选栏的参数（未添加参数，或都已由画布控件驱动）。</p>
+          ) : barCandidates.map((item, idx) => {
+            const name = item.param.name;
+            const visible = !fb.hiddenParams.includes(name);
+            return (
+              <div key={name} className="flex items-center gap-2 rounded border bg-background px-2 py-1 text-xs">
+                <label className="flex flex-1 items-center gap-2">
+                  <input type="checkbox" className="h-3.5 w-3.5 accent-primary" checked={visible}
+                    aria-label={`筛选栏显示 ${name}`}
+                    onChange={e => toggleBarItem(name, e.target.checked)} />
+                  <span className={visible ? '' : 'text-muted-foreground line-through'}>{item.label}</span>
+                  <span className="text-[10px] text-muted-foreground">{name}</span>
+                </label>
+                <Button type="button" size="icon" variant="ghost" className="h-6 w-6" aria-label={`上移 ${name}`}
+                  disabled={idx === 0} onClick={() => moveBarItem(idx, -1)}><ArrowUp className="h-3.5 w-3.5" /></Button>
+                <Button type="button" size="icon" variant="ghost" className="h-6 w-6" aria-label={`下移 ${name}`}
+                  disabled={idx === barCandidates.length - 1} onClick={() => moveBarItem(idx, 1)}><ArrowDown className="h-3.5 w-3.5" /></Button>
+              </div>
+            );
+          })}
+        </div>
+      </div>}
+    </section>}
   </div>;
 }
 

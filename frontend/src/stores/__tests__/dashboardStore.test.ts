@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { useDashboardStore, isRefreshableDataChart, type Dashboard, type DashboardChart } from '../dashboardStore'
 import { toast } from '@/lib/toast'
 
@@ -887,5 +887,92 @@ describe('看板清单服务端真分页（store 侧）', () => {
     const tags = await useDashboardStore.getState().loadDashboardTags(3);
     expect(vi.mocked(client.get).mock.calls[0][0]).toBe('/dashboard/tags?workspace_id=3');
     expect(tags).toEqual(['订单', '库存']);
+  });
+
+  describe('嵌入页预池在飞合并（仅嵌入生效、不缓存结果、错误各自落卡）', () => {
+    const dsChart = (id: number, extra: Partial<DashboardChart> = {}) => makeChart({
+      id, dashboard_id: 10, chart_type: 'big_number_trend', sql_query: '',
+      source_type: 'dataset', source_id: 311, config: { pageSize: 20 }, ...extra,
+    });
+
+    beforeEach(() => {
+      window.history.replaceState({}, '', '/embed/view/10');
+      useDashboardStore.getState().cancelChartRefresh();
+      vi.mocked(client.post).mockReset();
+    });
+
+    afterEach(() => {
+      window.history.replaceState({}, '', '/');
+      useDashboardStore.getState().cancelChartRefresh();
+      vi.restoreAllMocks();
+    });
+
+    it('4 张同数据集同口径 KPI（展示 yCol 不同）只发 1 次请求，4 张卡各自落数据并清骨架', async () => {
+      const charts = [
+        dsChart(1, { config: { pageSize: 20, yCol: '在线设备数' } }),
+        dsChart(2, { config: { pageSize: 20, yCol: '离线设备数' } }),
+        dsChart(3, { config: { pageSize: 20, yCol: '告警数' } }),
+        dsChart(4, { config: { pageSize: 20, yCol: '过保数' } }),
+      ];
+      useDashboardStore.setState({
+        dashboards: [makeDashboard({ id: 10, charts })], currentId: 10, chartCache: {}, refreshingChartIds: new Set(),
+      });
+      let release!: (v: any) => void;
+      vi.mocked(client.post).mockReturnValue(new Promise(r => { release = r; }) as any);
+
+      const ps = charts.map(c => useDashboardStore.getState().refreshSingleChart(c.id, { dashboardId: 10 }));
+      expect(vi.mocked(client.post)).toHaveBeenCalledTimes(1);
+      expect([...useDashboardStore.getState().refreshingChartIds].sort()).toEqual([1, 2, 3, 4]);
+
+      release({ data: { columns: ['在线设备数', '离线设备数'], rows: [[9, 1]] } });
+      expect(await Promise.all(ps)).toEqual([true, true, true, true]);
+      for (const id of [1, 2, 3, 4]) {
+        expect(JSON.parse(useDashboardStore.getState().chartCache[id]!).rows).toEqual([[9, 1]]);
+      }
+      expect(useDashboardStore.getState().refreshingChartIds.size).toBe(0);
+
+      // 在飞结束后再次刷新必须重新发请求（合并不做结果缓存）
+      mockPost({ columns: ['v'], rows: [[10]] });
+      await expect(useDashboardStore.getState().refreshSingleChart(1, { dashboardId: 10 })).resolves.toBe(true);
+      expect(vi.mocked(client.post)).toHaveBeenCalledTimes(2);
+    });
+
+    it('负向：不同 limit / 不同数据集不合并；非嵌入页面同口径也不合并（原生写服务端缓存不受影响）', async () => {
+      mockPost({ columns: ['v'], rows: [[1]] });
+      const diff = [
+        dsChart(1, { config: { limit: 100 } }),
+        dsChart(2, { config: { limit: 200 } }),
+        dsChart(3, { source_id: 312 }),
+      ];
+      useDashboardStore.setState({ dashboards: [makeDashboard({ id: 10, charts: diff })], currentId: 10 });
+      await Promise.all(diff.map(c => useDashboardStore.getState().refreshSingleChart(c.id, { dashboardId: 10 })));
+      expect(vi.mocked(client.post)).toHaveBeenCalledTimes(3);
+
+      vi.mocked(client.post).mockClear();
+      window.history.replaceState({}, '', '/dashboard/10');
+      const same = [dsChart(1), dsChart(2)];
+      useDashboardStore.setState({ dashboards: [makeDashboard({ id: 10, charts: same })], currentId: 10 });
+      await Promise.all(same.map(c => useDashboardStore.getState().refreshSingleChart(c.id, { dashboardId: 10 })));
+      expect(vi.mocked(client.post)).toHaveBeenCalledTimes(2);
+    });
+
+    it('合并请求失败：4 张卡都返回 false 且各自留下服务端可读错因，不写假数据', async () => {
+      vi.spyOn(toast, 'error').mockImplementation(() => '');
+      const charts = [dsChart(1), dsChart(2), dsChart(3), dsChart(4)];
+      useDashboardStore.setState({
+        dashboards: [makeDashboard({ id: 10, charts })], currentId: 10,
+        chartCache: {}, paramDiagnostics: {}, refreshingChartIds: new Set(),
+      });
+      vi.mocked(client.post).mockRejectedValue({ response: { data: { detail: '数据源并发已满，请稍后重试' } } });
+
+      const results = await Promise.all(charts.map(c => useDashboardStore.getState().refreshSingleChart(c.id, { dashboardId: 10 })));
+      expect(results).toEqual([false, false, false, false]);
+      expect(vi.mocked(client.post)).toHaveBeenCalledTimes(1);
+      for (const id of [1, 2, 3, 4]) {
+        expect(useDashboardStore.getState().paramDiagnostics[id]?.notice).toContain('数据源并发已满');
+        expect(useDashboardStore.getState().chartCache[id]).toBeUndefined();
+      }
+      expect(useDashboardStore.getState().refreshingChartIds.size).toBe(0);
+    });
   });
 });

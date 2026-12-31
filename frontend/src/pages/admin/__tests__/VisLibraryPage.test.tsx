@@ -102,7 +102,7 @@ describe('UI 字模库管理页 — 卡片清单', () => {
     fireEvent.click(await screen.findByRole('button', { name: '控件样式' }));
     // 防抖 + 服务端 q 过滤落地后才收敛到 1 条（拿“共 1 个”作为分页结果就绪的信号，不拿防抖前的全量渲染充数）
     fireEvent.change(screen.getByLabelText('搜索字模'), { target: { value: '科技风' } });
-    expect(await screen.findByText('1 个字模')).toBeInTheDocument();
+    expect(await screen.findByText('1个字模')).toBeInTheDocument();
     expect(screen.getByText('控件·科技风')).toBeInTheDocument();
     expect(screen.queryByText('下拉框·AS')).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('搜索字模'), { target: { value: '不存在' } });

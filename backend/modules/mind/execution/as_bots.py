@@ -290,6 +290,114 @@ def resolve_selectable_as_bots(workspace_id: int, user_role: str = "", user_id: 
             + _normalize_rows(extra, "extra", include_unavailable))
 
 
+def _mcp_union_rows(role_ids: list[int]) -> list[dict]:
+    """MCP 网关并集候选（角色绑定 ∪ 角色额外授权启用 bot），与 Chat 默认候选池分离。"""
+    placeholders = ", ".join(["%s"] * len(role_ids))
+    role_bound = _query(
+        f"SELECT * FROM adh_as_bots WHERE role_id IN ({placeholders}) AND is_active = 1 ORDER BY id",
+        tuple(role_ids),
+    )
+    extra = _query(
+        f"SELECT b.* FROM adh_as_bots b "
+        f"JOIN adh_role_as_bot_grants g ON g.as_bot_key = b.as_bot_key "
+        f"WHERE g.role_id IN ({placeholders}) AND b.is_active = 1 ORDER BY b.id",
+        tuple(role_ids),
+    )
+    seen = {r["as_bot_key"] for r in role_bound}
+    extra = [r for r in extra if r["as_bot_key"] not in seen]
+    # 任一 bot 工具配置非法时 fail-loud（不静默剔掉它的能力再报并集可用）
+    return (_normalize_rows(role_bound, "role", False)
+            + _normalize_rows(extra, "extra", False))
+
+
+def resolve_mcp_union_bots(workspace_id: int, user_role: str = "", user_id: int = 0,
+                           use_cache: bool = False, live: bool = False) -> list[dict]:
+    """供外部 MCP 网关合并的可达 AS-BOT 集 = 角色绑定 ∪ 角色额外授权（均须 is_active=1）。
+
+    只给外部 MCP 网关用；Chat 默认解析 `resolve_as_bots(..., as_bot_key="")` 仍只读角色绑定。
+    缓存只存配置事实（`KEY_AS_BOTS` 命名空间，写入口统一 blast invalidate），不存裁决结果。
+    """
+    if user_id:
+        role_ids = _role_ids_of_user(user_id, workspace_id, use_cache, live)
+    elif user_role:
+        role_ids = _role_ids_of_name(user_role, use_cache, live)
+    else:
+        role_ids = []
+    if not role_ids:
+        return []
+    if not use_cache:
+        return _mcp_union_rows(role_ids)
+    key = f"{config_cache.KEY_AS_BOTS}mcp_union:{','.join(str(x) for x in sorted(role_ids))}"
+    return config_cache.get_or_set(key, lambda: _mcp_union_rows(role_ids), live=live)
+
+
+def merge_as_bots_for_mcp(bots: list[dict], token_as_bot_key: str = "") -> dict:
+    """把角色可达的多个 AS-BOT 合并成确定性的并集配置（供 `compile_policy`）。
+
+    合并口径（用户拍板：用户角色能使用的内容决定 MCP 能开放的能力范围）：
+    - 锚点 bot 提供 persona / system_prompt / models / execution_layer_id 与主键标识：优先
+      角色绑定默认 bot（无角色绑定时取令牌指定 bot 或首个可达 bot），使 `ExternalMcpRuntime.verify()`
+      的 `resolve_as_bots` 复核稳定命中同一锚点，同时撤掉任一来源 bot 都会改变 digest 触发重连；
+    - `tools.mcp` / `standard` / `external` / `knowledge_base_ids` / `skills` 取并集；
+    - `functions.disabled` 取**交集**（单 bot 的关闭只约束自己，不替别的 bot 关功能）；
+    - 令牌 `as_bot_key` 非空时只校验其仍在角色可达集内（被撤权即 fail-closed 拒），**不据此收窄并集**。
+    """
+    bots = list(bots or [])
+    if not bots:
+        raise PermissionError("当前角色未绑定任何可用 AS-BOT，无法继承 MCP 能力")
+    by_key = {str(b.get("as_bot_key") or ""): b for b in bots}
+    token_key = str(token_as_bot_key or "").strip()
+    if token_key and token_key not in by_key:
+        raise PermissionError("令牌指定的 AS-BOT 不在当前角色的可用范围内（可能已撤权），请重新签发令牌")
+    role_bound = [b for b in bots if b.get("grant_source") == "role"]
+    if role_bound:
+        anchor = default_as_bot(role_bound)
+    else:
+        anchor = by_key.get(token_key) or default_as_bot(bots)
+    anchor_tools = anchor.get("tools") or {}
+
+    external: dict[str, list[str]] = {}
+    for b in bots:
+        for sid, names in ((b.get("tools") or {}).get("external") or {}).items():
+            bucket = external.setdefault(str(sid), [])
+            for n in names or []:
+                if n and n not in bucket:
+                    bucket.append(n)
+    mcp_ids = sorted(set(collect_mcp_server_ids(bots)) | {
+        int(sid) for sid in external if str(sid).isdigit() and int(sid) > 0})
+    for mid in mcp_ids:
+        external.setdefault(str(mid), [])
+    # compile_policy 要求 set(external) == {str(mcp_server_ids)}，两边键集必须对齐
+    external = {sid: sorted(names) for sid, names in
+                sorted(external.items(), key=lambda kv: int(kv[0]))}
+
+    mcp = collect_mcp_tool_selection(bots)
+    mcp = {g: sorted(names) for g, names in sorted(mcp.items()) if names}
+    disabled_sets = [
+        set(((b.get("tools") or {}).get("functions") or {}).get("disabled") or [])
+        for b in bots
+    ]
+    disabled_common = sorted(set.intersection(*disabled_sets)) if disabled_sets else []
+
+    tools = {
+        "groups": sorted(mcp),
+        "standard": sorted(set(collect_standard_tools(bots))),
+        "mcp": mcp,
+        "external": external,
+        "functions": {"disabled": disabled_common},
+        "delegates": list(anchor_tools.get("delegates") or []),
+    }
+    out = dict(anchor)
+    out.update({
+        "tools": tools,
+        "mcp_server_ids": mcp_ids,
+        "knowledge_base_ids": sorted(set(collect_knowledge_base_ids(bots))),
+        "skills": sorted(set(collect_skill_names(bots))),
+        "grant_source": "mcp_union",
+    })
+    return out
+
+
 def resolve_delegatable_as_bots(workspace_id: int, user_role: str = "", user_id: int = 0,
                                 declared_keys=None, main_key: str = "") -> list[dict]:
     """本轮**可协调**的子智能体行 = `tools.delegates` 声明 ∩ 角色可达集。

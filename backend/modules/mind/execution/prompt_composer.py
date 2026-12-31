@@ -18,18 +18,18 @@ logger = logging.getLogger(__name__)
 
 # 统一语义层取数规范 —— 注入执行层系统提示词,强制 LLM 走声明式语义查询而非裸 SQL。
 SEMANTIC_QUERY_RULES = """## 数据查询规范（统一语义层）
-- 本体（对象/指标/维度/关联）是唯一权威的取数入口，取数**只能**走 `run_semantic_query`：
-  你只产出**声明式意图**（{object, metrics[], dimensions[], filters[], order[], limit,
-  time_grain, time_window, time_range, params}），由语义层完成 intent→binding→plan→受控执行，
-  并自动施加权限/RLS/护栏/审计。
+- 本体（对象/指标/维度/关联）是权威语义层。首选 `run_semantic_query` 传**声明式意图**
+  （{object, metrics[], dimensions[], filters[], order[], limit, time_grain, time_window,
+  time_range, params}）直接出结论；跨源/跨对象编译不出或语义层算不了时，若本轮允许明细导出与
+  沙箱脚本，按技能正文「分步落盘与沙箱脚本协同」走同一治理链落盘计算（权限/RLS/审计同效）。
 - **意图三要素齐备**：每个取数问题先抽出「指标 / 维度 / 时间」再组装 intent——指标进 metrics[]、
   分组维度进 dimensions[]、时间进 time_window/time_range。缺哪个要素或名称拿不准，查
   `knowledge_search` 的语义层语料；仍不确定必须向用户回抛候选并等待选择，不臆造。
   语料命中只证明名称存在，不等于用户已经确认该口径。
 - **严禁**自己编写 SQL，也禁止任何形式的“生成 SQL 后执行”；intent 中任何 sql/raw_sql/statement
   字段都会被直接拒绝。
-- **先查再答：三类问题必须检索**（每轮最多一次 `knowledge_search`，多个问法一次传进 `questions`，
-  工具内已并发检索；拆成多轮 = 多烧一个模型往返）：
+- **先查再答：三类问题必须检索**（多个问法一次传进 `knowledge_search` 的 `questions` 并发检索，
+  不把同轮能并查的词拆成无谓串行往返）：
   (a) 名称拿不到——目录里无匹配名，或返回未绑定/无法解析：查口径与业务背景后按目录原文名重试一次；
   (b) 业务实体的**身份或归属**不明——一条 URL/域名/落地页是谁家的、归哪个站点，`channel=`/`utm_*`
       是什么渠道，某个活动名/业务黑话指什么：这类事实目录里没有、只在知识库登记，猜错就取回错数；
@@ -44,8 +44,8 @@ SEMANTIC_QUERY_RULES = """## 数据查询规范（统一语义层）
   **服务端解析**裁决（精确名→别名→模糊回抛候选），解析不过会回抛近似候选，照它转给用户选择，不臆造、不重试猜名。
   `knowledge_search` 对口径解释、业务背景、数据集参数清单权威，标「外部只读语料」的库只作背景与资料事实；
   `doc_stale=true` 时不得据文档发明名称（拿不准就回抛候选）；返回 `hit_object_keys` 时优先直接以其 key 作为 object。
-- **系统工具边界**：`get_glossary`、`query_by_tags` 是**系统工具**，取数问答不调用。`get_metrics` 只读指标/维度目录、
-  **不返回数据行**：拿不准名称或要确认「有没有这个指标/维度」时用它发现；取数仍走 `run_semantic_query` / `query_dataset`。
+- **目录工具边界**：`get_glossary`、`query_by_tags` 取数问答不调用。`get_metrics` 查指标/字典维度（非对象全部属性）；
+  对象可分组/过滤属性用 `search_ontology(object_key=..., layers=["properties"])` 核对业务属性名（同样可进 dimensions/filters）。
 - **业务本体路由**（`routes[]` 是「概念 → 目标源本体」的路由索引，本身不提供数据）：
   ① `target_object_key` 作 object；无该字段用 `hit_object_keys`；两者都无则是**源级路由**——先用
      `datasource` 定源，再在源内用知识检索定位对象；
@@ -57,11 +57,9 @@ SEMANTIC_QUERY_RULES = """## 数据查询规范（统一语义层）
 - 指标/维度名必须从「平台同步语义层文档」原文复制（name 或任一 alias 都合法）；告警提示「无法解析」时，
   把近似候选与差别交给用户选择，不得自行判断候选就是用户所要，也不得从清单里选“最贴近”的重试——
   系统不会自动绑定近似名（宁缺勿错）。
-- **跨对象字段用「对象key.名称」限定**：要分组/过滤的字段在本对象上没有、而在关联对象上时（典型：商户看板里
-  「按第三方集成用户类型看」——类型列在用户企业关系上），dimensions 写 `["<object_key>.<维度名>"]`
-  （key 取检索返回的 object/对象 key，如 `user_company_membership.用户类型`）。语义层按本体
-  links 的单跳关联自动 JOIN（最多 2 跳）；返回「无关联路径」= 该关系未建模/未配 join，返回「多条同长度
-  关联路径」= 口径不唯一——两者都**不得**改用裸 SQL，也不得静默丢掉该维度，按告警给出的候选向用户确认口径。
+- **跨对象字段**：dimensions 可写 `"<object_key>.<名称>"` 走本体 links（最多 2 跳）；报「无关联路径」/「多条路径」或
+  跨对象累计失败 ≥2 次即停止换链重试：改各单对象导出落盘+脚本关联（细则见技能正文，关联键与口径先核实/确认）
+  或如实说明缺口。不得静默丢维度、拿代理口径冒充原口径或写裸 SQL。
 - **时间必须落成参数**：统计区间的红线与方言无关的写法要求见末尾「平台硬约束」段，
   参数名与取值以工具定义为准；枚举维度结果已自动翻成业务名，结论直接用业务名。
 - **工具返回字段怎么用**（契约，不是可选提示）：
@@ -76,22 +74,35 @@ SEMANTIC_QUERY_RULES = """## 数据查询规范（统一语义层）
      （或用 `paths[].query_object` 走 `run_semantic_query`），`dataset_hint.dimensions/metrics` 可直接下钻。
      **不得**把各步 UV 并列查询拼转化率——没有顺序与窗口约束，转化率会系统性偏高（错数比无答案危害大）；
      `path_resolution=failed` 或无命中时如实说「该路径尚未建模/口径不可解析」，不自行拼接替代。
-- **探索预算（硬约束）**：整个取数最多 1 次 `knowledge_search`（多词一次传齐，未命中可换业务词重查 1 次）
-  + 1–2 次 `run_semantic_query`；命中即作答。
-  严禁循环试探物理结构（list_datasources / get_table_schema / search_metadata）、严禁同一名目反复改词重试。
-- **取不到就如实说**：`run_semantic_query` 返回「object 未绑定/未在本体中 bound」或目录确实没有该口径 →
-  告知用户该对象尚未建模或无法解析，建议补建模或联系管理员；**不得**换近义词反复试探、不得回退裸 SQL、
-  不得拿别的对象凑数。
+- **探索预算（硬约束）**：单源单一意图常规取数限 1 次 `knowledge_search`（未命中可换业务词重查 1 次）
+  + 1–2 次 `run_semantic_query`，命中即作答。跨源逐源/多站试取后扩散、探量门要求收窄后重试、按时间或
+  业务键区间分批取到 `truncated=false` 不受此上限卡死，但每次须有新增依据；严禁循环试探物理结构
+  （list_datasources / get_table_schema / search_metadata）与同一名目改词重试。
+- **缺口分类处置**：object 未绑定/目录确无该概念 → 说明未建模/未解析，建议补建模；**跨源、跨对象算不出 ≠ 未建模**，
+  优先走上述落盘脚本协同（与用户确认关联与口径）。不得换近义词空转、写裸 SQL 或拿别的对象/代理口径冒充。
 - **作业细则归口**：本轮绑定了查数类技能时（见「意图识别与技能分诊」），执行手法（名称重试、枚举与模板
   参数、分站编排剧本、分析剧本）以该技能正文为准；未绑定技能的角色按本段执行。"""
 
 
 # nl2sql 路径（execute_sql 已授权时）——语义层仍主路，受治理只读 SQL 为补充，二者均不旁路护城河。
 NL2SQL_QUERY_RULES = """## 数据查询规范（语义层主路 + 受治理 SQL 补充）
-- 已绑定本体对象/指标/维度**优先**用 `run_semantic_query`；仅当语义层表达不了（对象未建模/未绑定，
-  或需多表 JOIN、窗口函数、复杂子查询）且本会话已授权 `execute_sql` 时才写只读 SQL。`execute_sql`
-  同样是**受治理只读入口**（统一执行器：仅 SELECT/WITH、自动校验、自动补 LIMIT、权限/RLS/敏感屏蔽/
-  审计自动施加），**不是**裸连数据源。名称权威、时间参数与「统一语义层」段同口径。
+- 已绑定本体对象/指标/维度**优先**用 `run_semantic_query`（若本会话已授权且本轮模式未禁用）；仅当语义层
+  表达不了（对象未建模/未绑定、需多表 JOIN/窗口函数/复杂子查询、跨源无已登记关联需分步衔接、ES 专属语法）
+  且本会话已授权 `execute_sql` 且本轮模式允许时才写只读 SQL。`execute_sql` 同样是**受治理只读入口**
+  （统一执行器：仅 SELECT/WITH、权限/RLS/敏感屏蔽/审计自动施加），**不是**裸连数据源。业务指标/口径名称候选取
+  知识库 `dict_candidates`/`hit_object_keys` 或已授权 `get_metrics` 目录（服务端解析裁决；`get_glossary`/`query_by_tags`
+  不进链）；物理表列名仍以 `get_table_schema` 实测为准；统计区间按末尾「平台硬约束」段执行。
+- **跨源衔接**：本轮允许明细导出与脚本计算时，跨源/跨对象合并优先各源分步导出落盘交沙箱脚本关联（避免键集截断/超长 IN）。
+  **跨源两步法（无跨源 JOIN 时的受控衔接）**：只在已授权数据源间进行（传 `datasource`/`site` 业务名，
+  不传 id；关联键/口径不明先查 `knowledge_search` 的 `scenarios` 或问用户，不猜物理列）：先在 A 源取聚合
+  映射或关联键集合，确认返回**未截断**（`truncated=false` 且 `warnings` 无收紧/上限提示）后，再把键集合
+  或区间作为过滤到 B 源查询，由你在结果侧对齐合并。**截断的键清单（`truncated=true` 或
+  `returned_rows < fetched_rows`）严禁拿去另一源做 `IN`/`NOT IN` 全集**（会漏数/错排）——改为两侧各自
+  按时间窗与业务条件过滤聚合后对比，或缩小区间分批取全再合并。单源分批同理：带 `warnings` 的 LIMIT
+  收紧结果不是全量，按游标/范围续取或如实说明部分口径。
+- **ES 源写法边界**：ES 走 ES SQL 单层 SELECT（无 JOIN/子查询/CTE/窗口函数/OFFSET，非零 `LIMIT offset,count`
+  会被拒；标识符用双引号，text 字段分组/等值用 `.keyword`，`SUBSTRING(x,start,len)` 三参、`CONCAT` 两参，
+  先 `get_table_schema` 确认字段类型与时间字段形态）；跨页分批用 WHERE 时间或业务键范围推进，不靠 OFFSET。
 - 「语义层无法表达」**不包含本轮没定出站点/数据源**：`run_semantic_query` 回「需要先定站点/数据源」时，
   按提示补 `site`（站点业务名）或 `datasource`（源业务名）重试语义层；**不得**据此判定对象未建模/未绑定，
   更不得转去手写 SQL 绕开本体（历史缺陷：一个误写的「未绑定」文案让模型弃语义层去写 SQL，最终三重失败）。
@@ -99,7 +110,7 @@ NL2SQL_QUERY_RULES = """## 数据查询规范（语义层主路 + 受治理 SQL 
   错因类别与处置方向见末尾「平台硬约束」段（确定性缺陷不得说成抖动）。
 - `execute_sql` 规范：业务背景/指标口径/字段含义先用 `knowledge_search` 了解，不靠直接翻表结构猜业务语义；
   只有要把口径落到具体物理表/列时才 `get_table_schema`/`search_metadata`。查询形状（时间/过滤/聚合/JOIN）
-  在语义确认后自主组织，但不包含自行补用户未给的时间、维度或过滤范围；写 SQL 前必须先 `check_sql` 预检；
+  在语义确认后自主组织（时间谓词按已确定区间用目标方言函数写，不找 `time_window` SQL 参数），但不包含自行补用户未给的时间、维度或过滤范围；写 SQL 前必须先 `check_sql` 预检；
   huge 表无过滤谓词的全表扫描会被护栏拒绝，需加 WHERE。
 - **数据源选择**：`check_sql`/`execute_sql` 默认作用于会话已选源；多源时按「数据源拓扑」段的业务名
   （或 `list_datasources`，仅当已授权）用 `datasource` 参数指定，`routes[].datasource_name` 优先；
@@ -122,8 +133,8 @@ TOOL_ORCHESTRATION_RULES = """## 工具自主编排（按问题选武器，不�
   要**可查的名称与口径骨架** → `knowledge_search`（平台语义层语料）；
   要**数字** → `run_semantic_query`（语义层覆盖不到且本会话已授权时走受治理只读 SQL）。
   先查哪件、查几件、要不要并行由你判断：材料够了就别再补查，缺依据就先去查——**不规定你必须调用哪几个工具**。
-- 三条歪路都不许走：① 凭记忆答口径（该查不查）；② 换近义词反复试探、把一个简单问题拆成多轮；
-  ③ 把「只要解释」的定义题拖成取数工程。
+- 三条歪路都不许走：① 凭记忆答口径（该查不查）；② 换近义词反复试探、把单源一次能问完的问题无谓拆成多轮
+  （跨源逐源/分步衔接、有依据的下钻与按区间分批取全不算无谓拆轮）；③ 把「只要解释」的定义题拖成取数工程。
 - 探索预算管「无目的重复」，**不管该做的消歧**：为消除歧义查一次目录/知识库、或问用户一句，不算超预算。
 - 顺序是**先查、再谈有没有**：本轮没查过就没资格说「不知道/没登记/平台没这个口径」；查过确实无依据 → 如实说明并给
   下一步（补建模/补资料/缩小范围），不凭常识编造。未绑知识库或检索不可用要说清这层原因，**不得**讲成「该口径不存在」。
@@ -138,7 +149,8 @@ TOOL_ORCHESTRATION_RULES = """## 工具自主编排（按问题选武器，不�
   一次要确认多个**互相独立**的项（如通道、筛选口径、时间区间）时必须用 `questions` 逐项给（每项自带 2~4 个候选或开放式），
   **不得**把几个问题塞进同一个 `question` 文本，也不得把不同问题的候选混进同一个 `options` 列表。
 - 用户本轮/同一会话已确认且未改口，或会话已选站点、字典唯一精确口径已确定 → 直接做；
-  个人记忆不得自动补时间、维度或范围。做完**回显所用口径**。
+  个人记忆不得自动补时间、维度或范围（指自由记忆/经验条目不补口径；唯一例外是「用户固定偏好」槽位的
+  默认统计区间：本轮与会话都没给区间时按它补空并在首行回显来源，绝不覆盖本轮明示区间）。做完**回显所用口径**。
 - 语义确认前只做知识/目录/数据源/元数据检索，不调返回数据行的工具，也不先取一部分再问。一次问清，不连环反问；用户答过不再复述。
 - 多站语义通过后先取一个目标站点试取（优先会话当前站点，否则清单首个），校验对象/指标/维度、列形状、时间过滤和站点符合意图且无阻断告警。
 - 试取通过则保留结果并自动续取其余站点，跳过已取站点，不中途向用户问确认；试取为空、形状不符、时间过滤缺失或权限/绑定/执行报错则停止扩散，不静默换站。
@@ -513,13 +525,16 @@ def _select_skill_bodies(skills: list, capabilities: dict | None,
                       for s in capable)}
     missing = [n for n in pinned_names if n not in matched]
     if matched:
-        # 指定的优先占位, 剩余名额再按触发词命中补(不拿“多选一个”换掉用户点名的那个)
+        # 指定的优先占位（多个点名同属互斥组时按 pinned 传入顺序，模式钉选排在最前）, 剩余名额再按触发词命中补
         pinned_bodies: list = []
         group_owner: dict = {}
-        for s in capable:
-            if not (_skill_key(s) in matched or str(s.get("display_name") or "") in matched
-                    or str(s.get("name") or "") in matched):
-                continue
+        ordered_pinned = sorted(
+            (s for s in capable if _skill_key(s) in matched
+             or str(s.get("display_name") or "") in matched or str(s.get("name") or "") in matched),
+            key=lambda s: next(i for i, p in enumerate(pinned_names)
+                               if p in (_skill_key(s), str(s.get("name") or ""), str(s.get("display_name") or ""))),
+        )
+        for s in ordered_pinned:
             group = _group_key(s)
             if group and group in group_owner:
                 reasons[_skill_key(s)] = (f"与已指定的「{group_owner[group]}」同属互斥组 {group}，"
@@ -627,11 +642,23 @@ def select_native_skills(skills: list, capabilities: dict | None, question: str 
     available = _session_tool_suffixes(capabilities)
     reasons: dict = {}
     capable = _filter_capable(skills, available, reasons)
-    pinned_names = {str(x).strip() for x in (pinned or []) if str(x).strip()}
+    pinned_order = [str(x).strip() for x in (pinned or []) if str(x).strip()]
+    pinned_names = set(pinned_order)
     q_norm = (question or "").strip().lower()
+    # pinned（模式钉选或用户 `/` 点名）优先占位互斥组：不能因列表顺序靠后被未点名的同组技能挤掉
+    # （与 `_select_skill_bodies` 规则 4 同序；未点名时保持原顺序，行为不变）。
+    def _pin_rank(item):
+        s = item[1]
+        cands = (_skill_key(s), str(s.get("name") or ""), str(s.get("display_name") or ""))
+        for idx, p in enumerate(pinned_order):
+            if p in cands:
+                return (0, idx)
+        return (1, item[0])
+
+    ordered = [s for _i, s in sorted(enumerate(capable), key=_pin_rank)]
     visible: list = []
     group_owner: dict = {}
-    for s in capable:
+    for s in ordered:
         key = _skill_key(s)
         if key in reasons:
             continue
@@ -723,15 +750,17 @@ def _routing_lines(skills: list, capabilities: dict | None, native: bool = False
                 "`skill` = 上表反引号里的技能名（如 `data-analysis`，不要另起一个中文简称）；"
                 "再按细则决定参数与顺序。只凭「已绑定技能」里那行概述动手算违规，"
                 "装载之前也不得声称“已按该技能作业”。",
-                "- 一个问题跳多类时只按**主任务**取一份，其余在回答里说明；"
-                "纯解释、复述已有结果、闲聊确认不必装载。"]
+                "- 一个问题跳多类时只按**主任务**取一份作主剧本；跨源衔接或确需另一域专项方法时可再用 `Skill` "
+                "装载另一份已开放技能（互斥组同时只开放一份，已被常驻展开的那份不必再装载）。取数通道始终以"
+                "「本轮模式与能力边界」为准，多取一份细则不会解锁被禁工具；纯解释、闲聊确认不必装载。"]
     elif _progressive_disclosure(capabilities):
         tail = ["- 认到哪一类，动手前**先调** `load_skill_guide(\"<该类的技能名>\")` 取回作业细则"
                 "（技能名 = 上表反引号里的那个，如 `data-analysis`；不要另起一个中文简称），"
                 "再按细则决定参数与顺序；只凭「已绑定技能」里那行概述动手算违规，"
                 "取回之前也不得声称“已按该技能作业”。",
-                "- 一个问题跨多类时只按**主任务**取一份，其余在回答里说明；"
-                "纯解释、复述已有结果、闲聊确认不必取回。"]
+                "- 一个问题跨多类时只按**主任务**取一份作主剧本；跨源衔接或确需另一域专项方法时可再调 "
+                "`load_skill_guide` 取回另一份已绑定技能（互斥组本轮只展开一份，已常驻或已取回的不重复取）。"
+                "取数通道始终以「本轮模式与能力边界」为准，多取一份细则不会解锁被禁工具；纯解释、闲聊确认不必取回。"]
     else:
         tail = ["- 认到哪一类，该技能的作业细则会在本回合首次调用其域工具时随结果附带；"
                 "细则到达前，涉及该类的参数与顺序不得凭常识补。",
@@ -1305,10 +1334,10 @@ def _user_memory_lines(user_id: int, *, offer_persist: bool = False) -> str:
     if fixed_parts:
         lines.append("- " + " | ".join(fixed_parts))
     lines.append(
-        "- 这些是该用户**每轮的缺省口径**，不是参考背景：本轮用户没另行指定时必须按它取值"
+        "- 这些是该用户**每轮的缺省口径**，不是参考背景：本轮用户没另行指定且同一会话未确认过口径时必须按它取值"
         "（默认站点→`site`、默认统计区间→`time_window`/`time_range`、时间粒度→`time_grain`，"
-        "具体取值以工具定义为准），并在结论首行回显「按你的固定偏好：<本轮用了哪几条>」；"
-        "用户本轮明示的口径**覆盖**偏好，不得拿偏好压过本轮说法。")
+        "参数用于语义层；走 SQL 时把区间写成对应方言时间谓词），并在结论首行回显「按你的固定偏好：<本轮用了哪几条>」；"
+        "用户本轮明示或本会话已确认未改口的口径**覆盖**偏好，不得拿偏好压过本轮说法。")
     unset = [slot_labels[k] for k in query_slots if k not in {r["slot_key"] for r in fixed}]
     if offer_persist and unset:
         lines.append(
@@ -1430,24 +1459,47 @@ def _mode_boundary_lines(mode: str, capabilities: dict | None, sql_approval: str
     missing = slash_commands.missing_mode_tools(mode, available)
 
     lines = [f"## 本轮模式与能力边界（{label}）"]
-    lines.append(f"- 本轮模式：{label}（用户在本轮输入框显式选择）。模式只决定**取数通道与消歧方式**，"
+    if slash_commands.disambiguation_section(mode):
+        scale_txt = "本轮可在真实候选推测口径/关联并回显假设"
+    elif mode == "rigorous":
+        scale_txt = "本轮不自行推测口径/关联"
+    else:
+        scale_txt = "推测尺度按本模式规则"
+    lines.append(f"- 本轮模式：{label}（用户在本轮输入框显式选择）。模式决定**推测与消歧尺度**（{scale_txt}），"
                  "**不放大任何权限**：没授权的工具在任何模式下都调不到。")
+    sandbox_write_ok = ("bash" in available and "bash" not in deny
+                        and bool(({"write", "edit"} & available) - deny))
+    if sandbox_write_ok:
+        lines.append("- 沙箱自定义任务已放开：可用 write/edit/bash 自由写脚本、跑自定义计算、生成中间文件与交付产物，"
+                     "不必为省磁盘克制落盘（每轮收尾平台会把 /workspace 产物自动增量同步到 OSS，受用户自动上云开关与单文件上限约束、"
+                     "非每次写入实时上云）。**取数必须走系统治理工具**：沙箱脚本只加工本地已落盘/已生成文件，"
+                     "严禁连库、发网络请求取数或读写 /workspace 外路径；下载文件优先用系统注入的「文件产物交付约定」（若有）交付。")
     if missing:
         # 准入本应由 API 入口 403 拦掉；这里是纵深：真走到这里必须让模型如实说明，
         # 不得假装已按该模式执行（no-silent-degradation）。
         lines.append(f"- **本轮模式准入未满足**：缺少 {'、'.join(missing)} 工具授权。"
                      "不得声称已按该模式作业；请如实告知用户需管理员在「AS-BOT 配置」里授权这些工具。")
+    from backend.modules.mind.execution.sdk_tools import query_file_export as _qfe
     sql_channel = "execute_sql" in available and "execute_sql" not in deny
+    export_ok = _qfe.TOOL_NAME in available and _qfe.TOOL_NAME not in deny
     if sql_channel:
         lines.append("- 本轮取数通道：语义层 `run_semantic_query`（主路）+ 受治理只读 SQL"
                      "（`check_sql` 预检 → `execute_sql`，仅用于语义层表达不了的形状）。")
     else:
-        lines.append("- 本轮取数通道：**只有语义层** `run_semantic_query`。")
+        if export_ok:
+            lines.append("- 本轮取数通道：语义层治理链——`run_semantic_query` 直接查询优先；跨源/跨对象或语义层算不了时，"
+                         "可用已授权的语义明细导出（intent_json 方式，勿传 sql）落盘后写沙箱脚本计算，手法见技能正文。")
+        else:
+            lines.append("- 本轮取数通道：**只有语义层** `run_semantic_query`。")
     if denied:
         lines.append(f"- 本轮禁用工具（在册但本模式不可用）：{'、'.join(denied)}。")
-        lines.append(f"  - 原因：本模式只走语义层取数；需要自由 SQL 时请用户把模式切到「{slash_commands.sql_mode_label()}」。")
-        lines.append("  - 替代路径：改用 `run_semantic_query`；语义层确实表达不了时如实说明，"
-                     "不得改用别的通道冒充已取数。")
+        lines.append(f"  - 原因：本模式禁用自由 SQL 工具；需要自由 SQL 时请用户把模式切到「{slash_commands.sql_mode_label()}」。")
+        if export_ok:
+            lines.append("  - 替代路径：`run_semantic_query` 或语义明细导出（intent_json）落盘后沙箱脚本计算；"
+                         "关联键/口径与用户协作确认，不得冒充原口径或冒充已取数。")
+        else:
+            lines.append("  - 替代路径：改用 `run_semantic_query`；语义层确实表达不了时如实说明，"
+                         "不得改用别的通道冒充已取数。")
     if spec.get("approval"):
         # 未知档位直接抛（调用方已在上游 400），不静默回落默认档：
         # 那等于用户以为在逐条确认而实际自动执行。
@@ -1733,8 +1785,8 @@ def compose_system_prompt(
     # 但不得据文档自由文本发明名称：只取 `dict_candidates`/`hit_object_keys`（已与字典核对）那几个。
     # (与 SEMANTIC_QUERY_RULES 的名称来源双源一致；域名/URL/渠道参数/活动黑话这类业务事实只登记在知识库，
     # 目录里查不到，必须允许检索——旧措辞“仅当语义层取不到口径含义时”把这类检索堵死了，实测导致拿 0 行臆断采集口径。)
-    # （2026-11-27 口径更新：get_metrics/get_glossary/query_by_tags 归系统工具，取数链不再调用；
-    #  名称裁决移交服务端解析（精确名→别名→模糊回抛），知识库语料是唯一名称来源。）
+    # （口径对齐 SEMANTIC_QUERY_RULES「系统工具边界」：get_glossary/query_by_tags 归系统工具不进取数链；
+    #  get_metrics 已授权时可只读核对/发现名称；名称由服务端解析裁决，知识库语料是名称来源之一。）
     kb_lines = _knowledge_base_lines(knowledge_bases)
     if kb_lines:
         sections.append(
@@ -1742,8 +1794,8 @@ def compose_system_prompt(
             + "\n".join(kb_lines)
             + "\n- 语义层（对象/指标/维度/别名/枚举）随本体发布同步进这里的平台语料，**它本身就是名称来源**："
             "  `knowledge_search` 返回 `dict_candidates`/`hit_object_keys` 且未标 `doc_stale` 时，直接作为候选名称组装 intent；"
-            "  名称由服务端解析裁决（精确名→别名→模糊回抛候选），不得为核名调系统目录工具——"
-            "  `get_metrics`/`get_glossary`/`query_by_tags` 是系统工具（操作指标/术语/标签时才用），取数链不调用。"
+            "  名称由服务端解析裁决（精确名→别名→模糊回抛候选）。拿不准名称或要确认有没有该指标/维度时，"
+            "可用本会话已授权的 `get_metrics`（keyword 必填）只读核对目录；`get_glossary`/`query_by_tags` 是系统工具，取数链不调用。"
             "  业务实体的身份/归属（哪家的域名/落地页、什么渠道参数、活动黑话）只用 `knowledge_search` 查。"
             "  `dict_candidates`/`hit_object_keys` 之外的名称一律不得据知识库文档发明（如跨数据源/跨方言的幽灵对象）。")
 
@@ -1763,10 +1815,14 @@ def compose_system_prompt(
     if site_lines:
         sections.append("\n".join(site_lines))
 
-    # 取数规范(强约束):默认语义层唯一主路;仅当本会话已授权 execute_sql(nl2sql AS-BOT) 时
+    # 取数规范(强约束):默认语义层治理链主路;仅当本会话已授权 execute_sql 且本轮模式未禁用它时
     # 切换为"语义层主路 + 受治理 SQL 补充"双路径口径, 避免提示词与实际可用工具矛盾。
-    has_execute_sql = bool(capabilities) and any(
-        str(t.get("name", "")).endswith("execute_sql") for t in (capabilities.get("tools") or [])
+    has_execute_sql = (
+        bool(capabilities)
+        and "execute_sql" not in set(slash_commands.mode_deny_tools(mode))
+        and any(
+            str(t.get("name", "")).endswith("execute_sql") for t in (capabilities.get("tools") or [])
+        )
     )
     has_query_tools = bool(capabilities) and any(
         str(t.get("name", "")).endswith(("run_semantic_query", "execute_sql", "render_chart"))

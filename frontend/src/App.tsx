@@ -5,6 +5,7 @@ import { usePermissionStore } from './stores/permissionStore';
 import { useThemeStore, applyTheme } from './stores/themeStore';
 import WorkspaceLayout from './components/WorkspaceLayout';
 import { useThemePackGuard } from './components/ThemeMenuItems';
+import { useThemePackShell } from './hooks/useThemePackShell';
 import { WorkspaceEntry, WorkspaceBoundary } from './components/WorkspaceRoute';
 import SystemLayout from './components/SystemLayout';
 import DataPlatformLayout from './components/DataPlatformLayout';
@@ -38,7 +39,9 @@ import AsBotManager from './pages/admin/AsBotManager';
 import SkillsManager from './pages/admin/SkillsManager';
 import ScheduledTasks from './pages/admin/ScheduledTasks';
 import NotificationChannels from './pages/admin/NotificationChannels';
+import EmbedIntegrationPage from './pages/admin/EmbedIntegrationPage';
 import VisLibrary from './pages/admin/VisLibrary';
+import I18nManagementPage from './pages/admin/I18nManagementPage';
 import ReportTemplates from './pages/admin/ReportTemplates';
 import ReportView from './pages/ReportView';
 import KnowledgeBase from './pages/admin/KnowledgeBase';
@@ -115,6 +118,8 @@ export default function App() {
   // 主题包在 UI 字模库被禁用/下架时显式收口(切到可用主题并说明原因),
   // 不允许停在"外壳仍是该主题、图表已回退默认样式"的半截状态
   useThemePackGuard();
+  // 当前主题包带 shell 段时，系统外壳（侧栏/背景/主色/字体/圆角）跟随字模库即时联动
+  useThemePackShell();
 
   useEffect(() => {
     if (token && !loaded) loadPermissions();
@@ -282,6 +287,7 @@ export default function App() {
           {/* 版本化配置只管 Prompt; MCP 版本化已取消(服务本身由 MCP 配置页管理), skills 版本在 Skills 管理内做 */}
           <Route path="config-versions" element={<VersionedConfigEditor adapters={[createPromptAdapter()]} />} />
           <Route path="notification-channels" element={<NotificationChannels />} />
+          <Route path="embeds" element={<EmbedIntegrationPage />} />
           <Route path="report-templates" element={<ReportTemplates />} />
           <Route path="knowledge-base" element={<KnowledgeBase />} />
           {/* 旧本体图路由重定向到本体平台关系图谱 */}
@@ -305,6 +311,7 @@ export default function App() {
           <Route path="dashboards" element={<Dashboard />} />
           <Route path="dashboards/:dashboardId" element={<Analysis />} />
           <Route path="vis-library" element={<VisLibrary />} />
+          <Route path="i18n" element={<I18nManagementPage />} />
           {/* 系统 */}
           <Route path="monitoring" element={<Monitoring />} />
           <Route path="task-monitor" element={<TaskMonitor />} />

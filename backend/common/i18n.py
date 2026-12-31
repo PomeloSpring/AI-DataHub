@@ -21,6 +21,8 @@ English 后界面是英文、LLM 仍回中文，属于"配置面有、消费端�
 from __future__ import annotations
 
 import contextvars
+import copy
+import json
 import re
 
 SUPPORTED_LOCALES: tuple[str, ...] = ("zh-CN", "en-US")
@@ -293,6 +295,149 @@ def localize_display(row: dict, *, fields=(), overlays=()) -> list:
         row[f"{field}_zh"] = base
         row[field] = merge_overlay(base, overlay)
     return missing
+
+
+_I18N_DELETE = object()
+
+
+def parse_i18n_blob(value: object) -> dict:
+    """解析 i18n 列（兼容 pymysql 返回 JSON 字符串、二次编码字符串、dict、None）。"""
+    cur = value
+    for _ in range(2):
+        if isinstance(cur, dict):
+            return cur
+        if not isinstance(cur, str) or not cur.strip():
+            return {}
+        try:
+            cur = json.loads(cur)
+        except (ValueError, TypeError):
+            return {}
+    return cur if isinstance(cur, dict) else {}
+
+
+def _merge_i18n_value(base, patch):
+    if isinstance(patch, dict):
+        out = copy.deepcopy(base) if isinstance(base, dict) else {}
+        for key, val in patch.items():
+            merged = _merge_i18n_value(out.get(key), val)
+            if merged is _I18N_DELETE:
+                out.pop(key, None)
+            else:
+                out[key] = merged
+        return out if out else _I18N_DELETE
+    if patch is None:
+        return _I18N_DELETE
+    if isinstance(patch, str):
+        trimmed = patch.strip()
+        return trimmed if trimmed else _I18N_DELETE
+    if isinstance(patch, list):
+        # 稀疏列表（如 params['en-US']）整体替换该语言键；空列表 = 清除该语言键
+        return copy.deepcopy(patch) if patch else _I18N_DELETE
+    raise ValueError(f"i18n 覆盖层叶子值仅支持字符串/对象/数组，收到 {type(patch).__name__}")
+
+
+def merge_i18n_patch(base: object, patch: object) -> dict:
+    """带删除语义的 i18n 深合并（纯函数，不改 base）。
+
+    规则：
+    - dict 逐键递归合并（未出现在 patch 里的既有译文一律保留 → 双入口互不覆盖）；
+    - 叶子字符串 `""` 或纯空白、`None`、空列表 `[]` → 删除该键；
+    - 删除后变空的父级 dict / lang 子树一并清理，不残留空壳；
+    - 非 dict 顶层 patch 抛 ValueError（由路由转 400）。
+    """
+    if not isinstance(patch, dict):
+        raise ValueError("i18n 必须是 JSON 对象")
+    merged = _merge_i18n_value(base if isinstance(base, dict) else {}, patch)
+    return {} if merged is _I18N_DELETE else merged
+
+
+def localize_text_overlay(base: object, overlay: object, allowed_keys,
+                         *, missing_prefix: str = "") -> tuple:
+    """白名单文案键覆盖：只改 allowed_keys 里的非空字符串，绝不碰绑定键/枚举 value。
+
+    返回 (新 dict, 回落路径清单)。base 只有非空字符串键才计入回落（没副标题不算缺译）。
+    """
+    src = base if isinstance(base, dict) else {}
+    out = dict(src)
+    ov = overlay if isinstance(overlay, dict) else {}
+    missing: list = []
+    prefix = f"{missing_prefix}." if missing_prefix else ""
+    for key in allowed_keys:
+        zh = src.get(key)
+        has_zh = isinstance(zh, str) and bool(zh.strip())
+        en = ov.get(key)
+        if isinstance(en, str) and en.strip():
+            out[key] = en.strip()
+        elif has_zh:
+            missing.append(f"{prefix}{key}")
+    return out, missing
+
+
+def localize_named_list_overlay(base_list: object, overlay_list: object,
+                                text_keys=("label",), id_keys=("name", "key"),
+                                *, missing_prefix: str = "params") -> tuple:
+    """按稳定标识（name/key）对齐的稀疏列表覆盖：只改 text_keys，绝不动 name/default/type。
+
+    不按列表下标对齐（顺序变了会贴错标签）。overlay 只存已译项。
+    """
+    items = base_list if isinstance(base_list, list) else []
+    ov_by_id = {}
+    if isinstance(overlay_list, list):
+        for entry in overlay_list:
+            if not isinstance(entry, dict):
+                continue
+            for ik in id_keys:
+                ident = entry.get(ik)
+                if isinstance(ident, str) and ident:
+                    ov_by_id[ident] = entry
+                    break
+    out = []
+    missing: list = []
+    for item in items:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        cur = dict(item)
+        ident = ""
+        for ik in id_keys:
+            val = item.get(ik)
+            if isinstance(val, str) and val:
+                ident = val
+                break
+        ov = ov_by_id.get(ident) or {}
+        for tk in text_keys:
+            zh = item.get(tk)
+            has_zh = isinstance(zh, str) and bool(zh.strip())
+            en = ov.get(tk)
+            if isinstance(en, str) and en.strip():
+                cur[tk] = en.strip()
+            elif has_zh:
+                missing.append(f"{missing_prefix}.{ident}.{tk}")
+        out.append(cur)
+    return out, missing
+
+
+def localize_option_labels(options: object, option_labels: object,
+                           *, missing_key: str = "config.options") -> tuple:
+    """下拉/枚举选项显示名覆盖：只改 options[].label，绝不改 options[].value。"""
+    opts = options if isinstance(options, list) else []
+    labels = option_labels if isinstance(option_labels, dict) else {}
+    out = []
+    has_missing = False
+    for opt in opts:
+        if not isinstance(opt, dict):
+            out.append(opt)
+            continue
+        cur = dict(opt)
+        val = cur.get("value")
+        en = labels.get(str(val)) if val is not None else None
+        zh = cur.get("label")
+        if isinstance(en, str) and en.strip():
+            cur["label"] = en.strip()
+        elif isinstance(zh, str) and zh.strip() and val is not None:
+            has_missing = True
+        out.append(cur)
+    return out, ([missing_key] if has_missing else [])
 
 
 # ── 3. 产出语言（交付物：文章 / 报表 / 大屏）────────────────────────────

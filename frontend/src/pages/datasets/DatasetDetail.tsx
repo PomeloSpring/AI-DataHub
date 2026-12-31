@@ -27,6 +27,7 @@ import { hasPerm } from '../../stores/permissionStore';
 import DashboardChart, { CHART_TYPES } from '../../components/DashboardChart';
 import { CONTROL_LABELS, KIND_LABELS, ROLE_LABELS, VALUE_TYPE_LABELS } from '@/lib/dashboardParamAssembly';
 import { useChartDesign } from '@/hooks/useChartDesign';
+import { visualConfig } from '@/lib/dashboardDesign';
 import { FIELD_DISPLAY_FORMATS, applyFieldFormats } from '@/lib/fieldFormat';
 import { useTranslation } from 'react-i18next';
 import ShareDatasetDialog from './ShareDatasetDialog';
@@ -835,7 +836,7 @@ export function PreviewPanel({ datasetId, fields, ds, canExplain = false }: {
                 <Badge variant="outline" className="text-[10px]">{t("k_8acafb5e1f")}</Badge>
               </div>
               {(result.rows || []).length > 0 ? (
-                <div className="relative h-[320px]">
+                <div className="relative h-[320px]" style={{ background: visualConfig(presetChart.config).cardBg || undefined }}>
                   <DashboardChart
                     chartType={ds.chart_type}
                     data={preview}

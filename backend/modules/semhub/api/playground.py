@@ -194,11 +194,18 @@ def _fetch_table_columns(ds_id: Optional[int], table: str) -> Optional[list[str]
     psycopg2 为客户端参数插值(simple 协议), 参数化 execute 不触发 SLS 不支持的
     prepared statement。
     """
+    bare_table = str(table or "").strip().strip("`\"").rsplit(".", 1)[-1].strip("`\"")
     if ds_id:
         try:
             from backend.common.db import get_datasource_by_id
             from backend.common.db.datasource_db import is_remote_http
             row = get_datasource_by_id(ds_id)
+            if row and str(row.get("db_type") or "").lower() == "doris" and "." in str(table or ""):
+                # Doris 限定表（catalog.db.table / 非默认库 db.table）走实时 Doris 列元数据
+                from backend.core import lake_catalog
+                cols = lake_catalog.get_column_names(ds_id, table)
+                if cols:
+                    return cols
             if row and is_remote_http(row):
                 from backend.common.partner_query import partner_metadata_request
                 payload = partner_metadata_request(row, "list_columns", table=table)
@@ -207,6 +214,7 @@ def _fetch_table_columns(ds_id: Optional[int], table: str) -> Optional[list[str]
                     return cols
             else:
                 conn, db_type = _open_datasource(ds_id)
+                table = bare_table if "." in str(table or "") else table
                 try:
                     if db_type in ("mysql", "doris"):
                         with conn.cursor() as cur:

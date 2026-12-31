@@ -169,3 +169,24 @@ def test_illegal_name_is_skipped_before_touching_the_filesystem(tmp_path):
     out = asc.materialize_skills("qoder", tmp_path, [{"name": "bad,name"}])
     assert out["materialized"] == []
     assert "非法字符" in out["skipped"][0]["reason"]
+
+
+# ── 5. pinned 优先占互斥组（模式钉选不被绑定顺序靠前者挤掉）──────────────
+def test_pinned_skill_wins_exclusive_group_in_native_and_resident_paths():
+    """SOLO 钉 pro-analysis 而列表里 data-analysis 排前时，开放/常驻的必须是 pro-analysis。"""
+    from backend.modules.mind.execution.prompt_composer import _select_skill_bodies
+
+    skills = [_skill("data-analysis", requires=["run_semantic_query"], group="playbook"),
+              _skill("pro-analysis", requires=["execute_sql"], group="playbook")]
+    caps = _caps("run_semantic_query", "execute_sql")
+
+    visible, reasons = select_native_skills(skills, caps, pinned=["pro-analysis"])
+    assert visible == ["pro-analysis"]
+    assert "互斥组 playbook" in reasons["data-analysis"]
+
+    # 多个 pinned 同属互斥组时按 pinned 传入顺序（模式钉选排在 index 0）
+    bodies, _r, _m = _select_skill_bodies(skills, caps, "看下趋势",
+                                         pinned=["pro-analysis", "data-analysis"])
+    assert [b["name"] for b in bodies] == ["pro-analysis"]
+    # 未点名时保持绑定顺序（行为不变）
+    assert select_native_skills(skills, caps)[0] == ["data-analysis"]

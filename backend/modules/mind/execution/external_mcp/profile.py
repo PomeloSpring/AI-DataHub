@@ -91,7 +91,12 @@ def resolve_profile(identity: dict) -> dict:
         raise ExternalScopeError("令牌缺少可信用户身份", "OWNER_REQUIRED")
 
     ctx = ExecutionContext(user_id=user_id, workspace_id=workspace_id, datasource_id=0,
-                           extra={"as_bot_key": as_bot_key})
+                           extra={"as_bot_key": as_bot_key,
+                                  # 外部 MCP 能力面 = 用户角色可达 AS-BOT（角色绑定 ∪ 额外授权）并集；
+                                  # external_mcp_token_key 固定保存令牌原 key（后续 ctx.extra["as_bot_key"]
+                                  # 会被改写为锚点 key，token 校验必须仍读原 key）。
+                                  "external_mcp_union": True,
+                                  "external_mcp_token_key": as_bot_key})
     try:
         # 先不带 ceiling 解析一次，只为拿到 AS-BOT —— 它可能绑了执行层，而层的
         # allowed_tools 就是 ceiling 的来源（不先定层就无法算上限）。与无人值守同口径。
@@ -145,5 +150,8 @@ def resolve_profile(identity: dict) -> dict:
             "SOURCE_REQUIRED")
     return {"context": ctx, "policy": policy, "runtime": runtime, "sources": sources,
             "site_code": site,
+            "as_bot_name": str(policy.as_bot.get("display_name") or policy.as_bot.get("name")
+                               or policy.as_bot.get("as_bot_key") or ""),
+            "union_bots": list(ctx.extra.get("mcp_union_bots") or []),
             "site_labels": [str(s.get("display_name") or s.get("site_code")) for s in concrete],
             "layer": layer}

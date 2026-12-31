@@ -31,7 +31,7 @@ import i18n from '@/i18n';
  * 可见集与组目录一律取 GET /dashboard/groups/visible(服务端 fail-closed)。
  */
 export default function Analysis() {
-  const { t } = useTranslation(['dashboard', 'common']);
+  const { t, i18n: i18nHook } = useTranslation(['dashboard', 'common']);
   const params = useParams();
   const dashboardId = Number(params.dashboardId || params.id) || 0;
   const workspaceId = Number(params.workspaceId) || 0;
@@ -129,10 +129,16 @@ export default function Analysis() {
       setDetailLoading(false);
     }
   }, [t]);
+  // 切换语言：先清详情缓存再重拉（Accept-Language 由 client 拦截器带新语言）；不重置已填参数（adoptDashboard 保留 paramValues）。
+  useEffect(() => {
+    const onLanguageChanged = () => { detailCache.current.clear(); };
+    i18nHook.on('languageChanged', onLanguageChanged);
+    return () => { i18nHook.off('languageChanged', onLanguageChanged); };
+  }, [i18nHook]);
   useEffect(() => {
     if (managementPreview && dashboardId) void loadDetail(dashboardId);
     else if (groupMode && current?.id) void loadDetail(current.id);
-  }, [managementPreview, groupMode, dashboardId, current?.id, loadDetail]);
+  }, [managementPreview, groupMode, dashboardId, current?.id, loadDetail, i18nHook.resolvedLanguage]);
 
   const navigation = useDashboardNavigation(
     shownBoards,

@@ -28,9 +28,11 @@ ES 不再是独立的定义类型（内置通道已随阶段三退役）：ES �
 from __future__ import annotations
 from backend.common.role_names import is_admin_role
 
+import copy
 import json
 import logging
 import re
+import threading
 from typing import Callable
 
 from backend.common.db import execute_query, execute_write
@@ -68,6 +70,12 @@ _EXEC_FAIL_HINT_BY_CATEGORY = {
     "sql_shape": ("查询的聚合形状被数据源拒绝：SELECT 里的非聚合列既没进 GROUP BY，也没套聚合函数。"
                   "重试不会好：请在数据集字段定义里核对度量的聚合方式（正文已预聚合的列"
                   "不要再按维度二次聚合），或取消本次维度+度量的组合。"),
+    # 2026-12-30 补齐：上游 `classify_exec_failure` 已判出 query_timeout/ambiguous_column，
+    # 但这里漏配映射时兜底成了“连接/凭据不可用”，把超时说成凭据问题误导用户排查。
+    "query_timeout": ("查询已下发到数据源执行，但在读超时预算内未返回结果（这不是数据源连接或凭据问题）。"
+                      "请缩小时间范围或减少筛选区域后重试；若收窄后仍超时，请联系管理员优化该数据集的汇总口径。"),
+    "ambiguous_column": ("查询结果中存在无法唯一确定的同名列（确定性查询配置问题，重试不会恢复）。"
+                         "请检查数据集正文的关联字段并给列加上表别名限定后重试。"),
 }
 
 
@@ -292,6 +300,8 @@ def dataset_visible_to(ds: dict, identity: dict,
     """数据集可见性**唯一裁决**（清单/详情/取数/挂图共用，不得另写一套）。
 
     - 无可信身份 → 不可见（fail-closed，护栏 §2）；
+    - `identity.role_id`（嵌入按角色绑定）→ 只认角色数据集授权（adh_role_dataset_access）
+      且须为 workspace 可见，不做 admin/属主旁路；
     - admin → 全可见（管理面展示语义；数据行仍由 permission_enforcer 按查看者治理）；
     - 属主 → 恒可见（含 private：自己的产物必须自己能看到、能用）；
     - 其余 → 仅 `visibility='workspace'` 且命中角色数据集授权；空授权 = 不可见。
@@ -303,6 +313,16 @@ def dataset_visible_to(ds: dict, identity: dict,
     user_id = int(identity.get("user_id") or 0)
     if not user_id:
         return False
+    role_id = int(identity.get("role_id") or 0)
+    if role_id:
+        # 嵌入按角色绑定：只认角色数据集授权，绑定 admin 角色也不走 admin 旁路
+        if allowed_ids is None:
+            from backend.core.role_service import role_service
+            with role_service.bound_role_context(role_id):
+                allowed_ids = {int(v) for v in role_service.get_user_allowed_datasets(-role_id)}
+        if normalize_visibility(ds.get("visibility")) != "workspace":
+            return False
+        return int(ds.get("id") or 0) in {int(v) for v in allowed_ids}
     if is_admin_role(identity.get("role")):
         return True
     if int(ds.get("owner_id") or 0) == user_id:
@@ -1885,19 +1905,24 @@ def set_scopes(dataset_id: int, scopes: list[dict], identity: dict) -> dict:
 
 
 def _scope_filters(dataset_id: int, identity: dict) -> list[dict]:
-    """当前用户命中的全部行范围条件(个人 + 角色), AND 合并."""
+    """当前用户命中的全部行范围条件(个人 + 角色), AND 合并（嵌入按角色绑定时只取绑定角色）。"""
     uid = int(identity.get("user_id") or 0)
     if not uid:
         return []
-    params: list = [dataset_id, uid]
-    ph = "(subject_type='user' AND subject_id=%s)"
-    role_name = identity.get("role") or ""
-    if role_name:
-        role = execute_query("SELECT id FROM adh_roles WHERE name=%s",
-                             (role_name,), fetchone=True)
-        if role:
-            ph += " OR (subject_type='role' AND subject_id=%s)"
-            params.append(int(role["id"]))
+    role_id = int(identity.get("role_id") or 0)
+    if role_id:
+        params: list = [dataset_id, role_id]
+        ph = "(subject_type='role' AND subject_id=%s)"
+    else:
+        params = [dataset_id, uid]
+        ph = "(subject_type='user' AND subject_id=%s)"
+        role_name = identity.get("role") or ""
+        if role_name:
+            role = execute_query("SELECT id FROM adh_roles WHERE name=%s",
+                                 (role_name,), fetchone=True)
+            if role:
+                ph += " OR (subject_type='role' AND subject_id=%s)"
+                params.append(int(role["id"]))
     rows = execute_query(
         f"SELECT filters FROM adh_dataset_scopes WHERE dataset_id=%s AND ({ph})",
         tuple(params)) or []
@@ -2198,6 +2223,56 @@ def _query_es_on_source(ds: dict, params: dict, scopes: list[dict], identity: di
 # 统一取数入口(看板/预览/Chat 共用)
 # ═══════════════════════════════════════════════════════════════════
 
+# 在途相同查询合并（single-flight）：仅生命周期 = 单次真实执行期间，不落库、不跨请求留存。
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_RUNS: dict[str, dict] = {}
+_INFLIGHT_WAIT_TIMEOUT_SEC = 75.0
+
+
+def _inflight_key(ds: dict, effective: int, params: dict, scopes: list, identity: dict) -> str:
+    payload = {
+        "ds": int(ds.get("id") or 0),
+        "src": int(effective or 0),
+        "sql": ds.get("sql_query") or "",
+        "obj": ds.get("object_key") or "",
+        "params": params or {},
+        "scopes": scopes or [],
+        "uid": int(identity.get("user_id") or 0),
+        "rid": int(identity.get("role_id") or 0),
+        "uname": str(identity.get("username") or ""),
+    }
+    return json.dumps(payload, sort_keys=True, default=str, ensure_ascii=False)
+
+
+def _run_inflight_coalesced(key: str, fn: Callable[[], dict]) -> dict:
+    with _INFLIGHT_LOCK:
+        entry = _INFLIGHT_RUNS.get(key)
+        is_leader = entry is None
+        if is_leader:
+            entry = {"event": threading.Event()}
+            _INFLIGHT_RUNS[key] = entry
+
+    if not is_leader:
+        # 同批在途请求：等待首个执行的结果；若异常超时未完成则自行执行（绝不无限死等）
+        if entry["event"].wait(timeout=_INFLIGHT_WAIT_TIMEOUT_SEC):
+            if "error" in entry:
+                raise entry["error"]
+            return copy.deepcopy(entry["result"])
+        return fn()
+
+    try:
+        entry["result"] = fn()
+    except BaseException as exc:  # noqa: BLE001  原样传播给所有同批等待方与自身
+        entry["error"] = exc
+    finally:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT_RUNS.pop(key, None)
+        entry["event"].set()
+    if "error" in entry:
+        raise entry["error"]
+    return entry["result"]
+
+
 def query_dataset(dataset_id: int, params: dict, identity: dict) -> dict:
     """按当前身份取数: 权限/RLS/敏感屏蔽/审计/scopes 全部服务端施加.
 
@@ -2214,7 +2289,19 @@ def query_dataset(dataset_id: int, params: dict, identity: dict) -> dict:
     semantic 源走七闸门链; sql 源走 governed_execute(scope 以子查询包裹);
     ES 型数据源走 `governed_execute`/`execute_es_page_with_permission`（同一治理口，
     差别只在正文形状与翻页手法，见 `_query_es_on_source`）。
+
+    `identity.role_id` 存在（嵌入按角色绑定）时，在取数线程内部激活绑定角色上下文
+    （ContextVar 不会自动跨 viz_query_pool 线程池传播，必须在 worker 内 set）。
     """
+    role_id = int((identity or {}).get("role_id") or 0)
+    if role_id:
+        from backend.core.role_service import role_service
+        with role_service.bound_role_context(role_id):
+            return _query_dataset_impl(dataset_id, params, identity)
+    return _query_dataset_impl(dataset_id, params, identity)
+
+
+def _query_dataset_impl(dataset_id: int, params: dict, identity: dict) -> dict:
     ds = get_dataset(dataset_id)
     if not ds or ds.get("status") != "active":
         raise ValueError("数据集不存在或已停用")
@@ -2236,11 +2323,20 @@ def query_dataset(dataset_id: int, params: dict, identity: dict) -> dict:
     ds = {**ds, "datasource_id": effective}
     # 执行路径显式选择(非降级): 执行 SQL 是实际执行通道; 仅绑定语义对象时走七闸门语义链。
     if (ds.get("sql_query") or "").strip():
-        result = _query_sql(ds, params, scopes, identity)
+        exec_fn = lambda: _query_sql(ds, params, scopes, identity)
     elif (ds.get("object_key") or "").strip():
-        result = _query_semantic(ds, params, scopes, identity)
+        exec_fn = lambda: _query_semantic(ds, params, scopes, identity)
     else:
         raise ValueError("数据集缺少执行定义: 请配置执行 SQL 或绑定本体对象")
+    # 同一整板并发刷新时，多张 KPI 卡常共用同一数据集与完全相同的参数（实测 4 张 KPI
+    # 同时打同一条告警全表扫，互相拖慢至 30s 读超时）。这里只合并**同一时刻在途**的
+    # 完全相同执行（含身份/行级 scopes/生效源/SQL 版本，防跨用户或跨口径串数据）：
+    # 不是 TTL 缓存——执行完成即从注册表移除，下一次刷新必定重查源库；失败异常也原样
+    # 抛给每个等待方，不吞错不降级。
+    flight_key = _inflight_key(ds, effective, params, scopes, identity)
+    # 浅拷贝顶层字典：leader 随后补 field_formats/datasource 等键时不会改到刚发布给
+    # 在途等待方的 entry['result']；嵌套 rows 仅由各自持有方读取（等待方已 deepcopy）。
+    result = dict(_run_inflight_coalesced(flight_key, exec_fn))
     # 类型归一（Decimal→float、时间→字符串）：三条通道（SQL / 语义 / ES）在这里**收口**，
     # 与 Chat 图表卡同一实现（`report_document_service.normalize_chart_rows`）。
     # 为什么必须做：取数链路的序列化层次随引擎与依赖版本而变，DECIMAL 落到结果里可能是

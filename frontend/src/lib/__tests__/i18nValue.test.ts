@@ -1,6 +1,8 @@
 /** 双语元数据读写口径（编辑页 English 输入位与中文事实源必须解耦）的护栏。 */
 import { describe, expect, it } from 'vitest';
-import { enValue, mergeI18n, zhValue } from '../i18nValue';
+import {
+  configTextEn, diffI18nPatch, enValue, mergeI18n, mergeI18nPatch, parseI18nBlob, zhValue,
+} from '../i18nValue';
 
 describe('zhValue', () => {
   it('英文请求下读 `*_zh` 保留中文事实源（避免英文界面保存把英文写进中文列）', () => {
@@ -60,5 +62,70 @@ describe('round-trip：编辑页 English 保存后中文事实源不动', () => 
     // 提交体必须：name=中文事实源，i18n.name.en-US=人工英文
     expect(zh).toBe('外部合作方推送看板');
     expect(nextBlob.name?.['en-US']).toBe('ISV Push Dashboard');
+  });
+});
+
+describe('parseI18nBlob / mergeI18nPatch / diffI18nPatch（与后端 merge_i18n_patch 同契约）', () => {
+  it('parseI18nBlob 兼容字符串、二次编码、dict；坏串/数组回 {}', () => {
+    const obj = { name: { 'en-US': 'A' } };
+    expect(parseI18nBlob(obj)).toEqual(obj);
+    expect(parseI18nBlob(JSON.stringify(obj))).toEqual(obj);
+    expect(parseI18nBlob(JSON.stringify(JSON.stringify(obj)))).toEqual(obj);
+    expect(parseI18nBlob('{broken')).toEqual({});
+    expect(parseI18nBlob('[1,2]')).toEqual({});
+    expect(parseI18nBlob(null)).toEqual({});
+  });
+
+  it('mergeI18nPatch 深合并不动其它译文，空串/null 删除叶子并清理空壳父 dict', () => {
+    const base = {
+      name: { 'en-US': 'Old Name', 'fr-FR': 'Nom' },
+      config: { 'en-US': { title: 'Title', description: 'Desc' } },
+    };
+    const snap = JSON.parse(JSON.stringify(base));
+    const next = mergeI18nPatch(base, {
+      name: { 'en-US': '  New Name  ' },
+      config: { 'en-US': { title: '' } },
+      extra: { 'en-US': '' },
+    });
+    expect(next).toEqual({
+      name: { 'en-US': 'New Name', 'fr-FR': 'Nom' },
+      config: { 'en-US': { description: 'Desc' } },
+    });
+    // 删除最后一个叶子时连父壳一起清掉
+    const cleared = mergeI18nPatch(next, { config: { 'en-US': { description: null } } });
+    expect(cleared).toEqual({ name: { 'en-US': 'New Name', 'fr-FR': 'Nom' } });
+    expect(base).toEqual(snap);
+  });
+
+  it('mergeI18nPatch 顶层非对象抛错（不静默吞掉）', () => {
+    expect(() => mergeI18nPatch({}, 'bad' as any)).toThrow();
+    expect(() => mergeI18nPatch({}, null as any)).toThrow();
+  });
+
+  it('diffI18nPatch 只产最小 patch（新增/修改/删除），round-trip 等于目标归一值', () => {
+    const dbBase = { name: { 'en-US': 'Old' }, config: { 'en-US': { title: 'T', description: 'D' } } };
+    // 模拟管理页并发把 config.description 改成了新值（编辑器本地 unaware）
+    const dbLatest = mergeI18nPatch(dbBase, { config: { 'en-US': { description: 'D2 from admin' } } });
+    const localDesired = { name: { 'en-US': 'New' }, config: { 'en-US': { description: 'D' } } }; // title 被清空
+    const patch = diffI18nPatch(dbBase, localDesired);
+    expect(patch).toEqual({
+      name: { 'en-US': 'New' },
+      config: { 'en-US': { title: '' } },
+    });
+    // 在 DB 最新 blob 上应用 patch：不冲掉管理页并发改的 description
+    expect(mergeI18nPatch(dbLatest, patch)).toEqual({
+      name: { 'en-US': 'New' },
+      config: { 'en-US': { description: 'D2 from admin' } },
+    });
+    // 单入口无并发时 round-trip 精确回到 desired
+    expect(mergeI18nPatch(dbBase, patch)).toEqual(mergeI18nPatch({}, localDesired));
+    expect(diffI18nPatch(dbBase, dbBase)).toEqual({});
+  });
+
+  it('configTextEn 读 i18n.config[en-US][key]，兼容字符串 blob 与缺失', () => {
+    const row = { i18n: JSON.stringify({ config: { 'en-US': { title: 'EN Title' } } }) };
+    expect(configTextEn(row, 'title')).toBe('EN Title');
+    expect(configTextEn(row, 'description')).toBe('');
+    expect(configTextEn({}, 'title')).toBe('');
   });
 });

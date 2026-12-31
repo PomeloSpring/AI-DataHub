@@ -92,8 +92,8 @@ SECRET_BOUND_NONE_PERMS = frozenset({
     "sensitive:manage",
     # 全局配置含各类密钥
     "settings:manage", "settings:read", "system:settings",
-    # 注入面：系统提示词 / 技能提示词
-    "prompt:manage", "prompt:read", "skill:manage", "skill:read",
+    # 注入面：全局系统提示词（技能改由 skill:read/skill:manage 功能动作 + 写前守卫校验 + 版本快照把关）
+    "prompt:manage", "prompt:read",
     # 数据工程域（同步 / DAG / UDF / 定时物化）：作业影响面是一批下游，LLM 无从
     # 核验对错，属人专属运维动作（data-sync-engineering §2；配置侧 ai_access 同为 none，
     # 本清单是代码层硬上界 —— 下一批迁移或别的环境把口子抬回去也仍被 cap 住）
@@ -145,6 +145,8 @@ PERM_GATED_ACTION_PERMS = frozenset({
     # 能力流程（P3）：capability:run 是编排入口码（创建/观察/取消流程），
     # 与 ai_action_key=capability.run_flow 构成双通道；每步执行仍由动作自身域码再裁。
     "capability:run",
+    # 技能维护：skill.create/update/rollback 经功能动作执行，并在执行期 require_write_perm("skill:manage") 真把关
+    "skill:manage",
 })
 
 AI_CHANNEL_FUNCTION_ACTION = "function_action"

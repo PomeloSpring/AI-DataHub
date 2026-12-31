@@ -34,6 +34,7 @@ const MCP_TOOL_GROUPS: { group: string; label: string; desc: string; category?: 
       { name: 'search_metadata', label: tr('k_a5c1dac8c3') },
       { name: 'get_table_schema', label: tr('k_03a0d22485') },
       { name: 'list_datasources', label: tr('k_9df8b7a905') },
+      { name: 'explore_lakehouse', label: tr('k_556f68e3c5') },
     ],
   },
   {
@@ -50,7 +51,7 @@ const MCP_TOOL_GROUPS: { group: string; label: string; desc: string; category?: 
   },
   {
     group: 'query', label: tr('k_86a50f1253'), desc: tr('k_3780e310b0'),
-    tools: [{ name: 'check_sql', label: tr('k_bd59c7eebb') }, { name: 'execute_sql', label: tr('k_a8c191126e') }],
+    tools: [{ name: 'check_sql', label: tr('k_bd59c7eebb') }, { name: 'execute_sql', label: tr('k_a8c191126e') }, { name: 'export_query_file', label: tr('k_d24fa394d2') }, { name: 'convert_workspace_file', label: tr('k_dcbcf3163d') }],
   },
   {
     group: 'ontology', label: tr('k_85eb6d1ab7'), desc: tr('k_fe556348c9'),

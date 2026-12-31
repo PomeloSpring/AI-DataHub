@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Brain, Gem, GlassWater, Grid3x3, Heart, Moon, Sun, TrendingUp, Zap, type LucideIcon,
+  Brain, Gem, GlassWater, Grid3x3, Heart, Moon, Palette, Sun, TrendingUp, Zap, type LucideIcon,
 } from 'lucide-react';
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import { useVisLibrary } from '@/hooks/useVisLibrary';
@@ -33,6 +33,7 @@ export const THEMES: { id: ThemeId; label: string; icon: LucideIcon; desc: strin
   { id: 'glass', label: '玻璃拟态', icon: GlassWater, desc: '深色半透明毛玻璃质感' },
   { id: 'ainative', label: 'AI-Native', icon: Brain, desc: '深空神经网络，动态光效边框' },
   { id: 'medical', label: '医疗平台', icon: Heart, desc: '清爽蓝绿，专业可信' },
+  { id: 'executive', label: 'Executive 运营', icon: Palette, desc: '浅色运营底，蓝色主调与清晰卡片层级' },
 ];
 
 /** 主题包编码 → 系统主题（反查）：管理页禁用主题包时要把“系统主题里对应主题也会不可选”说清楚 */

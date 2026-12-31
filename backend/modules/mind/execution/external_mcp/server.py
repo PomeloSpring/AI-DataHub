@@ -54,14 +54,21 @@ INSTRUCTIONS = (
     "AI-DataHub 数据中台能力网关：外部 Agent 客户端可在此查询，也可在授权范围内建设 —— "
     "建本体对象 / 指标 / 维度、写知识库文档、做看板与大屏，产出直接进入本系统的查询面，"
     "实现反向赋能。\n"
-    "能不能做完全由令牌绑定身份的实时授权决定（角色权限码 + AS-BOT 逐工具授权），"
-    "与本系统内的 Chat 同一把尺：tools/list 的结果就是本次可用的全部能力，"
-    "不在清单里的工具不要尝试，也不要承诺。\n"
+    "能不能做完全由令牌绑定用户的角色授权决定（角色权限码 + 角色可达 AS-BOT 并集的逐工具授权，"
+    "含角色绑定与额外授权模式 bot 的知识库与技能并集），与本系统内的 Chat 同一把尺："
+    "tools/list 的结果就是本次可用的全部能力，不在清单里的工具不要尝试，也不要承诺。\n"
     "调用结果与 Chat 走同一条治理与脱敏链路；选数据源只用业务名（site / datasource），"
     "不要猜内部标识，先用 list_datasources 看候选。\n"
     "取数主路是语义层 run_semantic_query；语义层表达不了的形状（多表 JOIN、窗口函数、"
     "未建模对象）可走受治理只读 SQL，但**必须先 check_sql 预检再 execute_sql**，"
     "且只读 SELECT/WITH —— 预检 verdict=blocked 时不得再执行，也不得改走别的数据源。\n"
+    "跨数据源问题用分步衔接：先在 A 侧按业务键聚合/过滤收敛候选，再把业务键集合作为过滤条件"
+    "去 B 侧查询；若已授权 search_analysis_scenarios，跨域或不知从何拆维度时先检索分析场景作参考。\n"
+    "技能（skills）与分析场景的维护走功能动作壳：先调 list_platform_functions（可按 domain="
+    "'system' 或 'content' 过滤）查 function 名与参数，再用 run_platform_function(function=<清单里的"
+    " function 名>, arguments={...}) 执行（如 list_skills / get_skill / create_skill / update_skill /"
+    " rollback_skill 与 list_analysis_scenarios / get_analysis_scenario / create_analysis_scenario /"
+    " update_analysis_scenario）；未出现在 list_platform_functions 里的动作即当前角色未授权，不得尝试。\n"
     "写动作前先说明要做什么；本体发布 / 激活这类生效动作会立即改变本系统查询面，"
     "确认无误再调。取数前先用语义层工具确认口径。")
 
@@ -125,7 +132,7 @@ GATEWAY_TOOLS = frozenset({
     # needs_probe 回抛成对：不登记它，外部 agent 收到的「先探量」指引就是死胡同）
     "get_metrics", "get_glossary", "query_by_tags", "knowledge_search",
     "run_semantic_query", "traverse_business_network", "list_datasets", "query_dataset",
-    "probe_object_scale",
+    "probe_object_scale", "search_analysis_scenarios",
     # query：受治理只读 SQL（2026-12-16 开放）—— 经 execute_query_with_permission 施加
     # 敏感基线/RBAC/列级/RLS 并落审计，不是绕过治理的裸执行通道；先预检后执行。
     "check_sql", "execute_sql",

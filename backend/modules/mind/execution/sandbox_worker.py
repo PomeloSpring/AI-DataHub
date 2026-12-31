@@ -46,9 +46,18 @@ def execute(name, args):
         command = args.get("command", "")
         if not isinstance(command, str) or not command.strip() or len(command) > MAX_TEXT:
             raise ValueError("命令无效")
-        timeout = min(max(int(args.get("timeout", 60)), 1), 120)
-        result = subprocess.run(["/bin/sh", "-c", command], cwd=ROOT, capture_output=True,
-                                text=True, timeout=timeout, env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp"})
+        timeout = min(max(int(args.get("timeout") or 60), 1), 120)
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp"}
+        try:
+            result = subprocess.run(["/bin/sh", "-c", command], cwd=ROOT, capture_output=True,
+                                    text=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired as exc:
+            # 超时是脚本加工的正常业务反馈（非沙箱故障）：结构化返回 exit_code=124 供模型收窄重试。
+            # subprocess.run 超时分支内部已 kill 直接子进程并 communicate 回收。
+            out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            return {"stdout": out[:MAX_TEXT], "stderr": (err[:MAX_TEXT] + f"\n[命令超过 {timeout}s 超时被终止，请缩小数据范围/分批或增大 timeout(<=120)]"),
+                    "exit_code": 124, "timed_out": True, "timeout_sec": timeout, "truncated": len(out) > MAX_TEXT}
         return {"stdout": result.stdout[:MAX_TEXT], "stderr": result.stderr[:MAX_TEXT],
                 "exit_code": result.returncode, "truncated": len(result.stdout) > MAX_TEXT or len(result.stderr) > MAX_TEXT}
     p = resolve(args.get("path", "."))

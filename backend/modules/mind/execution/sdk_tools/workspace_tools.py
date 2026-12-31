@@ -3,6 +3,7 @@ import asyncio
 import ipaddress
 import json
 import socket
+from typing import Optional
 from urllib.parse import urlsplit, urljoin
 
 from backend.modules.mind.execution.sdk_tools.compat import make_server, make_tool
@@ -64,11 +65,12 @@ async def fetch_public_url(url):
 
 SPECS = {
     "read": ("读取当前会话的文本文件", {"path": str}),
-    "write": ("写入当前会话文件", {"path": str, "content": str}),
-    "edit": ("唯一匹配后编辑当前会话文件", {"path": str, "old_string": str, "new_string": str}),
+    "write": ("写入当前会话工作区文件（自定义脚本、中间数据或交付产物；文本 ≤200KB，路径限 /workspace 内）", {"path": str, "content": str}),
+    "edit": ("唯一匹配后编辑当前会话文件（迭代修改脚本与文本文件）", {"path": str, "old_string": str, "new_string": str}),
     "glob": ("在当前会话中按模式检索文件", {"path": str, "pattern": str}),
     "grep": ("在当前会话中搜索文件内容", {"path": str, "pattern": str}),
-    "bash": ("在隔离且无网络的当前会话沙箱中执行命令", {"command": str}),
+    "bash": ("在当前会话沙箱中执行自定义脚本与命令（Python/DuckDB/shell 等，自由完成清洗、关联计算、统计建模、格式转换、生成图表或报表文件等本地任务；沙箱断网无凭据、仅限访问 /workspace，timeout 秒数 1~120 默认 60；stdout/stderr 超 10 万字符会截断，大结果请写入文件）",
+             {"command": str, "timeout": Optional[int]}),
     "webfetch": ("抓取公网网页，禁止私网、本机与元数据地址", {"url": str}),
 }
 

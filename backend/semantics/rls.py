@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Iterable, Optional
+from typing import Iterable, NamedTuple, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -50,8 +50,10 @@ def resolve_table_filters(
     Returns:
         ({table: row_filter}, {table: {"hidden":[...], "masked":{...}}}, policies_applied)
 
-    入参可以是限定名（模板正文里写 `db.t`）：策略按**裸表名**加载，但返回的谓词映射
-    同时以裸表名和原始限定名为键，使 `inject_filters` 两种引用形式都能命中（护栏 §10）。
+    入参可以是限定名（模板正文里写 `db.t`）：先经 `enforcer._resolve_table_ref` 解析为
+    (策略键 table_name, 所属源 id)——Doris 湖表/跨库保留限定策略键（如 `catalog.db.table`），
+    普通跨源联邦回落裸表名；谓词映射同时以策略键和原始引用为键，使 `inject_filters` 命中。
+    含 `.` 的策略键**不额外塞裸表名键**，防止跨 catalog/跨库同裸表被裸名回落误套谓词。
     """
     tables = [t for t in tables if t]
     filters: dict[str, str] = {}
@@ -60,27 +62,33 @@ def resolve_table_filters(
     if not tables:
         return filters, column_restriction, applied
 
-    # 同一裸表可能以多种形式出现（t / db.t）：按裸表名去重加载策略，避免重复查与重计
-    variants: dict[str, list[str]] = {}
-    for ref in tables:
-        variants.setdefault(_bare_table(ref), []).append(ref)
-
     from backend.core.enforcer import permission_enforcer
 
-    for bare, refs in variants.items():
-        if not bare:
+    variants: dict[tuple[str, int], list[str]] = {}
+    for ref in tables:
+        try:
+            ptable, pds = permission_enforcer._resolve_table_ref(ref, int(datasource_id or 0))
+        except Exception:  # noqa: BLE001 — 限定源不可解析时回落裸表名，权限仍由 check_access 裁决
+            ptable, pds = _bare_table(ref), int(datasource_id or 0)
+        if not ptable:
             continue
+        variants.setdefault((ptable.strip(), int(pds or datasource_id or 0)), []).append(ref)
+
+    for (ptable, pds), refs in variants.items():
         res = permission_enforcer.check_access(
             user_id=user_id,
             workspace_id=workspace_id,
-            datasource_id=datasource_id,
-            table_name=bare,
+            datasource_id=pds,
+            table_name=ptable,
         )
         if res.row_filter:
-            for key in {bare, *refs}:     # 限定名与裸名都映射到同一谓词
+            keys = {ptable, *refs}
+            if "." not in ptable and refs:
+                keys.add(_bare_table(refs[0]))
+            for key in keys:     # 策略键与原始引用映射到同一谓词
                 if key:
                     filters[key] = res.row_filter
-        column_restriction[bare] = {
+        column_restriction[ptable] = {
             "hidden": list(res.hidden_columns or []),
             "masked": dict(res.masked_columns or {}),
         }
@@ -226,6 +234,47 @@ def renderer_faithful(sql: str, dialect: str = "mysql") -> bool:
         return False
 
 
+class _ScopeTable(NamedTuple):
+    """单个 SELECT 作用域内的一张物理来源表。"""
+
+    pkey: Optional[str]          # restr 中命中的策略键（小写），无列策略为 None
+    ref_sql: str                 # 物理表完整点分引用（如 catalog.db.t），供 get_columns 取列
+    disp: str                    # 当前 SELECT 内引用名（别名或外层子查询别名，小写）
+    bare: str                    # 物理裸表名（小写）
+    inner_select: object = None  # RLS 包裹等简单单表子查询的内层 Select（用于防二次脱敏）
+
+
+def _table_ref_sql(tb) -> str:
+    return ".".join(p.name for p in tb.parts if p.name)
+
+
+def _simple_subquery_source(subq):
+    """RLS 包裹形态 `(SELECT ... FROM t) AS alias` -> (内层 Select, 内层 Table)。
+
+    只认单表无 JOIN 的简单子查询；复杂派生表的外层列是内层投影别名，不能硬映射回物理表。
+    """
+    inner = getattr(subq, "this", None)
+    if not isinstance(subq, exp.Subquery) or not isinstance(inner, exp.Select):
+        return None
+    if inner.args.get("joins"):
+        return None
+    frm = inner.args.get("from_") or inner.args.get("from")
+    src = frm.this if frm is not None else None
+    if isinstance(src, exp.Table) and src.name:
+        return inner, src
+    return None
+
+
+def _already_masked_in(inner_select, col_l: str) -> bool:
+    """内层 Select 是否已把该列投影为非纯列引用的脱敏表达式（避免外层再包一层 mask）。"""
+    if inner_select is None:
+        return False
+    for proj in inner_select.expressions or []:
+        if isinstance(proj, exp.Alias) and str(proj.alias_or_name or "").lower() == col_l:
+            return not isinstance(proj.this, exp.Column)
+    return False
+
+
 def apply_column_restriction(
     sql: str,
     column_restriction: dict[str, dict[str, object]],
@@ -237,6 +286,7 @@ def apply_column_restriction(
 
     Args:
         column_restriction: resolve_table_filters 的 {table: {"hidden":[], "masked":{col:type}}}
+            键可为裸表名或限定表名（Doris 湖表 `catalog.db.table` / `db.table`）。
         get_columns: table -> 有序列名列表 | None(拿不到列清单时 * 无法展开 -> error)
         dialect/engine: 目方言族与引擎（sls 的函数系与 mysql/pg 不同，mask 表达式据此生成）
     Returns:
@@ -268,73 +318,159 @@ def apply_column_restriction(
     handled: set[str] = set()      # 已在 SQL 层处理完的输出列名（结果侧据此跳过，免二次脱敏）
 
     def _mark(tl: str):
-        if tl not in marked:
+        if tl and tl not in marked:
             marked.add(tl)
             applied.append(tl)
 
-    def _scope(select) -> list[tuple[str, str]]:
-        """作用域表: [(真实表名, 引用名(别名或表名))]。限制按真名匹配, 改写用引用名。"""
-        out: list[tuple[str, str]] = []
-        # sqlglot 30.x 把 Select 的 from 键改为 from_, 两版兼容
+    def _scope(select) -> list[_ScopeTable]:
+        """作用域表：物理表用 (ref_sql, 别名, 裸名)；RLS 简单子查询保留外层别名与内层 Select。"""
+        out: list[_ScopeTable] = []
+        seen: set[tuple[str, str]] = set()
+
+        def _push(ref_sql: str, disp: str, bare: str, inner_select=None):
+            key = (ref_sql.lower(), disp)
+            if key in seen or not bare:
+                return
+            seen.add(key)
+            ref_l = ref_sql.lower()
+            pkey = ref_l if ref_l in restr else (bare if bare in restr else None)
+            out.append(_ScopeTable(pkey, ref_sql, disp, bare, inner_select))
+
         frm = select.args.get("from_") or select.args.get("from")
         joins = select.args.get("joins") or []
         nodes = ([frm] if frm else []) + list(joins)
         for node in nodes:
+            src = node.this if isinstance(node, (exp.From, exp.Join)) else node
+            if isinstance(src, exp.Table) and src.name:
+                _push(_table_ref_sql(src), (src.alias or src.name).lower(), src.name.lower())
+                continue
+            if isinstance(src, exp.Subquery):
+                simple = _simple_subquery_source(src)
+                if simple is not None:
+                    inner_sel, inner_tb = simple
+                    _push(_table_ref_sql(inner_tb), (src.alias or inner_tb.name).lower(),
+                          inner_tb.name.lower(), inner_sel)
+                    continue
+            # 复杂子查询/其他形态回落旧口径：收集其中的物理表引用
             for tb in node.find_all(exp.Table):
                 if tb.name:
-                    pair = (tb.name.lower(), (tb.alias or tb.name).lower())
-                    if pair not in out:
-                        out.append(pair)
+                    _push(_table_ref_sql(tb), (tb.alias or tb.name).lower(), tb.name.lower())
         return out
 
-    def _expand_star(qual_real: Optional[str], scope: list[tuple[str, str]]) -> Optional[list]:
-        """* / t.* -> 显式列表达式(剔除 hidden, masked 替换); 缺列清单返回 None。"""
-        targets = [(r, d) for (r, d) in scope if not qual_real or r == qual_real]
+    def _match_tables(col, scope: list[_ScopeTable]) -> Optional[list[_ScopeTable]]:
+        """按限定级别精确匹配作用域表；裸列返回 None，未命中返回 []。"""
+        tbl = (col.table or "").strip().lower()
+        if not tbl:
+            return None
+        db = (col.db or "").strip().lower()
+        cat = (col.catalog or "").strip().lower()
+        matched: list[_ScopeTable] = []
+        if cat and db:
+            full = f"{cat}.{db}.{tbl}"
+            matched = [s for s in scope if s.ref_sql.lower() == full]
+        if not matched and db:
+            matched = [s for s in scope
+                       if s.ref_sql.lower() == f"{db}.{tbl}" or s.ref_sql.lower().endswith(f".{db}.{tbl}")]
+        if not matched:
+            matched = [s for s in scope if s.disp == tbl]
+        if not matched:
+            matched = [s for s in scope if s.bare == tbl]
+        return matched
+
+    def _col_cand(col, scope: list[_ScopeTable]) -> list[str]:
+        matched = _match_tables(col, scope)
+        if matched is None:   # 裸列名：按作用域内各表策略检查（同名列宁可多脱敏）
+            cands = [s.pkey for s in scope if s.pkey]
+        elif matched:         # 明确匹配到表：只取这些表的策略（未配策略表不串别的表规则）
+            cands = [s.pkey for s in matched if s.pkey]
+        else:                 # 相关子查询外层引用等未在本层作用域出现的限定名
+            cands = [(col.table or "").strip().lower()]
+        out: list[str] = []
+        for c in cands:
+            if c and c not in out:
+                out.append(c)
+        return out
+
+    def _star_targets(item, scope: list[_ScopeTable]) -> list[_ScopeTable]:
+        cat = (item.catalog or "").strip().lower()
+        db = (item.db or "").strip().lower()
+        tbl = (item.table or "").strip().lower()
+        if not tbl:
+            return list(scope)
+        matched: list[_ScopeTable] = []
+        if cat and db:
+            full = f"{cat}.{db}.{tbl}"
+            matched = [s for s in scope if s.ref_sql.lower() == full]
+        if not matched and db:
+            matched = [s for s in scope
+                       if s.ref_sql.lower() == f"{db}.{tbl}" or s.ref_sql.lower().endswith(f".{db}.{tbl}")]
+        if not matched:
+            matched = [s for s in scope if s.disp == tbl]
+        if not matched:
+            matched = [s for s in scope if s.bare == tbl]
+        return matched
+
+    def _expand_star(targets: list[_ScopeTable]) -> Optional[list]:
+        """把目标表的 * 展开为显式列（剔除 hidden、替换 masked）；列清单缺失返回 None。"""
         items: list = []
-        for real, disp in targets:
-            hidden = restr.get(real, {}).get("hidden", set())
-            masked = restr.get(real, {}).get("masked", {})
-            cols = get_columns(real)
+        for s in targets:
+            spec = restr.get(s.pkey) if s.pkey else None
+            hidden = spec.get("hidden", set()) if spec else set()
+            masked = spec.get("masked", {}) if spec else {}
+            cols = get_columns(s.ref_sql)
+            # 仅裸表策略键才允许回落裸名取列；限定湖表/跨库表绝不拿默认库同裸表列清单顶替
+            if cols is None and s.pkey and "." not in s.pkey and s.ref_sql.lower() != s.bare:
+                cols = get_columns(s.bare)
             if cols is None:
                 return None
             for c in cols:
-                if c.lower() in hidden:
-                    if real in restr:
-                        _mark(real)
-                    handled.add(str(c).lower())
+                c_l = str(c).lower()
+                ref = exp.column(str(c), table=s.disp)
+                if c_l in hidden:
+                    if s.pkey:
+                        _mark(s.pkey)
+                    handled.add(c_l)
                     continue
-                ref = exp.column(c, table=disp)
-                if c.lower() in masked:
-                    _mark(real)
-                    handled.add(str(c).lower())
-                    items.append(_as_masked(ref.sql(dialect=dialect), masked[c.lower()],
-                                            c, dialect, engine))
+                if _already_masked_in(s.inner_select, c_l):
+                    items.append(ref)
+                    handled.add(c_l)
+                    continue
+                if c_l in masked:
+                    if s.pkey:
+                        _mark(s.pkey)
+                    handled.add(c_l)
+                    items.append(_as_masked(ref.sql(dialect=dialect), masked[c_l], str(c), dialect, engine))
                 else:
                     items.append(ref)
         return items
 
-    selects = [tree] if isinstance(tree, exp.Select) else []
-    selects += list(tree.find_all(exp.Select))
+    # 自底向上处理：find_all 先序（外层在前）反转后内层先改，外层才能识别内层已脱敏列
+    raw_selects = list(tree.find_all(exp.Select))
+    selects: list = []
+    for s in reversed(raw_selects):
+        if not any(x is s for x in selects):
+            selects.append(s)
+
     for select in selects:
         scope = _scope(select)
         if not scope:
             continue
-        reals = [r for r, _ in scope]
-        disp2real = {d: r for r, d in scope}
         new_items: list = []
         changed = False
         for item in select.expressions:
             # 裸 * 或 t.*/u.*: 仅当作用域内有受限制表才展开(其余保持原样)
             is_bare_star = isinstance(item, exp.Star)
             is_tbl_star = isinstance(item, exp.Column) and item.is_star
-            if (is_bare_star or is_tbl_star) and any(t in restr for t in reals):
-                qual_real = None
-                if is_tbl_star:
-                    q = item.table.lower()
-                    qual_real = disp2real.get(q, q)
-                expanded = _expand_star(qual_real, scope)
+            if (is_bare_star or is_tbl_star) and any(s.pkey for s in scope):
+                targets = list(scope) if is_bare_star else _star_targets(item, scope)
+                if not targets:
+                    # 找不到限定目标表时不静默丢列，原样保留
+                    new_items.append(item)
+                    continue
+                expanded = _expand_star(targets)
                 if expanded is None:
-                    need = qual_real or ",".join(t for t in reals if t in restr) or ",".join(reals)
+                    need = ",".join(dict.fromkeys(
+                        (s.pkey or s.ref_sql or s.bare) for s in targets)) or ",".join(s.bare for s in scope)
                     return "", [], f"无法展开 *(表 {need} 列清单不可用: 请选择可连的数据源或先做元数据同步)", set()
                 new_items.extend(expanded)
                 changed = True
@@ -344,8 +480,7 @@ def apply_column_restriction(
             carrier = item.this if isinstance(item, exp.Alias) else item
             if isinstance(carrier, exp.Column) and carrier.name:
                 col_l = carrier.name.lower()
-                cand = ([disp2real.get(carrier.table.lower(), carrier.table.lower())]
-                        if carrier.table else list(reals))
+                cand = _col_cand(carrier, scope)
                 hit_hidden = any(t in restr and col_l in restr[t]["hidden"] for t in cand if t)
                 hit_mask = next(((t, restr[t]["masked"][col_l]) for t in cand
                                  if t in restr and col_l in restr[t]["masked"]), None)
@@ -361,8 +496,12 @@ def apply_column_restriction(
                     t_src, m_type = hit_mask
                     _mark(t_src)
                     handled.add(str(out_name).lower())
-                    new_items.append(_as_masked(carrier.sql(dialect=dialect), m_type,
-                                                out_name, dialect, engine))
+                    matched_tables = _match_tables(carrier, scope) or []
+                    if matched_tables and all(_already_masked_in(s.inner_select, col_l) for s in matched_tables):
+                        new_items.append(item)   # 内层已脱敏，直接透传不重复包 mask
+                    else:
+                        new_items.append(_as_masked(carrier.sql(dialect=dialect), m_type,
+                                                    out_name, dialect, engine))
                     changed = True
                     continue
             new_items.append(item)
@@ -370,14 +509,14 @@ def apply_column_restriction(
             if not new_items:
                 return "", [], "所有选择列均被权限屏蔽, 查询无可用列", set()
             select.set("expressions", new_items)
-        _restrict_group_by(select, restr, reals, disp2real, dialect, engine, _mark)
+        _restrict_group_by(select, restr, scope, _col_cand, _match_tables, dialect, engine, _mark)
 
     if not marked:
         return sql, [], None, set()
     return tree.sql(dialect=dialect), applied, None, handled
 
 
-def _restrict_group_by(select, restr, reals, disp2real, dialect, engine, mark) -> None:
+def _restrict_group_by(select, restr, scope, col_cand, match_tables, dialect, engine, mark) -> None:
     """GROUP BY 里被脱敏的列同步换成脱敏表达式（与语义主路 planner 同口径）。
 
     只把展示值打星、仍按原值分组，会把 distinct 个数泄露出去（行数与原值一一对应）；
@@ -394,14 +533,17 @@ def _restrict_group_by(select, restr, reals, disp2real, dialect, engine, mark) -
         hit = None
         if col is not None and col.name:
             col_l = col.name.lower()
-            cand = ([disp2real.get(col.table.lower(), col.table.lower())]
-                    if col.table else list(reals))
+            cand = col_cand(col, scope)
             hit = next(((t, restr[t]["masked"][col_l]) for t in cand
                         if t in restr and col_l in restr[t]["masked"]), None)
         if hit is None:
             new_keys.append(key)
             continue
         mark(hit[0])
+        matched_tables = match_tables(col, scope) or []
+        if matched_tables and all(_already_masked_in(s.inner_select, col_l) for s in matched_tables):
+            new_keys.append(key)   # 内层已按脱敏表达式分组，外层 GROUP BY 引用输出列即可
+            continue
         new_keys.append(sqlglot.parse_one(
             f"SELECT {_mask_sql_expr(col.sql(dialect=dialect), hit[1], dialect, engine)}",
             dialect=dialect,

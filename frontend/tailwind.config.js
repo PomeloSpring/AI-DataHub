@@ -27,6 +27,14 @@ export default {
           DEFAULT: "hsl(var(--destructive))",
           foreground: "hsl(var(--destructive-foreground))",
         },
+        success: {
+          DEFAULT: "hsl(var(--success, 161 78% 30%))",
+          foreground: "hsl(var(--success-foreground, 0 0% 100%))",
+        },
+        warning: {
+          DEFAULT: "hsl(var(--warning, 39 86% 57%))",
+          foreground: "hsl(var(--warning-foreground, 39 100% 27%))",
+        },
         muted: {
           DEFAULT: "hsl(var(--muted))",
           foreground: "hsl(var(--muted-foreground))",
@@ -49,6 +57,8 @@ export default {
           border: "hsl(var(--sidebar-border))",
           accent: "hsl(var(--sidebar-accent))",
           "accent-foreground": "hsl(var(--sidebar-accent-foreground))",
+          primary: "hsl(var(--sidebar-primary, var(--primary)))",
+          "primary-foreground": "hsl(var(--sidebar-primary-foreground, var(--primary-foreground)))",
         },
         chart: {
           "1": "hsl(var(--chart-1))",
@@ -56,15 +66,19 @@ export default {
           "3": "hsl(var(--chart-3))",
           "4": "hsl(var(--chart-4))",
           "5": "hsl(var(--chart-5))",
+          "6": "hsl(var(--chart-6, var(--chart-5)))",
         },
       },
       borderRadius: {
         lg: "var(--radius)",
         md: "calc(var(--radius) - 2px)",
         sm: "calc(var(--radius) - 4px)",
+        // 默认 --radius=0.5rem 时恰为 12px（与 Tailwind 原默认 xl 相同，存量零变化）；主题包调 --radius 时 xl 同步派生
+        xl: "calc(var(--radius) + 4px)",
       },
       fontFamily: {
-        sans: ["Inter", "system-ui", "-apple-system", "sans-serif"],
+        sans: ["var(--font-sans, 'Inter', system-ui, -apple-system, sans-serif)"],
+        display: ["var(--font-display, 'Inter', system-ui, -apple-system, sans-serif)"],
         mono: ["JetBrains Mono", "Fira Code", "monospace"],
       },
       keyframes: {

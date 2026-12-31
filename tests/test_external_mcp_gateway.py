@@ -6,7 +6,7 @@
    （语义检索/查询、元数据/本体/血缘、受治理只读 SQL 旁路，以及授权范围内的本体 / 指标 /
    维度 / 知识 / 看板建设）；
    会话工作区、资产、记忆、渲染与 ask/skills 机制组一律不暴露；
-2. **白名单恰好是登记在册的 45 个**：多一个都要人审，不悄悄扩面；白名单里的名字必须在
+2. **白名单恰好是登记在册的 46 个**：多一个都要人审，不悄悄扩面；白名单里的名字必须在
    对应组的授权面里（否则登记不到 = 静默少给能力）；
 3. **授权唯一裁决点仍是 tool_policy + guarded 链**：网关不重判、不绕过（源码级锁定）；
 4. **`/mcp` 自带鉴权**：无 Bearer / 无效 / 吊销 / 过期一律 401，且不区分原因；
@@ -79,6 +79,7 @@ EXPECTED_GATEWAY_TOOLS = frozenset({
     # semantic
     "get_metrics", "get_glossary", "query_by_tags", "knowledge_search",
     "run_semantic_query", "traverse_business_network", "list_datasets", "query_dataset",
+    "search_analysis_scenarios",
     # 2026-12-15：与 needs_probe 回抛成对的实时探量（不登记它，外部 agent 收到
     # 「先探量再定策略」的指引后无工具可用，只能猜或拿元数据快照当结论）
     "probe_object_scale",
@@ -104,9 +105,9 @@ EXPECTED_GATEWAY_TOOLS = frozenset({
 
 
 def test_gateway_surface_is_exactly_the_registered_whitelist():
-    """网关面必须恰好是登记在册的 45 个：多一个都要人审，不悄悄扩面。"""
+    """网关面必须恰好是登记在册的 46 个：多一个都要人审，不悄悄扩面。"""
     assert set(GATEWAY_TOOLS) == EXPECTED_GATEWAY_TOOLS
-    assert len(GATEWAY_TOOLS) == 45
+    assert len(GATEWAY_TOOLS) == 46
     assert ALL_BARE == set(GATEWAY_TOOLS), (
         f"多登记={sorted(ALL_BARE - set(GATEWAY_TOOLS))} "
         f"白名单未登记={sorted(set(GATEWAY_TOOLS) - ALL_BARE)}")
@@ -603,12 +604,12 @@ def test_as_bot_options_are_scoped_to_the_selected_user(monkeypatch):
     assert out["unavailable"] == [{"as_bot_key": "broken", "name": "坏配置",
                                    "grant_source": "extra", "reason": "模型未配置"}]
 
-    # 只有额外授权、没有角色绑定项：「按角色默认」必须不给（留空会被 resolve_profile 拒）
+    # 只有额外授权、没有角色绑定项：MCP 能力面取角色可达 bot 并集，「按角色默认」同样可签
     monkeypatch.setattr(api, "resolve_selectable_as_bots", lambda *a, **k: [
         {"as_bot_key": "studio", "name": "studio", "display_name": "Studio",
          "grant_source": "extra"}])
     out = api.mcp_token_as_bot_options(user_id=6, user={"user_id": 7})
-    assert out["role_default_available"] is False
+    assert out["role_default_available"] is True
     assert [b["as_bot_key"] for b in out["as_bots"]] == ["studio"]
 
     # 角色没配任何 AS-BOT：回空清单 + 不给默认项，由前端显式说明（不是故障）
@@ -706,3 +707,98 @@ def test_vis_manage_is_registered_as_perm_gated_action():
     from backend.core import perm_link
 
     assert "vis:manage" in perm_link.PERM_GATED_ACTION_PERMS
+
+
+# ── 12. MCP 能力面 = 角色可达 AS-BOT 并集（不被令牌单 bot 收窄，不动 Chat 候选池） ──
+def _bot(key, groups=None, kbs=None, skills=None, grant="role", default=False,
+         disabled=None, external=None, mcp_ids=None):
+    mcp = {g: list(names) for g, names in (groups or {}).items()}
+    ext = dict(external or {})
+    tools = {"groups": sorted(mcp), "standard": [], "mcp": mcp, "external": ext,
+             "functions": {"disabled": list(disabled or [])}}
+    if mcp_ids is None:
+        mcp_ids = [int(k) for k in ext]
+    return {"as_bot_key": key, "name": key, "display_name": key.upper(),
+            "persona": {}, "models": [], "execution_layer_id": 0,
+            "is_default": default, "grant_source": grant, "tools": tools,
+            "mcp_server_ids": list(mcp_ids), "knowledge_base_ids": list(kbs or []),
+            "skills": list(skills or [])}
+
+
+def test_merge_as_bots_for_mcp_unions_tools_kbs_and_skills():
+    from backend.modules.mind.execution import as_bots
+
+    bots = [
+        _bot("dataEngine", {"semantic": ["knowledge_search"], "query": ["check_sql"]},
+             kbs=[11, 5], skills=["pro-analysis"], grant="role", default=True,
+             disabled=["a", "b"]),
+        _bot("studio", {"semantic": ["get_metrics", "knowledge_search"], "system": ["system_usage"]},
+             kbs=[5], skills=["ontology-modeling"], grant="extra", disabled=["b", "c"],
+             external={"7": ["tool_x"]}, mcp_ids=[7]),
+    ]
+    merged = as_bots.merge_as_bots_for_mcp(bots, token_as_bot_key="studio")
+    assert merged["as_bot_key"] == "dataEngine"          # 角色绑定默认 bot 作锚点
+    assert merged["knowledge_base_ids"] == [5, 11]
+    assert merged["skills"] == ["ontology-modeling", "pro-analysis"]
+    assert merged["tools"]["mcp"] == {
+        "query": ["check_sql"],
+        "semantic": ["get_metrics", "knowledge_search"],
+        "system": ["system_usage"],
+    }
+    assert merged["tools"]["functions"]["disabled"] == ["b"]   # 关闭项取交集
+    assert merged["mcp_server_ids"] == [7] and merged["tools"]["external"] == {"7": ["tool_x"]}
+    # compile_policy 可直接编译且不会因 external/mcp_server_ids 不一致报错
+    from backend.modules.mind.execution.tool_policy import compile_policy
+    policy = compile_policy(merged, role_perms={}, menu_gates={})
+    assert "mcp__datahub_semantic__knowledge_search" in policy.allowed
+    assert "mcp__datahub_semantic__get_metrics" in policy.allowed
+
+
+def test_merge_as_bots_for_mcp_token_key_only_checks_reachability():
+    from backend.modules.mind.execution import as_bots
+
+    bots = [
+        _bot("dataEngine", {"semantic": ["knowledge_search"]}, grant="role", default=True),
+        _bot("studio", {"system": ["system_usage"]}, grant="extra"),
+    ]
+    # 令牌指定额外授权 bot 仍可达：不收窄并集（主 bot 的 semantic 仍在）
+    merged = as_bots.merge_as_bots_for_mcp(bots, token_as_bot_key="studio")
+    assert "semantic" in merged["tools"]["mcp"] and "system" in merged["tools"]["mcp"]
+    # 令牌 bot 已被撤权（不在可达集）：fail-closed 显式拒绝
+    with pytest.raises(PermissionError):
+        as_bots.merge_as_bots_for_mcp(bots, token_as_bot_key="revoked_bot")
+    # 无角色绑定、只有额外授权：以令牌指定或首个可达 bot 作锚点也能合成
+    only_extra = [bots[1]]
+    assert as_bots.merge_as_bots_for_mcp(only_extra, "")["as_bot_key"] == "studio"
+
+
+def test_resolve_policy_mcp_union_is_digest_stable_and_chat_isolation(monkeypatch):
+    """首次 probe 与 check_tool 不带 inputs 的 live 重算必须得到同一 digest；
+    不带 external_mcp_union 标记的 Chat 路径仍走单 bot 解析。"""
+    from backend.modules.mind.execution import as_bots, tool_policy
+
+    bots = [
+        _bot("main_bot", {"semantic": ["knowledge_search"]}, kbs=[11], grant="role", default=True),
+        _bot("extra_bot", {"semantic": ["get_metrics"]}, kbs=[5], grant="extra"),
+    ]
+    monkeypatch.setattr(as_bots, "resolve_mcp_union_bots", lambda *a, **k: bots)
+    monkeypatch.setattr(as_bots, "resolve_as_bots", lambda *a, **k: [bots[0]])
+    monkeypatch.setattr("backend.common.auth.resolve_execution_owner",
+                        lambda uid, ws: {"user_id": uid, "username": "u", "role": "r"})
+    from backend.core.role_service import role_service
+    monkeypatch.setattr(role_service, "get_user_role_ai_perms", lambda *a, **k: {})
+    monkeypatch.setattr(role_service, "get_menu_ai_gates", lambda *a, **k: {})
+
+    ctx = SimpleNamespace(user_id=5, workspace_id=1, user_role="r",
+                          extra={"external_mcp_union": True, "as_bot_key": "extra_bot",
+                                 "external_mcp_token_key": "extra_bot"})
+    p1 = tool_policy.resolve_policy(ctx, None)
+    ctx.extra["as_bot_key"] = p1.as_bot["as_bot_key"]   # profile 会把 as_bot_key 覆写成锚点 key
+    p2 = tool_policy.resolve_policy(ctx, None, use_cache=True, live=True)
+    assert p1.digest == p2.digest
+    assert p1.as_bot["knowledge_base_ids"] == [5, 11]
+
+    chat_ctx = SimpleNamespace(user_id=5, workspace_id=1, user_role="r",
+                               extra={"as_bot_key": "main_bot"})
+    p_chat = tool_policy.resolve_policy(chat_ctx, None)
+    assert p_chat.as_bot["knowledge_base_ids"] == [11]

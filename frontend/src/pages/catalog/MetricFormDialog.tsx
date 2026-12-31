@@ -42,6 +42,7 @@ import {
 } from '@/lib/dictLabels';
 import { useTranslation } from 'react-i18next';
 import { t as tr } from '@/i18n/runtime';
+import { parseI18nBlob } from '@/lib/i18nValue';
 
 /** adh_metrics 行的前端形状（列表/详情/编辑共用，字段与接口同口径） */
 export interface MetricRecord {
@@ -66,6 +67,8 @@ export interface MetricRecord {
   is_active?: number;
   created_at?: string;
   updated_at?: string;
+  /** 多语言覆盖层（JSON 字符串或对象）：英文展示名存 i18n.name['en-US']，与多语言管理台同源 */
+  i18n?: string | Record<string, any> | null;
 }
 
 interface MetricFormData {
@@ -166,6 +169,10 @@ export default function MetricFormDialog({
   const { t } = useTranslation('ui');
   const [formData, setFormData] = useState<MetricFormData>(
     () => (metric ? formOf(metric) : emptyForm(defaultObjectKey)));
+  const [nameEn, setNameEn] = useState<string>(() => {
+    const v = parseI18nBlob(metric?.i18n)?.name?.['en-US'];
+    return typeof v === 'string' ? v : '';
+  });
   const [saving, setSaving] = useState(false);
 
   // 调用方没备词表时自行拉（对象「引用」页签复用本弹窗，不该被迫先拉一遍 facet）
@@ -227,6 +234,11 @@ export default function MetricFormDialog({
         ...formData,
         aliases: formData.aliases.split(',').map((s) => s.trim()).filter(Boolean),
       };
+      // 只发单路径 i18n patch：后端 merge_i18n_patch 深合并，空串删除英文覆盖（回落中文），
+      // 绝不触碰中文事实源 name / name_en 标识键，也不会冲掉其它路径译文。
+      if (metric || nameEn.trim()) {
+        payload.i18n = { name: { 'en-US': nameEn.trim() } };
+      }
       if (metric) {
         await metricsApi.update(metric.id, payload);
         toast.success(t('k_f5e88fe8dc'));
@@ -272,6 +284,18 @@ export default function MetricFormDialog({
               value={formData.description}
               onChange={(e) => setFormData({ ...formData, description: e.target.value })}
             />
+          </div>
+          <div className="col-span-2 space-y-1">
+            <label className="text-sm font-medium">英文展示名（en-US）</label>
+            <Input
+              data-testid="metric-name-en"
+              placeholder="如: Gross Merchandise Value（留空则英文界面回落中文显示名）"
+              value={nameEn}
+              onChange={(e) => setNameEn(e.target.value)}
+            />
+            <p className="text-xs text-muted-foreground">
+              与「多语言管理」页同源（i18n.name），只影响英文界面与图表英文标签显示；上方「指标名称 / 显示名称」仍是中文口径与解析事实源。
+            </p>
           </div>
           <div className="space-y-2">
             <label className="text-sm font-medium">{t('k_79b96b9bed')}</label>

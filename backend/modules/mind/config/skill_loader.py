@@ -467,10 +467,13 @@ def save_skill_folder(
     category: str = "custom",
     body: str = "",
     custom: bool = True,
+    extra_meta: Optional[dict] = None,
 ) -> Path:
     """创建/更新一个文件夹技能,写为 Qoder 规范 SKILL.md(frontmatter + 正文).
 
-    custom=True 时 frontmatter 标记 source: custom(区别于系统内置)。
+    custom=True 时 frontmatter 标记 source: custom(区别于系统内置)；custom=False 时保留
+    原 source（内置技能经授权修改正文后仍保持内置标识，不被误当自定义技能删除/覆盖）。
+    extra_meta 用于覆盖装载控制键（值为 None/空串/空列表表示移除该键）。
     覆盖前自动将旧版快照到 versions/SKILL.<ts>.md(保留最近 20 份) —— 技能版本管理唯一入口。
     """
     if not is_valid_skill_name(name):
@@ -482,6 +485,7 @@ def save_skill_folder(
     # 保留旧 frontmatter 里本函数不纳管的键(如 `triggers` / `requires_any` 这类装载控制
     # 元数据): 管理页只编辑展示字段, 擅自剥掉会让技能正文静默停止展开(改了不生效且
     # 无线索), 与本模块“单一事实源不得有隐形第二份”的口径一致。
+    prev_meta: dict = {}
     existing_md = skill_dir / "SKILL.md"
     if existing_md.exists():
         try:
@@ -497,13 +501,176 @@ def save_skill_folder(
         meta["description"] = description
     if category:
         meta["category"] = category
+    for k, v in (extra_meta or {}).items():
+        if k in {"name", "display_name", "description", "category", "source"}:
+            continue
+        if v is None or v == "" or v == []:
+            meta.pop(k, None)
+        else:
+            meta[k] = v
     if custom:
         meta["source"] = "custom"
+    else:
+        meta["source"] = prev_meta.get("source") if prev_meta.get("source") in ("builtin", "custom") else "builtin"
     front = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False).strip()
     content = f"---\n{front}\n---\n\n{body.strip()}\n"
     (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
     clear_skill_cache()
     return skill_dir
+
+
+#: 允许经 `upsert_skill_document` 改写的 frontmatter 装载控制键白名单。
+SKILL_CONTROL_KEYS = (
+    "triggers", "intent", "requires_any", "attach_scope", "exclusive_group", "starter", "refs",
+)
+_MAX_REF_FILE_CHARS = 200_000
+_MAX_REF_FILES_PER_CALL = 20
+
+
+def _validate_refs_strict(raw_refs, skill_dir: Path, pending_files: set[str]) -> list:
+    """refs 严格预检：与 `_skill_refs` 同规则，但畸形/重复/文件不存在直接抛错，不静默丢弃。"""
+    if raw_refs in (None, "", []):
+        return []
+    if not isinstance(raw_refs, list):
+        raise ValueError("refs 必须是列表，每项形如 {key, file, when}")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in raw_refs:
+        if not isinstance(item, dict):
+            raise ValueError(f"refs 项必须是对象（收到 {type(item).__name__}）")
+        key = str(item.get("key") or "").strip()
+        file = str(item.get("file") or "").strip()
+        when = str(item.get("when") or "").strip()
+        if not key or not file:
+            raise ValueError(f"refs 项必须同时给出 key 与 file（key={key!r}, file={file!r}）")
+        if key in seen:
+            raise ValueError(f"refs 的 key 重复：{key!r}（模型按 key 取回，重名会歧义）")
+        if not _REF_FILE_RE.match(file) or ".." in file.split("/"):
+            raise ValueError(f"ref {key!r} 的 file 不合法：{file!r}（只允许相对路径，禁越根）")
+        if file.startswith(SHARED_REFS_DIR + "/"):
+            exists = (SKILLS_DIR / file).is_file()
+        else:
+            exists = (skill_dir / file).is_file() or (file in pending_files)
+        if not exists:
+            raise ValueError(f"ref {key!r} 指向的文件尚不存在：{file!r}；"
+                             "请在同一次调用用 ref_files 传入该文件内容，或确认已有该参考文件")
+        seen.add(key)
+        out.append({"key": key, "file": file, "when": when})
+    return out
+
+
+def upsert_skill_document(
+    name: str,
+    *,
+    display_name: Optional[str] = None,
+    description: Optional[str] = None,
+    category: Optional[str] = None,
+    body: Optional[str] = None,
+    control_meta: Optional[dict] = None,
+    ref_files: Optional[dict] = None,
+    custom: bool = True,
+    allow_builtin: bool = False,
+) -> dict:
+    """技能服务层完整写入口（供 MCP/功能动作与后续管理面共用）。
+
+    与只改展示字段的表单写入口差别：支持装载控制键（`intent`/`triggers`/`refs` 等）与
+    `references/*.md` 参考文件同步写入。纪律：
+    - **先全量校验后落盘**：正文非空、控制键白名单、refs 路径与文件存在性、ref_files 路径与
+      体积、出站守卫禁发形态（写了也会在 `load_skill_guide` 下发时被同一守卫拒发，写前拦下更诚实）；
+    - 未传字段一律沿用旧值（`body=None` 保留原正文，显式传空串报错）；
+    - 内置技能须 `allow_builtin=True` 才允许改内容，且保留 `source: builtin`；
+    - 落盘前由 `save_skill_folder` 自动快照旧版，可经 `rollback_skill_version` 回滚。
+    """
+    from backend.modules.mind.execution import outbound_guard
+
+    if not is_valid_skill_name(name):
+        raise ValueError("技能名仅允许字母/数字/下划线/连字符（1~64 位，不能以下划线开头）")
+    existing = _load_skill_from_file(name)
+    if existing and existing.get("is_builtin") and not allow_builtin:
+        raise PermissionError(f"技能「{name}」是系统内置技能，本入口未允许覆盖内置技能")
+    skill_dir = SKILLS_DIR / name
+
+    control_meta = dict(control_meta or {})
+    unknown_ctrl = sorted(set(control_meta) - set(SKILL_CONTROL_KEYS))
+    if unknown_ctrl:
+        raise ValueError(f"不支持的装载控制键：{', '.join(unknown_ctrl)}；"
+                         f"仅支持 {list(SKILL_CONTROL_KEYS)}")
+
+    ref_files = dict(ref_files or {})
+    if len(ref_files) > _MAX_REF_FILES_PER_CALL:
+        raise ValueError(f"单次最多写入 {_MAX_REF_FILES_PER_CALL} 个参考文件（收到 {len(ref_files)} 个）")
+    for rel, content in ref_files.items():
+        rel_s = str(rel)
+        if (not rel_s.startswith("references/") or not rel_s.endswith(".md")
+                or not _REF_FILE_RE.match(rel_s) or ".." in rel_s.split("/")):
+            raise ValueError(f"参考文件路径不合法：{rel_s!r}（只允许 references/ 下的 .md 相对路径）")
+        if not isinstance(content, str) or len(content) > _MAX_REF_FILE_CHARS:
+            raise ValueError(f"参考文件 {rel_s} 内容必须是字符串且不超过 {_MAX_REF_FILE_CHARS} 字符")
+
+    raw_prev = read_skill_markdown(name) or ""
+    prev_meta, _ = _parse_skill_md(raw_prev)
+    if "refs" in control_meta:
+        # 仅显式传 refs 时严格校验（含本次 ref_files 待写文件的存在性豁免）；
+        # 没传 refs 时沿用旧 frontmatter，不因历史遗留项阻断改正文。
+        validated_refs = _validate_refs_strict(
+            control_meta.get("refs"), skill_dir, {str(k) for k in ref_files})
+        if validated_refs:
+            control_meta["refs"] = validated_refs
+        else:
+            # 置 None 让下方 merged_meta 与 save_skill_folder(extra_meta=...) 都把旧 refs 一并移除；
+            # 若直接 pop control_meta，save_skill_folder 会从 prev_meta 把旧 refs 回带写回（清空静默失效）。
+            control_meta["refs"] = None
+    merged_meta = dict(prev_meta or {})
+    for k, v in control_meta.items():
+        if v is None or v == "" or v == []:
+            merged_meta.pop(k, None)
+        else:
+            merged_meta[k] = v
+    effective_refs = _skill_refs(merged_meta, name)
+
+    final_body = str((existing or {}).get("system_prompt") or "") if body is None else str(body).strip()
+    if not final_body.strip():
+        raise ValueError("技能正文 body 不能为空：空正文的技能会被 load_skills 直接跳过，写了也不生效")
+    final_display = str(display_name if display_name is not None
+                        else prev_meta.get("display_name") or name).strip() or name
+    final_desc = str(description if description is not None
+                     else prev_meta.get("description") or "").strip()
+    final_cat = str(category if category is not None
+                    else prev_meta.get("category") or "custom").strip() or "custom"
+
+    for label, text in ([("正文", final_body), ("描述", final_desc)]
+                        + [(f"参考文件 {k}", v) for k, v in ref_files.items()]):
+        hits = outbound_guard.find_sensitive_hits(text)
+        if hits:
+            raise ValueError(
+                f"技能{label}含出站守卫禁发形态（命中: {', '.join(hits)}）：技能正文/参考剧本会经 "
+                "load_skill_guide 下发给模型，带库表名的 SQL 示例（如 db.table 或 xxx_yyy）、连接串或 "
+                "password/token 赋值会被运行时守卫拒发；请改成业务名表述后再保存")
+
+    # 先解析并落盘参考文件，再快照+写 SKILL.md：避免 SKILL.md 已声明 refs 而文件尚未落盘的中间态。
+    root = skill_dir.resolve()
+    targets: list[tuple[Path, str]] = []
+    for rel, content in ref_files.items():
+        target = (skill_dir / str(rel)).resolve()
+        if root not in target.parents:
+            raise ValueError(f"参考文件路径越根：{rel}")
+        targets.append((target, content))
+    for target, content in targets:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    save_skill_folder(name, display_name=final_display, description=final_desc,
+                      category=final_cat, body=final_body, custom=custom,
+                      extra_meta=control_meta)
+    clear_skill_cache()
+    loaded = load_skill(name) or {}
+    return {
+        "name": name,
+        "display_name": final_display,
+        "is_builtin": bool(loaded.get("is_builtin")),
+        "refs": [r["key"] for r in effective_refs],
+        "body_chars": len(final_body),
+        "versions": list_skill_versions(name),
+    }
 
 
 # ── 技能版本快照(versions/SKILL.<UTC ts>.md, 保留最近 20 份) ─────────
@@ -521,11 +688,16 @@ def _snapshot_skill_version(skill_dir: Path) -> Optional[str]:
     md = skill_dir / "SKILL.md"
     if not md.exists():
         return None
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
-    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    dt = datetime.now(timezone.utc)
     vdir = _versions_dir(skill_dir)
     vdir.mkdir(exist_ok=True)
+    # 同一秒内连续两次写入不能覆盖同名快照（MCP 连续改技能常在一秒内完成，
+    # 覆盖会让「回滚到上一版」实际回到更早或更晚的另一份内容）。
+    while (vdir / f"SKILL.{dt.strftime('%Y%m%d-%H%M%S')}.md").exists():
+        dt += timedelta(seconds=1)
+    ts = dt.strftime("%Y%m%d-%H%M%S")
     shutil.copy2(md, vdir / f"SKILL.{ts}.md")
     files = sorted(vdir.glob("SKILL.*.md"))
     if len(files) > _VERSION_KEEP:

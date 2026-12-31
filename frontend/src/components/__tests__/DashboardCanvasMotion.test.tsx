@@ -92,7 +92,7 @@ describe('看板卡片入场（板上挂载才播，默认一档零变化）', (
   it('像素画布同理：默认档下卡片外壳仍是 "absolute min-h-0"', () => {
     library.items = [defaultPreset()];
     const { container } = render(<DashboardCanvas dashboard={board()} items={library.items} />);
-    const wrapper = container.querySelectorAll<HTMLElement>('.adh-canvas > div')[0];
+    const wrapper = Array.from(container.querySelectorAll<HTMLElement>('.adh-canvas > div')).find(el => el.classList.contains('min-h-0'))!;
     expect(wrapper.getAttribute('class')).toContain('absolute min-h-0');
     expect(wrapper.getAttribute('class')!.trim()).toBe('absolute min-h-0');
   });

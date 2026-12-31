@@ -15,11 +15,32 @@ import logging
 import re
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional
 
 from backend.common.db.metadata_db import get_metadata_conn
 
 logger = logging.getLogger(__name__)
+
+# 嵌入「按角色绑定」上下文：设置后，本上下文的角色解析（get_user_roles /
+# get_user_allowed_*）忽略传入 user_id，直接按该 role_id 求值且强制角色 is_active=1。
+# 用于嵌入 iframe / API 取数线程内复用 enforcer / rls_service / 语义七闸门而无需另开分支。
+_BOUND_ROLE_ID: ContextVar[Optional[int]] = ContextVar("adh_bound_role_id", default=None)
+
+
+def current_bound_role_id() -> Optional[int]:
+    """当前上下文绑定的角色 id（未设置返回 None）。"""
+    return _BOUND_ROLE_ID.get()
+
+
+@contextmanager
+def bound_role_context(role_id: int):
+    """在上下文内按指定角色裁决数据权限；退出自动恢复原上下文。"""
+    token = _BOUND_ROLE_ID.set(int(role_id) if role_id else None)
+    try:
+        yield
+    finally:
+        _BOUND_ROLE_ID.reset(token)
 
 
 def _invalidate_as_bot_config(reason: str) -> None:
@@ -111,6 +132,10 @@ def _invalidate_datasource_derived_caches() -> None:
 
 class RoleService:
     """Role and permission management service."""
+
+    # 同时暴露为实例静态方法，兼容各模块 `role_service.bound_role_context(...)` 调用习惯
+    bound_role_context = staticmethod(bound_role_context)
+    current_bound_role_id = staticmethod(current_bound_role_id)
 
     # ── Role CRUD ──────────────────────────────────────────────────
 
@@ -535,10 +560,20 @@ class RoleService:
             conn.close()
 
     def get_user_roles(self, user_id: int, workspace_id: int = None) -> list:
-        """Get roles assigned to a user（真值源 adh_user_roles；workspace_id 参数已废弃）。"""
+        """Get roles assigned to a user（真值源 adh_user_roles；workspace_id 参数已废弃）。
+
+        绑定角色上下文内忽略 user_id，只返回该绑定角色（且 is_active=1）。
+        """
+        bound_rid = current_bound_role_id()
         conn = get_metadata_conn()
         try:
             with conn.cursor() as cur:
+                if bound_rid is not None:
+                    cur.execute(
+                        "SELECT * FROM adh_roles WHERE id = %s AND is_active = 1",
+                        (int(bound_rid),)
+                    )
+                    return cur.fetchall()
                 cur.execute(
                     """SELECT r.* FROM adh_roles r
                        JOIN adh_user_roles ur ON ur.role_id = r.id
@@ -782,10 +817,21 @@ class RoleService:
         Returns list of datasource_ids。**空列表 = 无任何授权（fail-closed）**，
         不是“不限制”——waker-datasource-domain §1 明确禁止把空授权解释为全量，
         消费方一律按 `datasource_id not in allowed` 拒绝，不得写 `if allowed and ...`。
+        绑定角色上下文内按该角色授权求值（强制角色 is_active=1）。
         """
+        bound_rid = current_bound_role_id()
         conn = get_metadata_conn()
         try:
             with conn.cursor() as cur:
+                if bound_rid is not None:
+                    cur.execute(
+                        """SELECT DISTINCT rda.datasource_id
+                           FROM adh_role_datasource_access rda
+                           JOIN adh_roles r ON r.id = rda.role_id AND r.is_active = 1
+                           WHERE rda.role_id = %s""",
+                        (int(bound_rid),)
+                    )
+                    return [r["datasource_id"] for r in cur.fetchall()]
                 cur.execute(
                     """SELECT DISTINCT rda.datasource_id
                        FROM adh_user_roles ur
@@ -973,10 +1019,21 @@ class RoleService:
         adh_user_roles ⋈ adh_role_dashboard_access（真值源无 workspace 维度——
         工作空间角色已下线）。**fail-closed**: 空授权返回空列表 = 一律不可见,
         不解释为全量。workspace_id 参数已废弃，保留签名兼容。
+        绑定角色上下文内按该角色授权求值（强制角色 is_active=1）。
         """
+        bound_rid = current_bound_role_id()
         conn = get_metadata_conn()
         try:
             with conn.cursor() as cur:
+                if bound_rid is not None:
+                    cur.execute(
+                        """SELECT DISTINCT rda.dashboard_id
+                           FROM adh_role_dashboard_access rda
+                           JOIN adh_roles r ON r.id = rda.role_id AND r.is_active = 1
+                           WHERE rda.role_id = %s""",
+                        (int(bound_rid),)
+                    )
+                    return [r["dashboard_id"] for r in cur.fetchall()]
                 cur.execute(
                     """SELECT DISTINCT rda.dashboard_id
                        FROM adh_user_roles ur
@@ -1040,10 +1097,21 @@ class RoleService:
 
         **fail-closed**: 空授权返回空列表 = 一律不可见, 不解释为全量。
         admin 在调用方 bypass。
+        绑定角色上下文内按该角色授权求值（强制角色 is_active=1）。
         """
+        bound_rid = current_bound_role_id()
         conn = get_metadata_conn()
         try:
             with conn.cursor() as cur:
+                if bound_rid is not None:
+                    cur.execute(
+                        """SELECT DISTINCT rda.dataset_id
+                           FROM adh_role_dataset_access rda
+                           JOIN adh_roles r ON r.id = rda.role_id AND r.is_active = 1
+                           WHERE rda.role_id = %s""",
+                        (int(bound_rid),)
+                    )
+                    return [r["dataset_id"] for r in cur.fetchall()]
                 cur.execute(
                     """SELECT DISTINCT rda.dataset_id
                        FROM adh_user_roles ur

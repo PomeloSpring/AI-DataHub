@@ -74,10 +74,31 @@ function toLoginIfNotAlready(): void {
   }
 }
 
+// ── Auth session override（看板独立嵌入 /embed 等无登录态页面）───────────────
+// 缺省为 null：站内完全沿用 localStorage token + 刷新 + 跳 /login 的既有口径，零变化。
+export interface AuthSessionOverride {
+  getToken: () => string | null;
+  refresh: () => Promise<string | null>;
+  onAuthFailure: (reason?: string) => void;
+  rewriteUrl?: (url: string) => string;
+}
+
+let authSessionOverride: AuthSessionOverride | null = null;
+let overrideRefreshPromise: Promise<string | null> | null = null;
+
+export function setAuthSession(session: AuthSessionOverride | null): void {
+  authSessionOverride = session;
+  overrideRefreshPromise = null;
+}
+
 // ── Request interceptor: attach token ────────────────────────────
 client.interceptors.request.use((config) => {
-  const token = localStorage.getItem('token');
+  if (authSessionOverride?.rewriteUrl && typeof config.url === 'string') {
+    config.url = authSessionOverride.rewriteUrl(config.url);
+  }
+  const token = authSessionOverride ? authSessionOverride.getToken() : localStorage.getItem('token');
   if (token) config.headers.Authorization = `Bearer ${token}`;
+  else if (authSessionOverride) delete (config.headers as any).Authorization;
   // 界面语言随每个请求下发：后端据此定 LLM 回复语言与文档 <html lang>
   // （口径：提问语言优先 → 界面语言兜底，见 backend/common/i18n）。
   Object.entries(localeHeaders()).forEach(([k, v]) => { config.headers[k] = v; });
@@ -95,6 +116,30 @@ client.interceptors.response.use(
       if (data?.message) data.detail = `${data.message} [${data.request_id}]`;
       return Promise.reject(err);
     }
+    // 覆写会话（嵌入模式）：用局部单飞 Promise 刷新并重试；失败只回调 onAuthFailure，
+    // 绝不触碰 localStorage 登录态或跳 /login（跨源 iframe 跳登录会把宿主页面带跑）。
+    if (err.response?.status === 401 && authSessionOverride && originalRequest) {
+      const session = authSessionOverride;
+      const reason = err.response?.data?.code || err.response?.data?.detail || 'unauthorized';
+      if (!originalRequest._retry && !String(originalRequest.url || '').includes('/auth/refresh')) {
+        originalRequest._retry = true;
+        if (!overrideRefreshPromise) {
+          overrideRefreshPromise = Promise.resolve()
+            .then(() => session.refresh())
+            .catch(() => null)
+            .finally(() => { overrideRefreshPromise = null; });
+        }
+        const newToken = await overrideRefreshPromise;
+        if (newToken && authSessionOverride === session) {
+          originalRequest.headers = originalRequest.headers || {};
+          originalRequest.headers.Authorization = `Bearer ${newToken}`;
+          return client(originalRequest);
+        }
+      }
+      if (authSessionOverride === session) session.onAuthFailure(String(reason));
+      return Promise.reject(err);
+    }
+
     if (err.response?.status === 401 && !originalRequest._retry) {
       originalRequest._retry = true;
 

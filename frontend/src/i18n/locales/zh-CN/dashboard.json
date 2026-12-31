@@ -10,6 +10,9 @@
   },
   "chartTypes": {
     "bar": "柱状图",
+    "combo": "柱线组合图",
+    "donut": "环形图",
+    "progress_rank": "进度排行",
     "line": "折线图",
     "pie": "饼图",
     "area": "面积图",

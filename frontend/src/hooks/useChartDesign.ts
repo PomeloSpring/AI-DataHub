@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { useVisLibrary } from './useVisLibrary';
 import { useEffectiveTheme } from '../stores/themeStore';
 import {
-  legacyCanvasFilters, resolveChartDesign, resolveDashboardDesign, resolveDiagramStyle, visualConfig,
+  chartCanvasBackground, legacyCanvasFilters, resolveChartDesign, resolveDashboardDesign, resolveDiagramStyle, visualConfig,
   type DiagramStyleInput,
 } from '@/lib/dashboardDesign';
 
@@ -32,10 +32,11 @@ export function useChartDesign(opts?: { filters?: any }) {
     /** 单图样式：返回可直接传给 DashboardChart 的 config/visual */
     chartStyle(config: Record<string, any> = {}, chartType = '') {
       const resolved = resolveChartDesign(config, design, items, chartType);
-      // 与看板卡同口径：图表画布背景取主题包卡片底，深色主题下文字/网格/tooltip 同套配色
+      // 与看板卡同口径：图表画布背景取卡片底；渐变底由外层 CSS background 承载、画布透明透出
+      const cardBg = visualConfig(resolved.config).cardBg;
       return {
         config: resolved.config,
-        visual: { ...resolved.visual, viewBg: visualConfig(resolved.config).cardBg || resolved.visual.viewBg },
+        visual: { ...resolved.visual, viewBg: chartCanvasBackground(cardBg, resolved.visual.viewBg) },
       };
     },
     /**

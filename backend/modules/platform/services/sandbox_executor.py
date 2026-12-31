@@ -40,6 +40,30 @@ def _python_runtime_image() -> str:
     return os.environ.get("ADH_AGENT_SANDBOX_IMAGE", PYTHON_RUNTIME_IMAGE)
 
 
+def _sandbox_memory_mb() -> int:
+    """Docker 会话沙箱内存上限（MB）：env ADH_SANDBOX_MEMORY_MB 可调，默认 1024，范围 256~4096。
+
+    历史默认 256m 对 DuckDB/pandas 读取多份 Parquet 做 JOIN 过小（OOM 137）；调大可容纳
+    列存哈希表与临时缓冲，仍受容器硬顶约束不会拖垮宿主。
+    """
+    try:
+        mb = int(os.environ.get("ADH_SANDBOX_MEMORY_MB", "1024"))
+    except (TypeError, ValueError):
+        mb = 1024
+    return min(max(mb, 256), 4096)
+
+
+def _outer_comm_timeout(args, default_sec: int) -> int:
+    """通信等待超时：bash 显式传 timeout 时给足内层 subprocess timeout 生效的余量，其余沿用默认。"""
+    if not isinstance(args, dict) or args.get("timeout") is None:
+        return default_sec
+    try:
+        t = min(max(int(args.get("timeout") or 60), 1), 120)
+    except (TypeError, ValueError):
+        return default_sec
+    return max(default_sec, t + 10)
+
+
 # ── 会话工具沙箱后端（docker 默认/生产；bwrap 供本地开发）─────────────
 # 后端是"部署级"选择；租户隔离（只挂本会话目录、断网、非 root、可核验停止）
 # 由 command 构造保证，切换后端不改变多租户权限边界。
@@ -205,7 +229,7 @@ class SessionToolSandbox:
             "--label", f"adh.agent.execution={runtime.token}",
             "--network=none", "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--pids-limit=64",
-            "--memory=256m", "--memory-swap=256m", "--cpus=1",
+            f"--memory={_sandbox_memory_mb()}m", f"--memory-swap={_sandbox_memory_mb()}m", "--cpus=1",
             "--user", f"{uid}:{gid}", "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
             "--mount", mount, "--workdir", "/workspace", image,
         ]
@@ -247,7 +271,8 @@ class SessionToolSandbox:
         process = None
         try:
             process = await asyncio.shield(creation)
-            stdout, stderr = await asyncio.wait_for(process.communicate(payload), timeout=130)
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(payload), timeout=_outer_comm_timeout(args, 130))
             if len(stdout) > 300_000:
                 raise RuntimeError("沙箱输出超过限制")
             try:
@@ -399,7 +424,8 @@ class SessionToolSandbox:
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE)
             runtime.sandbox_pids.add(process.pid)
-            stdout, stderr = await asyncio.wait_for(process.communicate(payload), timeout=timeout + 10)
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(payload), timeout=_outer_comm_timeout(args, timeout + 10))
             if len(stdout) > 300_000:
                 raise RuntimeError("沙箱输出超过限制")
             try:

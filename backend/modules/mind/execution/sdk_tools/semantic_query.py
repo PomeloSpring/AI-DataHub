@@ -373,11 +373,13 @@ async def _resolve_effective_source(payload: dict, ctx) -> tuple[str, dict | Non
     return auto_source_note, None
 
 
-async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
+async def _execute_single(raw_payload: dict, ctx, *, row_limit: int | None = _MAX_ROWS) -> tuple[dict, bool]:
     """执行单个 intent, 返回 (结果 payload, is_error). 由单发/批量入口共用.
 
     datasource_id 对 LLM 是黑盒: 一律以执行上下文(会话选定的数据源)为权威,
     仅当上下文缺失时才回落到显式入参(供非 chat 的程序化调用路径)。
+    row_limit 为工具预览下发上限；传 None 时不做预览切片、不加截断提示（供
+    export_query_file 导出完整结果用——语义七闸门自身上限仍由调用方核对）。
     """
     from backend.semantics.binding_resolver import resolve_binding
     from backend.semantics.intent import parse_intent
@@ -593,8 +595,8 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
         "row_count": int(result.row_count),
         "execution_ms": result.elapsed_ms,
     }
-    if int(result.row_count) > _MAX_ROWS:
-        rows_result = {**rows_result, "truncated": True, "rows": rows_records[:_MAX_ROWS]}
+    if row_limit is not None and int(result.row_count) > row_limit:
+        rows_result = {**rows_result, "truncated": True, "rows": rows_records[:row_limit]}
 
     # 无人值守采集点：定时任务的报告需要服务端受控结果（含待执行 SQL/生效源/方言）
     # 来登记来源权限快照；行数据同时照常下发 LLM（与 Chat 同口径，治理与脱敏已在
@@ -622,7 +624,7 @@ async def _execute_single(raw_payload: dict, ctx) -> tuple[dict, bool]:
         **{k: rows_result[k] for k in
            ("columns", "rows", "row_count", "execution_ms", "truncated") if k in rows_result},
     }
-    if int(result.row_count) > _MAX_ROWS:
+    if row_limit is not None and int(result.row_count) > row_limit:
         payload_out["aggregation_warning"] = (
             "结果已被截断展示：不要对截断后的行做求和/计数并当作全量值，"
             "改为让语义层直接算（metrics + 聚合）后输出。")

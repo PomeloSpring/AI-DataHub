@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Optional
 
 from backend.common.db import DBConnection
+from backend.common import i18n as i18n_mod
 from backend.modules.catalog.services import metric_formula as _metric_formula
 from backend.modules.catalog.services import physical_ref as _physical_ref
 from backend.semantics.dialect import function_call_name as _function_call_name
@@ -19,6 +20,15 @@ logger = logging.getLogger(__name__)
 
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _invalidate_b1_label_cache() -> None:
+    """字典 i18n 变更后立即使看板 B1 label_map 缓存失效（双入口互相同步，不等 30s TTL）。"""
+    try:
+        from backend.modules.viz.services.dashboard_service import _invalidate_label_map_cache
+        _invalidate_label_map_cache()
+    except Exception as e:  # noqa: BLE001 — 旁路缓存清理失败不阻断字典写入
+        logger.debug("[metrics] B1 label_map 缓存清理跳过: %s", e)
 
 
 @contextmanager
@@ -74,7 +84,7 @@ _ALIAS_SELECT = (
     "unit, target_table, target_column, description, "
     "COALESCE(aliases, '[]') AS aliases, COALESCE(tags, '[]') AS tags, "
     "bound_object_key, COALESCE(certified, 0) AS certified, "
-    "is_active, workspace_id, owner, created_at, updated_at"
+    "is_active, workspace_id, owner, created_at, updated_at, i18n"
 )
 
 # ── 字典筛选（列表过滤 + facet 词表）───────────────────────────────
@@ -598,8 +608,8 @@ def create_metric(data: dict, *, connection=None) -> dict:
                 "INSERT INTO adh_metrics "
                 "(id, workspace_id, name, name_en, formula, unit, agg_type, "
                 "target_table, target_column, description, owner, category, datasource_id, "
-                "is_active, created_at, updated_at, default_agg, bound_object_key, aliases, tags, certified) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "is_active, created_at, updated_at, default_agg, bound_object_key, aliases, tags, certified, i18n) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     row_id,
                     # 字典行是跨工作空间口径：workspace_id 恒为 0（与 datasource_id 同口径），
@@ -624,9 +634,13 @@ def create_metric(data: dict, *, connection=None) -> dict:
                     _norm_aliases(data.get("aliases")),
                     _norm_tags(kind_tags),
                     certified,
+                    json.dumps(i18n_mod.merge_i18n_patch({}, data["i18n"]), ensure_ascii=False)
+                    if data.get("i18n") else None,
                 ),
             )
 
+    if data.get("i18n"):
+        _invalidate_b1_label_cache()
     if connection is None:
         _sync_kb_after_dict_write(data.get("datasource_id", 0))
     return {"id": row_id, "success": True}
@@ -815,7 +829,9 @@ def update_metric(metric_id: int, data: dict, *, connection=None) -> bool:
     """
     with _write_connection(connection) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, formula FROM adh_metrics WHERE id = %s", (metric_id,))
+            cur.execute(
+                "SELECT id, formula, COALESCE(datasource_id, 0) AS datasource_id, i18n "
+                "FROM adh_metrics WHERE id = %s", (metric_id,))
             row = cur.fetchone()
             if not row:
                 return False
@@ -891,6 +907,11 @@ def update_metric(metric_id: int, data: dict, *, connection=None) -> bool:
             if "tags" in data:
                 fields.append("tags = %s")
                 params.append(_norm_tags(data["tags"]))
+            if "i18n" in data and data["i18n"] is not None:
+                merged_i18n = i18n_mod.merge_i18n_patch(
+                    i18n_mod.parse_i18n_blob(row.get("i18n")), data["i18n"])
+                fields.append("i18n = %s")
+                params.append(json.dumps(merged_i18n, ensure_ascii=False) if merged_i18n else None)
 
             # bound_object_key 在更新且未显式改 target_table 时，按对象主表派生补齐（同 create 口径）
             if data.get("bound_object_key") and "target_table" not in mapped:
@@ -911,8 +932,11 @@ def update_metric(metric_id: int, data: dict, *, connection=None) -> bool:
 
             cur.execute(f"UPDATE adh_metrics SET {', '.join(fields)} WHERE id = %s", params)
 
+    if "i18n" in data:
+        _invalidate_b1_label_cache()
     if connection is None:
-        _sync_kb_after_dict_write(data.get("datasource_id", 0))
+        _sync_kb_after_dict_write(data.get("datasource_id") if data.get("datasource_id") is not None
+                                  else (row.get("datasource_id") or 0))
     return True
 
 
@@ -1041,7 +1065,7 @@ _DIM_SELECT = (
     "COALESCE(bound_object_key, '') AS bound_object_key, "
     "aliases, value_labels, COALESCE(certified, 0) AS certified, "
     "COALESCE(is_active, 1) AS is_active, "
-    "COALESCE(datasource_id, 0) AS datasource_id, COALESCE(description, '') AS description"
+    "COALESCE(datasource_id, 0) AS datasource_id, COALESCE(description, '') AS description, i18n"
 )
 
 # 白名单可编辑列(字典键/血缘锚点不在此列表, 一律拒绝写入; bound_object_key 为归属引用, 开放)
@@ -1052,7 +1076,7 @@ _DIM_SELECT = (
 _DIM_EDITABLE = [
     "name_en", "category", "level", "hierarchy",
     "aliases", "value_labels", "description", "certified", "bound_object_key",
-    "is_active", "target_table", "target_column",
+    "is_active", "target_table", "target_column", "i18n",
 ]
 
 
@@ -1290,8 +1314,8 @@ def create_dimension(data: dict, *, connection=None) -> dict:
                 "INSERT INTO adh_dimensions "
                 "(id, name, name_en, level, target_table, target_column, description, "
                 "category, datasource_id, is_active, created_at, updated_at, "
-                "bound_object_key, aliases, value_labels, certified, owner_role) "
-                "VALUES (%s, %s, %s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "bound_object_key, aliases, value_labels, certified, owner_role, i18n) "
+                "VALUES (%s, %s, %s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     row_id,
                     biz_name,
@@ -1311,8 +1335,12 @@ def create_dimension(data: dict, *, connection=None) -> dict:
                     json.dumps(data["value_labels"], ensure_ascii=False) if data.get("value_labels") else None,
                     certified,
                     owner_role or None,
+                    json.dumps(i18n_mod.merge_i18n_patch({}, data["i18n"]), ensure_ascii=False)
+                    if data.get("i18n") else None,
                 ),
             )
+    if data.get("i18n"):
+        _invalidate_b1_label_cache()
     if connection is None:
         _sync_kb_after_dict_write(data.get("datasource_id", 0))
     return {"id": row_id, "success": True}
@@ -1545,7 +1573,7 @@ def update_dimension(dim_id: int, data: dict, *, connection=None) -> bool:
     with _write_connection(connection) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id, target_table, target_column, bound_object_key, "
+                "SELECT id, target_table, target_column, bound_object_key, i18n, "
                 "COALESCE(datasource_id, 0) AS datasource_id FROM adh_dimensions WHERE id = %s",
                 (dim_id,))
             row = cur.fetchone()
@@ -1567,6 +1595,13 @@ def update_dimension(dim_id: int, data: dict, *, connection=None) -> bool:
                         val = None
                     else:
                         val = json.dumps(val, ensure_ascii=False)
+                elif key == "i18n":
+                    if val is None:
+                        val = None
+                    else:
+                        merged_i18n = i18n_mod.merge_i18n_patch(
+                            i18n_mod.parse_i18n_blob(row.get("i18n")), val)
+                        val = json.dumps(merged_i18n, ensure_ascii=False) if merged_i18n else None
                 elif key == "certified":
                     val = 1 if val else 0
                 elif key == "is_active":
@@ -1586,6 +1621,8 @@ def update_dimension(dim_id: int, data: dict, *, connection=None) -> bool:
             params.append(dim_id)
             cur.execute(f"UPDATE adh_dimensions SET {', '.join(fields)} WHERE id = %s", params)
 
+    if "i18n" in data:
+        _invalidate_b1_label_cache()
     if connection is None:
         _sync_kb_after_dict_write(sync_ds)
     return True

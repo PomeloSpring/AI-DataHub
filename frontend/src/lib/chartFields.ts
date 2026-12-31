@@ -33,7 +33,7 @@ export interface ChartFieldMapping {
 const TIME_AXIS_CHART_TYPES = new Set([
   'timeseries_line', 'timeseries_bar', 'timeseries_area',
   'line', 'area',
-  'bar_race', 'timeline_play', 'calendar_heatmap',
+  'bar_race', 'timeline_play', 'calendar_heatmap', 'combo',
 ]);
 
 export function isTimeAxisChartType(chartType?: string): boolean {

@@ -162,8 +162,11 @@ class PermissionEnforcer:
         Returns:
             PermissionResult with allowed, row_filter, hidden/masked columns.
         """
-        # TTL 缓存: 同一 (user, ws, ds, table, sensitive_only) 30s 内不重复查 DB
-        cache_key = f"{user_id}:{workspace_id}:{datasource_id}:{table_name}:{sensitive_only}"
+        # TTL 缓存: 同一 (绑定角色, user, ws, ds, table, sensitive_only) 30s 内不重复查 DB
+        # 必须带绑定角色维度：嵌入按角色绑定时 user_id 可能是 0（planner 列策略）或合成负数，
+        # 不带角色维度会让不同角色在 30s 窗口内串权限。
+        from backend.core.role_service import current_bound_role_id
+        cache_key = f"{current_bound_role_id() or 0}:{user_id}:{workspace_id}:{datasource_id}:{table_name}:{sensitive_only}"
         now = time.time()
         if cache_key in _access_cache:
             cached_at, cached_result = _access_cache[cache_key]
@@ -234,7 +237,8 @@ class PermissionEnforcer:
             # 表策略白名单 (policy_type='table', 角色绑定任一即启用)。
             # None = 未绑定表策略不限制; 集合 = 仅清单内表可访问。
             table_wl = rls_service.get_role_table_whitelist(user_id, workspace_id, datasource_id)
-            if table_wl is not None and table_name not in table_wl:
+            if table_wl is not None and str(table_name).strip().lower() not in {
+                    str(t).strip().lower() for t in table_wl}:
                 result.allowed = False
                 result.reason = f"表 {table_name} 不在角色绑定的表级白名单内"
                 return result
@@ -302,8 +306,12 @@ class PermissionEnforcer:
         # `appCode` 登记（敏感数据页/RLS 列策略都是按字段配的），不归一到同一逻辑字段就会
         # 两条护栏同时miss；非 ES 保持原有“仅小写”口径不变。
         if is_es_source:
-            from backend.core.es_client import es_field_of
+            from backend.core.es_client import es_field_of, normalize_es_sql
 
+            # 归一（幂等）：剥注释、反引号→双引号、`LIMIT 0, n`→`LIMIT n`（仅 offset=0），
+            # 让 `es` 方言解析/RLS 注入/列级改写拿到一致的标识符形态，不把模型按 MySQL
+            # 习惯写的反引号炸成带 SQL 片段的 ParseError。
+            sql = normalize_es_sql(sql)
             col_norm = es_field_of
         else:
             col_norm = None
@@ -360,7 +368,8 @@ class PermissionEnforcer:
                     table_whitelist_cache[table_ds_id] = rls_service.get_role_table_whitelist(
                         user_id, workspace_id, table_ds_id)
                 table_wl = table_whitelist_cache[table_ds_id]
-                if table_wl is not None and policy_table not in table_wl:
+                if table_wl is not None and policy_table.strip().lower() not in {
+                        str(t).strip().lower() for t in table_wl}:
                     raise PermissionError(f"表 {table} 不在角色绑定的表级白名单内")
 
             # 仅做表级专属查询: #1 敏感字段 + #4 列限制 + #5 RLS
@@ -382,13 +391,24 @@ class PermissionEnforcer:
                 previous = combined_result.masked_columns.get(col)
                 combined_result.masked_columns[col] = mask if previous in (None, mask) else "null"
             if result.hidden_columns or result.masked_columns:
-                # 列级限制的作用域键 = 正文里的表引用名（`apply_column_restriction` 按
-                # `exp.Table.name` 比对）：ES 必须用实际引用而不是归一别名，否则
-                # “策略加载到了、改写时一张表也没命中”→ 静默不脱敏。
-                col_restr_by_table[table if is_es_source else policy_table] = {
+                # 列级限制的作用域键 = 正文里的完整表引用（如 `catalog.db.table` / `t`）：
+                # `apply_column_restriction` 先按完整 `table_key` 命中、再按裸表名兼容回落，
+                # 用完整引用做键可避免同 SQL 里两个 catalog/库下的同名表互相覆盖策略；
+                # ES 同样必须用实际引用而不是归一别名（否则策略加载到但改写零命中）。
+                spec = {
                     "hidden": list(result.hidden_columns or []),
                     "masked": dict(result.masked_columns or {}),
                 }
+                prev = col_restr_by_table.get(table)
+                if prev is None:
+                    col_restr_by_table[table] = spec
+                else:
+                    for col in spec["hidden"]:
+                        if col not in prev["hidden"]:
+                            prev["hidden"].append(col)
+                    for col, mask in spec["masked"].items():
+                        old = prev["masked"].get(col)
+                        prev["masked"][col] = mask if old in (None, mask) else "null"
             combined_result.policies_applied.extend(result.policies_applied)
 
         self._protect_projection(sql, combined_result, ds_dialect, normalize=col_norm)
@@ -452,13 +472,20 @@ class PermissionEnforcer:
         def get_columns(table: str):
             key = str(table or "").lower()
             if key not in cache:
-                cache[key] = _table_columns_snapshot(datasource_id, table)
+                cache[key] = self._lookup_columns_for_expansion(
+                    str(table or ""), datasource_id, engine)
             return cache[key]
 
         secured, applied, err, handled = apply_column_restriction(
             sql, col_restr, get_columns, dialect=dialect, engine=engine)
         if err:
-            result.policies_applied.append(f"column_restriction:result_side_fallback({err[:120]})")
+            # 不把 err[:120] 拼进 policies_applied：它可能含 sqlglot ParseError 的 SQL 行片段，
+            # 经 safe_governance_notes 原样下发给 LLM（护栏 §7）。审计/治理说明只留类别码。
+            fallback_code = (
+                "parse_failed" if "parse error" in err.lower()
+                else "columns_unavailable" if "无法展开" in err
+                else "unclassified")
+            result.policies_applied.append(f"column_restriction:result_side_fallback({fallback_code})")
             logger.warning("[enforcer] 列级策略未能改写进 SQL，已回退结果侧脱敏: %s", err)
             return sql
         if not applied:
@@ -509,8 +536,24 @@ class PermissionEnforcer:
         secured, applied, err, handled = apply_column_restriction(
             sql, restr, get_columns, dialect=ES_DIALECT, engine=engine)
         if err:
+            # err 常是 sqlglot ParseError（含整行 SQL / RLS 谓词片段与行列号），绝不能原样拼进
+            # PermissionError —— semantics.execute 会把 str(e) 原样下发给 LLM。
+            # 原始 err 只进服务端日志，对外按类别给可操作的固定文案；拒绝语义不变（不回退结果侧）。
+            logger.warning("[enforcer] ES 列级策略未能改写进 SQL，已拒绝执行: %s", err)
+            low = err.lower()
+            if "parse error" in low:
+                detail = ("查询语法无法按 ES 方言安全改写（请用双引号包裹标识符，"
+                          "不要使用子查询/JOIN/OFFSET，函数按 ES SQL 形态书写）")
+            elif "无法展开" in err:
+                detail = "SELECT * 无法安全展开（字段清单未同步或不可用），请显式列出需要查询的非受控字段名"
+            elif "所有选择列均被权限屏蔽" in err:
+                detail = "查询的选择列均被权限策略屏蔽，无可用输出列"
+            elif "unavailable" in low:
+                detail = "SQL 解析组件不可用，无法编译列级安全策略"
+            else:
+                detail = "查询形状不受列级安全策略支持"
             raise PermissionError(
-                f"列级安全策略无法改写进 ES 查询（{err}），已拒绝执行："
+                f"列级安全策略无法改写进 ES 查询（{detail}），已拒绝执行："
                 "ES 侧结果按业务别名输出，无法在结果侧按物理列名兜底脱敏")
         if not applied:
             return sql          # 本条 SQL 没引用受控列：无需标注，也没做任何改写
@@ -676,39 +719,52 @@ class PermissionEnforcer:
         from backend.semantics.sql_guard import extract_tables
         return extract_tables(sql)
 
-    def _resolve_table_ref(self, table: str, datasource_id: int) -> tuple[str, int]:
-        """限定表引用归一 → (策略匹配用裸表名, 表所属数据源 id)。
+    @staticmethod
+    def _lookup_columns_for_expansion(table: str, datasource_id: int, engine: str):
+        """`SELECT *` 列级策略展开用的列清单：非 Doris 查同步快照裸表，Doris 湖表实查 Doris。
 
-        - 裸表 `t`：属于当前会话源；
-        - 双段 `db.t`：db 必须等于当前源 namespace，否则拒绝（不得跨库套错策略）；
-        - 三段 `ds.db.t`（跨源联邦）：catalog 段按 adh_datasources.name（全局唯一）
-          解析所属源，db 段校验为该源 namespace。
+        Doris 三段 `catalog.db.table` 只走实时 `SHOW FULL COLUMNS`，绝不拿默认库同裸表快照
+        冒充（列形状不同会把敏感列展开错）；两段非默认库也走实时实查。返回 None 时由
+        `apply_column_restriction` 显式报错，外层再按护栏回退结果侧脱敏并记审计标记。
+        """
+        ref = str(table or "").strip()
+        if not ref:
+            return None
+        parts = [p.strip('`"') for p in ref.split(".")]
+        if (engine or "").strip().lower() == "doris":
+            from backend.common.db import get_datasource_by_id
+            from backend.core import lake_catalog
+            if len(parts) == 3:
+                return lake_catalog.get_column_names(datasource_id, ".".join(parts))
+            if len(parts) == 2:
+                ns = str((get_datasource_by_id(int(datasource_id or 0)) or {}).get("database_name") or "").lower()
+                if parts[0].lower() != ns:
+                    return lake_catalog.get_column_names(datasource_id, ref)
+                return (_table_columns_snapshot(datasource_id, parts[1])
+                        or lake_catalog.get_column_names(datasource_id, ref))
+            return (_table_columns_snapshot(datasource_id, parts[0])
+                    or lake_catalog.get_column_names(datasource_id, ref))
+        # 非 Doris 源快照表名存的是裸表名（与旧 policy_table 口径一致）
+        return _table_columns_snapshot(datasource_id, parts[-1])
+
+    def _resolve_table_ref(self, table: str, datasource_id: int) -> tuple[str, int]:
+        """限定表引用归一 → (策略匹配用 table_name, 表所属数据源 id)。
+
+        - 裸表 `t`：属于当前会话源，策略键 `t`；
+        - 非 Doris 源双段 `db.t`：db 必须等于当前源 namespace，策略键裸表 `t`；
+        - 非 Doris 源三段 `ds.db.t`（跨源联邦）：catalog 段按 adh_datasources.name 解析所属源，
+          db 段校验为该源 namespace，策略键裸表 `t`；
+        - Doris 源三段 `catalog.db.table` 且 `catalog` 是该 Doris 的真实 Catalog：归属**当前 Doris 源**
+          （SQL 在 Doris 本地执行，不能按同名外部数据源路由权限），策略键 `catalog.db.table` 小写；
+        - Doris 源两段 `db.t`：默认库内给裸表键 `t`（兼容存量），非默认库给 `db.table` 小写键。
         数据源名无法解析或 namespace 不匹配一律拒绝（fail-closed，不猜源）。
         跨源 SQL 中每张表按所属源加载敏感/RLS 策略，杜绝跨库同名串味（护栏 §10）。
         """
-        parts = table.split(".")
-        if len(parts) == 1:
-            return table, datasource_id
-        if len(parts) not in (2, 3):
-            raise PermissionError("限定表引用尚未建立可信数据源绑定")
-        from backend.common.db import get_datasource_by_id, get_datasource_by_name
-        if len(parts) == 3:
-            source = get_datasource_by_name(parts[0])
-            if not source:
-                raise PermissionError("限定表引用的数据源无法解析，已拒绝执行")
-        else:
-            source = get_datasource_by_id(datasource_id) if datasource_id else None
-            if not source:
-                raise PermissionError("限定表引用尚未建立可信数据源绑定")
-        namespace = source.get("database_name") or ""
-        if source.get("db_type") in ("postgres", "postgresql", "pg", "sls"):
-            namespace = "public"
-        if parts[-2].lower() != namespace.lower():
-            raise PermissionError("跨库表引用尚未建立独立治理绑定")
-        return parts[-1], int(source.get("id") or datasource_id or 0)
+        from backend.core.table_ref import resolve_table_ref
+        return resolve_table_ref(table, datasource_id)
 
     def _policy_table(self, table: str, datasource_id: int) -> str:
-        """兼容旧签名: 仅返回策略匹配用裸表名（限定名解析见 _resolve_table_ref）。"""
+        """兼容旧签名: 仅返回策略匹配用 table_name（湖表为 catalog.db.table，普通表为裸表名）。"""
         return self._resolve_table_ref(table, datasource_id)[0]
 
     @staticmethod

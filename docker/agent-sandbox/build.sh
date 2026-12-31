@@ -18,4 +18,4 @@ docker build -f docker/agent-sandbox/Dockerfile -t "$IMAGE" .
 docker tag "$IMAGE" adh-agent-sandbox:1
 
 echo "[python_runtime] 完成: $IMAGE (已同时标记 adh-agent-sandbox:1 以兼容旧引用)"
-echo "[python_runtime] 校验预装包: docker run --rm --network=none $IMAGE python -I -c 'import pandas, numpy, openpyxl; print(pandas.__version__)'"
+echo "[python_runtime] 校验预装包: docker run --rm --network=none $IMAGE python -I -c 'import pandas, numpy, openpyxl, pyarrow, duckdb; print(pandas.__version__, duckdb.__version__)'"

@@ -23,6 +23,7 @@ const TOOL_LABEL_KEYS: Record<string, string> = {
   search_metadata: 'tools.search_metadata',
   get_table_schema: 'tools.get_table_schema',
   list_datasources: 'tools.list_datasources',
+  explore_lakehouse: 'tools.explore_lakehouse',
   get_metrics: 'tools.get_metrics',
   get_glossary: 'tools.get_glossary',
   query_by_tags: 'tools.query_by_tags',
@@ -30,6 +31,8 @@ const TOOL_LABEL_KEYS: Record<string, string> = {
   get_object_definition: 'tools.get_object_definition',
   // 无人值守取数的正主（报告重跑与定时任务最常走的一步）
   run_semantic_query: 'tools.run_semantic_query',
+  export_query_file: 'tools.export_query_file',
+  convert_workspace_file: 'tools.convert_workspace_file',
   // 平台算好的血缘链路（溯源/影响面/新鲜度）
   get_lineage: 'tools.get_lineage',
   // 工作空间资产/磁盘治理工具
