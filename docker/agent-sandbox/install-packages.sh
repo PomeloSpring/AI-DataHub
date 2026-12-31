@@ -7,7 +7,7 @@
 #   本脚本在有网的宿主机直接把包按正确 Python ABI 装进沙箱真正读取的 site-packages：
 #     - bwrap rootfs 模式：装进 <rootfs>/usr/local/lib/python3.x/site-packages（用 pip --target 按
 #       rootfs 的 python3 版本 + manylinux ABI 下载 wheel，不在宿主跑 rootfs python，避免宿主 glibc 过旧）；
-#     - bwrap host-python 模式：装进沙箱 PATH 解析到的宿主 python3 的 site-packages。
+#     - bwrap host-python 模式：装进沙箱 PATH 解析到的宿主 python3 的 /usr 下系统 site-packages（python -I 的 sys.path 内）。
 # 用法：
 #   bash docker/agent-sandbox/install-packages.sh                         # auto：宿主 python3 + 已存在的 rootfs 都装
 #   bash docker/agent-sandbox/install-packages.sh host                    # 只装宿主 python3（host-python 模式）
@@ -19,8 +19,10 @@
 #   - 版本唯一真源 = docker/agent-sandbox/requirements.txt 中 numpy/pandas/pyarrow/duckdb 四行 == 锁定值，
 #     纯 Python 依赖（python-dateutil/pytz/tzdata/six）由 pip 按平台自动补齐；
 #   - 只装 manylinux 二进制 wheel（--only-binary=:all:），不触发 gcc 源码编译；
-#   - 宿主 python 若带 PEP 668 EXTERNALLY-MANAGED 标记，显式加 --break-system-packages 并打印提示；
-#   - 装完用与生产沙箱同隔离参数的 `python -I` 冒烟 import 四个库；pip 或冒烟失败立即非零退出，不假成功；
+#   - 统一 pip `--isolated --target <系统 site-packages>` 安装（忽略 pip.conf/环境变量里的 target、user 配置），
+#     绝不落入 ~/.local 用户目录——user-site 会被 python -I 忽略，且 bwrap host-python 只挂 /usr、/etc 不挂 /root /home；
+#   - 装完先在宿主核验四个包的 __init__.py 已落到目标目录，再用生产同隔离参数的 `python -I` 冒烟；任何一步失败立即非零退出；
+#     目录不可写时明确报错提示用 sudo 运行（pip 默认不会报这个错，而会偷偷退到 ~/.local 造成假成功）；
 #   - 每次工具调用都会新建 bwrap 进程重新 exec python，装完下一次沙箱调用即生效，无需重启 web。
 set -euo pipefail
 
@@ -65,13 +67,41 @@ esac
 
 PIP_PY="${PIP_PYTHON:-}"
 if [ -z "$PIP_PY" ]; then
-  if [ -x "$ROOT/venv/bin/python" ]; then PIP_PY="$ROOT/venv/bin/python"; else PIP_PY="python3"; fi
+  if [ -x "$ROOT/venv/bin/python" ] && "$ROOT/venv/bin/python" -I -m pip --version >/dev/null 2>&1; then
+    PIP_PY="$ROOT/venv/bin/python"
+  else
+    PIP_PY="python3"
+  fi
 fi
 
 print_cmd() {
   printf '[install] %s' "$1"; shift
   for a in "$@"; do printf ' %q' "$a"; done
   printf '\n'
+}
+
+check_site_writable() {
+  local site_dir="$1"
+  if [ ! -d "$site_dir" ] || [ ! -w "$site_dir" ]; then
+    echo "[install] 错误：当前用户 ($(id -un)) 对目标 site-packages 无写权限: $site_dir" >&2
+    echo "[install] 请用 root 权限执行（如 sudo bash docker/agent-sandbox/install-packages.sh ...）；pip 在不可写时默认退到 ~/.local，沙箱内看不见。" >&2
+    exit 1
+  fi
+}
+
+verify_installed() {
+  local site_dir="$1"
+  local missing=0
+  for pkg in numpy pandas pyarrow duckdb; do
+    if [ ! -f "$site_dir/$pkg/__init__.py" ]; then
+      echo "[install] 错误：pip 已返回成功，但目标目录缺 $site_dir/$pkg/__init__.py（包未落盘到预期目录）" >&2
+      missing=1
+    fi
+  done
+  if [ "$missing" -ne 0 ]; then
+    echo "[install] 请检查上方 pip 输出中的实际安装路径（Defaulting to user/Target directory/WARNING），已中止未跑冒烟。" >&2
+    exit 1
+  fi
 }
 
 SMOKE_CODE='import sys, numpy, pandas, pyarrow, duckdb; print("[install] 冒烟通过", sys.executable, "numpy=" + numpy.__version__, "pandas=" + pandas.__version__, "pyarrow=" + pyarrow.__version__, "duckdb=" + duckdb.__version__)'
@@ -95,7 +125,7 @@ install_rootfs() {
   pyver="${pydir#python}"
   abi="cp${pyver/./}"
 
-  local cmd=("$PIP_PY" -m pip install --upgrade --target "$site_dir" --only-binary=:all: --no-compile
+  local cmd=("$PIP_PY" -I -m pip --isolated install --upgrade --target "$site_dir" --only-binary=:all: --no-compile
              --implementation cp --python-version "$pyver" --abi "$abi" "${PLATS[@]}"
              -i "$INDEX_URL" --timeout 120 --retries 5 "${PKGS[@]}")
   local smoke=(bwrap --unshare-net --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup
@@ -107,9 +137,11 @@ install_rootfs() {
   print_cmd "smoke" "${smoke[@]}"
   if [ "$DRY_RUN" -eq 1 ]; then return 0; fi
 
-  "$PIP_PY" -m pip --version >/dev/null 2>&1 || { echo "[install] 错误：$PIP_PY 无 pip 模块，请用 PIP_PYTHON 指定带 pip 的 python" >&2; exit 1; }
+  check_site_writable "$site_dir"
+  "$PIP_PY" -I -m pip --version >/dev/null 2>&1 || { echo "[install] 错误：$PIP_PY 无 pip 模块，请用 PIP_PYTHON 指定带 pip 的 python" >&2; exit 1; }
   command -v bwrap >/dev/null 2>&1 || { echo "[install] 错误：宿主机缺少 bwrap，无法做断网沙箱冒烟" >&2; exit 1; }
   "${cmd[@]}"
+  verify_installed "$site_dir"
   "${smoke[@]}"
 }
 
@@ -117,30 +149,43 @@ install_host() {
   local host_py
   host_py="$(PATH="/usr/local/bin:/usr/bin:/bin" command -v python3 || true)"
   [ -z "$host_py" ] && host_py="/usr/bin/python3"
-
-  local pep668=0
-  if [ "$("$host_py" -c 'import sysconfig, os; print(int(os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))))' 2>/dev/null || echo 0)" = "1" ]; then
-    pep668=1
+  if [ "$DRY_RUN" -eq 0 ] && [ ! -x "$host_py" ]; then
+    echo "[install] 错误：宿主未找到可执行 python3: $host_py" >&2
+    exit 1
   fi
 
-  local cmd=("$host_py" -m pip install --upgrade --only-binary=:all:
-             -i "$INDEX_URL" --timeout 120 --retries 5)
-  if [ "$pep668" = "1" ]; then
-    cmd+=(--break-system-packages)
+  # 只选 $host_py 在 python -I 的 sys.path 中、且位于 /usr/ 下的系统 site 目录
+  # （bwrap host-python 只挂宿主 /usr 与 /etc；装到 ~/.local 或非 /usr 前缀沙箱内一律看不见）
+  local site_dir pyver abi
+  if ! site_dir="$("$host_py" -I -c '
+import site, sys, sysconfig
+cands = list(site.getsitepackages()) + [sysconfig.get_path("purelib")]
+for p in cands:
+    if p and p in sys.path and p.startswith("/usr/"):
+        print(p)
+        break
+else:
+    raise SystemExit(1)
+')"; then
+    echo "[install] 错误：无法为 $host_py 找到位于 /usr/ 且在 python -I sys.path 内的系统 site-packages；建议改用 rootfs 目标安装" >&2
+    exit 1
   fi
-  cmd+=("${PKGS[@]}")
+  read -r pyver abi < <("$host_py" -I -c 'import sys; v=sys.version_info; print(f"{v.major}.{v.minor}", f"cp{v.major}{v.minor}")')
+
+  local cmd=("$PIP_PY" -I -m pip --isolated install --upgrade --target "$site_dir" --only-binary=:all: --no-compile
+             --implementation cp --python-version "$pyver" --abi "$abi" "${PLATS[@]}"
+             -i "$INDEX_URL" --timeout 120 --retries 5 "${PKGS[@]}")
   local smoke=("$host_py" -I -c "$SMOKE_CODE")
 
-  echo "[install] 目标宿主 python3: $host_py (pep668=$pep668)"
-  if [ "$pep668" = "1" ]; then
-    echo "[install] 提示：宿主 Python 带 PEP 668 EXTERNALLY-MANAGED 标记，显式加 --break-system-packages 安装沙箱依赖"
-  fi
+  echo "[install] 目标宿主 python3: $host_py (python=$pyver, abi=$abi, site=$site_dir)"
   print_cmd "pip" "${cmd[@]}"
   print_cmd "smoke" "${smoke[@]}"
   if [ "$DRY_RUN" -eq 1 ]; then return 0; fi
 
-  "$host_py" -m pip --version >/dev/null 2>&1 || { echo "[install] 错误：$host_py 无 pip 模块，请先安装 python3-pip（或改用 rootfs 目标）" >&2; exit 1; }
+  check_site_writable "$site_dir"
+  "$PIP_PY" -I -m pip --version >/dev/null 2>&1 || { echo "[install] 错误：$PIP_PY 无 pip 模块，请用 PIP_PYTHON 指定带 pip 的 python（或用 rootfs 目标）" >&2; exit 1; }
   "${cmd[@]}"
+  verify_installed "$site_dir"
   "${smoke[@]}"
 }
 

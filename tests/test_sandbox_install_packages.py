@@ -27,8 +27,10 @@ def test_dry_run_host_uses_requirements_pins_and_isolated_smoke():
     assert proc.returncode == 0, proc.stderr
     for pin in _expected_pins():
         assert pin in proc.stdout
-    assert "pip install --upgrade" in proc.stdout
+    assert "pip --isolated install --upgrade" in proc.stdout
+    assert "--target /usr/" in proc.stdout
     assert "-I -c" in proc.stdout
+    assert "--break-system-packages" not in proc.stdout
 
 
 def test_dry_run_rootfs_uses_target_abi_and_real_bwrap_smoke(tmp_path):
@@ -38,6 +40,7 @@ def test_dry_run_rootfs_uses_target_abi_and_real_bwrap_smoke(tmp_path):
     assert proc.returncode == 0, proc.stderr
     for pin in _expected_pins():
         assert pin in proc.stdout
+    assert "pip --isolated install --upgrade" in proc.stdout
     assert "--target" in proc.stdout and str(dest / "usr/local/lib/python3.11/site-packages") in proc.stdout
     assert "--only-binary=:all:" in proc.stdout and "--abi" in proc.stdout
     assert "--unshare-net" in proc.stdout  # 冒烟必须断网
