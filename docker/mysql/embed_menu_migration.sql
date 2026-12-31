@@ -19,7 +19,8 @@ ON DUPLICATE KEY UPDATE
     module = VALUES(module),
     perm_code = VALUES(perm_code),
     ai_access = VALUES(ai_access),
-    sort = VALUES(sort),
+    -- 不回写 sort：i18n_management_migration 已把 sort>=11 平移 +1（本行终态为 14），
+    -- 重跑本文件若把 sort 重置回 13，会与通知渠道并列并排到通知渠道之前（破坏幂等终态）。
     is_active = VALUES(is_active);
 
 UPDATE adh_perm_registry
