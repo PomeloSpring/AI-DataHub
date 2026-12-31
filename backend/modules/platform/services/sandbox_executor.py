@@ -347,9 +347,10 @@ class SessionToolSandbox:
         if os.name == "posix" and os.geteuid() == 0:  # Unix 专属降权：Windows 无 geteuid，直接跳过
             # root 应用：worker 降权到 65534（对齐 session_paths 的 chown 与 docker --user 65534）。
             envs += ["--setenv", "ADH_DROP_UID", "65534", "--setenv", "ADH_DROP_GID", "65534"]
+        from backend.modules.mind.execution import sandbox_worker
+        from backend.modules.platform.services.sandbox_vendor import bwrap_vendor_args
+        worker = str(Path(sandbox_worker.__file__).resolve())
         if mode == "host-python":
-            from backend.modules.mind.execution import sandbox_worker
-            worker = str(Path(sandbox_worker.__file__).resolve())
             # 探针不绑 worker（只跑 /bin/true）；真实命令额外绑当前仓库 worker。
             root_args = bwrap_host_python_root_args() + [
                 "--dir", "/opt", "--dir", "/opt/agent",
@@ -359,7 +360,8 @@ class SessionToolSandbox:
             rootfs = (cfg.get("rootfs_dir") or "").strip()
             if not rootfs:
                 raise ValueError("bwrap rootfs 模式缺少 rootfs_dir：请配置或改用 mode=host-python")
-            root_args = ["--ro-bind", rootfs, "/"]
+            root_args = ["--ro-bind", rootfs, "/",
+                         "--ro-bind", worker, "/opt/agent/sandbox_worker.py"]
             python = "python"
         return [
             "bwrap",
@@ -367,6 +369,8 @@ class SessionToolSandbox:
             "--die-with-parent", "--new-session",
             *root_args,
             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            # vendor site mount must follow --tmpfs /tmp so bwrap can create mountpoint on tmpfs
+            *bwrap_vendor_args(mode),
             bind, str(runtime.workspace), "/workspace",
             *envs,
             "--chdir", "/workspace",

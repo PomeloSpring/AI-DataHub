@@ -16,6 +16,13 @@ ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
     PIP_TIMEOUT=120 \
     PIP_RETRIES=10
 
+# DuckDB 优先用仓库内置离线 wheel 安装（先校验 SHA256）：版本已满足 requirements 的 duckdb==1.1.3，
+# 下方 pip install -r 不会再为 duckdb 访问外网 PyPI；wheel 缺失或损坏即构建失败，不联网兜底。
+COPY docker/agent-sandbox/vendor/ /tmp/vendor/
+RUN cd /tmp/vendor/linux_$(uname -m)/cp311 && sha256sum -c SHA256SUMS \
+ && pip install --no-cache-dir --no-index /tmp/vendor/linux_$(uname -m)/cp311/duckdb-*.whl \
+ && rm -rf /tmp/vendor
+
 # 构建期预装基础科学计算 / 表格 / 可视化包（清单见 requirements.txt）
 COPY docker/agent-sandbox/requirements.txt /tmp/python-runtime-requirements.txt
 RUN pip install --no-cache-dir --upgrade pip \

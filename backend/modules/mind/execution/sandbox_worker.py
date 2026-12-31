@@ -8,6 +8,8 @@ import sys
 
 ROOT = Path("/workspace")
 MAX_TEXT = 100_000
+# 仓库内置第三方包（DuckDB）在沙箱内的只读挂载点（由 bwrap 启动参数挂入 tmpfs /tmp 下）
+VENDOR_SITE = "/tmp/adh-vendor-pylibs"
 
 
 def resolve(path="."):
@@ -48,6 +50,9 @@ def execute(name, args):
             raise ValueError("命令无效")
         timeout = min(max(int(args.get("timeout") or 60), 1), 120)
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp"}
+        if os.path.isdir(VENDOR_SITE):
+            # 显式白名单 env 需把内置包目录传给 bash 子进程；只读挂载且路径固定，不接受外部输入。
+            env["PYTHONPATH"] = VENDOR_SITE
         try:
             result = subprocess.run(["/bin/sh", "-c", command], cwd=ROOT, capture_output=True,
                                     text=True, timeout=timeout, env=env)

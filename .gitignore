@@ -9,6 +9,8 @@ build/
 *.egg
 .eggs/
 *.whl
+# 沙箱运行时内置 wheel 随仓库分发（目标服务器免联网/免 pip 解压进 rootfs），按具体路径放行
+!/docker/agent-sandbox/vendor/**/*.whl
 
 # Virtual environments
 .venv/
@@ -25,6 +27,8 @@ runtime/qmind-cli/
 runtime/.npm-cache/
 # nginx 运行目录由 start-all.sh 按 FRONTEND_MODE=static 生成（配置/pid/临时目录），不入库
 /runtime/nginx/
+# 沙箱内置 wheel 运行期自动解包缓存（源 wheel 在 docker/agent-sandbox/vendor/ 入库，此处只是本机缓存）
+/runtime/sandbox_vendor/
 
 # IDE
 .idea/
